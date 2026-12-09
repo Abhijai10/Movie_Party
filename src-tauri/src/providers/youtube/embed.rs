@@ -60,7 +60,9 @@ impl Drop for EmbedServer {
     }
 }
 fn serve(mut stream: TcpStream, host: &str, prefix: &str) {
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    // A real browser can take a moment to send its first bytes on a loaded
+    // machine; a half-second window closed the socket mid-request.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
     let mut input = Vec::new();
     let mut buf = [0; 1024];

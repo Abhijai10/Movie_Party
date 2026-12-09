@@ -138,8 +138,8 @@ export function YoutubeRuntime({
       const selection = current.current?.providerContent?.selection;
       if (!selection || `${current.current?.room.roomId ?? ""}:${contextKey(selection)}` !== key)
         return;
-      const { type: messageType, ...payload } = data;
-      void messageType;
+      const payload: Record<string, unknown> = { ...data };
+      delete payload.type;
       tail = tail
         .catch(() => undefined)
         .then(async () => {
