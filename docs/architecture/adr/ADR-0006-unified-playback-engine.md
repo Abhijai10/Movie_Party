@@ -185,3 +185,14 @@ those transports implement `PlaybackAdapter` directly).
 **Rollback.** Stop installing adapters (`RoomPlayback::detach` on room end) and
 restore the previous direct call sites; there is no schema, protocol or wire
 change, so a rollback is code-only.
+
+### M3B phased plan (as executed)
+
+Each phase left the app building and the suite green; commits were kept small.
+
+1. **Contract primitives** — `CommandOutcome::Accepted`, `PlaybackSession::replace_player/adopt_media/dispatch_capturing`, `SharedPlayerHandle`, `PlaybackBackend`. Gate: playback module tests (54). Rollback: revert the module, no call site depends on it yet.
+2. **Coordinator** — `RoomPlayback` (dispatch funnel, generation-guarded route replacement, observation ingest, view projection) with 8 unit tests. Gate: `playback::` tests. Rollback: delete `playback/runtime.rs`.
+3. **Native route** — `dispatch_player_play/pause/seek` and `apply_drift_correction` funnel through the coordinator; native route installed at media load. Gate: app_runtime tests (213), drift tests (3). Rollback: restore the direct `LocalPlayer` calls; `MP-MEDIA-*` texts unchanged so user-visible behaviour is identical.
+4. **Provider and generic routes** — `ProviderCommitTarget`/`ProviderPollTarget` resolved from room mode, `deliver_provider_action` transport, generic command/poll wrappers. Gate: generic-link and provider-sync integration tests. Rollback: restore `dispatch_provider_commit`'s provider-id guard (generic commits stop executing again — the defect returns, nothing else changes).
+5. **YouTube route** — commits enter the contract, reports settle them via `finish_next`. Gate: provider tests. Rollback: call `dispatch_selected_provider` directly as before.
+6. **View and lifecycle** — snapshot projection from the live session with the derived fallback; `detach` on `leave_party`. Gate: full suite, clippy/fmt, browser 390/768/1440.
