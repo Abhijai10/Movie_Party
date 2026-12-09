@@ -443,7 +443,7 @@ export function friendStatusCopy(friend: StoredFriend, status: FriendFlowStatus)
     return `Connection verified${via}${ms}`;
   }
   if (status === "TAILSCALE_PENDING") {
-    return "Invite accepted — they still need to join your network in the Tailscale app (separate step)";
+    return "No acceptance confirmed. If they accepted your link, they still need to join your network in the Tailscale app (separate step)";
   }
   if (status === "ONLINE") return "Online — not verified yet";
   return "Offline";
@@ -1171,10 +1171,44 @@ export type IncomingInvite = {
   warning: string | null;
 };
 
-export type SentInvite = { link: string; expiresAtMs: number; fingerprint: string };
+export type SentInvite = {
+  /** Invitation id, used to revoke this link before anyone accepts it. */
+  nonce: string;
+  link: string;
+  expiresAtMs: number;
+  fingerprint: string;
+};
+
+/** An invitation we issued that nobody has answered yet. */
+export type OutgoingInvite = {
+  nonce: string;
+  /** Their tailnet address, when the link was created for a known peer. */
+  recipientPeerKey: string | null;
+  recipientName: string | null;
+  issuedAtMs: number;
+  expiresAtMs: number;
+};
 
 export async function requestSignedFriendInvite(): Promise<SentInvite> {
   return invoke<SentInvite>("friend_invite_signed");
+}
+
+export async function outgoingFriendInvites(): Promise<OutgoingInvite[]> {
+  return invoke<OutgoingInvite[]>("outgoing_friend_invites");
+}
+
+/**
+ * Withdraw an invitation link. Links are bearer tokens delivered through the
+ * user's own messaging app, so this closes the local record (and refuses local
+ * reuse); it cannot recall a link somebody already has.
+ */
+export async function revokeFriendInvite(nonce: string): Promise<void> {
+  await invoke("revoke_friend_invite", { nonce });
+}
+
+/** Invitations addressed to this device that still await a decision. */
+export async function pendingFriendInvites(): Promise<IncomingInvite[]> {
+  return invoke<IncomingInvite[]>("pending_friend_invites");
 }
 
 /** Read an invitation without committing anything. Accepting is a separate call. */

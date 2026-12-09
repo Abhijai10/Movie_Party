@@ -29,6 +29,12 @@ export function InviteCard({
   // The full movieparty:// URL is what the OS/browser opens; the code
   // alone is for humans comparing screens.
   const isFullLink = inviteCode.startsWith("movieparty://");
+  // A signed link is hundreds of characters. The card names the kind of link and
+  // Copy/title carry the whole value; printing the token clipped the card.
+  const displayCode =
+    inviteCode.length > 64
+      ? `${inviteCode.split("/").slice(0, 3).join("/")}/…`
+      : inviteCode;
 
   useEffect(() => {
     if (mode !== "qr" || qr != null || !isFullLink) {
@@ -87,11 +93,11 @@ export function InviteCard({
       {mode === "code" ? (
         <div className="mt-3 flex items-center justify-between gap-3 min-w-0">
           <span
-            className="min-w-0 flex-1 truncate font-mono-mp text-white text-sm tracking-[0.12em]"
+            className="min-w-0 flex-1 break-all font-mono-mp text-white text-sm tracking-[0.12em]"
             data-testid="invite-value"
             title={inviteCode}
           >
-            {inviteCode}
+            {displayCode}
           </span>
           <button
             type="button"

@@ -894,26 +894,221 @@ impl MoviePartyDb {
     }
 
     /// Invitations addressed to us that are still waiting on a decision.
-    pub fn pending_friend_invites(
-        &self,
-        now_ms: i64,
-    ) -> Result<Vec<(String, String, String)>, StorageError> {
+    /// Invitations addressed to this device that still await a decision. This is
+    /// the restart-safe incoming queue: it does not depend on the original link
+    /// still being at hand, and it never includes an answered invitation.
+    pub fn pending_friend_invites(&self, now_ms: i64) -> Result<Vec<PendingInvite>, StorageError> {
         let conn = lock_mutex(&self.conn)?;
         let mut stmt = conn
             .prepare(
-                "SELECT nonce, peer_device_id, display_name FROM friend_invites
+                "SELECT nonce, COALESCE(peer_device_id, ''), COALESCE(public_key, ''),
+                        COALESCE(peer_key, ''), COALESCE(display_name, ''),
+                        issued_at_ms, expires_at_ms
+                 FROM friend_invites
                  WHERE direction = 'RECEIVED' AND outcome = 'PENDING' AND expires_at_ms > ?1
                  ORDER BY issued_at_ms",
             )
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         let rows = stmt
-            .query_map([now_ms], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .query_map([now_ms], |row| {
+                Ok(PendingInvite {
+                    nonce: row.get(0)?,
+                    device_id: row.get(1)?,
+                    public_key: row.get(2)?,
+                    peer_key: row.get(3)?,
+                    display_name: row.get(4)?,
+                    issued_at_ms: row.get(5)?,
+                    expires_at_ms: row.get(6)?,
+                })
+            })
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         let mut pending = Vec::new();
         for row in rows {
             pending.push(row.map_err(|e| StorageError::Sqlite(e.to_string()))?);
         }
         Ok(pending)
+    }
+
+    /// Invitations this device issued that nobody has answered yet. Their state
+    /// is "link created", never "delivered": without a server there is no
+    /// acknowledgement to claim until the other device accepts on its own.
+    pub fn outgoing_friend_invites(
+        &self,
+        now_ms: i64,
+    ) -> Result<Vec<SentInviteRecord>, StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT nonce, recipient_peer_key, issued_at_ms, expires_at_ms
+                 FROM friend_invites
+                 WHERE direction = 'SENT' AND outcome = 'PENDING' AND expires_at_ms > ?1
+                 ORDER BY issued_at_ms DESC",
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let rows = stmt
+            .query_map([now_ms], |row| {
+                Ok(SentInviteRecord {
+                    nonce: row.get(0)?,
+                    recipient_peer_key: row.get(1)?,
+                    issued_at_ms: row.get(2)?,
+                    expires_at_ms: row.get(3)?,
+                })
+            })
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let mut sent = Vec::new();
+        for row in rows {
+            sent.push(row.map_err(|e| StorageError::Sqlite(e.to_string()))?);
+        }
+        Ok(sent)
+    }
+
+    /// Withdraw an invitation this device issued. Only a pending SENT row can be
+    /// revoked; the invite links are bearer tokens delivered out of band, so this
+    /// closes the local record and refuses future local reuse — it cannot un-send
+    /// a link somebody already has.
+    pub fn revoke_sent_invite(&self, nonce: &str, now_ms: i64) -> Result<bool, StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        let changed = conn
+            .execute(
+                "UPDATE friend_invites SET outcome = 'REVOKED', updated_at_ms = ?2
+                 WHERE nonce = ?1 AND direction = 'SENT' AND outcome = 'PENDING'",
+                params![nonce, now_ms],
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(changed == 1)
+    }
+
+    /// When a newer invitation from one device is shown, the older still-pending
+    /// ones from that same device stop being decisions the user can take. Their
+    /// links remain cryptographically valid but are refused, which is what keeps
+    /// "duplicate invitations" from becoming several live doors.
+    pub fn supersede_older_invites(
+        &self,
+        peer_device_id: &str,
+        keep_nonce: &str,
+        newer_than_issued_at_ms: i64,
+        now_ms: i64,
+    ) -> Result<usize, StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        let changed = conn
+            .execute(
+                "UPDATE friend_invites SET outcome = 'REVOKED', updated_at_ms = ?4
+                 WHERE direction = 'RECEIVED' AND outcome = 'PENDING'
+                   AND peer_device_id = ?1 AND nonce <> ?2 AND issued_at_ms < ?3",
+                params![peer_device_id, keep_nonce, newer_than_issued_at_ms, now_ms],
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(changed)
+    }
+
+    /// Accept one received invitation and write the friendship in a single
+    /// transaction. The nonce is settled and the friend row, identity binding and
+    /// trust state commit together, so an interruption cannot leave an invitation
+    /// marked ACCEPTED with no friend behind it.
+    ///
+    /// A row already settled ACCEPTED whose friendship is missing or unbound is
+    /// the interrupted state: the writes are completed here without consuming the
+    /// nonce a second time. Nothing else is ever re-applied.
+    pub fn accept_friend_invite(
+        &self,
+        nonce: &str,
+        friend: &StoredFriend,
+        peer_device_id: &str,
+        public_key: &str,
+        now_ms: i64,
+    ) -> Result<AcceptOutcome, StorageError> {
+        let mut conn = lock_mutex(&self.conn)?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+
+        let (direction, outcome): (String, String) = match tx.query_row(
+            "SELECT direction, outcome FROM friend_invites WHERE nonce = ?1",
+            [nonce],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ) {
+            Ok(row) => row,
+            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(AcceptOutcome::Settled),
+            Err(e) => return Err(StorageError::Sqlite(e.to_string())),
+        };
+        if direction != "RECEIVED" {
+            return Ok(AcceptOutcome::Settled);
+        }
+
+        let result = match outcome.as_str() {
+            "PENDING" => {
+                let changed = tx
+                    .execute(
+                        "UPDATE friend_invites SET outcome = 'ACCEPTED', updated_at_ms = ?2
+                         WHERE nonce = ?1 AND direction = 'RECEIVED' AND outcome = 'PENDING'",
+                        params![nonce, now_ms],
+                    )
+                    .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+                if changed != 1 {
+                    return Ok(AcceptOutcome::Settled);
+                }
+                AcceptOutcome::Applied
+            }
+            "ACCEPTED" => {
+                let bound = tx
+                    .query_row(
+                        "SELECT trust_state, peer_device_id, public_key FROM friends
+                         WHERE peer_key = ?1",
+                        [&friend.peer_key],
+                        |row| {
+                            Ok((
+                                row.get::<_, Option<String>>(0)?,
+                                row.get::<_, Option<String>>(1)?,
+                                row.get::<_, Option<String>>(2)?,
+                            ))
+                        },
+                    )
+                    .ok();
+                match bound {
+                    Some((Some(trust), Some(device_id), Some(key)))
+                        if trust == "ACCEPTED"
+                            && device_id == peer_device_id
+                            && key == public_key =>
+                    {
+                        return Ok(AcceptOutcome::AlreadyAccepted);
+                    }
+                    _ => AcceptOutcome::Recovered,
+                }
+            }
+            _ => return Ok(AcceptOutcome::Settled),
+        };
+
+        tx.execute(
+            "INSERT INTO friends (peer_key, display_name, ip, added_at_ms, last_verified_at_ms,
+                                  last_path, last_latency_ms, connection_state, peer_device_id,
+                                  public_key, trust_state, state_changed_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'ACCEPTED', ?11)
+             ON CONFLICT(peer_key) DO UPDATE SET
+                 display_name = excluded.display_name,
+                 ip = COALESCE(excluded.ip, friends.ip),
+                 peer_device_id = excluded.peer_device_id,
+                 public_key = excluded.public_key,
+                 trust_state = 'ACCEPTED',
+                 state_changed_at_ms = excluded.state_changed_at_ms",
+            params![
+                friend.peer_key,
+                friend.display_name,
+                friend.ip,
+                friend.added_at_ms,
+                friend.last_verified_at_ms,
+                friend.last_path,
+                friend.last_latency_ms,
+                friend.connection_state.as_str(),
+                peer_device_id,
+                public_key,
+                now_ms,
+            ],
+        )
+        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+
+        tx.commit()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(result)
     }
 
     /// The decision record for one invitation, as stored. The signature was
@@ -924,18 +1119,20 @@ impl MoviePartyDb {
         let conn = lock_mutex(&self.conn)?;
         Ok(conn
             .query_row(
-                "SELECT peer_device_id, public_key, peer_key, display_name,
-                        expires_at_ms, outcome
+                "SELECT direction, peer_device_id, public_key, peer_key, display_name,
+                        issued_at_ms, expires_at_ms, outcome
                  FROM friend_invites WHERE nonce = ?1",
                 [nonce],
                 |row| {
                     Ok(InviteRecord {
-                        device_id: row.get(0)?,
-                        public_key: row.get(1)?,
-                        peer_key: row.get(2)?,
-                        display_name: row.get(3)?,
-                        expires_at_ms: row.get(4)?,
-                        outcome: row.get(5)?,
+                        direction: row.get(0)?,
+                        device_id: row.get(1)?,
+                        public_key: row.get(2)?,
+                        peer_key: row.get(3)?,
+                        display_name: row.get(4)?,
+                        issued_at_ms: row.get(5)?,
+                        expires_at_ms: row.get(6)?,
+                        outcome: row.get(7)?,
                     })
                 },
             )
@@ -1462,12 +1659,54 @@ UPDATE friends SET connection_state = 'MOVIE_PARTY_VERIFIED'
 /// One stored invitation, as the receiving side needs it to decide.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InviteRecord {
+    /// SENT for an offer this device issued, RECEIVED for one addressed to it.
+    /// The direction is part of the row's authority: only a RECEIVED row can be
+    /// accepted here, so a local caller cannot turn our own outgoing link into a
+    /// friendship with ourselves.
+    pub direction: String,
     pub device_id: String,
     pub public_key: String,
     pub peer_key: String,
     pub display_name: String,
+    pub issued_at_ms: i64,
     pub expires_at_ms: i64,
     pub outcome: String,
+}
+
+/// An invitation addressed to this device that is still waiting on a decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingInvite {
+    pub nonce: String,
+    pub device_id: String,
+    pub public_key: String,
+    pub peer_key: String,
+    pub display_name: String,
+    pub issued_at_ms: i64,
+    pub expires_at_ms: i64,
+}
+
+/// An invitation this device issued and nobody has accepted yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentInviteRecord {
+    pub nonce: String,
+    pub recipient_peer_key: Option<String>,
+    pub issued_at_ms: i64,
+    pub expires_at_ms: i64,
+}
+
+/// What the single acceptance transaction did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcceptOutcome {
+    /// The invitation was pending and the friendship was written with it.
+    Applied,
+    /// The invitation had already been settled ACCEPTED but the friendship row
+    /// was missing or unbound — an interrupted acceptance. The friendship is now
+    /// complete without consuming anything a second time.
+    Recovered,
+    /// Already accepted, friendship intact: a repeat decision changes nothing.
+    AlreadyAccepted,
+    /// Declined, revoked or expired: refused.
+    Settled,
 }
 
 fn migration_006_add_column(column: &str) -> String {

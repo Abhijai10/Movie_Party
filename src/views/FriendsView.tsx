@@ -3,6 +3,7 @@ import { motion } from "framer-motion";
 import {
   ArrowLeft,
   Check,
+  Link2Off,
   Loader2,
   Pencil,
   Plus,
@@ -23,7 +24,10 @@ import {
   candidateOnlineFor,
   declineFriendInvitation,
   friendErrorCopy,
+  outgoingFriendInvites,
+  pendingFriendInvites,
   requestSignedFriendInvite,
+  revokeFriendInvite,
   friendStatusCopy,
   friendStatusFor,
   friendTrustStates,
@@ -36,6 +40,7 @@ import {
   tailnetPeers,
   unblockFriend,
   verifyFriend,
+  type OutgoingInvite,
   type SentInvite,
   type FriendshipState,
   type IncomingInvite,
@@ -92,6 +97,13 @@ export function FriendsView({
 }: FriendsViewProps) {
   const [invite, setInvite] = useState<SentInvite | null>(null);
   const [inviteError, setInviteError] = useState<string | null>(null);
+  /** Links we issued that nobody has accepted yet (state "created", not "delivered"). */
+  const [outgoing, setOutgoing] = useState<OutgoingInvite[]>([]);
+  /** Invitations addressed to this device that still await a decision, from storage. */
+  const [waiting, setWaiting] = useState<IncomingInvite[]>([]);
+  /** After a revoke the old card is replaced on purpose, not silently reissued. */
+  const [revoked, setRevoked] = useState(false);
+  const [revoking, setRevoking] = useState<string | null>(null);
   const [pasteValue, setPasteValue] = useState("");
   const [pasteError, setPasteError] = useState<string | null>(null);
   /**
@@ -149,13 +161,41 @@ export function FriendsView({
       // revocation on screen.
       setTrust({});
     }
+    // The queue comes from storage, so it survives a restart and does not depend
+    // on the link still being in a chat.
+    try {
+      setOutgoing(await outgoingFriendInvites());
+    } catch {
+      setOutgoing([]);
+    }
+    try {
+      setWaiting(await pendingFriendInvites());
+    } catch {
+      setWaiting([]);
+    }
   }, [onFriendsChanged]);
 
   useEffect(() => {
     void refresh();
   }, [refresh]);
 
+  // Retry when the network or the window comes back: the pending queue and the
+  // tailnet reading are re-read instead of leaving a stale "offline" on screen.
   useEffect(() => {
+    const retry = () => {
+      if (document.visibilityState === "hidden") return;
+      void refresh();
+    };
+    window.addEventListener("online", retry);
+    document.addEventListener("visibilitychange", retry);
+    return () => {
+      window.removeEventListener("online", retry);
+      document.removeEventListener("visibilitychange", retry);
+    };
+  }, [refresh]);
+
+  useEffect(() => {
+    if (revoked) return;
     if (invite != null || inviteError != null) return;
     let cancelled = false;
     void requestSignedFriendInvite().then(
@@ -171,7 +211,7 @@ export function FriendsView({
     return () => {
       cancelled = true;
     };
-  }, [invite, inviteError]);
+  }, [invite, inviteError, revoked]);
 
   /**
    * Read an invitation. Deliberately not a commit: the confirmation card is what
@@ -249,6 +289,37 @@ export function FriendsView({
     [incoming, refresh],
   );
 
+  /**
+   * Withdraw an invitation link. This closes our own record; the copy already in
+   * someone's chat is out of reach without a server, and the copy says so rather
+   * than promising a recall Movie Party cannot perform.
+   */
+  const doRevoke = async (nonce: string) => {
+    setActionError(null);
+    setRevoking(nonce);
+    try {
+      await revokeFriendInvite(nonce);
+      if (invite?.nonce === nonce) {
+        setInvite(null);
+        setRevoked(true);
+      }
+      setNotice(
+        "Link revoked. It can no longer be accepted. A copy somebody already has cannot be pulled back from their chat.",
+      );
+      await refresh();
+    } catch (error) {
+      setActionError(friendErrorCopy(error, "Movie Party couldn't revoke that link."));
+    } finally {
+      setRevoking(null);
+    }
+  };
+
+  const newLink = () => {
+    setRevoked(false);
+    setInvite(null);
+    setInviteError(null);
+  };
+
   // A deep-link invite (QR scan / link open) is shown for a decision, never
   // accepted on arrival.
   useEffect(() => {
@@ -268,7 +339,9 @@ export function FriendsView({
       const { probe } = await verifyFriend(peerKey);
       await refresh();
       if (probe.reachable) {
-        setNotice("Connection verified — the tunnel answered.");
+        setNotice(
+          "The tunnel answered in this direction. Whether they can reach you depends on how the device is shared — the guided setup names the direction.",
+        );
       } else {
         setActionError(
           friendErrorCopy(probe.message, "The connection check didn't get an answer."),
@@ -372,8 +445,9 @@ export function FriendsView({
         >
           <h1 className="font-serif-display text-white text-4xl tracking-[-0.02em]">Friends</h1>
           <p className="mt-3 text-white/50 text-sm max-w-lg leading-relaxed">
-            Share your link — your friend scans the QR or opens it on a device with Movie Party, and
-            they appear here under a name you can edit. No addresses, no tailnet jargon.
+            Share your link — your friend scans the QR or opens it on a device with Movie Party.
+            Movie Party cannot see whether your messaging app delivered it: they appear here only
+            after they accept, under a name you can edit. No addresses, no tailnet jargon.
           </p>
 
           {notice != null ? (
@@ -407,8 +481,9 @@ export function FriendsView({
                   <p className="text-xs text-white/45 leading-relaxed">
                     This link is your device&apos;s invitation, signed by your Movie Party identity
                     key — {fingerprintHelp(invite.fingerprint)} It holds no network key, no
-                    password and no Tailscale credential. Nothing becomes a friendship until they
-                    accept it on their own device, and one link can only be accepted once:{' '}
+                    password and no Tailscale credential. Movie Party cannot see whether your
+                    messaging app delivered it: it becomes a friendship only when they accept it on
+                    their own device, and one link can only be accepted once.{' '}
                     {inviteExpiryCopy(invite.expiresAtMs, Date.now())}
                   </p>
                   <p
@@ -417,6 +492,33 @@ export function FriendsView({
                   >
                     Your fingerprint: {invite.fingerprint}
                   </p>
+                  <CinemaButton
+                    variant="neutral"
+                    icon={Link2Off}
+                    iconPos="left"
+                    disabled={revoking === invite.nonce}
+                    onClick={() => {
+                      void doRevoke(invite.nonce);
+                    }}
+                    data-testid="friends-revoke-link"
+                  >
+                    {revoking === invite.nonce ? "Revoking…" : "Revoke this link"}
+                  </CinemaButton>
+                </div>
+              ) : revoked ? (
+                <div
+                  className="rounded-2xl border border-white/10 bg-white/[0.03] p-5 friends-card"
+                  data-testid="friends-link-revoked"
+                >
+                  <p className="text-sm text-white/70">
+                    That link is revoked and can no longer be accepted. Create a new one to invite
+                    someone.
+                  </p>
+                  <div className="mt-3">
+                    <CinemaButton onClick={newLink} data-testid="friends-new-link">
+                      Create a new link
+                    </CinemaButton>
+                  </div>
                 </div>
               ) : inviteError != null ? (
                 <div
@@ -433,6 +535,101 @@ export function FriendsView({
                   Creating your friend link…
                 </div>
               )}
+
+              {outgoing.filter((row) => row.nonce !== invite?.nonce).length > 0 ? (
+                <div
+                  className="rounded-2xl border border-white/10 bg-white/[0.03] p-5 friends-card"
+                  data-testid="friends-issued-list"
+                >
+                  <span className="flex items-center gap-2 text-[11px] tracking-[0.28em] uppercase text-white/50">
+                    <Link2Off className="w-3.5 h-3.5 shrink-0" /> Links waiting for an answer
+                  </span>
+                  <p className="mt-2 text-[11px] text-white/45 leading-relaxed">
+                    &ldquo;Created&rdquo; only means the link exists on this device. Nothing here
+                    says it reached anyone.
+                  </p>
+                  <ul className="mt-3 space-y-2">
+                    {outgoing
+                      .filter((row) => row.nonce !== invite?.nonce)
+                      .map((row) => (
+                        <li
+                          key={row.nonce}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-white/[0.02] px-3 py-2.5"
+                        >
+                          <div className="min-w-0">
+                            <p className="text-sm text-white/80 truncate">
+                              {row.recipientName ?? "Not addressed to one device"}
+                            </p>
+                            <p className="text-[11px] text-white/45">
+                              {inviteExpiryCopy(row.expiresAtMs, Date.now())}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={revoking === row.nonce}
+                            onClick={() => {
+                              void doRevoke(row.nonce);
+                            }}
+                            className="flex items-center gap-1.5 px-3 py-2 rounded-full bg-white/5 hover:bg-white/10 border border-white/10 transition text-[10px] tracking-widest uppercase text-white/70 disabled:opacity-40"
+                            data-testid={`friends-revoke-${row.nonce}`}
+                          >
+                            {revoking === row.nonce ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <Link2Off className="w-3 h-3" />
+                            )}
+                            Revoke
+                          </button>
+                        </li>
+                      ))}
+                  </ul>
+                </div>
+              ) : null}
+
+              {waiting.length > 0 ? (
+                <div
+                  className="rounded-2xl border border-white/10 bg-white/[0.03] p-5 friends-card"
+                  data-testid="friends-waiting-list"
+                >
+                  <span className="flex items-center gap-2 text-[11px] tracking-[0.28em] uppercase text-white/50">
+                    <UserPlus className="w-3.5 h-3.5 shrink-0" /> Waiting for your decision
+                  </span>
+                  <p className="mt-2 text-[11px] text-white/45 leading-relaxed">
+                    Saved on this device, so they survive going offline or restarting. Nothing is
+                    added until you review one and accept.
+                  </p>
+                  <ul className="mt-3 space-y-2">
+                    {waiting.map((row) => (
+                      <li
+                        key={row.nonce}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-white/[0.02] px-3 py-2.5"
+                      >
+                        <div className="min-w-0">
+                          <p className="text-sm text-white/80 truncate">
+                            {row.displayName || "A device"}
+                          </p>
+                          <p className="text-[11px] text-white/45 font-mono-mp break-all">
+                            {row.fingerprint}
+                          </p>
+                          <p className="text-[11px] text-white/45">
+                            {inviteExpiryCopy(row.expiresAtMs, Date.now())}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIncoming(row);
+                          }}
+                          className="flex items-center gap-1.5 px-3 py-2 rounded-full bg-white/5 hover:bg-white/10 border border-white/10 transition text-[10px] tracking-widest uppercase text-white/70"
+                          data-testid={`friends-waiting-review-${row.nonce}`}
+                        >
+                          Review
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
 
               <div
                 className="rounded-2xl border border-white/10 bg-white/[0.03] p-5 friends-card"
@@ -558,8 +755,8 @@ export function FriendsView({
                   className="mt-4 text-sm leading-relaxed text-white/45"
                   data-testid="friends-empty"
                 >
-                  No friends yet. Share your link above — once they scan it, they'll appear here
-                  with a name you can edit.
+                  No friends yet. Share your link above — once they accept it on their own device,
+                  they'll appear here with a name you can edit.
                 </p>
               ) : (
                 <ul className="mt-4 space-y-3 friends-scroll">
@@ -787,11 +984,11 @@ export function FriendsView({
                               >
                                 <p className="text-[11px] leading-relaxed text-amber-100/80">
                                   <strong className="text-amber-200/90">Two separate steps.</strong>{" "}
-                                  {friend.displayName} accepted your Movie Party invite. For Movie
-                                  Party to reach their device, they must also join your private
-                                  network themselves in the Tailscale app — using the Tailscale
-                                  invite your network sends them (email or invite link), not this
-                                  app. Movie Party cannot and will never join for them.
+                                  If {friend.displayName} accepted your link, Movie Party still
+                                  cannot reach their device until they join your private network
+                                  themselves in the Tailscale app — using the Tailscale invite your
+                                  network sends them (email or invite link), not this app. Movie
+                                  Party cannot and will never join for them.
                                   {onOpenOnboarding
                                     ? " Guided setup (top right) walks both steps in one place."
                                     : ""}

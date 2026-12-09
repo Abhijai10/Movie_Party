@@ -11,7 +11,7 @@ import type { FriendshipState, IncomingInvite } from "../backend/appRuntime";
 
 export const FRIENDSHIP_LABELS: Record<FriendshipState, string> = {
   NOT_FRIENDS: "Not friends",
-  INVITED: "Invite sent · waiting for them to accept",
+  INVITED: "Link created · they haven't accepted yet",
   PENDING_ACCEPTANCE: "Invited you · needs your decision",
   ACCEPTED: "Friends",
   BLOCKED: "Blocked",
@@ -87,7 +87,7 @@ export function inviteExpiryCopy(expiresAtMs: number, nowMs: number): string {
   if (minutes < 60) return `Expires in about ${String(Math.max(1, minutes))} min.`;
   const days = Math.floor(minutes / (60 * 24));
   return days >= 1
-    ? `Expires in about ${String(days)} day(s).`
+    ? `Expires in about ${String(days)} ${days === 1 ? "day" : "days"}.`
     : `Expires in about ${String(Math.floor(minutes / 60))} h.`;
 }
 

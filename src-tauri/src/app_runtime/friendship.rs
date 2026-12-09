@@ -1,7 +1,7 @@
 use super::*;
 use crate::friends::{self, FriendshipState};
 use crate::identity::identity_fingerprint;
-use crate::storage::sqlite::{FriendConnectionState, StoredFriend};
+use crate::storage::sqlite::{AcceptOutcome, FriendConnectionState, StoredFriend};
 
 /// An invitation the user is being asked to decide on.
 #[derive(Clone, Debug, Serialize)]
@@ -21,11 +21,27 @@ pub struct IncomingInvite {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SentInvite {
+    /// Invitation id (128-bit random nonce). It is what the sender revokes and
+    /// what a second acceptance is refused against.
+    pub nonce: String,
     pub link: String,
     pub expires_at_ms: i64,
     /// Our own fingerprint, so the other person can read it back over any channel
     /// and confirm they are accepting this device rather than a look-alike.
     pub fingerprint: String,
+}
+
+/// An invitation link this device issued that nobody has answered yet. Its state
+/// is "created", never "delivered": without a server there is no acknowledgement
+/// to report until the other device accepts on its own.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutgoingInvite {
+    pub nonce: String,
+    pub recipient_peer_key: Option<String>,
+    pub recipient_name: Option<String>,
+    pub issued_at_ms: i64,
+    pub expires_at_ms: i64,
 }
 
 impl AppRuntime {
@@ -74,6 +90,7 @@ impl AppRuntime {
                 .map_err(|error| error.to_string())?;
         }
         Ok(SentInvite {
+            nonce: invite.nonce.clone(),
             fingerprint: identity_fingerprint(&invite.from_public_key)
                 .map_err(|e| e.to_string())?,
             link,
@@ -99,20 +116,35 @@ impl AppRuntime {
         let peer_key = normalised_peer_key(&invite.from_peer_key);
         let known_state = self.trust_for(&invite.from_device_id, &invite.from_public_key);
         if let Some(db) = self.lock().db.clone() {
+            // An invitation that was already answered is refused here rather than
+            // offered for a decision that cannot be taken. The stored outcome is the
+            // authority: a link pasted again after decline, revocation or acceptance
+            // never reopens a door.
+            match db.friend_invite_outcome(&invite.nonce) {
+                Ok(Some(outcome)) if outcome != "PENDING" => {
+                    return Err(if outcome == "EXPIRED" {
+                        friends::FriendError::Expired.to_string()
+                    } else {
+                        friends::FriendError::Replayed.to_string()
+                    });
+                }
+                Ok(_) => {}
+                Err(error) => return Err(error.to_string()),
+            }
             // Idempotent on the nonce: showing the same link twice cannot create a
             // second decision or extend anything.
-            let _ = db.record_friend_invite(&invite, "RECEIVED", now_ms);
+            db.record_friend_invite(&invite, "RECEIVED", now_ms)
+                .map_err(|error| error.to_string())?;
+            // A newer invitation from the same device replaces the older ones still
+            // waiting, so two live links from one person cannot both be accepted.
+            let _ = db.supersede_older_invites(
+                &invite.from_device_id,
+                &invite.nonce,
+                invite.issued_at_ms,
+                now_ms,
+            );
         }
-        let warning = match known_state {
-            Some(FriendshipState::Blocked) => Some(
-                "You blocked this device. Accepting will not lift that block by itself.".to_string(),
-            ),
-            Some(FriendshipState::Removed) => Some(
-                "You removed this device before. Its identity key matches, so it is the same device."
-                    .to_string(),
-            ),
-            _ => None,
-        };
+        let warning = invitation_warning(known_state);
         Ok(IncomingInvite {
             nonce: verified.nonce,
             display_name: invite.from_display_name,
@@ -124,16 +156,37 @@ impl AppRuntime {
         })
     }
 
-    pub fn pending_friend_invites(&self) -> Vec<(String, String, String)> {
-        self.lock()
-            .db
-            .as_ref()
-            .and_then(|db| db.pending_friend_invites(wall_now_ms()).ok())
-            .unwrap_or_default()
+    /// Invitations addressed to this device that still await a decision. This is
+    /// the offline/restart representation: it comes from storage, not from the
+    /// link the user happens to still have in a chat.
+    pub fn pending_friend_invites(&self) -> Vec<IncomingInvite> {
+        let Some(db) = self.lock().db.clone() else {
+            return Vec::new();
+        };
+        let Ok(rows) = db.pending_friend_invites(wall_now_ms()) else {
+            return Vec::new();
+        };
+        rows.into_iter()
+            .filter_map(|row| {
+                let fingerprint = identity_fingerprint(&row.public_key).ok()?;
+                let known_state = self.trust_for(&row.device_id, &row.public_key);
+                Some(IncomingInvite {
+                    nonce: row.nonce,
+                    display_name: row.display_name,
+                    peer_key: normalised_peer_key(&row.peer_key),
+                    fingerprint,
+                    expires_at_ms: row.expires_at_ms,
+                    known_state,
+                    warning: invitation_warning(known_state),
+                })
+            })
+            .collect()
     }
 
-    /// Accept an invitation. The row is settled atomically, so a double click or a
-    /// second window cannot apply the decision twice.
+    /// Accept an invitation. The row is settled, and the friend row, identity
+    /// binding and trust state are written with it, in one transaction — so a
+    /// double click, a second window or an interrupted process cannot leave an
+    /// accepted invitation without a friend behind it.
     pub async fn accept_friend_invitation(&self, nonce: String) -> Result<StoredFriend, String> {
         let now_ms = wall_now_ms();
         let db = self
@@ -145,7 +198,13 @@ impl AppRuntime {
             .friend_invite_row(&nonce)
             .map_err(|error| error.to_string())?
             .ok_or("MP-FRIEND-005 invite was already used or has been revoked")?;
-        if invite.outcome != "PENDING" {
+        // Only an invitation addressed to this device can be accepted. Accepting
+        // our own outgoing link would otherwise write a friendship with ourselves
+        // from data we authored.
+        if invite.direction != "RECEIVED" {
+            return Err("MP-FRIEND-005 invite was already used or has been revoked".to_string());
+        }
+        if invite.outcome != "PENDING" && invite.outcome != "ACCEPTED" {
             return Err("MP-FRIEND-005 invite was already used or has been revoked".to_string());
         }
         if now_ms >= invite.expires_at_ms {
@@ -162,14 +221,10 @@ impl AppRuntime {
             // it silently.
             return Err("MP-FRIEND-008 this identity is blocked".to_string());
         }
-        if !db
-            .settle_friend_invite(&nonce, "ACCEPTED", now_ms)
-            .map_err(|error| error.to_string())?
-        {
-            return Err("MP-FRIEND-005 invite was already used or has been revoked".to_string());
-        }
 
         let peer_key = normalised_peer_key(&invite.peer_key);
+        // Network observation stays outside the transaction: it is an await, and a
+        // slow Tailscale CLI must not hold the database write open.
         let observed = self.observed_peer_ip(&peer_key).await;
         let existing = self
             .list_friends()
@@ -199,13 +254,34 @@ impl AppRuntime {
                 .unwrap_or(FriendConnectionState::Invited),
             peer_key: peer_key.clone(),
         };
-        db.upsert_friend(&friend)
+
+        let outcome = db
+            .accept_friend_invite(
+                &nonce,
+                &friend,
+                &invite.device_id,
+                &invite.public_key,
+                now_ms,
+            )
             .map_err(|error| error.to_string())?;
-        db.set_friend_identity(&peer_key, &invite.device_id, &invite.public_key)
-            .map_err(|error| error.to_string())?;
-        db.set_friend_trust_state(&peer_key, FriendshipState::Accepted, now_ms)
-            .map_err(|error| error.to_string())?;
-        Ok(friend)
+        match outcome {
+            AcceptOutcome::Applied | AcceptOutcome::Recovered => {
+                // A newer link from the same person replaces any older pending one:
+                // two live links must not both be acceptable.
+                let _ = db.supersede_older_invites(
+                    &invite.device_id,
+                    &nonce,
+                    invite.issued_at_ms,
+                    now_ms,
+                );
+                Ok(friend)
+            }
+            // Already accepted with the friendship intact, or settled some other
+            // way: a repeat decision reports that it changed nothing.
+            AcceptOutcome::AlreadyAccepted | AcceptOutcome::Settled => {
+                Err("MP-FRIEND-005 invite was already used or has been revoked".to_string())
+            }
+        }
     }
 
     pub fn decline_friend_invitation(&self, nonce: String) -> Result<(), String> {
@@ -215,6 +291,14 @@ impl AppRuntime {
             .db
             .clone()
             .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
+        let invite = db
+            .friend_invite_row(&nonce)
+            .map_err(|error| error.to_string())?
+            .ok_or("MP-FRIEND-005 invite was already used or has been revoked")?;
+        // Declining is the recipient's act; a SENT row is not ours to decline.
+        if invite.direction != "RECEIVED" {
+            return Err("MP-FRIEND-005 invite was already used or has been revoked".to_string());
+        }
         if !db
             .settle_friend_invite(&nonce, "DECLINED", now_ms)
             .map_err(|error| error.to_string())?
@@ -224,6 +308,54 @@ impl AppRuntime {
             return Err("MP-FRIEND-005 invite was already used or has been revoked".to_string());
         }
         Ok(())
+    }
+
+    /// Withdraw an invitation link this device issued. Only a pending outgoing
+    /// row can be revoked. The link itself is a bearer token delivered through the
+    /// user's own messaging app, so this closes the local record and refuses
+    /// reuse; it cannot recall a copy somebody already has.
+    pub fn revoke_friend_invite(&self, nonce: &str) -> Result<(), String> {
+        let db = self
+            .lock()
+            .db
+            .clone()
+            .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
+        if db
+            .revoke_sent_invite(nonce, wall_now_ms())
+            .map_err(|error| error.to_string())?
+        {
+            Ok(())
+        } else {
+            Err("MP-FRIEND-005 invite was already used or has been revoked".to_string())
+        }
+    }
+
+    /// Invitation links this device issued that are still open, newest first.
+    pub fn outgoing_friend_invites(&self) -> Vec<OutgoingInvite> {
+        let Some(db) = self.lock().db.clone() else {
+            return Vec::new();
+        };
+        let Ok(rows) = db.outgoing_friend_invites(wall_now_ms()) else {
+            return Vec::new();
+        };
+        let solved = self.list_friends();
+        rows.into_iter()
+            .map(|row| {
+                let recipient_name = row.recipient_peer_key.as_ref().and_then(|key| {
+                    solved
+                        .iter()
+                        .find(|friend| &friend.peer_key == key)
+                        .map(|friend| friend.display_name.clone())
+                });
+                OutgoingInvite {
+                    nonce: row.nonce,
+                    recipient_peer_key: row.recipient_peer_key,
+                    recipient_name,
+                    issued_at_ms: row.issued_at_ms,
+                    expires_at_ms: row.expires_at_ms,
+                }
+            })
+            .collect()
     }
 
     /// Every friendship position at once, keyed by peer address. The status UI
@@ -312,6 +444,21 @@ pub(crate) fn normalised_peer_key(value: &str) -> String {
     format!("{}.", value.trim().trim_end_matches('.'))
 }
 
+/// What the review card says about a device we already hold a position on. The
+/// fingerprint is the identity; a familiar name is not.
+fn invitation_warning(state: Option<FriendshipState>) -> Option<String> {
+    match state {
+        Some(FriendshipState::Blocked) => Some(
+            "You blocked this device. Accepting will not lift that block by itself.".to_string(),
+        ),
+        Some(FriendshipState::Removed) => Some(
+            "You removed this device before. Its identity key matches, so it is the same device."
+                .to_string(),
+        ),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,15 +473,18 @@ mod tests {
 
     /// A link from `runtime`, built without touching the network.
     fn link_from(runtime: &AppRuntime, now_ms: i64) -> String {
-        let invite = friends::create_invite(
+        friends::encode_invite_link(&invite_from(runtime, now_ms)).expect("link")
+    }
+
+    fn invite_from(runtime: &AppRuntime, now_ms: i64) -> friends::FriendInvite {
+        friends::create_invite(
             &runtime.device_identity_for_test(),
             "Priya",
             PEER,
             now_ms,
             friends::FRIEND_INVITE_TTL_MS,
         )
-        .expect("invite");
-        friends::encode_invite_link(&invite).expect("link")
+        .expect("invite")
     }
 
     fn runtime_pair() -> (AppRuntime, AppRuntime) {
@@ -600,6 +750,128 @@ mod tests {
             "an unsigned link was still treated as an invitation"
         );
         assert!(recipient.list_friends().is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_revoked_link_is_refused_and_disappears_from_the_issued_list() {
+        let (inviter, recipient) = runtime_pair();
+        let dir = with_db(&inviter);
+        let recipient_dir = with_db(&recipient);
+        let db = inviter.lock().db.clone().expect("db");
+        let invite = invite_from(&inviter, now());
+        db.record_friend_invite(&invite, "SENT", now())
+            .expect("record");
+
+        let issued = inviter.outgoing_friend_invites();
+        assert_eq!(issued.len(), 1);
+        assert_eq!(issued[0].nonce, invite.nonce);
+
+        inviter.revoke_friend_invite(&invite.nonce).expect("revoke");
+        assert!(inviter.outgoing_friend_invites().is_empty());
+        // Revoking something already revoked is a claim of success that changed
+        // nothing, so it is refused.
+        assert!(inviter.revoke_friend_invite(&invite.nonce).is_err());
+
+        // The same link pasted at a receiver after the sender withdrew it cannot
+        // be refused remotely without a server, but it never becomes a friendship.
+        let received = recipient
+            .preview_friend_invite(&friends::encode_invite_link(&invite).expect("link"))
+            .expect("preview");
+        recipient
+            .decline_friend_invitation(received.nonce)
+            .expect("decline");
+        assert!(recipient.list_friends().is_empty());
+        std::fs::remove_dir_all(dir).ok();
+        std::fs::remove_dir_all(recipient_dir).ok();
+    }
+
+    #[tokio::test]
+    async fn our_own_outgoing_row_cannot_be_accepted_as_a_friendship() {
+        let (only, _) = runtime_pair();
+        let dir = with_db(&only);
+        let db = only.lock().db.clone().expect("db");
+        let invite = invite_from(&only, now());
+        db.record_friend_invite(&invite, "SENT", now())
+            .expect("record");
+        let reason = only
+            .accept_friend_invitation(invite.nonce.clone())
+            .await
+            .unwrap_err();
+        assert!(reason.contains("MP-FRIEND-005"), "said: {reason}");
+        assert!(only.list_friends().is_empty());
+        assert!(only.decline_friend_invitation(invite.nonce).is_err());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn an_answered_link_is_not_offered_again() {
+        let (inviter, recipient) = runtime_pair();
+        let dir = with_db(&recipient);
+        let link = link_from(&inviter, now());
+        let preview = recipient.preview_friend_invite(&link).expect("preview");
+        recipient
+            .decline_friend_invitation(preview.nonce)
+            .expect("decline");
+        let reason = recipient.preview_friend_invite(&link).unwrap_err();
+        assert!(reason.contains("MP-FRIEND-005"), "said: {reason}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn interrupted_acceptance_is_completed_without_consuming_it_twice() {
+        let (inviter, recipient) = runtime_pair();
+        let dir = with_db(&recipient);
+        let preview = recipient
+            .preview_friend_invite(&link_from(&inviter, now()))
+            .expect("preview");
+        // The state a crash between "settle" and "write the friend" used to leave
+        // behind: accepted invitation, no friendship.
+        recipient
+            .lock()
+            .db
+            .clone()
+            .expect("db")
+            .execute_sql_for_test("UPDATE friend_invites SET outcome = 'ACCEPTED'")
+            .expect("simulate interruption");
+        assert!(recipient.list_friends().is_empty());
+
+        let friend = recipient
+            .accept_friend_invitation(preview.nonce.clone())
+            .await
+            .expect("recover");
+        assert_eq!(friend.peer_key, format!("{PEER}."));
+        assert_eq!(
+            recipient.friendship_state(&friend.peer_key),
+            Some(FriendshipState::Accepted)
+        );
+        assert_eq!(recipient.list_friends().len(), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn a_newer_invitation_supersedes_the_stale_one_from_the_same_device() {
+        let (inviter, recipient) = runtime_pair();
+        let dir = with_db(&recipient);
+        let older = recipient
+            .preview_friend_invite(&link_from(&inviter, now()))
+            .expect("preview older")
+            .nonce;
+        let newer = recipient
+            .preview_friend_invite(&link_from(&inviter, now() + 1_000))
+            .expect("preview newer")
+            .nonce;
+        // Only the newer link is still a decision.
+        let pending = recipient.pending_friend_invites();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].nonce, newer);
+        let stale = recipient.accept_friend_invitation(older).await.unwrap_err();
+        assert!(stale.contains("MP-FRIEND-005"), "said: {stale}");
+        recipient
+            .accept_friend_invitation(newer)
+            .await
+            .expect("accept newer");
+        assert_eq!(recipient.list_friends().len(), 1);
         std::fs::remove_dir_all(dir).ok();
     }
 }

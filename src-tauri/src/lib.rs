@@ -185,7 +185,8 @@ pub fn run() {
             companion_status, companion_start, companion_stop, companion_new_code,
             companion_unlink, companion_install_host, companion_remove_host,
             friend_invite_signed, preview_friend_invite, accept_friend_invitation,
-            friendship_states,
+            friendship_states, pending_friend_invites, outgoing_friend_invites,
+            revoke_friend_invite,
             decline_friend_invitation, block_friend, unblock_friend, remove_friend_trust,
             friendship_state,
             onboarding_begin, onboarding_cancel, onboarding_view, onboarding_set_side,
@@ -937,6 +938,32 @@ async fn accept_friend_invitation(
     nonce: String,
 ) -> Result<crate::storage::sqlite::StoredFriend, String> {
     runtime.accept_friend_invitation(nonce).await
+}
+
+/// Invitations addressed to this device that still await a decision, including
+/// ones received before a restart.
+#[tauri::command]
+fn pending_friend_invites(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> Vec<app_runtime::friendship::IncomingInvite> {
+    runtime.pending_friend_invites()
+}
+
+/// Invitation links this device issued that nobody has accepted yet.
+#[tauri::command]
+fn outgoing_friend_invites(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> Vec<app_runtime::friendship::OutgoingInvite> {
+    runtime.outgoing_friend_invites()
+}
+
+/// Withdraw a pending invitation link this device issued.
+#[tauri::command]
+fn revoke_friend_invite(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    nonce: String,
+) -> Result<(), String> {
+    runtime.revoke_friend_invite(&nonce)
 }
 
 #[tauri::command]
