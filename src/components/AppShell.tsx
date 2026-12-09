@@ -7,8 +7,6 @@ import {
   checkProviderStatus,
   commandErrorMessage,
   createLocalParty,
-  listSchedules,
-  type StoredSchedule,
   type StoredFriend,
   enterCinema,
   requestPlayCountdown,
@@ -56,6 +54,11 @@ import {
   type TailscaleSetupAction,
 } from "../backend/appRuntime";
 import { useAppSnapshot } from "../hooks/useAppSnapshot";
+import {
+  usePartyRevalidation,
+  type PartyFailureEvent,
+} from "../hooks/usePartyRevalidation";
+import { useUpcomingSchedules } from "../hooks/useUpcomingSchedules";
 import { parseMoviePartyInvite } from "../invites/deepLinks";
 import { GuestScheduleAccept } from "./mp/GuestScheduleAccept";
 import { RetentionPrompt } from "./mp/RetentionPrompt";
@@ -155,8 +158,6 @@ function AppShellContent({
     createCallTileSessionState(),
   );
   // ── state ──────────────────────────────────────────────────
-  const [upcoming, setUpcoming] = useState<StoredSchedule[]>([]);
-  const [preloadProgress, setPreloadProgress] = useState<Record<string, number>>({});
   /** Saved friends (Add Friend surface) — refreshed by FriendsPanel. */
   const [friends, setFriends] = useState<StoredFriend[]>([]);
   /**
@@ -201,8 +202,6 @@ function AppShellContent({
       window.clearInterval(timer);
     };
   }, [snapshot]);
-  /** Media filenames seen in snapshots, by media id — for Upcoming cards. */
-  const mediaNameCache = useRef<Record<string, string>>({});
   /** §56: schedule ids the guest already answered (accepted or declined)
    *  — the banner never re-prompts for the same schedule. */
   const [answeredSchedules, setAnsweredSchedules] = useState<Set<string>>(new Set());
@@ -408,56 +407,15 @@ function AppShellContent({
     }
   }, [firstRunDone]);
 
-  // (§53): refresh upcoming schedules when home is visible.
+  // (§53)/(§57): upcoming schedules, their media titles and preload progress
+  // moved into one hook (M3C) — they always move together.
   const isHomeVisible =
     snapshot === null || (snapshot.screen === "HOME" && localScreen === null && devScreen === null);
-  useEffect(() => {
-    if (!isHomeVisible) return;
-    let cancelled = false;
-    void listSchedules().then((schedules) => {
-      if (!cancelled) {
-        setUpcoming(
-          schedules.filter(
-            (schedule) =>
-              schedule.status !== "Cancelled" &&
-              schedule.status !== "Completed" &&
-              schedule.scheduledStartUtcMs > Date.now() - 24 * 3600_000,
-          ),
-        );
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [isHomeVisible]);
-
-  // Media filenames by id — feeds the Upcoming cards' honest titles.
-  useEffect(() => {
-    if (snapshot?.media) {
-      mediaNameCache.current[snapshot.media.mediaId] = snapshot.media.filename;
-    }
-  }, [snapshot?.media]);
-
-  // (§57): PRELOAD_STATE progress arrives via snapshots' transfer
-  // when the schedule's media is the active transfer. Map it onto cards.
-  useEffect(() => {
-    if (snapshot?.transfer && snapshot.media) {
-      const mediaId = snapshot.media.mediaId;
-      const percent = snapshot.transfer.bytesTotal
-        ? snapshot.transfer.bytesAvailable / snapshot.transfer.bytesTotal
-        : 0;
-      setPreloadProgress((previous) => {
-        const next = { ...previous };
-        for (const schedule of upcoming) {
-          if (schedule.mediaId === mediaId) {
-            next[schedule.scheduleId] = percent;
-          }
-        }
-        return next;
-      });
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [snapshot?.transfer?.bytesAvailable, snapshot?.media?.mediaId]);
+  const { upcoming, preloadProgress, mediaName, refreshUpcoming } = useUpcomingSchedules({
+    homeVisible: isHomeVisible,
+    media: snapshot?.media ?? null,
+    transfer: snapshot?.transfer ?? null,
+  });
 
   // §69: window-close-during-party prompt. In a party, closing asks first —
   // Leave vs End-For-Everyone (host) vs just Leave (guest). The Tauri
@@ -485,68 +443,20 @@ function AppShellContent({
   // SLEEP_WAKE: the OS hiding the window (lid close, sleep) followed by a
   // visible return after a real gap means clocks/buffers/devices must be
   // revalidated — the modeled plan pauses playback for both and rechecks
-  // (§14: never risk desync on stale state).
-  const lastHiddenAtRef = useRef<number | null>(null);
-  useEffect(() => {
-    const inParty =
-      snapshot?.screen === "CINEMA" ||
-      snapshot?.screen === "LOBBY" ||
-      snapshot?.screen === "READY_CHECK";
-    if (!inParty) {
-      return undefined;
-    }
-    const onVisibility = () => {
-      if (document.visibilityState === "hidden") {
-        lastHiddenAtRef.current = Date.now();
-        return;
-      }
-      const hiddenAt = lastHiddenAtRef.current;
-      lastHiddenAtRef.current = null;
-      // Only a real gap (≥ 5 s) is a sleep/wake — quick app switches are
-      // not; firing SLEEP_WAKE for those would pointlessly pause both.
-      if (hiddenAt != null && Date.now() - hiddenAt >= 5_000) {
-        runSnapshotCommand(
-          () => handleFailureEvent("SLEEP_WAKE"),
-          "Movie Party could not re-check the party after waking.",
-        );
-      }
-    };
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => {
-      document.removeEventListener("visibilitychange", onVisibility);
-    };
-  }, [applySnapshot, runSnapshotCommand, snapshot?.screen]);
-
-  // NETWORK_CHANGE / WIFI_DISCONNECT: browser online/offline events map to
-  // the modeled network revalidation plans (revalidate + rebuild buffers
-  // on recovery; pause both on loss).
-  useEffect(() => {
-    const inParty =
-      snapshot?.screen === "CINEMA" ||
-      snapshot?.screen === "LOBBY" ||
-      snapshot?.screen === "READY_CHECK";
-    if (!inParty) {
-      return undefined;
-    }
-    const onOnline = () => {
-      runSnapshotCommand(
-        () => handleFailureEvent("NETWORK_CHANGE"),
-        "Movie Party could not re-check the party after the network changed.",
-      );
-    };
-    const onOffline = () => {
-      runSnapshotCommand(
-        () => handleFailureEvent("WIFI_DISCONNECT"),
-        "Movie Party could not re-check the party after losing the network.",
-      );
-    };
-    window.addEventListener("online", onOnline);
-    window.addEventListener("offline", onOffline);
-    return () => {
-      window.removeEventListener("online", onOnline);
-      window.removeEventListener("offline", onOffline);
-    };
-  }, [applySnapshot, runSnapshotCommand, snapshot?.screen]);
+  // (§14: never risk desync on stale state). M3C: the listeners moved to
+  // usePartyRevalidation; this computes the in-party gate and the single
+  // revalidation callback the two effects share.
+  const inParty =
+    snapshot?.screen === "CINEMA" ||
+    snapshot?.screen === "LOBBY" ||
+    snapshot?.screen === "READY_CHECK";
+  const revalidateParty = useCallback(
+    (event: PartyFailureEvent, message: string) => {
+      runSnapshotCommand(() => handleFailureEvent(event), message);
+    },
+    [runSnapshotCommand],
+  );
+  usePartyRevalidation(inParty, revalidateParty);
 
   const requestLeaveOrEnd = useCallback(() => {
     const isHost = snapshot?.room.role === "HOST";
@@ -765,18 +675,9 @@ function AppShellContent({
       if (!cancelled) {
         return;
       }
-      void listSchedules().then((schedules) => {
-        setUpcoming(
-          schedules.filter(
-            (schedule) =>
-              schedule.status !== "Cancelled" &&
-              schedule.status !== "Completed" &&
-              schedule.scheduledStartUtcMs > Date.now() - 24 * 3600_000,
-          ),
-        );
-      });
+      void refreshUpcoming();
     });
-  }, []);
+  }, [refreshUpcoming]);
 
   // Media naming for Upcoming cards — the snapshot's live media when it
   // matches, else a stored cache entry name, else the honest raw id.
@@ -799,7 +700,7 @@ function AppShellContent({
     const recent = listRecentMedia(localStorageOrNull());
     const hit = recent.find((entry) => entry.path === mediaId);
     if (hit != null) return hit.name;
-    return mediaNameCache.current[mediaId] ?? mediaId;
+    return mediaName(mediaId);
   };
 
   const createParty = async (request: CreatePartyRequest): Promise<boolean> => {
@@ -1147,9 +1048,7 @@ function AppShellContent({
           onBack={goHome}
           onScheduled={() => {
             setLocalScreen(null);
-            void listSchedules().then((schedules) => {
-              setUpcoming(schedules);
-            });
+            void refreshUpcoming();
           }}
           friends={friends}
         />
