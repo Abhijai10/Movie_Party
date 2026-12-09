@@ -10,6 +10,7 @@ pub mod media;
 pub mod network;
 pub mod notifications;
 pub mod onboarding;
+pub mod playback;
 pub mod privacy;
 pub mod process;
 pub mod protocol;

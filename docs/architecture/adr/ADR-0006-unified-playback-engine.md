@@ -1,0 +1,144 @@
+# ADR-0006 — Unified Playback Engine Contract
+
+Status: Accepted (M3A)
+Date: 2026-12-09
+Related: ADR-0001 (wire format), ADR-0005 (baseline selection), MASTER_PRD §Local Perfect, PROTOCOL_SPEC §player protocol
+
+## Context
+
+Movie Party plays media through four different engines that already work:
+
+1. **Native libmpv** (`src-tauri/src/media/player/mod.rs`, trait `LocalPlayer`) — Local Perfect, host and guest, files, full command surface.
+2. **Integrated YouTube** (`src-tauri/src/providers/youtube/`, `src/youtube/YoutubeRuntime.tsx`) — iframe player driven by the browser side, observed by the Rust YouTube adapter.
+3. **Managed Chromium** (`src-tauri/src/providers/chrome/`) — CDP commands into provider pages (Netflix, Prime, JioHotstar) via `providers/sync.rs`.
+4. **Companion extension** (`extension/`, `src-tauri/src/companion/`) — report-only observation of the user's own browser; `app_runtime/companion.rs` grants exactly `Capability::ReportPlayback`-class powers and nothing more.
+
+Two more are on the roadmap: generic web media and a future Safari companion.
+
+Every one of these speaks its own dialect (mpv properties, iframe postMessage, CDP, native-messaging frames). The sync coordinator (`src-tauri/src/sync/`, driven from `app_runtime.rs` and its `SyncSnapshot`) already speaks one language — `PLAYER_STATE`/`PLAY`/`PAUSE`/`SEEK` commits with positions in ms (`providers/sync.rs:660` maps those commit kinds onto provider actions) — but each new player re-implements the mapping, and each new mapping risks inventing a second synchronization authority.
+
+M3A therefore establishes a single playback contract in Rust, with adapters, **without** touching the decoders or creating a competing coordinator.
+
+## Decision
+
+### 1. One contract, expressed in Rust, serialized on the wire
+
+`src-tauri/src/playback/contract.rs` defines:
+
+* `MediaId` — stable identity of the playing media (agrees with `MediaManifest.media_id`, `media/manifest/mod.rs:52`).
+* `MediaSource` — `LocalFile { path }` or `Url { url }`.
+* `AdapterKind` — the six technologies (`nativeLibmpv`, `youtubeEmbed`, `managedChromium`, `companionBrowser`, `genericWeb`, `safariCompanion`).
+* `PlaybackLifecycle` — the authoritative per-player lifecycle: `Idle, Loading, Preparing, Ready, Playing, Paused, Buffering, Seeking, Ended, Disconnected, Failed`, with an explicit, tested transition table (`can_transition_to`). `Idle` is reachable from every loaded state (unload is always legal); `Ended`, `Failed` and `Disconnected` can only go back via `Loading`.
+* `CommandEnvelope { id, generation, issued_at_host_mono_us, command }` and `PlaybackCommand { Load, Unload, Play, Pause, Seek, SetRate }`.
+* `PlaybackEvent` with `PlaybackEventKind` — lifecycle, position, duration, buffer (`Option<u64>`; `None` = "this player cannot measure buffering"), seekable ranges, rate, media-loaded, ended, failed, capabilities, command-finished.
+* `PlaybackFailure` with stable `MP-PLAYBACK-0xx` codes; `PlayerError` (`MP-MEDIA-*`) maps onto it (`failure_from_player_error`) without replacing the local codes.
+* `CommandOutcome` — `Applied | Rejected | Unsupported | Cancelled | Superseded | TimedOut`. `Unsupported` and `Superseded` are first-class results; an adapter never silently ignores a command.
+* `CapabilitySet` — sorted, deduplicated, serde-friendly. Capability discovery is declarative: an adapter never receives a command it did not advertise.
+
+Wire shapes are camelCase and pinned by round-trip tests, so the same contract crosses the Tauri boundary (frontend) and the extension boundary (native messaging) unchanged — matching ADR-0001's serde-style.
+
+### 2. Adapters wrap engines; engines keep decoding
+
+`src-tauri/src/playback/adapter.rs`:
+
+* `PlaybackAdapter` trait: `kind`, `capabilities`, `execute(envelope, generation)`, `drain()`, `lifecycle()`, `loaded_media()`.
+* `LibMpvAdapter<P: LocalPlayer>` — forwards to the existing player trait. Local Perfect's mpv runtime, render loop, event watcher and resilience watchers are untouched; the adapter only normalizes observation and command results.
+* `RemoteAdapter` — shared shape for players that live outside the process (YouTube iframe, managed Chromium, companion, generic web, Safari). It holds an optional command sink: before M3B/M3C plumbing connects a sink it answers `Unsupported` **honestly** instead of pretending, and `mark_disconnected()` models the transport loss the companion/Chromium watchers already detect.
+
+### 3. Capability matrix is honest, sourced from the code
+
+`src-tauri/src/playback/registry.rs` (`capabilities_for`, `descriptor`) declares per adapter:
+
+| Adapter | Can | Cannot (not claimed) | Availability |
+|---|---|---|---|
+| NativeLibmpv | load/unload/play/pause/seek/rate + all reports | — | Available |
+| YoutubeEmbed | play/pause/seek/rate + position/duration/buffer/readiness/eof | seekable ranges (iframe exposes loaded fraction only) | Available |
+| ManagedChromium | play/pause/seek + position/duration/buffer/readiness/eof | rate (never verified on provider players) | Available |
+| CompanionBrowser | report position/duration/readiness/eof/errors only | load/play/pause/seek — the extension is report-only by design (`app_runtime/companion.rs` granted capabilities) | Scaffolding |
+| GenericWeb | full HTMLMediaElement surface | — | Scaffolding |
+| SafariCompanion | same report-only set as companion | everything else | Unavailable (no Safari companion ships yet) |
+
+`adapter_for_runtime(provider_mode, provider_id)` maps the existing runtime strings (`LOCAL_PERFECT` / `PROVIDER_SYNC`, provider ids `youtube`/`netflix`/`prime`/`jiohotstar` from `providers/content.rs`) onto a kind, so the contract can be observed in production without moving a single command.
+
+### 4. Sessions: generation-guarded dispatch, not a new sync brain
+
+`src-tauri/src/playback/session.rs` (`PlaybackSession`) provides:
+
+* `begin(media, source)` — bumps `generation` on every (re)load, so commands and events from a replaced player are recognized as stale.
+* `dispatch(adapter, command)` — capability gate → fresh `CommandId` → adapter execution → event ingest, returning `Unsupported`/`Superseded`/`Rejected` as values the coordinator can act on.
+* `ingest(events)` — drops stale-generation callbacks, collapses duplicate lifecycle events, rejects lifecycle transitions the table forbids, and bounds the pending ring at `MAX_PENDING_EVENTS = 256` (a wedged adapter cannot grow memory without limit — the MP-050 lesson applied to playback).
+* `end(adapter)` — unloads through the adapter and resets lifecycle.
+
+**The sync coordinator does not move.** `PlaybackSession` has no clock, no drift model, no countdown and no consensus logic. `src-tauri/src/sync/` (clock calibration, drift correction, consensus, state machine) remains the only synchronization authority; the session only guarantees that exactly one generation of one player acts on its commands. This is the "do not create a second production synchronization system" requirement, enforced structurally.
+
+### 5. Why the coordinator stays in Rust
+
+* The clock model already lives there: `sync/clock.rs`, `sync/drift.rs`, host-monotonic µs timestamps (`issued_at_host_mono_us` matches `SyncSnapshot`'s `host_mono_us` fields), and `sync/state_machine.rs` already encodes room-level authority.
+* Browser surfaces (iframe, extension, CDP) are untrusted timing sources; the existing architecture already treats their reports as observations, not decisions (`providers/sync.rs` maps, never trusts). Moving authority to TypeScript or the extension would hand the clock to the least reliable participant.
+* The frontend consumes snapshots (`src/backend/appRuntime.ts`), so playback state flows outward through the existing snapshot path with no new channel.
+
+### 6. How commands cross boundaries (M3B/M3C wiring plan)
+
+```
+React/UI ──tauri invoke──▶ AppRuntime ──▶ sync coordinator (Rust, unchanged)
+                                              │ issues CommandEnvelope
+                                              ▼
+                                        PlaybackSession.dispatch
+                                              │
+              ┌───────────────────────────────┼──────────────────────────┐
+              ▼                               ▼                          ▼
+        LibMpvAdapter                   RemoteAdapter(sink)        RemoteAdapter(sink)
+              │                               │                          │
+        LocalPlayer (mpv)          YouTube iframe postMessage      CDP / native messaging
+```
+
+* **Rust → libmpv:** direct trait call (already in-process).
+* **Rust → YouTube:** the existing `youtube` runtime posts to the iframe; M3B installs a `connect()` sink that forwards `PlaybackCommand` and feeds observations back through `record()`.
+* **Rust → managed Chromium:** the existing CDP action executor (`providers/sync.rs` actions) becomes the sink for `ManagedChromium`.
+* **Rust → extension:** native-messaging frames already carry JSON; the contract types are serde-compatible, so companion frames can embed `PlaybackEvent` payloads. M3C wires this. The extension stays report-only: no `PlaybackCommand` is ever delivered to it.
+* **React:** reads normalized state from snapshots; no direct player control is added.
+
+## Alternatives considered
+
+**A. Event-driven player interface in TypeScript (frontend owns adapters).**
+Rejected: the authoritative clock, drift correction and consensus are Rust-side; a TS-side adapter layer would need every Rust commit mirrored over IPC and would create a second authority for command sequencing. It would also leave the companion extension, which does not run inside the webview, without a contract owner.
+
+**B. Trait-object `Player` interface replacing `LocalPlayer` everywhere (big rewrite).**
+Rejected for M3A: it would touch every call site in `app_runtime.rs` (13k lines) in one step, and the milestone explicitly forbids an unnecessary architectural rewrite. The chosen design lets `LibMpvAdapter` wrap the existing trait and migrates call sites adapter-by-adapter in M3B/M3C.
+
+**C. Per-adapter sync logic (each player keeps its own coordinator).**
+Rejected: this is exactly the competing-authority failure the milestone warns about; drift and hysteresis logic would be duplicated and would diverge (it already exists once, tested, in `sync/`).
+
+## Migration sequence
+
+**M3A (this ADR):** contracts, capability matrix, registry, sessions, tests. Production behavior unchanged — nothing in `app_runtime.rs` is rewired yet.
+
+**M3B — wire the local path:**
+1. When `app_runtime` opens a Local Perfect movie, construct `LibMpvAdapter` around the existing `LocalPlayer` instance and install it in `AdapterRegistry`.
+2. Route coordinator commits (play/pause/seek/rate) through `PlaybackSession::dispatch` for the native adapter; keep the existing watcher tasks as the event source feeding `session.ingest`.
+3. Map `SyncSnapshot.player` from `PlaybackSession` + adapter events instead of ad-hoc `PlayerSnapshot` copying (`app_runtime.rs:6150 sync_player_snapshot`).
+4. Regression gate: existing Local Perfect tests (transfer, range server, real-media suite) must stay green; the session layer adds no new timing behavior.
+
+**M3C — wire remote adapters:**
+1. YouTube: install a sink on the `youtubeEmbed` adapter that forwards Play/Pause/Seek/SetRate through the existing iframe runtime; feed iframe observations through `record()`. YouTube keeps `SetRate`; no seekable-range claim.
+2. Managed Chromium: the CDP action executor becomes the sink; provider observations (position/buffer polling that already exists) flow through `record()`.
+3. Companion: feed companion reports through `record()` on the `companionBrowser` adapter. No command sink is ever installed — the capability matrix and the tests both pin it report-only.
+4. Generic web and Safari stay scaffolding/declared until a real transport exists.
+5. Remove any residual per-provider playback mapping in `providers/sync.rs` that the contract now covers — the mapping function at `providers/sync.rs:660` is the last thing to retire, and only after both M3B and M3C paths are green.
+
+Each step is independently reversible: adapters are installed at runtime, so a rollback is "stop installing the adapter" with no schema or protocol change.
+
+## Compatibility requirements
+
+* `MP-MEDIA-*` error codes remain authoritative for local playback; `MP-PLAYBACK-*` codes are additive.
+* `PROTOCOL_SPEC` `PLAYER_STATE`/`PLAY`/`PAUSE`/`SEEK` wire messages are unchanged; the contract is internal to the Rust host plus (later) serde-compatible frames to the extension.
+* The extension's granted capabilities never grow; adding remote control would be a new ADR with explicit user-consent design.
+* `SyncSnapshot`/`AppSnapshot` keep their field names; M3B maps the new session state into the existing snapshot so the frontend does not change.
+* Room-level `RoomState` (`sync/state_machine.rs`) and player-level `PlaybackLifecycle` are different state machines; neither absorbs the other. Room states describe the party; lifecycle describes one player.
+
+## Consequences
+
+* One place to add a player: implement `PlaybackAdapter`, declare honest capabilities, register it.
+* Unsupported operations surface as `Unsupported` results and are visible in diagnostics instead of being silently dropped.
+* Tests for lifecycle rules, stale generations, duplicate events and bounded queues live next to the contract (`playback/contract.rs`, `playback/session.rs`, `playback/registry.rs`) — 40 tests as of this ADR.
+* The riskiest assumption — "the existing coordinator can consume a generation-guarded session without behavior change" — is proven in M3B step 4 by the existing Local Perfect suites, before any remote adapter is touched.

@@ -129,6 +129,20 @@ export type AppSnapshot = {
     roomState: string;
     strictSyncPaused: boolean;
     positionMs: number;
+    /** M2B diagnostics: last drift estimate (ms; positive = ahead of host). */
+    estimatedDriftMs: number;
+    /** M2B diagnostics: clock calibration has converged against the host. */
+    clockCalibrated: boolean;
+    /** M2B diagnostics: drift corrections applied this session. */
+    correctionCount: number;
+    /** M2B diagnostics: newest-last bounded ring of applied corrections. */
+    recentCorrections: Array<{
+      atHostMonoUs: number;
+      driftMs: number;
+      action: string;
+      targetPositionMs: number;
+      rateMilli: number;
+    }>;
     /** §25: backend-scheduled operation; the countdown animates from it. */
     pendingOperation: {
       kind: string;
@@ -230,6 +244,39 @@ export type AppSnapshot = {
       lifecycleManaged: boolean;
       message: string;
     };
+  };
+  /**
+   * M3A: normalized playback contract view (see
+   * docs/architecture/adr/ADR-0006-unified-playback-engine.md). Today it is a
+   * read-only projection of the room/player state; M3B/C feed it from the
+   * Rust PlaybackSession.
+   */
+  playback: {
+    adapter:
+      | "nativeLibmpv"
+      | "youtubeEmbed"
+      | "managedChromium"
+      | "companionBrowser"
+      | "genericWeb"
+      | "safariCompanion";
+    lifecycle:
+      | "idle"
+      | "loading"
+      | "preparing"
+      | "ready"
+      | "playing"
+      | "paused"
+      | "buffering"
+      | "seeking"
+      | "ended"
+      | "disconnected"
+      | "failed";
+    media: string | null;
+    positionMs: number;
+    durationMs: number | null;
+    playbackRate: number;
+    capabilities: string[];
+    error: string | null;
   };
   /** §56: schedule awaiting the guest's explicit accept/decline. */
   pendingGuestSchedule: {

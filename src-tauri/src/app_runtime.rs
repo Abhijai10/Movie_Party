@@ -48,6 +48,7 @@ use crate::{
         EventEnvelope, QuicClient, QuicHostEvent, QuicServer, RoomCredentials,
         ServerEvent as QuicServerEvent,
     },
+    playback,
     resilience::{recovery_plan, FailureEvent, RecoveryAction, RecoveryPlan},
     room,
     sync::{
@@ -117,6 +118,8 @@ pub struct AppSnapshot {
     pub last_recovery: Option<RuntimeRecoverySnapshot>,
     pub error: Option<String>,
     pub player: PlayerSnapshot,
+    /// M3A: normalized playback contract view (adapter, lifecycle, capabilities).
+    pub playback: playback::PlaybackView,
     /// §56: schedule id the guest has an un-answered accept request for
     /// (host-created schedule pending the guest's explicit decision).
     pub pending_guest_schedule: Option<PendingGuestScheduleSnapshot>,
@@ -167,9 +170,7 @@ impl Default for AppSnapshot {
             },
             sync: SyncSnapshot {
                 room_state: "CREATED".to_string(),
-                strict_sync_paused: false,
-                position_ms: 0,
-                pending_operation: None,
+                ..SyncSnapshot::default()
             },
             network: NetworkSnapshot {
                 transport: "QUIC".to_string(),
@@ -203,6 +204,17 @@ impl Default for AppSnapshot {
             last_recovery: None,
             error: None,
             player: PlayerSnapshot::default(),
+            playback: playback::PlaybackView::from_runtime(
+                "LOCAL_PERFECT",
+                None,
+                "CREATED",
+                "STOPPED",
+                0,
+                None,
+                1.0,
+                None,
+                None,
+            ),
             pending_guest_schedule: None,
             retention_prompt: None,
         }
@@ -256,6 +268,50 @@ pub struct SyncSnapshot {
     /// §16; wall clock is legal for UI display only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_operation: Option<PendingOperationSnapshot>,
+    /// M2B diagnostics: last drift estimate the player loop computed
+    /// (ms; positive = the local player is ahead of the host projection).
+    pub estimated_drift_ms: i64,
+    /// M2B diagnostics: the local clock has been calibrated against the
+    /// host (NTP-style probes converged), so drift estimates are meaningful.
+    pub clock_calibrated: bool,
+    /// M2B diagnostics: drift corrections applied this session.
+    pub correction_count: u64,
+    /// M2B diagnostics: the most recent applied corrections, oldest first,
+    /// bounded so the snapshot stays small. Numeric fields only — no media
+    /// paths, URLs, credentials or participant identifiers.
+    pub recent_corrections: Vec<SyncCorrectionSnapshot>,
+}
+
+impl Default for SyncSnapshot {
+    fn default() -> Self {
+        Self {
+            room_state: "CREATED".to_string(),
+            strict_sync_paused: false,
+            position_ms: 0,
+            pending_operation: None,
+            estimated_drift_ms: 0,
+            clock_calibrated: false,
+            correction_count: 0,
+            recent_corrections: Vec::new(),
+        }
+    }
+}
+
+/// One applied drift correction, for the in-app diagnostics panel (M2B).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncCorrectionSnapshot {
+    /// Host-monotonic microseconds at which the correction was computed
+    /// (same clock as `pending_operation.execute_at_host_mono_us`).
+    pub at_host_mono_us: u64,
+    /// Local position minus projected host position (ms; positive = ahead).
+    pub drift_ms: i64,
+    /// "rate" | "micro_seek" | "hard_seek" (an `Ignore` is never recorded).
+    pub action: String,
+    /// Seek target for seek actions (ms); 0 otherwise.
+    pub target_position_ms: u64,
+    /// Playback rate ×1000 for "rate" actions; 0 otherwise.
+    pub rate_milli: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -604,6 +660,11 @@ struct AppRuntimeState {
     commit_scheduled_for: Option<Instant>,
     /// The canonical playback anchor established by the last executed
     /// PLAY commit (AUD-01).
+    last_estimated_drift_ms: i64,
+    /// M2B diagnostics: drift corrections applied this session, with a
+    /// bounded ring of the most recent ones for the diagnostic panel.
+    correction_count: u64,
+    recent_corrections: Vec<SyncCorrectionSnapshot>,
     ///
     /// A commit names a `target_position_ms` *and* the host-monotonic instant
     /// it takes effect (`execute_at_host_mono_us`), and from that instant the
@@ -795,11 +856,27 @@ impl AppRuntime {
     }
 
     pub fn new_with_emitter(emitter: Option<Arc<dyn SnapshotSink>>) -> Self {
-        let runtime = Self::new_with_emitter_and_key_store(
-            emitter,
+        // Unit tests never touch the OS keychain or post real notifications: an
+        // unsigned test binary makes macOS prompt for keychain access on every
+        // run and blocks the test until the dialog is answered. The shipped
+        // build (`cfg(not(test))`) keeps the native implementations.
+        #[cfg(test)]
+        let (notifier, key_store): (
+            Arc<dyn crate::notifications::Notifier>,
+            Arc<dyn crate::secure::SecureKeyStore>,
+        ) = (
+            Arc::new(crate::notifications::FakeNotifier::new()),
+            Arc::new(crate::secure::FakeKeyStore::new()),
+        );
+        #[cfg(not(test))]
+        let (notifier, key_store): (
+            Arc<dyn crate::notifications::Notifier>,
+            Arc<dyn crate::secure::SecureKeyStore>,
+        ) = (
             Arc::new(crate::notifications::NativeNotifier),
             Arc::new(crate::secure::NativeKeyStore),
         );
+        let runtime = Self::new_with_emitter_and_key_store(emitter, notifier, key_store);
         runtime.anchor_wall_clock();
         runtime
     }
@@ -860,9 +937,7 @@ impl AppRuntime {
                     },
                     sync: SyncSnapshot {
                         room_state: "CREATED".to_string(),
-                        strict_sync_paused: false,
-                        position_ms: 0,
-                        pending_operation: None,
+                        ..SyncSnapshot::default()
                     },
                     network: NetworkSnapshot {
                         transport: "QUIC".to_string(),
@@ -926,6 +1001,9 @@ impl AppRuntime {
                     pending_operation_wall_anchor_mono_us: 0,
                     pending_operation_resume_after: false,
                     last_committed_operation_id: None,
+                    last_estimated_drift_ms: 0,
+                    correction_count: 0,
+                    recent_corrections: Vec::new(),
                     commit_scheduled_for: None,
                     committed_playback: None,
                     presentation_epoch: 0,
@@ -2668,9 +2746,7 @@ impl AppRuntime {
         state.room_state = RoomState::Created;
         state.sync = SyncSnapshot {
             room_state: "CREATED".to_string(),
-            strict_sync_paused: false,
-            position_ms: 0,
-            pending_operation: None,
+            ..SyncSnapshot::default()
         };
         state.local_participant.role = "Host".to_string();
         state.local_participant.connected = false;
@@ -3154,10 +3230,11 @@ impl AppRuntime {
             };
             state.sync = SyncSnapshot {
                 room_state: "CREATED".to_string(),
-                strict_sync_paused: false,
-                position_ms: 0,
-                pending_operation: None,
+                ..SyncSnapshot::default()
             };
+            state.last_estimated_drift_ms = 0;
+            state.correction_count = 0;
+            state.recent_corrections.clear();
             state.provider = ProviderSnapshot {
                 mode: "LOCAL_PERFECT".to_string(),
                 provider_id: None,
@@ -3177,6 +3254,10 @@ impl AppRuntime {
             // ADV-02: and the previous session's PLAY anchor must not survive
             // into this one. See the same clear in `leave_party`.
             state.committed_playback = None;
+            // M2B: likewise the previous session's sync diagnostics.
+            state.last_estimated_drift_ms = 0;
+            state.correction_count = 0;
+            state.recent_corrections.clear();
             // MP-07: blocking Chrome/player teardown is deferred past the lock.
             DeferredTeardown::take(&mut state, false)
         };
@@ -6232,6 +6313,10 @@ impl AppRuntime {
                     // call site rather than only through the threshold mapping.
                     if let Some(drift) = Self::drift_correction_for_player(&state, snap.position_ms)
                     {
+                        // M2B: record the estimate (and the applied action)
+                        // so the diagnostics panel shows real sync health.
+                        let at_host_mono_us = runtime.host_time_us();
+                        Self::record_drift_observation(&mut state, drift, at_host_mono_us);
                         correction = Some(drift);
                     }
                     if buffering_now != was_buffering {
@@ -6265,6 +6350,44 @@ impl AppRuntime {
         if let Some(old) = state.player_event_task.replace(task) {
             old.abort();
         }
+    }
+
+    /// M2B diagnostics: record the player loop's drift estimate and, when the
+    /// hysteresis decision is not `Ignore`, the correction it applies. The
+    /// ring is bounded and numeric-only, so a long session cannot grow it and
+    /// the panel never carries media paths, URLs or credentials.
+    fn record_drift_observation(
+        state: &mut AppRuntimeState,
+        (drift_ms, position_ms): (i64, u64),
+        at_host_mono_us: u64,
+    ) {
+        const MAX_RECENT_CORRECTIONS: usize = 8;
+        use crate::sync::drift::{correction_for_drift, DriftCorrection};
+        state.last_estimated_drift_ms = drift_ms;
+        let (action, target_position_ms, rate_milli) =
+            match correction_for_drift(drift_ms, position_ms as i64) {
+                DriftCorrection::Ignore => return,
+                DriftCorrection::PlaybackRate { rate } => {
+                    ("rate", 0, (rate * 1000.0).round() as u32)
+                }
+                DriftCorrection::MicroSeek { target_position_ms } => {
+                    ("micro_seek", target_position_ms.max(0) as u64, 0)
+                }
+                DriftCorrection::HardSeek { target_position_ms } => {
+                    ("hard_seek", target_position_ms.max(0) as u64, 0)
+                }
+            };
+        state.correction_count = state.correction_count.saturating_add(1);
+        if state.recent_corrections.len() >= MAX_RECENT_CORRECTIONS {
+            state.recent_corrections.remove(0);
+        }
+        state.recent_corrections.push(SyncCorrectionSnapshot {
+            at_host_mono_us,
+            drift_ms,
+            action: action.to_string(),
+            target_position_ms,
+            rate_milli,
+        });
     }
 
     /// Apply a strict-sync drift correction to the guest player. This is the
@@ -6770,10 +6893,13 @@ impl AppRuntime {
         };
         state.sync = SyncSnapshot {
             room_state: "ENDED".to_string(),
-            strict_sync_paused: false,
-            position_ms: 0,
-            pending_operation: None,
+            ..SyncSnapshot::default()
         };
+        // M2B: the next movie starts with fresh sync diagnostics — a stale
+        // drift estimate or correction ring must not leak into it.
+        state.last_estimated_drift_ms = 0;
+        state.correction_count = 0;
+        state.recent_corrections.clear();
         state.provider = ProviderSnapshot {
             mode: "LOCAL_PERFECT".to_string(),
             provider_id: None,
@@ -7275,7 +7401,10 @@ impl AppRuntime {
         use crate::media::manifest::MediaManifest;
         use crate::media::stream::range_server::{start_range_server, RangeServerConfig};
         use crate::media::stream::route_for_media;
-        use crate::media::transfer::{validate_chunk_packet, ChunkDemandHandle, ChunkPriority};
+        use crate::media::transfer::{
+            validate_chunk_packet, verify_source_transfer, ChunkDemandHandle, ChunkPriority,
+            TransferError,
+        };
         use rand::RngCore;
 
         // Lifecycle hygiene: a reconnect must never leave duplicate live
@@ -7503,6 +7632,7 @@ impl AppRuntime {
             let demand_worker = demand.clone();
             tokio::spawn(async move {
                 let mut write_failures: u32 = 0;
+                let mut full_transfer_verified = false;
                 loop {
                     let Some(request) = demand_worker.pop_next() else {
                         demand_worker.notified().await;
@@ -7542,6 +7672,78 @@ impl AppRuntime {
                             match write_result {
                                 Ok(bytes_available) => {
                                     write_failures = 0;
+                                    // Bind what landed in the cache to the
+                                    // manifest's content hashes: a host file
+                                    // replaced mid-transfer must stop the
+                                    // transfer instead of splicing into the
+                                    // guest's copy. Edge regions are checked
+                                    // under the cache lock at bounded cost;
+                                    // the whole-file hash runs once, after
+                                    // the guard is released.
+                                    let integrity = {
+                                        let c = cache.lock().await;
+                                        verify_source_transfer(&c, &manifest_worker)
+                                    };
+                                    match integrity {
+                                        Ok(
+                                            crate::media::transfer::SourceIntegrity::Verified,
+                                        )
+                                        | Ok(
+                                            crate::media::transfer::SourceIntegrity::NotYetContiguous,
+                                        ) => {}
+                                        Err(error @ TransferError::SourceChanged) => {
+                                            let mut state = inner.lock();
+                                            let plan = recovery_plan(
+                                                FailureEvent::TransferInterrupted,
+                                            );
+                                            apply_recovery_to_state(
+                                                &mut state,
+                                                FailureEvent::TransferInterrupted,
+                                                plan,
+                                            );
+                                            state.error = Some(format!(
+                                                "MP-MEDIA-005 the movie on the host changed during the transfer: {error}"
+                                            ));
+                                            let out = snapshot_from_state(&state);
+                                            drop(state);
+                                            inner.emit(out);
+                                            demand_worker.finish_fetch(request.index);
+                                            break;
+                                        }
+                                        // A transiently unreadable cache is
+                                        // retried on the next chunk; it is
+                                        // not fatal.
+                                        Err(_) => {}
+                                    }
+                                    let cache_complete = cache.lock().await.complete();
+                                    if cache_complete && !full_transfer_verified {
+                                        match crate::media::transfer::verify_source_complete(
+                                            &cache.lock().await.data_path(),
+                                            &manifest_worker.full_hash,
+                                        ) {
+                                            Ok(()) => full_transfer_verified = true,
+                                            Err(error @ TransferError::SourceChanged) => {
+                                                let mut state = inner.lock();
+                                                let plan = recovery_plan(
+                                                    FailureEvent::TransferInterrupted,
+                                                );
+                                                apply_recovery_to_state(
+                                                    &mut state,
+                                                    FailureEvent::TransferInterrupted,
+                                                    plan,
+                                                );
+                                                state.error = Some(format!(
+                                                    "MP-MEDIA-005 the movie on the host changed during the transfer: {error}"
+                                                ));
+                                                let out = snapshot_from_state(&state);
+                                                drop(state);
+                                                inner.emit(out);
+                                                demand_worker.finish_fetch(request.index);
+                                                break;
+                                            }
+                                            Err(_) => {}
+                                        }
+                                    }
                                     {
                                         let mut state = inner.lock();
                                         let elapsed_ms =
@@ -7982,6 +8184,10 @@ fn snapshot_from_state(state: &AppRuntimeState) -> AppSnapshot {
         buffer: state.buffer.clone(),
         sync: {
             let mut sync = state.sync.clone();
+            sync.estimated_drift_ms = state.last_estimated_drift_ms;
+            sync.clock_calibrated = state.clock_calibrated;
+            sync.correction_count = state.correction_count;
+            sync.recent_corrections = state.recent_corrections.clone();
             sync.pending_operation =
                 state
                     .pending_operation_id
@@ -8011,6 +8217,20 @@ fn snapshot_from_state(state: &AppRuntimeState) -> AppSnapshot {
         last_recovery: state.last_recovery.clone(),
         error: state.error.clone(),
         player: state.player_snapshot.clone(),
+        playback: playback::PlaybackView::from_runtime(
+            &state.provider.mode,
+            state.provider.provider_id.as_deref(),
+            &format!("{:?}", state.room_state).to_ascii_uppercase(),
+            &state.player_snapshot.state,
+            state.player_snapshot.position_ms,
+            state.player_snapshot.duration_ms,
+            state.player_snapshot.playback_rate,
+            state
+                .media
+                .as_ref()
+                .map(|manifest| playback::MediaId::new(manifest.media_id.clone())),
+            state.error.clone(),
+        ),
         pending_guest_schedule: state.pending_guest_schedule.as_deref().and_then(|id| {
             state
                 .db
@@ -10621,6 +10841,59 @@ mod tests {
         );
     }
 
+    /// M2B: the player loop's drift observations and applied corrections must
+    /// be recorded for the diagnostics panel, and the ring must stay bounded.
+    #[test]
+    fn drift_observations_are_recorded_and_bounded() {
+        let runtime = guest_playing_runtime();
+        install_play_anchor(&runtime, 1_000_000, monotonic_us());
+        let mut state = runtime.lock();
+        state.clock_calibrated = true;
+
+        // An in-sync playhead is an `Ignore` — estimated, but not counted as
+        // a correction.
+        AppRuntime::record_drift_observation(&mut state, (40, 1_000_000), 5_000);
+        assert_eq!(state.last_estimated_drift_ms, 40);
+        assert_eq!(state.correction_count, 0, "Ignore must not count");
+        assert!(state.recent_corrections.is_empty());
+
+        // A 400 ms drift lands in the micro-seek band (251..=700) and is
+        // recorded with its action and target.
+        AppRuntime::record_drift_observation(&mut state, (400, 1_000_400), 6_000);
+        assert_eq!(state.correction_count, 1);
+        assert_eq!(state.recent_corrections.len(), 1);
+        let recorded = &state.recent_corrections[0];
+        assert_eq!(recorded.action, "micro_seek");
+        assert_eq!(recorded.drift_ms, 400);
+        assert_eq!(recorded.at_host_mono_us, 6_000);
+        assert_eq!(
+            recorded.target_position_ms,
+            (1_000_400_u64).saturating_sub(400),
+            "the micro-seek target rewinds by the drift"
+        );
+
+        // The ring is bounded: feeding it many corrections keeps the newest.
+        for i in 0..24 {
+            AppRuntime::record_drift_observation(&mut state, (900, 1_000_000 + i), 7_000 + i);
+        }
+        assert!(
+            state.recent_corrections.len() <= 8,
+            "the correction ring must stay bounded, got {}",
+            state.recent_corrections.len()
+        );
+        assert_eq!(state.correction_count, 25);
+        assert_eq!(
+            state
+                .recent_corrections
+                .last()
+                .expect("newest kept")
+                .at_host_mono_us,
+            7_023,
+            "the newest correction must survive the ring eviction"
+        );
+        assert_eq!(state.last_estimated_drift_ms, 900);
+    }
+
     /// ADV-01 regression: the projection must be **clamped to the duration**.
     ///
     /// The projection mixes two machines' clocks, so a stale anchor or a bad
@@ -12362,7 +12635,11 @@ mod friends_tests {
             let err = runtime.preview_friend_invite(bad).expect_err("must refuse");
             assert!(err.starts_with("MP-FRIEND-"), "for {bad}: {err}");
         }
-        assert!(runtime.list_friends().is_empty(), "nothing was saved");
+        assert!(
+            runtime.list_friends().is_empty(),
+            "nothing was saved: {:?}",
+            runtime.list_friends()
+        );
 
         // The link shape the previous build handed out — an unsigned
         // `{name, peer key}` payload — is named as too old rather than being
