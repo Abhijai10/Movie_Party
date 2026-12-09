@@ -89,8 +89,20 @@ impl ProfileLease {
             options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         let file = options.open(&lock).map_err(profile_error)?;
-        file.try_lock()
-            .map_err(|_| ManagedChromeError::ProfileBusy)?;
+        // A freshly-closed owner can still be reported by the kernel for a
+        // moment (observed as spurious `WouldBlock` with no `lsof`-visible
+        // holder, immediately after a lease is dropped in-process). Retry
+        // briefly: a profile that is genuinely busy still reports busy.
+        let mut locked = file.try_lock().is_ok();
+        let mut waited = std::time::Duration::ZERO;
+        while !locked {
+            if waited >= std::time::Duration::from_secs(2) {
+                return Err(ManagedChromeError::ProfileBusy);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            waited += std::time::Duration::from_millis(10);
+            locked = file.try_lock().is_ok();
+        }
         // A stale record never grants authority to kill a PID (it may have been
         // reused). Refuse while it may still own a browser; let the user close it.
         let previous = match fs::read_to_string(&record_path) {

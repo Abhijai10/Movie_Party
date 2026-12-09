@@ -993,6 +993,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn close_gracefully_reaps_an_already_exited_child() {
+        let _global = process::lock_chrome_global_state();
         // A process that exits immediately on spawn (macOS `sleep 0`).
         let mut session = session_over(spawn_isolated("sleep", "0"));
         // Let the child exit before asserting.
@@ -1009,6 +1010,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn close_gracefully_falls_back_to_kill_when_cdp_is_unreachable() {
+        let _global = process::lock_chrome_global_state();
         // `sleep 30` never exits on its own and has no CDP endpoint, so the
         // graceful path times out and the kill fallback fires.
         let mut session = session_over(spawn_isolated("sleep", "30"));
@@ -1024,6 +1026,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn close_gracefully_is_idempotent() {
+        let _global = process::lock_chrome_global_state();
         let mut session = session_over(spawn_isolated("sleep", "30"));
 
         session.close_gracefully();
@@ -1035,9 +1038,12 @@ mod tests {
 
     /// MP-20: a launch that never reaches CDP must not leave the browser or its
     /// children running. This is the path that used to drop the `Child` bare.
+    /// The deadline has to outlast the fake browser being scheduled and
+    /// recording its pids, or a busy machine kills it before the file exists.
     #[cfg(unix)]
     #[test]
     fn launch_timeout_kills_and_reaps_the_whole_tree() {
+        let _global = process::lock_chrome_global_state();
         let root = TempProfile::new("movie-party-chrome-timeout");
         let pid_file = root.path().join("pids");
 
@@ -1053,7 +1059,7 @@ mod tests {
         let plan =
             build_launch_plan(executable, root.path(), "youtube", "about:blank").expect("plan");
 
-        let error = launch_managed_chrome_with_timeout(plan, Duration::from_millis(800))
+        let error = launch_managed_chrome_with_timeout(plan, Duration::from_secs(3))
             .expect_err("a browser that never opens CDP must fail the launch");
         assert_eq!(error, ManagedChromeError::CdpTimeout);
 
@@ -1077,6 +1083,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn launch_child_exit_is_reaped_not_leaked() {
+        let _global = process::lock_chrome_global_state();
         let root = TempProfile::new("movie-party-chrome-exit");
         let pid_file = root.path().join("pids");
 
@@ -1263,6 +1270,7 @@ mod tests {
 
     #[test]
     fn missing_executable_does_not_erase_profile_and_records_launch_failure() {
+        let _global = process::lock_chrome_global_state();
         let root = TempProfile::new("mp-missing-chrome");
         let profile = root.path().join("youtube");
         fs::create_dir_all(&profile).unwrap();
@@ -1289,6 +1297,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn create_party_keeps_the_owned_browser_until_leave() {
+        let _global = process::lock_chrome_global_state();
         struct LoopbackEnv(Option<std::ffi::OsString>);
         impl Drop for LoopbackEnv {
             fn drop(&mut self) {
@@ -1330,6 +1339,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unexpected_browser_exit_releases_profile_and_requires_readiness_again() {
+        let _global = process::lock_chrome_global_state();
         let mut session = session_over(spawn_isolated("/bin/sleep", "300"));
         let profile = session.plan.profile_path.clone();
         // The fixture is an owned isolated process, not real authenticated Chrome.
@@ -1374,6 +1384,7 @@ mod tests {
 
     #[test]
     fn shutdown_wait_includes_sessions_held_outside_runtime_state() {
+        let _global = process::lock_chrome_global_state();
         let activity = SessionActivity::new();
         assert!(!wait_for_session_shutdown(Duration::ZERO));
         let cleanup = std::thread::spawn(move || {
@@ -1414,6 +1425,7 @@ mod tests {
     #[test]
     #[ignore = "launches real Chrome and opens a localhost CDP session"]
     fn real_chrome_launches_and_evaluates_cdp() {
+        let _global = process::lock_chrome_global_state();
         require_visible_chrome_consent();
         let executable = find_chrome(&default_chrome_candidates()).expect("Chrome installed");
         let root = TempProfile::new("movie-party-chrome");
@@ -1520,6 +1532,7 @@ mod tests {
     #[test]
     #[ignore = "opens visible disposable Chrome tabs/windows; no provider authentication"]
     fn real_chrome_follows_active_tabs_and_detects_closed_targets() {
+        let _global = process::lock_chrome_global_state();
         require_visible_chrome_consent();
         let executable = find_chrome(&default_chrome_candidates()).expect("Chrome installed");
         let root = TempProfile::new("movie-party-tabs");
@@ -1587,6 +1600,7 @@ mod tests {
     #[test]
     #[ignore = "opens visible Chrome twice using only a disposable local-page profile"]
     fn real_chrome_profile_storage_survives_managed_close_and_relaunch() {
+        let _global = process::lock_chrome_global_state();
         require_visible_chrome_consent();
         use std::sync::{
             atomic::{AtomicBool, Ordering},
@@ -1690,6 +1704,7 @@ mod tests {
     #[test]
     #[ignore = "launches real Chrome and uses the live YouTube page"]
     fn real_youtube_provider_sync_uses_chrome_cdp() {
+        let _global = process::lock_chrome_global_state();
         require_visible_chrome_consent();
         let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
         assert!(is_youtube_url(url));

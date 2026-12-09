@@ -229,6 +229,10 @@ impl AppRuntime {
     }
 
     fn serve_companion_connection(&self, mut stream: TcpStream) {
+        // BSD/macOS accept() hands back a socket that inherits the listener's
+        // non-blocking flag, so the read below would fail with WouldBlock and the
+        // extension would get a closed socket instead of its handshake reply.
+        let _ = stream.set_nonblocking(false);
         let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
         let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
         let mut header = [0u8; 4];
@@ -915,12 +919,66 @@ mod tests {
         assert!(!reply["refused"].as_array().unwrap().is_empty());
 
         runtime.companion_stop();
-        // Stopping really stops: nothing is left listening on that port.
-        assert!(std::net::TcpStream::connect_timeout(
+        // Stopping really stops: the runtime is off, and the port no longer
+        // answers a handshake. A released port can be bound by another test's
+        // listener the same instant, so "connected" alone proves nothing — a
+        // successful reply for this code is what a stopped listener must not give.
+        let status = runtime.companion_status();
+        assert!(!status.listening);
+        assert_eq!(status.port, 0);
+        let mut probe = match std::net::TcpStream::connect_timeout(
             &address,
-            std::time::Duration::from_millis(400)
-        )
-        .is_err());
+            std::time::Duration::from_millis(400),
+        ) {
+            Err(_) => return,
+            Ok(probe) => probe,
+        };
+        let _ = probe.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+        let _ = probe.write_all(&request);
+        let mut header = [0u8; 4];
+        let answered = probe.read_exact(&mut header).is_ok() && {
+            let length = u32::from_le_bytes(header) as usize;
+            let mut body = vec![0u8; length];
+            probe.read_exact(&mut body).is_ok()
+                && serde_json::from_slice::<serde_json::Value>(&body)
+                    .map(|reply| reply["ok"] == serde_json::Value::Bool(true))
+                    .unwrap_or(false)
+        };
+        assert!(!answered, "a stopped companion still answered on {address}");
+    }
+
+    #[test]
+    fn a_client_that_pauses_before_speaking_still_gets_its_handshake_reply() {
+        let (runtime, code) = companion_ready("netflix");
+        let port = runtime.companion_status().port;
+        let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let mut stream =
+            std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(2))
+                .expect("loopback connect");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("read timeout");
+        // The listener accepts before the extension's first bytes are written;
+        // an inherited non-blocking socket would drop this connection unanswered.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let message = serde_json::to_vec(&serde_json::json!({
+            "kind": "handshake",
+            "sequence": 1,
+            "version": PROTOCOL_VERSION,
+            "code": code,
+        }))
+        .unwrap();
+        let mut request = Vec::from((message.len() as u32).to_le_bytes());
+        request.extend_from_slice(&message);
+        stream.write_all(&request).expect("write");
+        let mut header = [0u8; 4];
+        stream.read_exact(&mut header).expect("reply header");
+        let length = u32::from_le_bytes(header) as usize;
+        let mut body = vec![0u8; length];
+        stream.read_exact(&mut body).expect("reply body");
+        let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["ok"], serde_json::Value::Bool(true), "{reply}");
+        runtime.companion_stop();
     }
 
     #[test]

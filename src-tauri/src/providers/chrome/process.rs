@@ -68,6 +68,52 @@ const HARD_SIGNAL: i32 = libc::SIGKILL;
 #[cfg(unix)]
 static LIVE_CHROME_GROUP: AtomicI32 = AtomicI32::new(0);
 
+/// Test-only lock over the process-global Chrome state (`LIVE_CHROME_GROUP`
+/// here, `ACTIVE_SESSIONS` in the parent module).
+///
+/// Those statics describe *the* live browser, because production owns at most
+/// one. Tests do not: two tests spawning trees in parallel overwrite each
+/// other's slot and observe one another's teardown, which made the teardown
+/// tests fail at random under the default test harness. Every test that
+/// spawns, adopts or tears down a tree holds this for its duration.
+///
+/// A spin flag rather than a `Mutex` so the guard is `Send` and can be held
+/// across `await` in the async tests.
+#[cfg(test)]
+static CHROME_GLOBAL_STATE_LOCKED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) struct ChromeGlobalStateGuard(());
+
+#[cfg(test)]
+impl Drop for ChromeGlobalStateGuard {
+    fn drop(&mut self) {
+        CHROME_GLOBAL_STATE_LOCKED.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Serializes a test that drives process-global Chrome state. Panics cannot
+/// poison it: the guard releases on unwind like any other `Drop`.
+#[cfg(test)]
+pub(crate) fn lock_chrome_global_state() -> ChromeGlobalStateGuard {
+    use std::sync::atomic::Ordering;
+    let mut waited = std::time::Duration::ZERO;
+    let step = std::time::Duration::from_millis(2);
+    while CHROME_GLOBAL_STATE_LOCKED
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        std::thread::sleep(step);
+        waited += step;
+        assert!(
+            waited < std::time::Duration::from_secs(120),
+            "another test held the Chrome global-state lock for over two minutes"
+        );
+    }
+    ChromeGlobalStateGuard(())
+}
+
 /// What a poll of the browser process found.
 #[derive(Debug)]
 pub(super) enum ChildPoll {
@@ -546,6 +592,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn terminate_tree_kills_every_process_in_the_group() {
+        let _global = super::lock_chrome_global_state();
         let (mut owner, grandchild) = spawn_tree_with_grandchild();
         let leader = owner.id().expect("leader pid") as i32;
 
@@ -573,6 +620,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn control_single_pid_kill_leaves_the_grandchild_running() {
+        let _global = super::lock_chrome_global_state();
         let (mut owner, grandchild) = spawn_tree_with_grandchild();
 
         let child = owner.child.as_mut().expect("child");
@@ -598,6 +646,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn terminate_tree_is_idempotent() {
+        let _global = super::lock_chrome_global_state();
         let (mut owner, grandchild) = spawn_tree_with_grandchild();
 
         owner.terminate_tree();
@@ -614,6 +663,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn terminating_a_replaced_tree_leaves_the_new_tree_alone() {
+        let _global = super::lock_chrome_global_state();
         let (mut first, first_grandchild) = spawn_tree_with_grandchild();
         let (mut second, second_grandchild) = spawn_tree_with_grandchild();
         assert_ne!(first.process_group, second.process_group);
@@ -644,6 +694,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn signal_group_refuses_to_signal_our_own_group() {
+        let _global = super::lock_chrome_global_state();
         let (mut owner, grandchild) = spawn_tree_with_grandchild();
         let mut impostor = ChromeProcessOwner {
             child: owner.child.take(),
@@ -665,6 +716,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn kill_live_chrome_tree_kills_the_published_group() {
+        let _global = super::lock_chrome_global_state();
         let (mut owner, grandchild) = spawn_tree_with_grandchild();
         let leader = owner.id().expect("leader pid") as i32;
         assert_eq!(
@@ -697,6 +749,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn job_object_is_assigned_and_terminating_it_ends_the_process() {
+        let _global = super::lock_chrome_global_state();
         let mut command = crate::process::quiet_command("cmd");
         command
             .args(["/C", "ping -n 30 127.0.0.1"])
