@@ -1,10 +1,13 @@
 import type { AppSnapshot } from "../backend/appRuntime";
 
 /**
- * UI_UX_SPEC §63 — Debug HUD. NOT visible to normal users: dev-gated via
- * the `?debug` query (localhost dev preview) — never a user setting. Shows
- * live sync internals so a developer can see drift/buffer/camera tier
- * without a debugger.
+ * UI_UX_SPEC §63 — Debug HUD, extended in M2B into the sync diagnostics
+ * panel. Dev-gated via the `?debug` query (localhost dev preview), and also
+ * toggled with Alt+D in real sessions so a packaged test build can show the
+ * same live sync internals — position, estimated drift, RTT, buffer-ahead,
+ * correction events and sync state — during physical two-device validation.
+ * Numeric sync/network telemetry only: never credentials, media paths or
+ * unrelated personal information.
  */
 type DebugHudProps = {
   snapshot: AppSnapshot;
@@ -26,10 +29,10 @@ function formatClock(valueMs: number): string {
   return `${pad(hours)}:${pad(minutes)}:${pad(seconds)}.${pad(frac, 3)}`;
 }
 
-export function DebugHud({ snapshot }: DebugHudProps) {
-  const rows: Array<[string, string]> = [
+export function debugHudRows(snapshot: AppSnapshot): Array<[string, string]> {
+  return [
     ["Room", snapshot.sync.roomState],
-    ["Media", snapshot.media != null ? "LOCAL" : snapshot.provider.providerId ?? "—"],
+    ["Media", snapshot.media != null ? "LOCAL" : (snapshot.provider.providerId ?? "—")],
     ["Position", formatClock(snapshot.sync.positionMs)],
     ["RTT", ms(snapshot.network.rttMs)],
     ["Path", snapshot.network.path],
@@ -46,7 +49,26 @@ export function DebugHud({ snapshot }: DebugHudProps) {
     ],
     ["Call", snapshot.call.status],
     ["Strict", snapshot.sync.strictSyncPaused ? "PAUSED" : "active"],
+    ["Clock", snapshot.sync.clockCalibrated ? "calibrated" : "uncalibrated"],
+    ["Drift", ms(snapshot.sync.estimatedDriftMs)],
+    ["Corrections", String(snapshot.sync.correctionCount)],
   ];
+}
+
+/** One-line description of the newest applied correction, for the HUD. */
+export function lastCorrectionSummary(snapshot: AppSnapshot): string | null {
+  const last = snapshot.sync.recentCorrections.at(-1);
+  if (!last) return null;
+  const signed = `${last.driftMs >= 0 ? "+" : ""}${String(Math.round(last.driftMs))} ms`;
+  if (last.action === "rate") {
+    return `${last.action} x${(last.rateMilli / 1000).toFixed(3)} (${signed})`;
+  }
+  return `${last.action} → ${formatClock(last.targetPositionMs)} (${signed})`;
+}
+
+export function DebugHud({ snapshot }: DebugHudProps) {
+  const rows = debugHudRows(snapshot);
+  const lastCorrection = lastCorrectionSummary(snapshot);
 
   return (
     <aside
@@ -60,6 +82,12 @@ export function DebugHud({ snapshot }: DebugHudProps) {
           <span>{value}</span>
         </div>
       ))}
+      {lastCorrection ? (
+        <div className="flex gap-3 justify-between min-w-[220px] text-emerald-100">
+          <span className="text-white/50">{"Last fix".padEnd(10, " ")}</span>
+          <span>{lastCorrection}</span>
+        </div>
+      ) : null}
     </aside>
   );
 }

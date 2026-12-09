@@ -206,10 +206,40 @@ function AppShellContent({
   /** §56: schedule ids the guest already answered (accepted or declined)
    *  — the banner never re-prompts for the same schedule. */
   const [answeredSchedules, setAnsweredSchedules] = useState<Set<string>>(new Set());
-  const debugHudEnabled =
-    developmentPreviewEnabled &&
-    typeof window !== "undefined" &&
-    new URLSearchParams(window.location.search).has("debug");
+  /** M2B: the sync diagnostics panel must work in packaged test builds too,
+   *  where no dev-preview query string exists — Alt+D toggles it (persisted),
+   *  and ?debug still forces it in the dev preview. */
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(() => {
+    if (typeof window === "undefined") return false;
+    try {
+      if (window.localStorage.getItem("mp.diagnostics") === "1") return true;
+    } catch {
+      // storage unavailable — fall back to the dev-preview query flag
+    }
+    return (
+      developmentPreviewEnabled &&
+      new URLSearchParams(window.location.search).has("debug")
+    );
+  });
+  useEffect(() => {
+    const handleDiagnosticsKey = (event: KeyboardEvent) => {
+      if (!event.altKey || event.key.toLowerCase() !== "d") return;
+      event.preventDefault();
+      setDiagnosticsOpen((open) => {
+        try {
+          window.localStorage.setItem("mp.diagnostics", open ? "0" : "1");
+        } catch {
+          // storage unavailable — the toggle still works for this session
+        }
+        return !open;
+      });
+    };
+    window.addEventListener("keydown", handleDiagnosticsKey);
+    return () => {
+      window.removeEventListener("keydown", handleDiagnosticsKey);
+    };
+  }, []);
+  const debugHudEnabled = diagnosticsOpen;
 
   useEffect(() => {
     if (!developmentPreviewEnabled) return;
@@ -1087,7 +1117,6 @@ function AppShellContent({
           onOpenSettings={goSettings}
           onOpenSchedule={goSchedule}
           onOpenFriends={goFriends}
-          onOpenOnboarding={goOnboarding}
           onCancelSchedule={cancelSchedule}
         />
         {debugHudEnabled ? <DebugHud snapshot={snapshot} /> : null}
@@ -1359,7 +1388,6 @@ function AppShellContent({
         onOpenSettings={goSettings}
         onOpenSchedule={goSchedule}
         onOpenFriends={goFriends}
-        onOpenOnboarding={goOnboarding}
         onCancelSchedule={cancelSchedule}
       />
       {debugHudEnabled ? <DebugHud snapshot={snapshot} /> : null}

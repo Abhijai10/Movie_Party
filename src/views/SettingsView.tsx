@@ -759,8 +759,8 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
                   ? `${String(snapshot.network.rttMs)} ms`
                   : "—"}
               </Row>
-              <Row label="Debug HUD" hint="Development only — see ?debug in dev preview">
-                Dev-gated
+              <Row label="Debug HUD" hint="Alt+D during any session — shows live drift, RTT, buffer and corrections">
+                Toggle on/off
               </Row>
               <Row label="Export diagnostic bundle" hint="Saved locally as JSON">
                 <span className="flex items-center gap-3">
