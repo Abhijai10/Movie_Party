@@ -325,6 +325,15 @@ impl RoomPlayback {
                 self.last_failure = Some(failure.clone());
                 (kind, generation)
             }
+            // M3C: a route that reaches Playing again has recovered — the
+            // view must not keep reporting a failure that is no longer true
+            // (reconnect, temporary media disappearance, ad break ending).
+            PlaybackEventKind::Lifecycle {
+                state: PlaybackLifecycle::Playing,
+            } => {
+                self.last_failure = None;
+                (kind, generation)
+            }
             _ => (kind, generation),
         };
         match self.backend.as_mut() {
@@ -357,6 +366,11 @@ impl RoomPlayback {
                 .last_failure
                 .as_ref()
                 .map(|failure| failure.message.clone()),
+            limitation: crate::sync::policy::SyncCapabilities::from_capability_set(
+                &registry::capabilities_for(adapter),
+            )
+            .limitation_summary()
+            .map(str::to_string),
         })
     }
 
@@ -460,7 +474,8 @@ mod tests {
         fn set_volume(&mut self, _volume: f32) -> Result<(), PlayerError> {
             Ok(())
         }
-        fn set_playback_rate(&mut self, _rate: f32) -> Result<(), PlayerError> {
+        fn set_playback_rate(&mut self, rate: f32) -> Result<(), PlayerError> {
+            self.calls.lock().unwrap().push(format!("rate:{rate}"));
             Ok(())
         }
         fn snapshot(&self) -> PlayerSnapshot {
@@ -668,6 +683,215 @@ mod tests {
         assert_eq!(
             view.error.as_deref(),
             Some("no playable media is open in the provider")
+        );
+    }
+
+    #[test]
+    fn every_supported_source_receives_the_canonical_commands() {
+        // The same canonical commands must reach every source through the one
+        // contract — no adapter gets a private shortcut, and no adapter is
+        // silently skipped because it lacks a subscription provider id.
+        let canonical = [
+            PlaybackCommand::Play,
+            PlaybackCommand::Pause,
+            PlaybackCommand::Seek {
+                position_ms: 42_000,
+            },
+        ];
+
+        // Native: the decoder sees them exactly once, in order.
+        let (handle, calls) = recording_handle(false);
+        let mut native = RoomPlayback::new();
+        native.install_native(handle);
+        for command in &canonical {
+            assert_eq!(
+                native.dispatch(command.clone()),
+                Ok(CommandOutcome::Applied),
+                "native must apply {command:?}"
+            );
+        }
+        assert_eq!(
+            native.dispatch(PlaybackCommand::SetRate { rate: 0.97 }),
+            Ok(CommandOutcome::Applied)
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["play", "pause", "seek:42000", "rate:0.97"]
+        );
+
+        // Remote sources: each sink receives the same commands, in order.
+        for route in [
+            PlaybackRoute::YoutubeEmbed,
+            PlaybackRoute::ManagedChromium,
+            PlaybackRoute::GenericWeb,
+        ] {
+            let seen: Arc<Mutex<Vec<PlaybackCommand>>> = Arc::new(Mutex::new(Vec::new()));
+            let log = seen.clone();
+            let mut playback = RoomPlayback::new();
+            playback.install_remote(route, move |envelope| {
+                log.lock().unwrap().push(envelope.command.clone());
+                CommandOutcome::Accepted
+            });
+            for command in &canonical {
+                assert_eq!(
+                    playback.dispatch(command.clone()),
+                    Ok(CommandOutcome::Accepted),
+                    "{route:?} must accept {command:?}"
+                );
+            }
+            assert_eq!(*seen.lock().unwrap(), canonical.to_vec());
+        }
+    }
+
+    #[test]
+    fn a_command_a_source_cannot_do_is_reported_and_never_sent() {
+        // Managed Chromium injects seeks but has never had an injected rate
+        // stick: the contract must say Unsupported instead of pretending, and
+        // the sink must not receive the command.
+        let seen: Arc<Mutex<Vec<PlaybackCommand>>> = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let mut playback = RoomPlayback::new();
+        playback.install_remote(PlaybackRoute::ManagedChromium, move |envelope| {
+            log.lock().unwrap().push(envelope.command.clone());
+            CommandOutcome::Accepted
+        });
+        let error = playback
+            .dispatch(PlaybackCommand::SetRate { rate: 0.97 })
+            .expect_err("managed Chromium cannot set the rate");
+        assert!(matches!(
+            error,
+            PlaybackContractError::Unsupported {
+                adapter: AdapterKind::ManagedChromium,
+                ..
+            }
+        ));
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn repeated_commands_are_delivered_once_each() {
+        let seen: Arc<Mutex<Vec<CommandId>>> = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let mut playback = RoomPlayback::new();
+        playback.install_remote(PlaybackRoute::ManagedChromium, move |envelope| {
+            log.lock().unwrap().push(envelope.id);
+            CommandOutcome::Accepted
+        });
+        for _ in 0..5 {
+            assert_eq!(
+                playback.dispatch(PlaybackCommand::Pause),
+                Ok(CommandOutcome::Accepted)
+            );
+        }
+        let ids = seen.lock().unwrap().clone();
+        assert_eq!(ids.len(), 5, "five dispatches, five deliveries");
+        assert_eq!(playback.pending_len(), 5);
+        for (index, id) in ids.iter().enumerate() {
+            assert!(
+                !ids[..index].contains(id),
+                "each dispatch must carry its own command id"
+            );
+            assert!(playback.finish(*id, CommandOutcome::Applied));
+            assert!(
+                !playback.finish(*id, CommandOutcome::Applied),
+                "an answer settles exactly once"
+            );
+        }
+        assert_eq!(playback.pending_len(), 0);
+    }
+
+    #[test]
+    fn out_of_order_answers_settle_without_duplicates() {
+        let seen: Arc<Mutex<Vec<CommandId>>> = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let mut playback = RoomPlayback::new();
+        playback.install_remote(PlaybackRoute::YoutubeEmbed, move |envelope| {
+            log.lock().unwrap().push(envelope.id);
+            CommandOutcome::Accepted
+        });
+        playback.dispatch(PlaybackCommand::Play).unwrap();
+        playback
+            .dispatch(PlaybackCommand::Seek { position_ms: 9_000 })
+            .unwrap();
+        let ids = seen.lock().unwrap().clone();
+
+        // The seek's answer arrives before the play's.
+        assert!(playback.finish(ids[1], CommandOutcome::Applied));
+        assert!(playback.finish(ids[0], CommandOutcome::Applied));
+        assert_eq!(playback.pending_len(), 0);
+        let outcomes: Vec<CommandOutcome> = playback
+            .recorded_events()
+            .iter()
+            .filter_map(|event| match event.kind {
+                PlaybackEventKind::CommandFinished { outcome, .. } => Some(outcome),
+                _ => None,
+            })
+            .collect();
+        // Each remote command records a delivery receipt (`Accepted`) and then
+        // exactly one final answer — no duplicates, no missing settle.
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|outcome| **outcome == CommandOutcome::Accepted)
+                .count(),
+            2,
+            "one delivery receipt per command"
+        );
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|outcome| **outcome == CommandOutcome::Applied)
+                .count(),
+            2,
+            "both answers are recorded exactly once"
+        );
+    }
+
+    #[test]
+    fn teardown_drops_pending_answers_and_the_next_route_still_works() {
+        let mut playback = RoomPlayback::new();
+        let seen: Arc<Mutex<Vec<CommandId>>> = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        playback.install_remote(PlaybackRoute::YoutubeEmbed, move |envelope| {
+            log.lock().unwrap().push(envelope.id);
+            CommandOutcome::Accepted
+        });
+        playback.dispatch(PlaybackCommand::Play).unwrap();
+        let in_flight = seen.lock().unwrap()[0];
+
+        playback.detach();
+        assert!(playback.view(1.0, 0, None).is_none(), "route is gone");
+        assert_eq!(playback.pending_len(), 0, "no answer may outlive the room");
+        assert!(
+            !playback.finish(in_flight, CommandOutcome::Applied),
+            "a torn-down session must reject its own stale answer"
+        );
+
+        // A second movie installs a fresh route; commands work again.
+        playback.install_remote(PlaybackRoute::GenericWeb, |_| CommandOutcome::Accepted);
+        assert_eq!(
+            playback.dispatch(PlaybackCommand::Play),
+            Ok(CommandOutcome::Accepted)
+        );
+        assert!(playback.view(1.0, 0, None).is_some());
+    }
+
+    #[test]
+    fn a_recovered_route_clears_the_previous_failure() {
+        let mut playback = RoomPlayback::new();
+        playback.install_remote(PlaybackRoute::GenericWeb, |_| CommandOutcome::Accepted);
+        playback.observe(PlaybackEventKind::Failed {
+            failure: PlaybackFailure::new("MP-PROVIDER-004", "the provider browser crashed", true),
+        });
+        assert!(playback.view(1.0, 0, None).expect("view").error.is_some());
+
+        playback.observe(PlaybackEventKind::Lifecycle {
+            state: PlaybackLifecycle::Playing,
+        });
+        assert_eq!(
+            playback.view(1.0, 0, None).expect("view").error,
+            None,
+            "recovery must clear the stale error, not leave it in the view"
         );
     }
 }

@@ -26,6 +26,10 @@ pub struct PlaybackView {
     pub playback_rate: f32,
     pub capabilities: CapabilitySet,
     pub error: Option<String>,
+    /// M3C: what the adapter cannot honestly do for synchronization (for
+    /// example "player cannot change playback rate; drift is corrected by
+    /// seeking"). `None` means the adapter supports both rate and seek.
+    pub limitation: Option<String>,
 }
 
 impl PlaybackView {
@@ -54,6 +58,10 @@ impl PlaybackView {
         } else {
             remote_lifecycle(room_state)
         };
+        let capabilities = capabilities_for(adapter);
+        let limitation = crate::sync::policy::SyncCapabilities::from_capability_set(&capabilities)
+            .limitation_summary()
+            .map(str::to_string);
         Self {
             adapter,
             lifecycle,
@@ -61,8 +69,9 @@ impl PlaybackView {
             position_ms,
             duration_ms,
             playback_rate,
-            capabilities: capabilities_for(adapter),
+            capabilities,
             error,
+            limitation,
         }
     }
 }
@@ -204,5 +213,34 @@ mod tests {
         assert_eq!(value["lifecycle"], "playing");
         assert_eq!(value["positionMs"], 65_000);
         assert_eq!(value["media"], "media-42");
+        assert_eq!(value["limitation"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn adapters_that_cannot_rate_change_say_so() {
+        // Native and the YouTube iframe API do both verbs.
+        assert_eq!(
+            view("LOCAL_PERFECT", None, "PLAYING", "PLAYING").limitation,
+            None
+        );
+        assert_eq!(
+            view("PROVIDER_SYNC", Some("youtube"), "PLAYING", "STOPPED").limitation,
+            None
+        );
+
+        // Managed Chromium has never had an injected rate stick; the view must
+        // expose that instead of pretending parity.
+        let netflix = view("PROVIDER_SYNC", Some("netflix"), "PLAYING", "STOPPED");
+        assert_eq!(
+            netflix.limitation.as_deref(),
+            Some("player cannot change playback rate; drift is corrected by seeking")
+        );
+
+        // A generic link resolves to its own adapter (M3C) — no subscription
+        // provider identity is involved in that mapping.
+        assert_eq!(
+            view("GENERIC_LINK", None, "PLAYING", "STOPPED").adapter,
+            AdapterKind::GenericWeb
+        );
     }
 }

@@ -137,6 +137,7 @@ const initial: AppSnapshot = {
       "reportErrors",
     ],
     error: null,
+    limitation: null,
   },
   pendingGuestSchedule: null,
   retentionPrompt: null,

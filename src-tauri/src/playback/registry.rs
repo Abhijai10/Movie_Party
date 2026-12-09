@@ -139,12 +139,15 @@ pub fn descriptors() -> Vec<AdapterDescriptor> {
 /// Unknown provider ids stay on the managed browser, which is the only
 /// surface that can open them.
 pub fn adapter_for_runtime(provider_mode: &str, provider_id: Option<&str>) -> AdapterKind {
-    if provider_mode != "PROVIDER_SYNC" {
-        return AdapterKind::NativeLibmpv;
-    }
-    match provider_id {
-        Some("youtube") => AdapterKind::YoutubeEmbed,
-        _ => AdapterKind::ManagedChromium,
+    match provider_mode {
+        "PROVIDER_SYNC" => match provider_id {
+            Some("youtube") => AdapterKind::YoutubeEmbed,
+            _ => AdapterKind::ManagedChromium,
+        },
+        // M3C: a generic link is its own adapter, not a local file and not a
+        // subscription provider — it must never fall back to the native view.
+        "GENERIC_LINK" => AdapterKind::GenericWeb,
+        _ => AdapterKind::NativeLibmpv,
     }
 }
 
@@ -324,6 +327,16 @@ mod tests {
         assert_eq!(
             adapter_for_runtime("PROVIDER_SYNC", None),
             AdapterKind::ManagedChromium
+        );
+        // M3C: generic playback has no subscription provider identity and must
+        // still resolve to a real, commandable adapter.
+        assert_eq!(
+            adapter_for_runtime("GENERIC_LINK", None),
+            AdapterKind::GenericWeb
+        );
+        assert_eq!(
+            adapter_for_runtime("GENERIC_LINK", Some("ignored")),
+            AdapterKind::GenericWeb
         );
     }
 

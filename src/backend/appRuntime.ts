@@ -277,6 +277,8 @@ export type AppSnapshot = {
     playbackRate: number;
     capabilities: string[];
     error: string | null;
+    /** M3C: what this adapter cannot do for sync (null = rate + seek). */
+    limitation: string | null;
   };
   /** §56: schedule awaiting the guest's explicit accept/decline. */
   pendingGuestSchedule: {
