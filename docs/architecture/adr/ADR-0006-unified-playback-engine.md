@@ -142,3 +142,46 @@ Each step is independently reversible: adapters are installed at runtime, so a r
 * Unsupported operations surface as `Unsupported` results and are visible in diagnostics instead of being silently dropped.
 * Tests for lifecycle rules, stale generations, duplicate events and bounded queues live next to the contract (`playback/contract.rs`, `playback/session.rs`, `playback/registry.rs`) — 40 tests as of this ADR.
 * The riskiest assumption — "the existing coordinator can consume a generation-guarded session without behavior change" — is proven in M3B step 4 by the existing Local Perfect suites, before any remote adapter is touched.
+
+## M3B — delivered (2026-12-10)
+
+**Native adapter.** `playback/runtime.rs` (`RoomPlayback`) owns one
+`PlaybackSession` per room and one installed adapter. `SharedPlayerHandle`
+(`playback/adapter.rs`) presents the runtime's existing
+`Arc<Mutex<dyn LocalPlayer>>` as a `LocalPlayer`, so `LibMpvAdapter` drives the
+same live libmpv instance that renders, sets volume and reports diagnostics.
+`app_runtime::dispatch_player_play/pause/seek` now funnel into
+`RoomPlayback::dispatch`; `apply_drift_correction` (synchronization rate/seek)
+uses the same path. No other code calls a `LocalPlayer` command method.
+
+**Remote adapters.** `RemoteAdapter` gained deferred outcomes
+(`CommandOutcome::Accepted` + `finish`), generation-stamped observations
+(`record_at`) and the `PlaybackBackend` enum (native or remote behind one
+trait). YouTube commits are delivered through the contract and settle through
+`complete_provider_report`; managed-Chromium and generic-link commits are
+delivered through `deliver_provider_action` and settle through `finish`.
+
+**Route selection.** `ProviderCommitTarget` resolves the transport from the
+room mode, never from a provider id. `GENERIC_LINK` is a first-class
+`GenericWeb` route that builds commands with `generic_command_for_action`, and
+`ProviderPollTarget` makes generic rooms poll position and buffer through
+`generic_position_command`/`generic_buffer_command`. This fixes the defect where
+a missing subscription provider id made every generic commit return early.
+
+**Deviations from the M3A plan.** M3C item 4 said generic web stays scaffolding;
+M3B moved it to `Available` because generic links are now driven by the existing
+generic provider adapter over CDP, and the milestone asks for that route to
+participate in commands, monitoring and errors. The companion adapter remains
+report-only and a companion route is never installed as a command sink.
+
+**Transitional code and removal conditions.** See the module docs of
+`playback/runtime.rs`: the `PlaybackView::from_runtime` fallback (remove when
+room creation installs the route before the first snapshot), the generation-0
+`RemoteAdapter::record` (remove when adapter tests use `record_at`),
+`set_route_without_adapter` (remove when the Chrome session installs together
+with the route) and the transport indirection inside adapter sinks (remove when
+those transports implement `PlaybackAdapter` directly).
+
+**Rollback.** Stop installing adapters (`RoomPlayback::detach` on room end) and
+restore the previous direct call sites; there is no schema, protocol or wire
+change, so a rollback is code-only.

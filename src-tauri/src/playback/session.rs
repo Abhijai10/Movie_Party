@@ -88,6 +88,23 @@ impl PlaybackSession {
         })
     }
 
+    /// Swap the adapter behind the same media (route change, browser
+    /// relaunch). The generation bump makes every in-flight command and late
+    /// callback from the previous adapter stale, so a replaced player can
+    /// never mutate this session. The media identity is kept.
+    pub fn replace_player(&mut self) {
+        self.generation += 1;
+        self.lifecycle = PlaybackLifecycle::Idle;
+        self.last_outcome = None;
+    }
+
+    /// Adopt a media identity without starting a session or bumping the
+    /// generation. The runtime does this once per room so a `Seek` is
+    /// accepted before the first `Load` reaches the adapter.
+    pub fn adopt_media(&mut self, media: MediaId) {
+        self.media = Some(media);
+    }
+
     /// Wrap a command in a fresh, generation-stamped envelope.
     pub fn envelope(&mut self, command: PlaybackCommand) -> CommandEnvelope {
         self.next_command_id = self.next_command_id.wrapping_add(1);
@@ -106,6 +123,17 @@ impl PlaybackSession {
         adapter: &mut dyn PlaybackAdapter,
         command: PlaybackCommand,
     ) -> Result<CommandOutcome, PlaybackContractError> {
+        self.dispatch_capturing(adapter, command)
+            .map(|(_, outcome)| outcome)
+    }
+
+    /// Same as [`Self::dispatch`], but also returns the envelope it issued so
+    /// the caller can match a late transport answer to this exact command.
+    pub fn dispatch_capturing(
+        &mut self,
+        adapter: &mut dyn PlaybackAdapter,
+        command: PlaybackCommand,
+    ) -> Result<(CommandEnvelope, CommandOutcome), PlaybackContractError> {
         if !adapter.capabilities().supports(command.capability()) {
             return Err(PlaybackContractError::Unsupported {
                 adapter: adapter.kind(),
@@ -119,7 +147,7 @@ impl PlaybackSession {
         let outcome = adapter.execute(&envelope, self.generation)?;
         self.last_outcome = Some(outcome);
         self.ingest(adapter.drain(), adapter.kind());
-        Ok(outcome)
+        Ok((envelope, outcome))
     }
 
     /// Feed an outcome the caller obtained directly (tests, or a transport

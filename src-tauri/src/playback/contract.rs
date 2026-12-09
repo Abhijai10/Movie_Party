@@ -365,6 +365,10 @@ impl SeekableRange {
 #[serde(rename_all = "camelCase")]
 pub enum CommandOutcome {
     Applied,
+    /// Handed to the transport, which answers later. The authoritative result
+    /// arrives as `PlaybackEventKind::CommandFinished`; callers must not treat
+    /// this as success (the browser or the page may still refuse).
+    Accepted,
     Rejected,
     Unsupported,
     Cancelled,
@@ -375,6 +379,11 @@ pub enum CommandOutcome {
 impl CommandOutcome {
     pub fn is_success(self) -> bool {
         matches!(self, Self::Applied)
+    }
+
+    /// True while the authoritative outcome is still outstanding.
+    pub fn is_pending(self) -> bool {
+        matches!(self, Self::Accepted)
     }
 }
 

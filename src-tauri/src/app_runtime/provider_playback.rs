@@ -521,6 +521,14 @@ impl AppRuntime {
             return Err("Stale provider operation result".into());
         }
         let outcome = report.outcome;
+        // M3B: the provider/YouTube report is also the authoritative answer of
+        // the canonical command the playback session issued, so it settles that
+        // command in the same state model.
+        state.playback.finish_next(match outcome {
+            Outcome::Applied => crate::playback::contract::CommandOutcome::Applied,
+            Outcome::TimedOut => crate::playback::contract::CommandOutcome::TimedOut,
+            _ => crate::playback::contract::CommandOutcome::Rejected,
+        });
         crate::providers::playback::diagnostic(report.action, outcome, selection.content_revision);
         if Self::is_host_role(&state) {
             let solo = state

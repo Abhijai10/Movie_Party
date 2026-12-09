@@ -840,6 +840,23 @@ fn generic_command(command_id: u64, action: ProviderSyncAction) -> CdpCommand {
     }
 }
 
+/// M3B: a GENERIC_LINK room has no subscription provider id, so its canonical
+/// commands must be built from the generic adapter directly instead of being
+/// dropped for want of a `ProviderId`.
+pub fn generic_command_for_action(command_id: u64, action: ProviderSyncAction) -> CdpCommand {
+    generic_command(command_id, action)
+}
+
+/// M3B: generic-link position poll (see [`generic_command_for_action`]).
+pub fn generic_position_command(command_id: u64) -> CdpCommand {
+    GenericProviderAdapter.get_position(command_id)
+}
+
+/// M3B: generic-link buffer poll (see [`generic_command_for_action`]).
+pub fn generic_buffer_command(command_id: u64) -> CdpCommand {
+    GenericProviderAdapter.get_buffer_state(command_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

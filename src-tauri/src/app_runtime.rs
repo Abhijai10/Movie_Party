@@ -734,6 +734,11 @@ struct AppRuntimeState {
     /// Cached player snapshot for the frontend (synced from the live player
     /// on coordinator commits).
     player_snapshot: PlayerSnapshot,
+    /// M3B: the room's unified playback runtime — the single entry point for
+    /// canonical play/pause/seek on every route (native mpv, YouTube, managed
+    /// Chromium, generic web, companion). Commands issued anywhere else would
+    /// be a second authority, so there is none.
+    playback: crate::playback::runtime::RoomPlayback,
     /// M3: Background task polling the live player for position/duration/buffering.
     player_event_task: Option<tokio::task::JoinHandle<()>>,
     /// M3: Background task rendering libmpv frames onto the native surface.
@@ -803,6 +808,82 @@ impl std::fmt::Debug for AppRuntimeState {
 }
 
 // ── AppRuntime ────────────────────────────────────────────────────────────────
+
+/// Position/buffer poll target for the provider watch worker (M3B). The
+/// generic route has no subscription provider id, so it is named separately
+/// instead of being skipped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProviderPollTarget {
+    Provider(crate::providers::sync::ProviderId),
+    Generic,
+}
+
+impl ProviderPollTarget {
+    fn position_command(self, command_id: u64) -> crate::providers::chrome::CdpCommand {
+        match self {
+            Self::Provider(provider) => {
+                crate::providers::sync::position_command(provider, command_id)
+            }
+            Self::Generic => crate::providers::sync::generic_position_command(command_id),
+        }
+    }
+
+    fn buffer_command(self, command_id: u64) -> crate::providers::chrome::CdpCommand {
+        match self {
+            Self::Provider(provider) => {
+                crate::providers::sync::buffer_command(provider, command_id)
+            }
+            Self::Generic => crate::providers::sync::generic_buffer_command(command_id),
+        }
+    }
+}
+
+///
+/// `Generic` is deliberately provider-id-free: GENERIC_LINK rooms never have a
+/// subscription provider, and before M3B that absence made every commit return
+/// early, so a generic link silently skipped play/pause/seek.
+#[derive(Debug, Clone)]
+enum ProviderCommitTarget {
+    Subscription {
+        provider_id: String,
+        action: crate::providers::sync::ProviderSyncAction,
+    },
+    Generic {
+        action: crate::providers::sync::ProviderSyncAction,
+    },
+}
+
+impl ProviderCommitTarget {
+    fn action(&self) -> crate::providers::sync::ProviderSyncAction {
+        match self {
+            Self::Subscription { action, .. } | Self::Generic { action } => *action,
+        }
+    }
+
+    fn provider_id(&self) -> Option<&str> {
+        match self {
+            Self::Subscription { provider_id, .. } => Some(provider_id.as_str()),
+            Self::Generic { .. } => None,
+        }
+    }
+
+    /// Both routes execute the same canonical command; only the transport
+    /// differs, so the contract sees one vocabulary.
+    fn playback_command(&self) -> crate::playback::contract::PlaybackCommand {
+        use crate::playback::contract::PlaybackCommand;
+        use crate::providers::sync::ProviderSyncAction;
+        match self.action() {
+            ProviderSyncAction::Play => PlaybackCommand::Play,
+            ProviderSyncAction::Pause => PlaybackCommand::Pause,
+            ProviderSyncAction::Seek { seconds } => PlaybackCommand::Seek {
+                position_ms: (seconds.max(0.0) * 1_000.0).round() as u64,
+            },
+            ProviderSyncAction::SetPlaybackRate { rate } => {
+                PlaybackCommand::SetRate { rate: rate as f32 }
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct AppRuntime {
@@ -1021,6 +1102,7 @@ impl AppRuntime {
                     range_server_handle: None,
                     guest_cache: None,
                     player_snapshot: PlayerSnapshot::default(),
+                    playback: crate::playback::runtime::RoomPlayback::new(),
                     player_event_task: None,
                     player_render_task: None,
                     transfer_task: None,
@@ -1774,6 +1856,10 @@ impl AppRuntime {
         let mut state = self.lock();
         state.provider.mode = "PROVIDER_SYNC".to_string();
         state.provider.provider_id = Some(provider_id);
+        // M3B: bind the room's playback route to the managed browser.
+        state
+            .playback
+            .set_route_without_adapter(crate::playback::runtime::PlaybackRoute::ManagedChromium);
         state.provider.url = Some(url.clone());
         state.provider.readiness = crate::providers::sync::ProviderReadiness::LoginRequired;
         state.provider.state = format!("Login required · Chrome launched on CDP port {cdp_port}");
@@ -1820,6 +1906,12 @@ impl AppRuntime {
         let mut state = self.lock();
         state.provider.mode = "GENERIC_LINK".to_string();
         state.provider.provider_id = None;
+        // M3B: a generic link is a first-class playback route. Install it up
+        // front (no adapter until the first commit) so the route — not a missing
+        // provider id — decides whether commands execute.
+        state
+            .playback
+            .set_route_without_adapter(crate::playback::runtime::PlaybackRoute::GenericWeb);
         state.provider.url = Some(url);
         state.provider.readiness = crate::providers::sync::ProviderReadiness::Ready;
         state.provider.state =
@@ -3080,6 +3172,11 @@ impl AppRuntime {
                         }
                         state.player = Some(Arc::new(std::sync::Mutex::new(player)));
                     }
+                }
+                // M3B: bind the room's playback runtime to the live player so
+                // canonical commands and the playback view share one route.
+                if let Some(player) = state.player.clone() {
+                    state.playback.install_native(player);
                 }
             } else {
                 state.local_participant.media_ready = false;
@@ -5789,8 +5886,6 @@ impl AppRuntime {
     /// Exactly one worker exists; spawning replaces (aborts) the old one,
     /// and the leave/end teardown paths abort it with the room.
     fn spawn_provider_watch_worker(&self) {
-        use crate::providers::sync::{buffer_command, position_command};
-
         let runtime = self.clone();
         let task = spawn_on_runtime(async move {
             let mut command_id: u64 = 1;
@@ -5799,21 +5894,22 @@ impl AppRuntime {
                 // Gate: only act for a Playing provider-mode room with a
                 // live browser. Anything else: idle-wait (the same worker
                 // adopts a later provider room).
-                let (should_poll, provider_id) = {
+                let (should_poll, poll_target) = {
                     let state = runtime.lock();
                     let active = state.room_state == RoomState::Playing
                         && !state.sync.strict_sync_paused
                         && Self::provider_browser_is_media(&state)
                         && state.chrome_session.is_some()
                         && Self::selected_provider(&state).is_none();
-                    let provider = state
-                        .provider
-                        .provider_id
-                        .clone()
-                        .and_then(|id| crate::providers::sync::provider_id_from_str(&id));
-                    (active && provider.is_some(), provider)
+                    // M3B: a GENERIC_LINK room has no subscription provider id
+                    // and used to skip polling entirely; it now polls through
+                    // the generic adapter so it participates in position
+                    // monitoring, buffering and readiness like every other
+                    // route.
+                    let target = Self::provider_poll_target(&state);
+                    (active && target.is_some(), target)
                 };
-                let Some(provider) = provider_id else {
+                let Some(poll_target) = poll_target else {
                     continue;
                 };
                 if !should_poll {
@@ -5842,8 +5938,8 @@ impl AppRuntime {
                 let polled = tokio::task::spawn_blocking(move || {
                     let execution = match session.connect_page() {
                         Ok(mut page) => {
-                            let position_cmd = position_command(provider, command_id);
-                            let buffer_cmd = buffer_command(provider, command_id + 1);
+                            let position_cmd = poll_target.position_command(command_id);
+                            let buffer_cmd = poll_target.buffer_command(command_id + 1);
                             let position = page.execute(&position_cmd);
                             let buffer = page.execute(&buffer_cmd);
                             match (position, buffer) {
@@ -5891,6 +5987,21 @@ impl AppRuntime {
                             let mut state = runtime.lock();
                             state.sync.position_ms = (position_seconds * 1_000.0).max(0.0) as u64;
                             state.buffer.guest_buffer_ahead_ms = (ahead_seconds * 1_000.0) as u64;
+                            // M3B: the observation enters the unified session
+                            // too, so the snapshot's playback view reports the
+                            // live position/buffer for this route.
+                            let position_ms = state.sync.position_ms;
+                            let buffered_ahead_ms = state.buffer.guest_buffer_ahead_ms;
+                            state.playback.observe(
+                                crate::playback::contract::PlaybackEventKind::Position {
+                                    position_ms,
+                                },
+                            );
+                            state.playback.observe(
+                                crate::playback::contract::PlaybackEventKind::Buffer {
+                                    buffered_ahead_ms: Some(buffered_ahead_ms),
+                                },
+                            );
                             if recovery
                                 == crate::providers::sync::ProviderRecoveryAction::StrictGlobalPause
                             {
@@ -5948,6 +6059,20 @@ impl AppRuntime {
         )
     }
 
+    /// Which transport the watch worker polls for position/buffer. Pure so the
+    /// generic-link fix is testable without a browser.
+    fn provider_poll_target(state: &AppRuntimeState) -> Option<ProviderPollTarget> {
+        if state.provider.mode == "GENERIC_LINK" {
+            return Some(ProviderPollTarget::Generic);
+        }
+        state
+            .provider
+            .provider_id
+            .as_deref()
+            .and_then(crate::providers::sync::provider_id_from_str)
+            .map(ProviderPollTarget::Provider)
+    }
+
     /// dispatch a canonical commit to the live provider browser
     /// via its adapter (CDP play/pause/seek). The coordinator stays the
     /// single authority (§15): only canonical commits reach this —
@@ -5969,110 +6094,251 @@ impl AppRuntime {
 
     fn dispatch_provider_commit(&self, commit_kind: &str, target_ms: u64) {
         if Self::selected_provider(&self.lock()).is_some() {
-            self.dispatch_selected_provider(commit_kind, target_ms);
+            self.dispatch_youtube_commit(commit_kind, target_ms);
             return;
         }
-        use crate::providers::sync::{command_for_action, provider_sync_action_for_commit};
 
-        let (provider_id, action) = {
+        // M3B: the route comes from the room mode, never from a subscription
+        // provider id. A GENERIC_LINK room has no provider id and used to return
+        // here, so its play/pause/seek were silently dropped; a generic target is
+        // now a first-class route.
+        let target = {
             let state = self.lock();
-            if !Self::provider_browser_is_media(&state) {
+            if !Self::provider_browser_is_media(&state) || state.chrome_session.is_none() {
                 return;
             }
-            let Some(provider_id) = state.provider.provider_id.clone() else {
+            let Some(action) =
+                crate::providers::sync::provider_sync_action_for_commit(commit_kind, target_ms)
+            else {
                 return;
             };
-            let Some(action) = provider_sync_action_for_commit(commit_kind, target_ms) else {
-                return;
-            };
-            if state.chrome_session.is_none() {
-                return;
-            }
-            (provider_id, action)
+            Self::provider_commit_target(&state, action)
+        };
+        let Some((route, target)) = target else {
+            return;
+        };
+        let command = target.playback_command();
+        let sink_inner = self.inner.clone();
+        let sink_target = target.clone();
+
+        let issued = {
+            let mut state = self.lock();
+            state.playback.install_remote(route, move |envelope| {
+                Self::spawn_provider_action(sink_inner.clone(), sink_target.clone(), envelope.id);
+                crate::playback::contract::CommandOutcome::Accepted
+            });
+            state.playback.dispatch(command)
         };
 
-        let inner = self.inner.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            // Snapshot execution context under the lock, run CDP outside it.
-            let context = {
-                let mut state = inner.lock();
-                let provider = match crate::providers::sync::provider_id_from_str(&provider_id) {
-                    Some(p) => p,
-                    None => return,
-                };
-                let session_alive = state
-                    .chrome_session
-                    .as_mut()
-                    .map(|session| session.is_alive())
-                    .unwrap_or(false);
-                (provider, session_alive)
-            };
-            let (provider, session_alive) = context;
-            if !session_alive {
-                Self::record_provider_command_failure(
-                    &inner,
-                    crate::providers::sync::ProviderRuntimeError::ProviderPageClosed,
-                );
-                return;
-            }
-            // Move the session OUT of the locked state for the CDP
-            // round-trip (blocking TCP, up to the CDP read timeout): a
-            // slow browser must never freeze the runtime lock. A
-            // concurrent dispatch during the window sees no session and
-            // honestly reports the browser as closed; canonical commits
-            // are serialized by the coordinator, so this window is rare.
-            //
-            // MP-08: the provider-session identity is captured together with
-            // it. If teardown closed the browser while the CDP round-trip was
-            // in flight, the generation has moved on and the session must NOT
-            // be put back — resurrecting a closed Chrome leaves every later
-            // provider command targeting a dead process.
-            let (session_taken, chrome_generation) = {
-                let mut state = inner.lock();
-                (state.chrome_session.take(), state.chrome_generation)
-            };
-            let result = match session_taken {
-                Some(session) => {
-                    let execution = match session.connect_page() {
-                        Ok(mut page) => {
-                            let command =
-                                command_for_action(provider, page.next_command_id(), action);
-                            page.execute(&command).and_then(|result| {
-                                crate::providers::sync::verify_action_result(&result)
-                            })
-                        }
-                        Err(error) => Err(error),
-                    };
-                    // Return the session to the state only while it is still
-                    // the session this round-trip started from and the slot is
-                    // still empty. Only the RESULT is a failure; the browser
-                    // itself may be perfectly alive.
-                    let mut stale = Some(session);
-                    {
-                        let mut state = inner.lock();
-                        if chrome_session_may_be_reinserted(&state, chrome_generation) {
-                            state.chrome_session = stale.take();
-                        }
+        match issued {
+            Ok(_) => {}
+            Err(error) => {
+                // Capability/missing-media rejections must surface through the
+                // provider error state, not vanish.
+                use crate::providers::sync::ProviderRuntimeError;
+                let mapped = match error {
+                    crate::playback::contract::PlaybackContractError::Unsupported { .. } => {
+                        ProviderRuntimeError::PlayerCommandRejected
                     }
-                    // If teardown or a replacement won the race, the session
-                    // is still ours: close it here, with the lock released.
-                    drop(stale);
-                    execution
-                }
-                None => Err(crate::providers::chrome::ManagedChromeError::Process(
-                    "browser not launched".to_string(),
-                )),
-            };
-            match result {
-                Ok(_) => {
-                    // Confirm: the provider executed the canonical action.
-                }
-                Err(error) => {
-                    let mapped = crate::providers::sync::command_error_to_runtime_error(&error);
-                    Self::record_provider_command_failure(&inner, mapped);
-                }
+                    _ => ProviderRuntimeError::Unknown,
+                };
+                Self::record_provider_command_failure(&self.inner, mapped);
             }
+        }
+    }
+
+    /// M3B: the YouTube route enters the contract like every other source. The
+    /// adapter transport is the existing YouTube command machinery, which
+    /// reports the real outcome through `complete_provider_report`.
+    fn dispatch_youtube_commit(&self, commit_kind: &str, target_ms: u64) {
+        use crate::playback::contract::{CommandOutcome, PlaybackCommand};
+        let command = match commit_kind {
+            "PLAY" => PlaybackCommand::Play,
+            "PAUSE" => PlaybackCommand::Pause,
+            "SEEK" => PlaybackCommand::Seek {
+                position_ms: target_ms,
+            },
+            _ => return,
+        };
+        let runtime = self.clone();
+        let kind = commit_kind.to_string();
+        let issued = {
+            let mut state = self.lock();
+            state.playback.install_remote(
+                crate::playback::runtime::PlaybackRoute::YoutubeEmbed,
+                move |_envelope| {
+                    let runtime = runtime.clone();
+                    let kind = kind.clone();
+                    // Never run the transport under the state lock.
+                    tauri::async_runtime::spawn_blocking(move || {
+                        runtime.dispatch_selected_provider(&kind, target_ms);
+                    });
+                    CommandOutcome::Accepted
+                },
+            );
+            state.playback.dispatch(command)
+        };
+        if let Err(error) = issued {
+            let mut state = self.lock();
+            Self::set_player_error(&mut state, error.to_string());
+        }
+    }
+
+    /// The provider transport a canonical commit must reach, resolved from the
+    /// room mode. `Generic` carries no `ProviderId` on purpose (MP-M3B-01).
+    fn provider_commit_target(
+        state: &AppRuntimeState,
+        action: crate::providers::sync::ProviderSyncAction,
+    ) -> Option<(
+        crate::playback::runtime::PlaybackRoute,
+        ProviderCommitTarget,
+    )> {
+        if state.provider.mode == "GENERIC_LINK" {
+            return Some((
+                crate::playback::runtime::PlaybackRoute::GenericWeb,
+                ProviderCommitTarget::Generic { action },
+            ));
+        }
+        let provider_id = state.provider.provider_id.clone()?;
+        Some((
+            crate::playback::runtime::PlaybackRoute::ManagedChromium,
+            ProviderCommitTarget::Subscription {
+                provider_id,
+                action,
+            },
+        ))
+    }
+
+    /// Hand one canonical provider command to the browser exactly once. The
+    /// transport answers `Accepted` to the coordinator and reports the real
+    /// result later through `deliver_provider_action`.
+    fn spawn_provider_action(
+        inner: Arc<RuntimeInner>,
+        target: ProviderCommitTarget,
+        command_id: crate::playback::contract::CommandId,
+    ) {
+        tauri::async_runtime::spawn_blocking(move || {
+            Self::deliver_provider_action(inner, target, command_id);
         });
+    }
+
+    /// Body of the provider transport: run one CDP round-trip outside the state
+    /// lock and report its honest answer back to the issuing session.
+    fn deliver_provider_action(
+        inner: Arc<RuntimeInner>,
+        target: ProviderCommitTarget,
+        command_id: crate::playback::contract::CommandId,
+    ) {
+        use crate::playback::contract::CommandOutcome;
+
+        let action = target.action();
+        let provider = match target.provider_id() {
+            Some(provider_id) => match crate::providers::sync::provider_id_from_str(provider_id) {
+                Some(provider) => Some(provider),
+                None => {
+                    inner
+                        .lock()
+                        .playback
+                        .finish(command_id, CommandOutcome::Rejected);
+                    return;
+                }
+            },
+            None => None,
+        };
+
+        // Snapshot execution context under the lock, run CDP outside it.
+        let session_alive = {
+            let mut state = inner.lock();
+            state
+                .chrome_session
+                .as_mut()
+                .map(|session| session.is_alive())
+                .unwrap_or(false)
+        };
+        if !session_alive {
+            Self::record_provider_command_failure(
+                &inner,
+                crate::providers::sync::ProviderRuntimeError::ProviderPageClosed,
+            );
+            inner
+                .lock()
+                .playback
+                .finish(command_id, CommandOutcome::Rejected);
+            return;
+        }
+        // Move the session OUT of the locked state for the CDP
+        // round-trip (blocking TCP, up to the CDP read timeout): a
+        // slow browser must never freeze the runtime lock. A
+        // concurrent dispatch during the window sees no session and
+        // honestly reports the browser as closed; canonical commits
+        // are serialized by the coordinator, so this window is rare.
+        //
+        // MP-08: the provider-session identity is captured together with
+        // it. If teardown closed the browser while the CDP round-trip was
+        // in flight, the generation has moved on and the session must NOT
+        // be put back — resurrecting a closed Chrome leaves every later
+        // provider command targeting a dead process.
+        let (session_taken, chrome_generation) = {
+            let mut state = inner.lock();
+            (state.chrome_session.take(), state.chrome_generation)
+        };
+        let result = match session_taken {
+            Some(session) => {
+                let execution = match session.connect_page() {
+                    Ok(mut page) => {
+                        let command = match provider {
+                            Some(provider) => crate::providers::sync::command_for_action(
+                                provider,
+                                page.next_command_id(),
+                                action,
+                            ),
+                            None => crate::providers::sync::generic_command_for_action(
+                                page.next_command_id(),
+                                action,
+                            ),
+                        };
+                        page.execute(&command).and_then(|result| {
+                            crate::providers::sync::verify_action_result(&result)
+                        })
+                    }
+                    Err(error) => Err(error),
+                };
+                // Return the session to the state only while it is still
+                // the session this round-trip started from and the slot is
+                // still empty. Only the RESULT is a failure; the browser
+                // itself may be perfectly alive.
+                let mut stale = Some(session);
+                {
+                    let mut state = inner.lock();
+                    if chrome_session_may_be_reinserted(&state, chrome_generation) {
+                        state.chrome_session = stale.take();
+                    }
+                }
+                // If teardown or a replacement won the race, the session
+                // is still ours: close it here, with the lock released.
+                drop(stale);
+                execution
+            }
+            None => Err(crate::providers::chrome::ManagedChromeError::Process(
+                "browser not launched".to_string(),
+            )),
+        };
+        let outcome = match &result {
+            Ok(_) => CommandOutcome::Applied,
+            Err(_) => CommandOutcome::Rejected,
+        };
+        match result {
+            Ok(_) => {
+                // Confirm: the provider executed the canonical action.
+            }
+            Err(error) => {
+                let mapped = crate::providers::sync::command_error_to_runtime_error(&error);
+                Self::record_provider_command_failure(&inner, mapped);
+            }
+        }
+        // The session that issued the command learns the real answer here. If
+        // the room moved to another route meanwhile, `finish` drops it as stale.
+        inner.lock().playback.finish(command_id, outcome);
     }
 
     /// surface a provider command failure honestly (no silent
@@ -6087,8 +6353,20 @@ impl AppRuntime {
         let snapshot = {
             let mut state = inner.lock();
             state.provider.readiness = crate::providers::sync::ProviderReadiness::Error;
-            state.provider.state = description;
+            state.provider.state = description.clone();
             state.error = Some(code.to_string());
+            // M3B: the same failure enters the unified playback session, so a
+            // provider error is visible to the playback view and to any adapter
+            // contract test instead of living only in the provider snapshot.
+            state
+                .playback
+                .observe(crate::playback::contract::PlaybackEventKind::Failed {
+                    failure: crate::playback::contract::PlaybackFailure {
+                        code: code.to_string(),
+                        message: description.clone(),
+                        retryable: true,
+                    },
+                });
             // A dead provider browser is a strict-sync pause condition
             // (§14): both sides stop when the media source fails.
             if state.room_state == RoomState::Playing {
@@ -6105,58 +6383,48 @@ impl AppRuntime {
         inner.emit(snapshot);
     }
 
-    /// M3: Dispatch a play command to the live player instance, if present.
-    fn dispatch_player_play(state: &mut AppRuntimeState) {
+    /// M3B: the one path a native play/pause/seek takes. The command goes into
+    /// the room's playback runtime, whose native adapter drives the live libmpv
+    /// handle through the same contract every other route uses — so there is no
+    /// second place that can issue player commands.
+    fn dispatch_player_command(
+        state: &mut AppRuntimeState,
+        command: crate::playback::contract::PlaybackCommand,
+    ) {
         let Some(player) = state.player.clone() else {
             return;
         };
-        let mut p = player
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match p.play() {
-            Ok(()) => {
-                state.player_snapshot = PlayerSnapshot::from_player(&*p);
+        state.playback.install_native(player);
+        let outcome = state.playback.dispatch(command);
+        Self::sync_player_snapshot(state);
+        match outcome {
+            Ok(outcome) if outcome.is_success() || outcome.is_pending() => {}
+            Ok(_) => {
+                let failure = state.playback.last_failure().cloned();
+                Self::set_player_command_failure(state, failure.as_ref());
             }
             Err(error) => {
-                Self::set_player_command_error(state, &error);
+                Self::set_player_error(state, error.to_string());
             }
         }
+    }
+
+    /// M3: Dispatch a play command to the live player instance, if present.
+    fn dispatch_player_play(state: &mut AppRuntimeState) {
+        Self::dispatch_player_command(state, crate::playback::contract::PlaybackCommand::Play);
     }
 
     /// M3: Dispatch a pause command to the live player instance, if present.
     fn dispatch_player_pause(state: &mut AppRuntimeState) {
-        let Some(player) = state.player.clone() else {
-            return;
-        };
-        let mut p = player
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match p.pause() {
-            Ok(()) => {
-                state.player_snapshot = PlayerSnapshot::from_player(&*p);
-            }
-            Err(error) => {
-                Self::set_player_command_error(state, &error);
-            }
-        }
+        Self::dispatch_player_command(state, crate::playback::contract::PlaybackCommand::Pause);
     }
 
     /// M3: Dispatch a seek command to the live player instance, if present.
     fn dispatch_player_seek(state: &mut AppRuntimeState, position_ms: u64) {
-        let Some(player) = state.player.clone() else {
-            return;
-        };
-        let mut p = player
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match p.seek(position_ms) {
-            Ok(()) => {
-                state.player_snapshot = PlayerSnapshot::from_player(&*p);
-            }
-            Err(error) => {
-                Self::set_player_command_error(state, &error);
-            }
-        }
+        Self::dispatch_player_command(
+            state,
+            crate::playback::contract::PlaybackCommand::Seek { position_ms },
+        );
     }
 
     /// M3: Sync the player snapshot from the live player.
@@ -6186,18 +6454,37 @@ impl AppRuntime {
         Self::set_player_diagnostic_error(state, message);
     }
 
-    fn set_player_command_error(state: &mut AppRuntimeState, error: &PlayerError) {
-        let message = Self::media_command_error_message(error);
-        if matches!(error, PlayerError::LibMpvUnavailable)
-            || state
-                .player_snapshot
-                .error_message
-                .as_deref()
-                .is_some_and(|error| error.starts_with("MP-MEDIA-001"))
-        {
-            Self::set_player_diagnostic_error(state, message);
+    /// M3B: map a normalized playback failure onto the player error state the
+    /// UI already understands. Same messages and diagnostic split as before the
+    /// command path moved behind the contract.
+    fn set_player_command_failure(
+        state: &mut AppRuntimeState,
+        failure: Option<&crate::playback::contract::PlaybackFailure>,
+    ) {
+        let Some(failure) = failure else {
+            return;
+        };
+        let unavailable = matches!(
+            failure.code.as_str(),
+            crate::playback::contract::FAILURE_PLAYER_UNAVAILABLE
+                | crate::playback::contract::FAILURE_PLAYER_NOT_READY
+        );
+        let message = if unavailable {
+            "MP-MEDIA-001 player unavailable"
         } else {
-            Self::set_player_error(state, message);
+            "MP-MEDIA-003 playback command failed"
+        };
+        let sticky_player_error = state
+            .player_snapshot
+            .error_message
+            .as_deref()
+            .is_some_and(|error| error.starts_with("MP-MEDIA-001"));
+        if failure.code == crate::playback::contract::FAILURE_PLAYER_UNAVAILABLE
+            || sticky_player_error
+        {
+            Self::set_player_diagnostic_error(state, message.to_string());
+        } else {
+            Self::set_player_error(state, message.to_string());
         }
     }
 
@@ -6337,7 +6624,13 @@ impl AppRuntime {
                         runtime.report_buffer_status(position_ms, buffer_ahead_ms, stalled);
                     }
                     if let Some((drift_ms, position_ms)) = correction {
-                        Self::apply_drift_correction(&player_arc, drift_ms, position_ms);
+                        let mut state = runtime.lock();
+                        Self::apply_drift_correction(
+                            &mut state.playback,
+                            &player_arc,
+                            drift_ms,
+                            position_ms,
+                        );
                     }
                 }
             }
@@ -6390,32 +6683,29 @@ impl AppRuntime {
         });
     }
 
-    /// Apply a strict-sync drift correction to the guest player. This is the
-    /// exact code the player event loop runs: `Ignore` restores the normal
-    /// 1.0 rate once the guest has converged on the host position, a small
-    /// drift nudges the playback rate, and larger drifts seek back to the
-    /// canonical host commit.
+    /// Apply a strict-sync drift correction to the guest player.
+    ///
+    /// M3B: synchronization commands enter the same contract as play/pause/seek.
+    /// The correction is issued through the room playback runtime, so the player
+    /// event loop is not a second authority over the guest player.
     fn apply_drift_correction(
+        playback: &mut crate::playback::runtime::RoomPlayback,
         player_arc: &Arc<std::sync::Mutex<dyn LocalPlayer + Send + Sync>>,
         drift_ms: i64,
         position_ms: u64,
     ) {
+        use crate::playback::contract::PlaybackCommand;
         use crate::sync::drift::{correction_for_drift, DriftCorrection};
-        let mut player = player_arc
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match correction_for_drift(drift_ms, position_ms as i64) {
-            DriftCorrection::Ignore => {
-                let _ = player.set_playback_rate(1.0);
-            }
-            DriftCorrection::PlaybackRate { rate } => {
-                let _ = player.set_playback_rate(rate);
-            }
+        playback.install_native(player_arc.clone());
+        let command = match correction_for_drift(drift_ms, position_ms as i64) {
+            DriftCorrection::Ignore => PlaybackCommand::SetRate { rate: 1.0 },
+            DriftCorrection::PlaybackRate { rate } => PlaybackCommand::SetRate { rate },
             DriftCorrection::MicroSeek { target_position_ms }
-            | DriftCorrection::HardSeek { target_position_ms } => {
-                let _ = player.seek(target_position_ms.max(0) as u64);
-            }
-        }
+            | DriftCorrection::HardSeek { target_position_ms } => PlaybackCommand::Seek {
+                position_ms: target_position_ms.max(0) as u64,
+            },
+        };
+        let _ = playback.dispatch(command);
     }
 
     /// M3: Spawn a background task that renders libmpv frames onto the
@@ -6786,6 +7076,10 @@ impl AppRuntime {
 
     pub fn leave_party(&self) -> AppSnapshot {
         let mut state = self.lock();
+        // M3B: the room's playback runtime dies with the room. Any late provider
+        // answer is then stale (generation moved on) instead of driving a
+        // replacement room.
+        state.playback.detach();
         if let Some(host) = state.host_session.take() {
             host.server_handle.abort();
         }
@@ -8217,20 +8511,29 @@ fn snapshot_from_state(state: &AppRuntimeState) -> AppSnapshot {
         last_recovery: state.last_recovery.clone(),
         error: state.error.clone(),
         player: state.player_snapshot.clone(),
-        playback: playback::PlaybackView::from_runtime(
-            &state.provider.mode,
-            state.provider.provider_id.as_deref(),
-            &format!("{:?}", state.room_state).to_ascii_uppercase(),
-            &state.player_snapshot.state,
-            state.player_snapshot.position_ms,
-            state.player_snapshot.duration_ms,
-            state.player_snapshot.playback_rate,
-            state
-                .media
-                .as_ref()
-                .map(|manifest| playback::MediaId::new(manifest.media_id.clone())),
-            state.error.clone(),
-        ),
+        playback: state
+            .playback
+            .view(
+                state.player_snapshot.playback_rate,
+                state.player_snapshot.position_ms,
+                state.player_snapshot.duration_ms,
+            )
+            .unwrap_or_else(|| {
+                playback::PlaybackView::from_runtime(
+                    &state.provider.mode,
+                    state.provider.provider_id.as_deref(),
+                    &format!("{:?}", state.room_state).to_ascii_uppercase(),
+                    &state.player_snapshot.state,
+                    state.player_snapshot.position_ms,
+                    state.player_snapshot.duration_ms,
+                    state.player_snapshot.playback_rate,
+                    state
+                        .media
+                        .as_ref()
+                        .map(|manifest| playback::MediaId::new(manifest.media_id.clone())),
+                    state.error.clone(),
+                )
+            }),
         pending_guest_schedule: state.pending_guest_schedule.as_deref().and_then(|id| {
             state
                 .db
@@ -11224,9 +11527,10 @@ mod tests {
         > = std::sync::Arc::new(std::sync::Mutex::new(player));
 
         // Guest 120ms ahead of the host commit → gentle rate correction.
-        AppRuntime::apply_drift_correction(&player_arc, 120, 100_000);
+        let mut playback = crate::playback::runtime::RoomPlayback::new();
+        AppRuntime::apply_drift_correction(&mut playback, &player_arc, 120, 100_000);
         // Guest converged (drift inside the ignore band) → rate restored.
-        AppRuntime::apply_drift_correction(&player_arc, 10, 100_100);
+        AppRuntime::apply_drift_correction(&mut playback, &player_arc, 10, 100_100);
 
         let rates = rate_calls.lock().unwrap().clone();
         assert_eq!(rates, vec![0.97, 1.0]);
@@ -11250,7 +11554,8 @@ mod tests {
         > = std::sync::Arc::new(std::sync::Mutex::new(player));
 
         // Guest 900ms behind the host commit (40_900 committed).
-        AppRuntime::apply_drift_correction(&player_arc, -900, 40_000);
+        let mut playback = crate::playback::runtime::RoomPlayback::new();
+        AppRuntime::apply_drift_correction(&mut playback, &player_arc, -900, 40_000);
 
         let seeks = seek_calls.lock().unwrap().clone();
         assert_eq!(seeks, vec![40_900]);
@@ -13369,5 +13674,262 @@ mod runtime_spawn_tests {
             snapshot.provider.url.as_deref(),
             Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
         );
+    }
+}
+
+// ─── M3B: unified playback integration ────────────────────────────────────────
+//
+// These prove the M3B claims at the application seam: every supported source
+// receives canonical commands through the room playback runtime, a generic link
+// no longer depends on a subscription provider id, provider errors land in the
+// same state model, and a replaced route cannot be mutated by stale answers.
+#[cfg(test)]
+mod m3b_playback_integration_tests {
+    use super::*;
+    use crate::media::player::{LocalPlayer, PlayerError, PlayerSnapshot};
+    use crate::playback::contract::{CommandId, CommandOutcome, PlaybackCommand};
+    use crate::playback::runtime::PlaybackRoute;
+    use crate::providers::sync::{ProviderRuntimeError, ProviderSyncAction};
+    use std::sync::{Arc, Mutex};
+
+    /// Records the commands libmpv would have received.
+    struct CountingPlayer {
+        calls: Arc<Mutex<Vec<String>>>,
+        fail_play: bool,
+    }
+
+    impl LocalPlayer for CountingPlayer {
+        fn open(&mut self, path: &std::path::Path) -> Result<(), PlayerError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("open:{}", path.display()));
+            Ok(())
+        }
+        fn play(&mut self) -> Result<(), PlayerError> {
+            self.calls.lock().unwrap().push("play".to_string());
+            if self.fail_play {
+                return Err(PlayerError::NotReady);
+            }
+            Ok(())
+        }
+        fn pause(&mut self) -> Result<(), PlayerError> {
+            self.calls.lock().unwrap().push("pause".to_string());
+            Ok(())
+        }
+        fn seek(&mut self, position_ms: u64) -> Result<(), PlayerError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("seek:{position_ms}"));
+            Ok(())
+        }
+        fn set_volume(&mut self, _volume: f32) -> Result<(), PlayerError> {
+            Ok(())
+        }
+        fn set_playback_rate(&mut self, _rate: f32) -> Result<(), PlayerError> {
+            Ok(())
+        }
+        fn snapshot(&self) -> PlayerSnapshot {
+            PlayerSnapshot::default()
+        }
+        fn duration(&self) -> Option<u64> {
+            Some(5_400_000)
+        }
+        fn buffered_ahead_ms(&self) -> Option<u64> {
+            Some(0)
+        }
+        fn error_message(&self) -> Option<String> {
+            None
+        }
+        fn close(&mut self) {}
+    }
+
+    fn install_player(runtime: &AppRuntime, fail_play: bool) -> Arc<Mutex<Vec<String>>> {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let player: Arc<Mutex<dyn LocalPlayer + Send + Sync>> =
+            Arc::new(Mutex::new(CountingPlayer {
+                calls: calls.clone(),
+                fail_play,
+            }));
+        let mut state = runtime.lock();
+        state.player = Some(player);
+        calls
+    }
+
+    #[test]
+    fn native_play_pause_seek_reach_libmpv_through_the_room_runtime() {
+        let runtime = AppRuntime::new_without_emitter();
+        let calls = install_player(&runtime, false);
+
+        {
+            let mut state = runtime.lock();
+            AppRuntime::dispatch_player_play(&mut state);
+            AppRuntime::dispatch_player_pause(&mut state);
+            AppRuntime::dispatch_player_seek(&mut state, 90_000);
+        }
+
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                "play".to_string(),
+                "pause".to_string(),
+                "seek:90000".to_string()
+            ]
+        );
+        let state = runtime.lock();
+        assert_eq!(state.playback.route(), Some(PlaybackRoute::Native));
+        assert_eq!(state.playback.last_outcome(), Some(CommandOutcome::Applied));
+        // The route was installed once, not re-installed per command: a
+        // generation bump per command would make every in-flight answer stale.
+        let generation = state.playback.generation();
+        drop(state);
+        {
+            let mut state = runtime.lock();
+            AppRuntime::dispatch_player_pause(&mut state);
+            assert_eq!(state.playback.generation(), generation);
+        }
+    }
+
+    #[test]
+    fn a_rejected_native_command_surfaces_as_the_player_error_state() {
+        let runtime = AppRuntime::new_without_emitter();
+        install_player(&runtime, true);
+
+        let mut state = runtime.lock();
+        AppRuntime::dispatch_player_play(&mut state);
+
+        assert!(state.error.is_some() || state.player_snapshot.error_message.is_some());
+        assert_eq!(
+            state
+                .playback
+                .last_failure()
+                .map(|failure| failure.code.clone()),
+            Some(crate::playback::contract::FAILURE_PLAYER_NOT_READY.to_string())
+        );
+    }
+
+    #[test]
+    fn generic_link_commits_resolve_without_a_subscription_provider_id() {
+        let runtime = AppRuntime::new_without_emitter();
+        let mut state = runtime.lock();
+        state.provider.mode = "GENERIC_LINK".to_string();
+        state.provider.provider_id = None;
+
+        for (action, expected) in [
+            (ProviderSyncAction::Play, PlaybackCommand::Play),
+            (ProviderSyncAction::Pause, PlaybackCommand::Pause),
+            (
+                ProviderSyncAction::Seek { seconds: 12.5 },
+                PlaybackCommand::Seek {
+                    position_ms: 12_500,
+                },
+            ),
+        ] {
+            let (route, target) =
+                AppRuntime::provider_commit_target(&state, action).expect("generic target");
+            assert_eq!(route, PlaybackRoute::GenericWeb);
+            assert!(target.provider_id().is_none());
+            assert_eq!(target.playback_command(), expected);
+        }
+
+        assert_eq!(
+            AppRuntime::provider_poll_target(&state),
+            Some(ProviderPollTarget::Generic)
+        );
+    }
+
+    #[test]
+    fn provider_sync_still_resolves_through_its_provider_id() {
+        let runtime = AppRuntime::new_without_emitter();
+        let mut state = runtime.lock();
+        state.provider.mode = "PROVIDER_SYNC".to_string();
+        state.provider.provider_id = Some("netflix".to_string());
+
+        let (route, target) =
+            AppRuntime::provider_commit_target(&state, ProviderSyncAction::Pause).expect("target");
+        assert_eq!(route, PlaybackRoute::ManagedChromium);
+        assert_eq!(target.provider_id(), Some("netflix"));
+        assert_eq!(
+            AppRuntime::provider_poll_target(&state),
+            Some(ProviderPollTarget::Provider(
+                crate::providers::sync::ProviderId::Netflix
+            ))
+        );
+
+        // A provider-sync room without an id must not be guessed into the
+        // generic route: that would silently drive the wrong page.
+        state.provider.provider_id = None;
+        assert!(AppRuntime::provider_commit_target(&state, ProviderSyncAction::Play).is_none());
+        assert!(AppRuntime::provider_poll_target(&state).is_none());
+    }
+
+    #[test]
+    fn provider_failures_enter_the_unified_playback_state() {
+        let runtime = AppRuntime::new_without_emitter();
+        let mut state = runtime.lock();
+        state
+            .playback
+            .install_remote(PlaybackRoute::GenericWeb, |_| CommandOutcome::Accepted);
+        drop(state);
+
+        AppRuntime::record_provider_command_failure(
+            &runtime.inner,
+            ProviderRuntimeError::ProviderPageClosed,
+        );
+
+        let state = runtime.lock();
+        let failure = state
+            .playback
+            .last_failure()
+            .expect("provider failure recorded on the playback session");
+        assert!(failure.code.starts_with("MP-PROVIDER-"));
+        let snapshot = snapshot_from_state(&state);
+        assert!(snapshot.playback.error.is_some());
+    }
+
+    #[test]
+    fn a_stale_provider_answer_cannot_mutate_the_replacement_route() {
+        let runtime = AppRuntime::new_without_emitter();
+        let seen: Arc<Mutex<Vec<CommandId>>> = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let mut state = runtime.lock();
+        state
+            .playback
+            .install_remote(PlaybackRoute::ManagedChromium, move |envelope| {
+                log.lock().unwrap().push(envelope.id);
+                CommandOutcome::Accepted
+            });
+        assert_eq!(
+            state.playback.dispatch(PlaybackCommand::Play),
+            Ok(CommandOutcome::Accepted)
+        );
+        let stale_command = *seen.lock().unwrap().first().unwrap();
+
+        // The room switches to a generic link: the route (and generation) move.
+        state
+            .playback
+            .install_remote(PlaybackRoute::GenericWeb, |_| CommandOutcome::Accepted);
+        assert!(!state
+            .playback
+            .finish(stale_command, CommandOutcome::Applied));
+        assert_eq!(state.playback.route(), Some(PlaybackRoute::GenericWeb));
+    }
+
+    #[test]
+    fn leaving_the_party_detaches_the_playback_route() {
+        let runtime = AppRuntime::new_without_emitter();
+        install_player(&runtime, false);
+        {
+            let mut state = runtime.lock();
+            AppRuntime::dispatch_player_play(&mut state);
+            assert_eq!(state.playback.route(), Some(PlaybackRoute::Native));
+        }
+
+        runtime.leave_party();
+
+        let state = runtime.lock();
+        assert_eq!(state.playback.route(), None);
+        assert_eq!(state.playback.pending_len(), 0);
     }
 }

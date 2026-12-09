@@ -23,6 +23,7 @@ use super::contract::{
     PlaybackLifecycle,
 };
 use crate::media::player::{LocalPlayer, PlayerError, PlayerState};
+use std::sync::{Arc, Mutex};
 
 /// Adapter trait — the Rust-side half of the contract.
 pub trait PlaybackAdapter {
@@ -203,6 +204,13 @@ impl<P: LocalPlayer> PlaybackAdapter for LibMpvAdapter<P> {
         let outcome = if result.is_ok() {
             CommandOutcome::Applied
         } else {
+            // The command failed for this media: report it as a normalized
+            // failure so the application state model (not just a rejected
+            // outcome) carries the reason.
+            if let Err(error) = &result {
+                let failure = failure_from_player_error(error);
+                self.event(PlaybackEventKind::Failed { failure });
+            }
             CommandOutcome::Rejected
         };
         self.observe();
@@ -220,6 +228,129 @@ impl<P: LocalPlayer> PlaybackAdapter for LibMpvAdapter<P> {
 
     fn loaded_media(&self) -> Option<MediaId> {
         self.media.clone()
+    }
+}
+
+/// The production native player handle, seen as one `LocalPlayer`.
+///
+/// The runtime owns the libmpv player behind `Arc<Mutex<..>>` and keeps using
+/// it for rendering, volume and diagnostics. This newtype lets the same live
+/// handle sit behind [`LibMpvAdapter`], so canonical play/pause/seek reach mpv
+/// through the contract instead of a second, parallel call path.
+pub struct SharedPlayerHandle(pub Arc<Mutex<dyn LocalPlayer + Send + Sync>>);
+
+impl SharedPlayerHandle {
+    fn with_player<T>(&self, action: impl FnOnce(&mut dyn LocalPlayer) -> T) -> T {
+        let mut player = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        action(&mut *player)
+    }
+}
+
+impl LocalPlayer for SharedPlayerHandle {
+    fn open(&mut self, path: &std::path::Path) -> Result<(), PlayerError> {
+        self.with_player(|player| player.open(path))
+    }
+    fn play(&mut self) -> Result<(), PlayerError> {
+        self.with_player(|player| player.play())
+    }
+    fn pause(&mut self) -> Result<(), PlayerError> {
+        self.with_player(|player| player.pause())
+    }
+    fn seek(&mut self, position_ms: u64) -> Result<(), PlayerError> {
+        self.with_player(|player| player.seek(position_ms))
+    }
+    fn set_volume(&mut self, volume: f32) -> Result<(), PlayerError> {
+        self.with_player(|player| player.set_volume(volume))
+    }
+    fn set_playback_rate(&mut self, rate: f32) -> Result<(), PlayerError> {
+        self.with_player(|player| player.set_playback_rate(rate))
+    }
+    fn snapshot(&self) -> crate::media::player::PlayerSnapshot {
+        self.with_player(|player| player.snapshot())
+    }
+    fn duration(&self) -> Option<u64> {
+        self.with_player(|player| player.duration())
+    }
+    fn buffered_ahead_ms(&self) -> Option<u64> {
+        self.with_player(|player| player.buffered_ahead_ms())
+    }
+    fn error_message(&self) -> Option<String> {
+        self.with_player(|player| player.error_message())
+    }
+    fn close(&mut self) {
+        self.with_player(|player| player.close())
+    }
+}
+
+/// One installed adapter. Native playback keeps its concrete generic type so
+/// `LibMpvAdapter` stays unboxed on the hot path; every remote surface shares
+/// the `RemoteAdapter` transport.
+pub enum PlaybackBackend {
+    Native(LibMpvAdapter<SharedPlayerHandle>),
+    Remote(RemoteAdapter),
+}
+
+impl PlaybackBackend {
+    pub fn kind(&self) -> AdapterKind {
+        match self {
+            Self::Native(adapter) => adapter.kind(),
+            Self::Remote(adapter) => adapter.kind(),
+        }
+    }
+
+    pub fn as_remote_mut(&mut self) -> Option<&mut RemoteAdapter> {
+        match self {
+            Self::Remote(adapter) => Some(adapter),
+            Self::Native(_) => None,
+        }
+    }
+}
+
+impl PlaybackAdapter for PlaybackBackend {
+    fn kind(&self) -> AdapterKind {
+        PlaybackBackend::kind(self)
+    }
+
+    fn capabilities(&self) -> CapabilitySet {
+        match self {
+            Self::Native(adapter) => adapter.capabilities(),
+            Self::Remote(adapter) => adapter.capabilities(),
+        }
+    }
+
+    fn execute(
+        &mut self,
+        envelope: &CommandEnvelope,
+        generation: u64,
+    ) -> Result<CommandOutcome, PlaybackContractError> {
+        match self {
+            Self::Native(adapter) => adapter.execute(envelope, generation),
+            Self::Remote(adapter) => adapter.execute(envelope, generation),
+        }
+    }
+
+    fn drain(&mut self) -> Vec<PlaybackEvent> {
+        match self {
+            Self::Native(adapter) => adapter.drain(),
+            Self::Remote(adapter) => adapter.drain(),
+        }
+    }
+
+    fn lifecycle(&self) -> PlaybackLifecycle {
+        match self {
+            Self::Native(adapter) => adapter.lifecycle(),
+            Self::Remote(adapter) => adapter.lifecycle(),
+        }
+    }
+
+    fn loaded_media(&self) -> Option<MediaId> {
+        match self {
+            Self::Native(adapter) => adapter.loaded_media(),
+            Self::Remote(adapter) => adapter.loaded_media(),
+        }
     }
 }
 
@@ -305,6 +436,13 @@ impl RemoteAdapter {
     /// Record an observation the watch/poll workers already produce
     /// (position ticks, readiness, end-of-media, provider reports).
     pub fn record(&mut self, kind: PlaybackEventKind) {
+        self.record_at(0, kind);
+    }
+
+    /// Record an observation stamped with the session generation it belongs
+    /// to. Production observers must use this: a stale generation is dropped
+    /// by the session instead of mutating a replacement player.
+    pub fn record_at(&mut self, generation: u64, kind: PlaybackEventKind) {
         if let PlaybackEventKind::Lifecycle { state } = &kind {
             if !self.lifecycle.can_transition_to(*state) {
                 return;
@@ -313,11 +451,18 @@ impl RemoteAdapter {
         }
         self.events.push(PlaybackEvent::new(
             self.kind,
-            0,
+            generation,
             self.media.clone(),
             (self.now_us)(),
             kind,
         ));
+    }
+
+    /// Answer a command that was handed to the transport earlier
+    /// ([`CommandOutcome::Accepted`]). The event carries the generation of the
+    /// command, so a late browser answer for a replaced session is dropped.
+    pub fn finish(&mut self, envelope: &CommandEnvelope, outcome: CommandOutcome) {
+        self.push_finished(envelope, outcome);
     }
 
     /// Identity of the media this adapter should report as loaded.
@@ -328,7 +473,7 @@ impl RemoteAdapter {
     fn push_finished(&mut self, envelope: &CommandEnvelope, outcome: CommandOutcome) {
         self.events.push(PlaybackEvent::new(
             self.kind,
-            0,
+            envelope.generation,
             self.media.clone(),
             (self.now_us)(),
             PlaybackEventKind::CommandFinished {

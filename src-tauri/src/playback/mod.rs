@@ -13,10 +13,14 @@
 pub mod adapter;
 pub mod contract;
 pub mod registry;
+pub mod runtime;
 pub mod session;
 pub mod view;
 
-pub use adapter::{failure_from_player_error, LibMpvAdapter, PlaybackAdapter, RemoteAdapter};
+pub use adapter::{
+    failure_from_player_error, LibMpvAdapter, PlaybackAdapter, PlaybackBackend, RemoteAdapter,
+    SharedPlayerHandle,
+};
 pub use contract::{
     AdapterKind, CapabilitySet, CommandEnvelope, CommandId, CommandOutcome, MediaId, MediaSource,
     PlaybackCapability, PlaybackCommand, PlaybackContractError, PlaybackEvent, PlaybackEventKind,

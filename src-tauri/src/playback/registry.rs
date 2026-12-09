@@ -51,8 +51,9 @@ pub struct AdapterDescriptor {
 ///   own player UI; rate control is unverified, so it is not claimed.
 /// * The companion extension is report-only (`GRANTED_CAPABILITIES`), and no
 ///   protected provider player has obeyed an injected playback command.
-/// * A generic HTML5 `<video>` exposes all HTMLMediaElement features; the
-///   GenericWeb adapter itself is scaffolding.
+/// * A generic HTML5 `<video>` exposes all HTMLMediaElement features, driven by
+///   the generic provider adapter over CDP (M3B wired it for generic-link
+///   rooms, so it is no longer scaffolding).
 pub fn capabilities_for(kind: AdapterKind) -> CapabilitySet {
     use PlaybackCapability as C;
     let capabilities: &[C] = match kind {
@@ -112,7 +113,7 @@ pub fn descriptor(kind: AdapterKind) -> AdapterDescriptor {
             AdapterAvailability::Scaffolding,
             "user's own browser tab via extension",
         ),
-        AdapterKind::GenericWeb => (AdapterAvailability::Scaffolding, "web <video> element"),
+        AdapterKind::GenericWeb => (AdapterAvailability::Available, "web <video> element"),
         AdapterKind::SafariCompanion => (
             AdapterAvailability::Unavailable("no Safari companion ships yet"),
             "Safari companion (future)",
@@ -284,6 +285,12 @@ mod tests {
     fn availability_is_honest_about_scaffolding_and_future_adapters() {
         assert_eq!(
             descriptor(AdapterKind::NativeLibmpv).availability,
+            AdapterAvailability::Available
+        );
+        // M3B wires generic links through the generic provider adapter, so the
+        // route is in use rather than scaffolding.
+        assert_eq!(
+            descriptor(AdapterKind::GenericWeb).availability,
             AdapterAvailability::Available
         );
         assert_eq!(
