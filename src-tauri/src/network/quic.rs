@@ -6,7 +6,7 @@ use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -60,6 +60,19 @@ const MAX_AUTHENTICATED_PEERS: usize = 1;
 /// `AuthenticatedPeers` models the slot as a single `Option`, so raising the
 /// cap means changing that representation — not just this number. Enforced at
 /// compile time rather than trusted.
+/// MP-19: a connection that has not completed application authentication by
+/// this deadline is closed, so a tailnet peer cannot hold a pre-auth connection
+/// (and its per-connection task) open indefinitely.
+const AUTH_DEADLINE: Duration = Duration::from_secs(10);
+/// MP-19: upper bound on simultaneously live connections the accept loop will
+/// spawn tasks for. A two-person room needs a couple at most (an active guest
+/// plus a stale one waiting out the idle timeout); beyond that, new incoming
+/// connections are refused instead of growing the task set without bound.
+const MAX_CONCURRENT_CONNECTIONS: usize = 8;
+/// Application close code sent when the auth deadline expires. Arbitrary
+/// protocol-private value; the reason bytes are what a client surfaces.
+const AUTH_DEADLINE_CLOSE_CODE: u32 = 0x4D50;
+
 const _: () = assert!(
     MAX_AUTHENTICATED_PEERS == 1,
     "AuthenticatedPeers stores exactly one slot; change the representation before raising the cap"
@@ -650,6 +663,10 @@ pub struct QuicServer {
     invite_expires_at_ms: Option<i64>,
     /// MP-18: the single authenticated-peer slot.
     peers: AuthenticatedPeers,
+    /// MP-19: how many connections currently hold a spawned task.
+    live_connections: Arc<AtomicUsize>,
+    max_connections: usize,
+    auth_deadline: Duration,
 }
 
 impl QuicServer {
@@ -676,6 +693,9 @@ impl QuicServer {
             shared_controls: None,
             invite_expires_at_ms: None,
             peers: AuthenticatedPeers::default(),
+            live_connections: Arc::new(AtomicUsize::new(0)),
+            max_connections: MAX_CONCURRENT_CONNECTIONS,
+            auth_deadline: AUTH_DEADLINE,
             provider_room: std::sync::Arc::new(std::sync::Mutex::new(
                 crate::providers::selection::ProviderRoomAuthority::default(),
             )),
@@ -752,6 +772,16 @@ impl QuicServer {
         coordinator_handle: Option<Arc<Mutex<crate::sync::local::LocalSyncCoordinator>>>,
     ) -> Result<(), QuicError> {
         while let Some(incoming) = self.endpoint.accept().await {
+            // MP-19: bound the number of connection tasks. A tailnet peer can
+            // open many connections; without a cap the accept loop grows the
+            // task set without limit and each live connection costs buffers.
+            // Refuse the incoming handshake rather than spawning for it when
+            // the room is already at capacity.
+            if self.live_connections.fetch_add(1, Ordering::SeqCst) >= self.max_connections {
+                self.live_connections.fetch_sub(1, Ordering::SeqCst);
+                incoming.refuse();
+                continue;
+            }
             let credentials = self.credentials.clone();
             let replay_guard = self.replay_guard.clone();
             let host_display_name = self.host_display_name.clone();
@@ -766,6 +796,8 @@ impl QuicServer {
             let event_tx = self.event_tx.clone();
             let coordinator = coordinator_handle.clone();
             let shared_controls = self.shared_controls.clone();
+            let auth_deadline = self.auth_deadline;
+            let live_connections = self.live_connections.clone();
             tokio::spawn(async move {
                 match incoming.await {
                     Ok(connection) => {
@@ -780,11 +812,13 @@ impl QuicServer {
                             event_tx,
                             coordinator,
                             shared_controls,
+                            auth_deadline,
                         )
                         .await;
                     }
                     Err(_error) => {}
                 }
+                live_connections.fetch_sub(1, Ordering::SeqCst);
             });
         }
 
@@ -1664,8 +1698,39 @@ async fn handle_connection(
         std::sync::Arc<std::sync::Mutex<crate::sync::local::LocalSyncCoordinator>>,
     >,
     shared_controls: Option<std::sync::Arc<AtomicBool>>,
+    auth_deadline: Duration,
 ) -> Result<(), QuicError> {
     let session = Arc::new(Mutex::new(ConnectionSession::default()));
+
+    // MP-19: enforce a bounded time-to-authentication. A peer that completes
+    // the QUIC/TLS handshake can otherwise keep the connection (and its
+    // forwarder task) alive indefinitely with heartbeats while never
+    // authenticating. The watchdog exits as soon as the session records an
+    // authenticated device; after the deadline it closes the connection with
+    // an application code the peer can surface.
+    {
+        let watchdog_session = session.clone();
+        let watchdog_connection = connection.clone();
+        tokio::spawn(async move {
+            let started = tokio::time::Instant::now();
+            loop {
+                if lock_session(&watchdog_session)
+                    .authenticated_device_id
+                    .is_some()
+                {
+                    return;
+                }
+                if started.elapsed() >= auth_deadline {
+                    watchdog_connection.close(
+                        quinn::VarInt::from_u32(AUTH_DEADLINE_CLOSE_CODE),
+                        b"authentication deadline exceeded",
+                    );
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+    }
 
     if let Some(ref tx) = event_tx {
         let connection_for_events = connection.clone();
@@ -5233,5 +5298,85 @@ mod provider_handshake_tests {
             .unwrap()
             .provider_room
             .is_none());
+    }
+
+    /// MP-19 regression: connect without authenticating and hold the
+    /// connection open; the host must close it once the auth deadline
+    /// expires instead of serving it indefinitely.
+    #[tokio::test]
+    async fn closes_unauthenticated_connection_after_auth_deadline() {
+        let credentials = RoomCredentials::new_for_tests();
+        let mut server = QuicServer::bind(
+            loopback_bind_addr(),
+            credentials,
+            "Host".to_string(),
+            "0198c3d0-7c55-7f82-9af2-36c9946b2974".to_string(),
+        )
+        .expect("server");
+        server.auth_deadline = Duration::from_millis(300);
+        let addr = server.local_addr().expect("addr");
+        let fingerprint = server.certificate_fingerprint();
+        let server_task = tokio::spawn(server.run(None));
+
+        let endpoint = super::make_client_endpoint(fingerprint).expect("endpoint");
+        let connection = endpoint
+            .connect(addr, "localhost")
+            .expect("connect")
+            .await
+            .expect("tls handshake completes without authenticating");
+
+        // Pre-auth: the peer is connected but has sent nothing. The deadline
+        // (300 ms here) is well inside quinn's default no-idle-timeout, so
+        // only the watchdog can end this connection.
+        let closed = connection.closed().await;
+        match closed {
+            quinn::ConnectionError::ApplicationClosed(_) => {}
+            other => panic!("expected application close from auth watchdog, got {other:?}"),
+        }
+        server_task.abort();
+    }
+
+    /// MP-19 regression: flood the host with more simultaneous connections
+    /// than the cap allows; the surplus handshakes must be refused, not
+    /// spawned.
+    #[tokio::test]
+    async fn refuses_connections_beyond_the_concurrency_cap() {
+        let credentials = RoomCredentials::new_for_tests();
+        let mut server = QuicServer::bind(
+            loopback_bind_addr(),
+            credentials,
+            "Host".to_string(),
+            "0198c3d0-7c55-7f82-9af2-36c9946b2974".to_string(),
+        )
+        .expect("server");
+        server.max_connections = 2;
+        let addr = server.local_addr().expect("addr");
+        let fingerprint = server.certificate_fingerprint();
+        let server_task = tokio::spawn(server.run(None));
+
+        let mut live = Vec::new();
+        let mut connected = 0_usize;
+        for _ in 0..4 {
+            let endpoint = super::make_client_endpoint(fingerprint.clone()).expect("endpoint");
+            match endpoint.connect(addr, "localhost").expect("connect").await {
+                // Keep every accepted connection alive for the duration of
+                // the loop; dropping one would free a slot for the next.
+                Ok(connection) => {
+                    connected += 1;
+                    live.push(connection);
+                }
+                // A refused handshake surfaces here as a connect error; both
+                // outcomes are acceptable as long as the live count stays
+                // under the cap.
+                Err(_refused) => {}
+            }
+        }
+        drop(live);
+
+        assert!(
+            connected <= 2,
+            "expected at most 2 live connections under the cap, got {connected}"
+        );
+        server_task.abort();
     }
 }
