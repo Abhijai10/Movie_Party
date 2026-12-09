@@ -169,12 +169,20 @@ jobs:
       # libmpv, and libavformat is the only thing that can. A runtime built
       # without --enable-network/--enable-protocol=http answers "Protocol not
       # found" and every guest playback fails. This workflow used to ship
-      # whatever it had just built without ever running it; this test opens a
-      # real range server with a real (bounded) response stream and plays it.
+      # whatever it had just built without ever running it; these tests open a
+      # real range server with a real (bounded) response stream and play
+      # through it: frames, audio, seek, EOF and native-surface rendering.
       - name: Verify the staged runtime plays through the range server (macOS)
         if: runner.os == 'macOS'
         working-directory: src-tauri
-        run: cargo test --test real_range_server_playback_test -- --test-threads=1 --nocapture
+        run: |
+          cargo test --test real_range_server_playback_test \
+            --test real_playback_smoke_test \
+            --test real_audio_test \
+            --test real_eof_detection_test \
+            --test real_sw_render_test \
+            --test real_native_surface_e2e \
+            -- --test-threads=1 --nocapture
 
       # Windows: mpv-winbuild-cmake's dev archive ships a fully
       # self-contained LGPL-build libmpv-2.dll. We rename it to

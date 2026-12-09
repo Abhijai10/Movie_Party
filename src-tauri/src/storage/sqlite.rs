@@ -1089,10 +1089,13 @@ impl MoviePartyDb {
             params![
                 entry.media_id,
                 entry.filename,
-                entry.file_size,
+                i64::try_from(entry.file_size)
+                    .map_err(|_| StorageError::Sqlite("file_size overflows i64".to_string()))?,
                 entry.full_hash,
                 entry.cache_root,
-                entry.bytes_available,
+                i64::try_from(entry.bytes_available).map_err(|_| {
+                    StorageError::Sqlite("bytes_available overflows i64".to_string())
+                })?,
                 entry.created_at_ms,
             ],
         )
@@ -1111,13 +1114,15 @@ impl MoviePartyDb {
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         let rows = stmt
             .query_map([], |row| {
+                let file_size: i64 = row.get(2)?;
+                let bytes_available: i64 = row.get(5)?;
                 Ok(StoredCacheEntry {
                     media_id: row.get(0)?,
                     filename: row.get(1)?,
-                    file_size: row.get(2)?,
+                    file_size: u64::try_from(file_size).unwrap_or(0),
                     full_hash: row.get(3)?,
                     cache_root: row.get(4)?,
-                    bytes_available: row.get(5)?,
+                    bytes_available: u64::try_from(bytes_available).unwrap_or(0),
                     created_at_ms: row.get(6)?,
                 })
             })

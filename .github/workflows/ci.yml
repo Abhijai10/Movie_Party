@@ -6,6 +6,9 @@ name: CI
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   # AUD-09, corrected by ADV-03: the check lives in a reusable workflow so that
   # `ci.yml` and `release.yml` share ONE implementation. It used to be inline
