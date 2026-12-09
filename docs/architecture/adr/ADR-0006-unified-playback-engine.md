@@ -73,7 +73,7 @@ Wire shapes are camelCase and pinned by round-trip tests, so the same contract c
 
 ### 5. Why the coordinator stays in Rust
 
-* The clock model already lives there: `sync/clock.rs`, `sync/drift.rs`, host-monotonic µs timestamps (`issued_at_host_mono_us` matches `SyncSnapshot`'s `host_mono_us` fields), and `sync/state_machine.rs` already encodes room-level authority.
+* The clock model already lives there: `sync/clock.rs`, `sync/policy.rs` (drift bands and capability fallbacks), host-monotonic µs timestamps (`issued_at_host_mono_us` matches `SyncSnapshot`'s `host_mono_us` fields), and `sync/state_machine.rs` already encodes room-level authority.
 * Browser surfaces (iframe, extension, CDP) are untrusted timing sources; the existing architecture already treats their reports as observations, not decisions (`providers/sync.rs` maps, never trusts). Moving authority to TypeScript or the extension would hand the clock to the least reliable participant.
 * The frontend consumes snapshots (`src/backend/appRuntime.ts`), so playback state flows outward through the existing snapshot path with no new channel.
 
@@ -196,3 +196,70 @@ Each phase left the app building and the suite green; commits were kept small.
 4. **Provider and generic routes** — `ProviderCommitTarget`/`ProviderPollTarget` resolved from room mode, `deliver_provider_action` transport, generic command/poll wrappers. Gate: generic-link and provider-sync integration tests. Rollback: restore `dispatch_provider_commit`'s provider-id guard (generic commits stop executing again — the defect returns, nothing else changes).
 5. **YouTube route** — commits enter the contract, reports settle them via `finish_next`. Gate: provider tests. Rollback: call `dispatch_selected_provider` directly as before.
 6. **View and lifecycle** — snapshot projection from the live session with the derived fallback; `detach` on `leave_party`. Gate: full suite, clippy/fmt, browser 390/768/1440.
+
+## M3C — delivered (2026-12-10)
+
+**One decider, one executor.** `sync/policy.rs` decides *what* correction a
+route needs (bands, hysteresis, rate memory, seek dedupe); `playback/runtime.rs`
+owns command issuance and `sync/local.rs` still owns buffer-low and scheduled
+start. `sync/drift.rs` — the old stateless M2 band mapper — is deleted. Its two
+call sites in the player loop (record the correction, apply the correction)
+each decided from the same inputs, so the two decisions could disagree; the
+loop now makes exactly one decision per observation and passes it to both.
+
+**Capability-aware bands.** `SyncCapabilities` is built from the registry's
+`CapabilitySet`, so each adapter's honest matrix selects the verb: native,
+YouTube and generic web get a rate nudge; managed Chromium (seek-only) gets a
+seek and reports "rate change unsupported: seek correction"; a rate-only route
+gets a larger rate resync and reports "seek unsupported: rate-only resync"; a
+report-only route (companion, Safari) is never commanded. The standing
+restriction is exposed in the snapshot as `playback.limitation`.
+
+**Measured tuning, not constants.** Provisional bands are 100/500 ms. The
+deterministic simulation in `policy.rs` (+40 ms/s guest skew, 12 ms jitter,
+250 ms correction cadence) measured P95 **309 ms** for the provisional tuning
+versus **266 ms** for the tuned 90/420 ms edges, with 16–19 rate commands per
+600 ticks and zero resynchronization seeks in either run. Two findings from the
+first measured run are now encoded: the old fixed 3% nudge cannot cancel a
+40 ms/s skew (7.5 ms per tick against 10 ms), so the gentle nudge scales with
+drift up to 8%; and a per-tick rate change is command churn, so a nudge within
+1% of the active rate is suppressed.
+
+**Provider paths join the same policy.** Provider guests now compare their
+polled position with the canonical projection through the existing
+host/calibration guard, rebuild the controller when the route changes, and
+dispatch through `RoomPlayback` (managed Chromium seeks via CDP instead of
+pretending to set a rate). A position jump over 10 s in one poll is an ad, a
+page restart or a content change: the controller resets and nothing is
+commanded. A route that reaches Playing again clears a stale `playback.error`;
+autoplay-required rejections keep flowing through the existing
+`PlayerCommandRejected` path. Unseekable rate-only routes are representable
+(`SyncCapabilities::RATE_ONLY`) and no route currently declares itself one at
+runtime — the registry matrix decides, dispatch enforces it.
+
+**Runtime organization.** Extracted from `AppShell.tsx`:
+`hooks/usePartyRevalidation.ts` (sleep/wake + online/offline listeners) and
+`hooks/useUpcomingSchedules.ts` (schedule refresh, media-name cache, preload
+progress) — the two effect clusters that had grown into the shell. No
+behaviour change; `App.test.tsx` and the snapshot fixtures cover them.
+`app_runtime.rs` keeps its orchestration role: the provider watch loop, the
+native player loop and the commit paths stay together because they share one
+lock and one lifecycle, and splitting them further would add indirection
+without reducing races.
+
+**Deleted legacy path.** `sync/drift.rs` and `sync::drift` were removed after
+both call sites migrated; `correction_for_drift` has no remaining callers.
+`set_route_without_adapter` stays: the window between room creation and browser
+attachment is still real, so removing it would break provider rooms.
+
+**Verification.** Cross-adapter contract tests in `playback/runtime.rs`
+(every source receives the canonical commands; unsupported verbs are reported
+and never sent; repeated commands deliver once each; out-of-order answers
+settle once; teardown drops pending answers and the next route works; a
+recovered route clears its failure). Deterministic policy simulation in
+`sync/policy.rs`. Local Perfect is re-run by the M2A integration binaries.
+
+**Rollback.** Restore `correction_for_drift` from git history, pass
+`(drift, position)` to `record_drift_observation`/`apply_drift_correction`, and
+inline the two hooks back into `AppShell.tsx`. No wire, schema or protocol
+change; the snapshot only gains a nullable `playback.limitation`.
