@@ -116,55 +116,56 @@ export function ProviderContentChooser({
 
   return (
     <section className="provider-chooser" aria-label="Choose provider content">
-      <h2>Choose what to watch</h2>
+      <header className="pc-head">
+        <p className="pc-eyebrow">Step 02 · Choose the title</p>
+        <h2 className="pc-title">What are we watching?</h2>
+        <p className="pc-sub">
+          Pick a provider, open the title in Chrome, choose the tab, then confirm.
+        </p>
+      </header>
       <ol className="provider-chooser-steps" aria-label="Selection steps">
         <li>Provider</li>
-        <li>Browse or search</li>
-        <li>Preview</li>
-        <li>Confirm</li>
+        <li>Open the browser</li>
+        <li>Find the title</li>
+        <li>Pick the tab</li>
       </ol>
-      <label htmlFor="provider-source-select">Choose provider</label>
-      <select
-        id="provider-source-select"
-        className="provider-select"
-        value={providerId}
-        disabled={inRoom || busy || isCreating || !capabilities.length}
+      <label className="pc-label">Provider</label>
+      {/* Themed chips instead of a native <select>: an OS dropdown renders in the
+          system's own style and reads as a different application. */}
+      <div
+        className="pc-providers"
+        role="radiogroup"
+        aria-label="Choose provider"
         data-testid="provider-select"
-        onChange={(event) => {
-          onProviderChange(event.target.value);
-        }}
       >
-        {!capabilities.length && <option value="">Checking providers…</option>}
+        {!capabilities.length && <p className="pc-help">Checking providers…</p>}
         {capabilities.map((p) => (
-          <option key={p.id} value={p.id}>
+          <CinemaButton
+            key={p.id}
+            variant="ghost"
+            role="radio"
+            aria-checked={p.id === providerId}
+            className={`pc-provider${p.id === providerId ? " is-selected" : ""}`}
+            disabled={inRoom || busy || isCreating}
+            onClick={() => {
+              onProviderChange(p.id);
+            }}
+          >
             {p.displayName}
-          </option>
+          </CinemaButton>
         ))}
-      </select>
-      <p>
-        Provider Sync plays independently on both devices. Each viewer uses their own account.
-        Provider Shared is off.
+      </div>
+      <p className="pc-help">
+        Each viewer signs in with their own account. Nothing is shared between you.
       </p>
-      {provider && (
-        <details className="provider-chooser-evidence">
-          <summary>What is actually verified</summary>
-          <p role="note">
-            {providerEvidenceLabel(providerEvidence(provider.actions))} Check each provider before
-            relying on it: docs/PROVIDER_VERIFICATION_CHECKLIST.md
-          </p>
-          <ul>
-            {provider.actions.map((action) => (
-              <li key={action.operation}>
-                <span>{action.operation.replaceAll("_", " ")}</span>
-                <em className={`provider-evidence-${action.evidence.toLowerCase()}`}>
-                  {providerEvidenceTierLabel(action.evidence)}
-                </em>
-                <p>{action.note}</p>
-              </li>
-            ))}
-          </ul>
-        </details>
-      )}
+      <div className="pc-block-head">
+        <span className="pc-num">2</span>
+        <h3>Open the browser</h3>
+      </div>
+      <p className="pc-help">
+        Chrome opens on {provider?.displayName ?? "the provider"}. Sign in there once — it stays
+        signed in for next time.
+      </p>
       <div className="provider-chooser-actions">
         <CinemaButton
           variant="neutral"
@@ -202,9 +203,8 @@ export function ProviderContentChooser({
       </p>
 
       {providerId === "youtube" && (
-        <p>
-          No YouTube search API is configured. Search opens YouTube in your managed browser, or
-          paste a video URL.
+        <p className="pc-help">
+          Search opens YouTube in Chrome. Or paste a video link.
         </p>
       )}
       <div role="group" aria-label="Find content" className="provider-chooser-find">
@@ -258,11 +258,8 @@ export function ProviderContentChooser({
             {direct ? "Open URL in Chrome" : "Search in Chrome"}
           </CinemaButton>
         </form>
-        <p>
-          Choose a result in Chrome, then preview its tab here. Sign in only on the provider’s own
-          page.
-          {providerId === "youtube" &&
-            " Playlist links open the playlist; choose one video before confirming."}
+        <p className="pc-help">
+          Pick the result in Chrome, then confirm its tab here.
         </p>
       </div>
 
@@ -278,10 +275,6 @@ export function ProviderContentChooser({
           >
             Retry and refresh
           </CinemaButton>
-          <p>
-            For a closed browser, use Open above. For a closed or changed tab, choose and confirm it
-            again.
-          </p>
         </div>
       )}
       {busy && (
@@ -292,9 +285,8 @@ export function ProviderContentChooser({
 
       <h3>Select content from your provider tabs</h3>
       {!snapshot?.tabs.length && (
-        <p>
-          Open a title in managed Chrome. Its real title will appear here; home and search pages
-          cannot be confirmed.
+        <p className="pc-help">
+          No tabs yet. Open a title in Chrome and it appears here.
         </p>
       )}
       <ul className="provider-chooser-tabs">
@@ -381,6 +373,26 @@ export function ProviderContentChooser({
         >
           {isCreating ? "Creating party…" : "Create party"}
         </CinemaButton>
+      )}
+      {provider && (
+        <details className="provider-chooser-evidence pc-evidence">
+          <summary>Verification details</summary>
+          <p role="note">
+            {providerEvidenceLabel(providerEvidence(provider.actions))} Check each provider before
+            relying on it: docs/PROVIDER_VERIFICATION_CHECKLIST.md
+          </p>
+          <ul>
+            {provider.actions.map((action) => (
+              <li key={action.operation}>
+                <span>{action.operation.replaceAll("_", " ")}</span>
+                <em className={`provider-evidence-${action.evidence.toLowerCase()}`}>
+                  {providerEvidenceTierLabel(action.evidence)}
+                </em>
+                <p>{action.note}</p>
+              </li>
+            ))}
+          </ul>
+        </details>
       )}
     </section>
   );

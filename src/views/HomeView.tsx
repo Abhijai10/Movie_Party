@@ -1,5 +1,5 @@
 import { motion } from "framer-motion";
-import { ArrowRight, CalendarDays, Compass, Settings, Ticket, Users } from "lucide-react";
+import { ArrowRight, CalendarDays, Settings, Ticket, Users } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import type { StoredSchedule } from "../backend/appRuntime";
 import { CinemaButton } from "../components/mp/CinemaButton";
@@ -23,8 +23,6 @@ type HomeViewProps = {
   onOpenSchedule: () => void;
   /** Open the Friends tab (invite links + friend list). */
   onOpenFriends: () => void;
-  /** Batch 9: open the guided friend + Tailscale setup wizard. */
-  onOpenOnboarding: () => void;
   /** F39: cancel a pending schedule. Absent when the caller cannot cancel. */
   onCancelSchedule?: (scheduleId: string) => void;
 };
@@ -83,7 +81,6 @@ export function HomeView({
   onOpenSettings,
   onOpenSchedule,
   onOpenFriends,
-  onOpenOnboarding,
   onCancelSchedule,
 }: HomeViewProps) {
   const mediaNameFor = mediaNameById;
@@ -125,12 +122,6 @@ export function HomeView({
             testId="home-schedule-btn"
           />
           <NavChip icon={Users} label="Friends" onClick={onOpenFriends} testId="home-friends-btn" />
-          <NavChip
-            icon={Compass}
-            label="Set up"
-            onClick={onOpenOnboarding}
-            testId="home-onboarding-btn"
-          />
           <NavChip
             icon={Settings}
             label="Settings"
