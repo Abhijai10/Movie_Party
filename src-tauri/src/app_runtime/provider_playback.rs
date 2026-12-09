@@ -4,7 +4,75 @@ use crate::providers::{
     selection::ProviderSelection,
 };
 
+/// M3C: a provider position jump larger than this in one poll is an
+/// advertisement, a page restart or a different video — not drift. The policy
+/// is reset and no correction is commanded while it settles.
+const MAX_PLAUSIBLE_PROVIDER_DRIFT_MS: u64 = 10_000;
+
 impl AppRuntime {
+    /// M3C: the drift decision for a provider guest's polled position.
+    ///
+    /// Host-guarded and calibration-guarded by `drift_correction_for_player`;
+    /// the route's registry capabilities then pick the honest verb. Returns the
+    /// decision to dispatch, or `None` when nothing should be commanded.
+    pub(super) fn provider_drift_decision(
+        state: &mut AppRuntimeState,
+        position_ms: u64,
+        at_host_mono_us: u64,
+    ) -> Option<crate::sync::policy::SyncDecision> {
+        use crate::sync::policy::{DriftController, SyncAction, SyncCapabilities, SyncPolicy};
+
+        let (drift_ms, _) = Self::drift_correction_for_player(state, position_ms)?;
+        if drift_ms.unsigned_abs() > MAX_PLAUSIBLE_PROVIDER_DRIFT_MS {
+            if let Some((_, controller)) = state.provider_drift.as_mut() {
+                controller.reset();
+            }
+            return None;
+        }
+        let route = state.playback.route()?;
+        let capabilities = SyncCapabilities::from_capability_set(
+            &crate::playback::registry::capabilities_for(route.adapter()),
+        );
+        let route_changed = !matches!(&state.provider_drift, Some((active, _)) if *active == route);
+        if route_changed {
+            state.provider_drift =
+                Some((route, DriftController::new(SyncPolicy::TUNED, capabilities)));
+        }
+        let decision = state
+            .provider_drift
+            .as_mut()
+            .expect("installed above")
+            .1
+            .decide(at_host_mono_us / 1_000, drift_ms, position_ms as i64);
+        Self::record_drift_observation(state, drift_ms, decision, at_host_mono_us);
+        if matches!(decision.action, SyncAction::None) {
+            None
+        } else {
+            Some(decision)
+        }
+    }
+
+    /// M3C: dispatch a drift decision through the room's playback session, so
+    /// the provider transport (CDP seek, script rate) does the work and its
+    /// rejection surfaces in the playback contract.
+    pub(super) fn dispatch_provider_correction(
+        playback: &mut crate::playback::runtime::RoomPlayback,
+        decision: crate::sync::policy::SyncDecision,
+    ) {
+        use crate::playback::contract::PlaybackCommand;
+        use crate::sync::policy::SyncAction;
+        let command = match decision.action {
+            SyncAction::None => return,
+            SyncAction::Rate { rate } => PlaybackCommand::SetRate { rate },
+            SyncAction::Seek { position_ms } => PlaybackCommand::Seek {
+                position_ms: position_ms.max(0) as u64,
+            },
+        };
+        if let Err(error) = playback.dispatch(command) {
+            tracing::debug!(?error, "provider drift correction rejected by the contract");
+        }
+    }
+
     pub(super) async fn pause_provider_for_recovery(&self) {
         let iframe_pause = {
             let state = self.lock();

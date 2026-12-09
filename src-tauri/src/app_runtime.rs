@@ -661,6 +661,17 @@ struct AppRuntimeState {
     /// The canonical playback anchor established by the last executed
     /// PLAY commit (AUD-01).
     last_estimated_drift_ms: i64,
+    /// M3C: the capability-aware drift decider for the native player route.
+    /// Stateful across observations (band hysteresis, rate memory, seek
+    /// dedupe); reset with the sync diagnostics on leave/end.
+    drift_controller: crate::sync::policy::DriftController,
+    /// M3C: the decider for the current provider route. `None` until a
+    /// provider route is active; rebuilt whenever the route changes so stale
+    /// dedupe state cannot leak across adapters.
+    provider_drift: Option<(
+        crate::playback::runtime::PlaybackRoute,
+        crate::sync::policy::DriftController,
+    )>,
     /// M2B diagnostics: drift corrections applied this session, with a
     /// bounded ring of the most recent ones for the diagnostic panel.
     correction_count: u64,
@@ -1083,6 +1094,8 @@ impl AppRuntime {
                     pending_operation_resume_after: false,
                     last_committed_operation_id: None,
                     last_estimated_drift_ms: 0,
+                    drift_controller: crate::sync::policy::DriftController::for_native(),
+                    provider_drift: None,
                     correction_count: 0,
                     recent_corrections: Vec::new(),
                     commit_scheduled_for: None,
@@ -3332,6 +3345,8 @@ impl AppRuntime {
             state.last_estimated_drift_ms = 0;
             state.correction_count = 0;
             state.recent_corrections.clear();
+            state.drift_controller.reset();
+            state.provider_drift = None;
             state.provider = ProviderSnapshot {
                 mode: "LOCAL_PERFECT".to_string(),
                 provider_id: None,
@@ -3355,6 +3370,8 @@ impl AppRuntime {
             state.last_estimated_drift_ms = 0;
             state.correction_count = 0;
             state.recent_corrections.clear();
+            state.drift_controller.reset();
+            state.provider_drift = None;
             // MP-07: blocking Chrome/player teardown is deferred past the lock.
             DeferredTeardown::take(&mut state, false)
         };
@@ -5794,11 +5811,11 @@ impl AppRuntime {
     /// position and never corrects itself; a guest corrects only while the
     /// room is genuinely playing and not strict-sync paused.
     ///
-    /// This deliberately owns the *call site's* decision, not merely the
-    /// threshold mapping in [`crate::sync::drift`]. The previous code was
-    /// right about its thresholds and wrong about the value it compared
-    /// against, so a test of `correction_for_drift` alone could not fail for
-    /// the real defect (AUD-05).
+    /// This deliberately owns the *call site's* input, not the band mapping:
+    /// the mapping, hysteresis and capability fallbacks live in
+    /// [`crate::sync::policy`]. The previous code was right about its
+    /// thresholds and wrong about the value it compared against, so a test of
+    /// the band mapping alone could not fail for the real defect (AUD-05).
     fn drift_correction_for_player(
         state: &AppRuntimeState,
         local_position_ms: u64,
@@ -5985,12 +6002,22 @@ impl AppRuntime {
                             crate::providers::sync::recovery_action(Some(ahead_seconds), true);
                         let snapshot = {
                             let mut state = runtime.lock();
-                            state.sync.position_ms = (position_seconds * 1_000.0).max(0.0) as u64;
+                            let position_ms = (position_seconds * 1_000.0).max(0.0) as u64;
+                            // M3C: the provider drift glue lives in
+                            // app_runtime/provider_playback.rs; this loop only
+                            // feeds it the polled position and dispatches what
+                            // it decides.
+                            let at_host_mono_us = runtime.host_time_us();
+                            let correction = Self::provider_drift_decision(
+                                &mut state,
+                                position_ms,
+                                at_host_mono_us,
+                            );
+                            state.sync.position_ms = position_ms;
                             state.buffer.guest_buffer_ahead_ms = (ahead_seconds * 1_000.0) as u64;
                             // M3B: the observation enters the unified session
                             // too, so the snapshot's playback view reports the
                             // live position/buffer for this route.
-                            let position_ms = state.sync.position_ms;
                             let buffered_ahead_ms = state.buffer.guest_buffer_ahead_ms;
                             state.playback.observe(
                                 crate::playback::contract::PlaybackEventKind::Position {
@@ -6002,6 +6029,9 @@ impl AppRuntime {
                                     buffered_ahead_ms: Some(buffered_ahead_ms),
                                 },
                             );
+                            if let Some(decision) = correction {
+                                Self::dispatch_provider_correction(&mut state.playback, decision);
+                            }
                             if recovery
                                 == crate::providers::sync::ProviderRecoveryAction::StrictGlobalPause
                             {
@@ -6559,7 +6589,7 @@ impl AppRuntime {
                     let buffering_now =
                         matches!(snap.state, crate::media::player::PlayerState::Buffering);
                     let mut buffer_transition = None;
-                    let mut correction = None;
+                    let mut correction: Option<crate::sync::policy::SyncDecision> = None;
                     let mut state = inner.lock();
                     state
                         .player_snapshot
@@ -6598,13 +6628,29 @@ impl AppRuntime {
                     // position. The decision lives in
                     // `drift_correction_for_player` so it is testable at the
                     // call site rather than only through the threshold mapping.
-                    if let Some(drift) = Self::drift_correction_for_player(&state, snap.position_ms)
+                    if let Some((drift_ms, _)) =
+                        Self::drift_correction_for_player(&state, snap.position_ms)
                     {
+                        // M3C: exactly one decision per observation. The policy
+                        // (capability-aware bands, hysteresis, rate memory,
+                        // seek dedupe) decides; this loop only executes.
+                        let at_host_mono_us = runtime.host_time_us();
+                        let decision = state.drift_controller.decide(
+                            at_host_mono_us / 1_000,
+                            drift_ms,
+                            snap.position_ms as i64,
+                        );
                         // M2B: record the estimate (and the applied action)
                         // so the diagnostics panel shows real sync health.
-                        let at_host_mono_us = runtime.host_time_us();
-                        Self::record_drift_observation(&mut state, drift, at_host_mono_us);
-                        correction = Some(drift);
+                        Self::record_drift_observation(
+                            &mut state,
+                            drift_ms,
+                            decision,
+                            at_host_mono_us,
+                        );
+                        if !matches!(decision.action, crate::sync::policy::SyncAction::None) {
+                            correction = Some(decision);
+                        }
                     }
                     if buffering_now != was_buffering {
                         buffer_transition = Some((snap.position_ms, headroom_ms, buffering_now));
@@ -6623,14 +6669,9 @@ impl AppRuntime {
                         // never resumes playback independently.
                         runtime.report_buffer_status(position_ms, buffer_ahead_ms, stalled);
                     }
-                    if let Some((drift_ms, position_ms)) = correction {
+                    if let Some(decision) = correction {
                         let mut state = runtime.lock();
-                        Self::apply_drift_correction(
-                            &mut state.playback,
-                            &player_arc,
-                            drift_ms,
-                            position_ms,
-                        );
+                        Self::apply_drift_correction(&mut state.playback, &player_arc, decision);
                     }
                 }
             }
@@ -6651,25 +6692,23 @@ impl AppRuntime {
     /// the panel never carries media paths, URLs or credentials.
     fn record_drift_observation(
         state: &mut AppRuntimeState,
-        (drift_ms, position_ms): (i64, u64),
+        drift_ms: i64,
+        decision: crate::sync::policy::SyncDecision,
         at_host_mono_us: u64,
     ) {
         const MAX_RECENT_CORRECTIONS: usize = 8;
-        use crate::sync::drift::{correction_for_drift, DriftCorrection};
+        use crate::sync::policy::{DriftBand, SyncAction};
         state.last_estimated_drift_ms = drift_ms;
-        let (action, target_position_ms, rate_milli) =
-            match correction_for_drift(drift_ms, position_ms as i64) {
-                DriftCorrection::Ignore => return,
-                DriftCorrection::PlaybackRate { rate } => {
-                    ("rate", 0, (rate * 1000.0).round() as u32)
-                }
-                DriftCorrection::MicroSeek { target_position_ms } => {
-                    ("micro_seek", target_position_ms.max(0) as u64, 0)
-                }
-                DriftCorrection::HardSeek { target_position_ms } => {
-                    ("hard_seek", target_position_ms.max(0) as u64, 0)
-                }
-            };
+        let (action, target_position_ms, rate_milli) = match decision.action {
+            // Nothing was commanded: the drift is inside the band, or the same
+            // correction is already in force. Not a correction event.
+            SyncAction::None => return,
+            SyncAction::Rate { rate } => ("rate", 0, (rate * 1000.0).round() as u32),
+            SyncAction::Seek { position_ms } => match decision.band {
+                DriftBand::Resync => ("hard_seek", position_ms.max(0) as u64, 0),
+                _ => ("micro_seek", position_ms.max(0) as u64, 0),
+            },
+        };
         state.correction_count = state.correction_count.saturating_add(1);
         if state.recent_corrections.len() >= MAX_RECENT_CORRECTIONS {
             state.recent_corrections.remove(0);
@@ -6691,21 +6730,26 @@ impl AppRuntime {
     fn apply_drift_correction(
         playback: &mut crate::playback::runtime::RoomPlayback,
         player_arc: &Arc<std::sync::Mutex<dyn LocalPlayer + Send + Sync>>,
-        drift_ms: i64,
-        position_ms: u64,
+        decision: crate::sync::policy::SyncDecision,
     ) {
         use crate::playback::contract::PlaybackCommand;
-        use crate::sync::drift::{correction_for_drift, DriftCorrection};
+        use crate::sync::policy::SyncAction;
         playback.install_native(player_arc.clone());
-        let command = match correction_for_drift(drift_ms, position_ms as i64) {
-            DriftCorrection::Ignore => PlaybackCommand::SetRate { rate: 1.0 },
-            DriftCorrection::PlaybackRate { rate } => PlaybackCommand::SetRate { rate },
-            DriftCorrection::MicroSeek { target_position_ms }
-            | DriftCorrection::HardSeek { target_position_ms } => PlaybackCommand::Seek {
-                position_ms: target_position_ms.max(0) as u64,
+        let command = match decision.action {
+            // M3C: no command — the coordinator is not a rate-restoring tick.
+            // A rate nudge is explicitly restored to 1.0 by the policy when
+            // the drift returns inside the band.
+            SyncAction::None => return,
+            SyncAction::Rate { rate } => PlaybackCommand::SetRate { rate },
+            SyncAction::Seek { position_ms } => PlaybackCommand::Seek {
+                position_ms: position_ms.max(0) as u64,
             },
         };
-        let _ = playback.dispatch(command);
+        // A rejected correction is recorded by the playback contract; the
+        // loop must never panic because an adapter refused one.
+        if let Err(error) = playback.dispatch(command) {
+            tracing::debug!(?error, "drift correction rejected by the playback contract");
+        }
     }
 
     /// M3: Spawn a background task that renders libmpv frames onto the
@@ -7194,6 +7238,8 @@ impl AppRuntime {
         state.last_estimated_drift_ms = 0;
         state.correction_count = 0;
         state.recent_corrections.clear();
+        state.drift_controller.reset();
+        state.provider_drift = None;
         state.provider = ProviderSnapshot {
             mode: "LOCAL_PERFECT".to_string(),
             provider_id: None,
@@ -11066,10 +11112,13 @@ mod tests {
                 .expect("a playing guest must yield a correction")
         };
         assert!(
-            matches!(
-                crate::sync::drift::correction_for_drift(with_anchor.0, canonical as i64),
-                crate::sync::drift::DriftCorrection::Ignore
-            ),
+            {
+                // M3C: the band mapping lives in one place now.
+                let mut policy = crate::sync::policy::DriftController::for_native();
+                let decision = policy.decide(0, with_anchor.0, canonical as i64);
+                decision.band == crate::sync::policy::DriftBand::Within
+                    && matches!(decision.action, crate::sync::policy::SyncAction::None)
+            },
             "with the anchor installed an in-sync guest reports no correction; got drift {}",
             with_anchor.0
         );
@@ -11088,11 +11137,16 @@ mod tests {
              drift — this is exactly the defect the projection removes"
         );
         assert!(
-            matches!(
-                crate::sync::drift::correction_for_drift(frozen.0, canonical as i64),
-                crate::sync::drift::DriftCorrection::HardSeek { .. }
-            ),
-            "control: the frozen-anchor drift must land in the hard-seek band, which \
+            {
+                let mut policy = crate::sync::policy::DriftController::for_native();
+                let decision = policy.decide(0, frozen.0, canonical as i64);
+                decision.band == crate::sync::policy::DriftBand::Resync
+                    && matches!(
+                        decision.action,
+                        crate::sync::policy::SyncAction::Seek { .. }
+                    )
+            },
+            "control: the frozen-anchor drift must land in the resync band, which \
              is what made a guest unwatchable"
         );
     }
@@ -11146,23 +11200,53 @@ mod tests {
 
     /// M2B: the player loop's drift observations and applied corrections must
     /// be recorded for the diagnostics panel, and the ring must stay bounded.
+    /// M3C: the decision is made by the policy and only *recorded* here, so
+    /// the test feeds decisions directly instead of re-deriving bands.
     #[test]
     fn drift_observations_are_recorded_and_bounded() {
+        use crate::sync::policy::{DriftBand, SyncAction, SyncDecision};
+        fn decision(
+            band: DriftBand,
+            action: SyncAction,
+            limitation: Option<&'static str>,
+        ) -> SyncDecision {
+            SyncDecision {
+                band,
+                action,
+                limitation,
+            }
+        }
+
         let runtime = guest_playing_runtime();
         install_play_anchor(&runtime, 1_000_000, monotonic_us());
         let mut state = runtime.lock();
         state.clock_calibrated = true;
 
-        // An in-sync playhead is an `Ignore` — estimated, but not counted as
-        // a correction.
-        AppRuntime::record_drift_observation(&mut state, (40, 1_000_000), 5_000);
+        // An in-sync playhead is no correction — estimated, but not counted.
+        AppRuntime::record_drift_observation(
+            &mut state,
+            40,
+            decision(DriftBand::Within, SyncAction::None, None),
+            5_000,
+        );
         assert_eq!(state.last_estimated_drift_ms, 40);
-        assert_eq!(state.correction_count, 0, "Ignore must not count");
+        assert_eq!(state.correction_count, 0, "no action must not count");
         assert!(state.recent_corrections.is_empty());
 
-        // A 400 ms drift lands in the micro-seek band (251..=700) and is
-        // recorded with its action and target.
-        AppRuntime::record_drift_observation(&mut state, (400, 1_000_400), 6_000);
+        // A gentle-band seek (a seek-only adapter's correction) is recorded
+        // with its action and target.
+        AppRuntime::record_drift_observation(
+            &mut state,
+            400,
+            decision(
+                DriftBand::Gentle,
+                SyncAction::Seek {
+                    position_ms: 1_000_000,
+                },
+                Some("rate change unsupported: seek correction"),
+            ),
+            6_000,
+        );
         assert_eq!(state.correction_count, 1);
         assert_eq!(state.recent_corrections.len(), 1);
         let recorded = &state.recent_corrections[0];
@@ -11170,14 +11254,24 @@ mod tests {
         assert_eq!(recorded.drift_ms, 400);
         assert_eq!(recorded.at_host_mono_us, 6_000);
         assert_eq!(
-            recorded.target_position_ms,
-            (1_000_400_u64).saturating_sub(400),
-            "the micro-seek target rewinds by the drift"
+            recorded.target_position_ms, 1_000_000,
+            "the recorded target is the policy's canonical position"
         );
 
         // The ring is bounded: feeding it many corrections keeps the newest.
         for i in 0..24 {
-            AppRuntime::record_drift_observation(&mut state, (900, 1_000_000 + i), 7_000 + i);
+            AppRuntime::record_drift_observation(
+                &mut state,
+                900,
+                decision(
+                    DriftBand::Resync,
+                    SyncAction::Seek {
+                        position_ms: 1_000_000 + i as i64,
+                    },
+                    None,
+                ),
+                7_000 + i as u64,
+            );
         }
         assert!(
             state.recent_corrections.len() <= 8,
@@ -11527,13 +11621,27 @@ mod tests {
         > = std::sync::Arc::new(std::sync::Mutex::new(player));
 
         // Guest 120ms ahead of the host commit → gentle rate correction.
+        let mut policy = crate::sync::policy::DriftController::for_native();
+        let nudge = policy.decide(0, 120, 100_000);
+        // 120/420 of the 8% cap, rounded to the millisecond precision the
+        // command carries.
+        assert_eq!(
+            nudge.action,
+            crate::sync::policy::SyncAction::Rate { rate: 0.977 }
+        );
+        // Guest converged (drift back inside the band) → rate restored.
+        let restore = policy.decide(500, 10, 100_100);
+        assert_eq!(
+            restore.action,
+            crate::sync::policy::SyncAction::Rate { rate: 1.0 }
+        );
+
         let mut playback = crate::playback::runtime::RoomPlayback::new();
-        AppRuntime::apply_drift_correction(&mut playback, &player_arc, 120, 100_000);
-        // Guest converged (drift inside the ignore band) → rate restored.
-        AppRuntime::apply_drift_correction(&mut playback, &player_arc, 10, 100_100);
+        AppRuntime::apply_drift_correction(&mut playback, &player_arc, nudge);
+        AppRuntime::apply_drift_correction(&mut playback, &player_arc, restore);
 
         let rates = rate_calls.lock().unwrap().clone();
-        assert_eq!(rates, vec![0.97, 1.0]);
+        assert_eq!(rates, vec![0.977, 1.0]);
         assert!(
             seek_calls.lock().unwrap().is_empty(),
             "rate-band drift must never seek"
@@ -11554,8 +11662,17 @@ mod tests {
         > = std::sync::Arc::new(std::sync::Mutex::new(player));
 
         // Guest 900ms behind the host commit (40_900 committed).
+        let mut policy = crate::sync::policy::DriftController::for_native();
+        let resync = policy.decide(0, -900, 40_000);
+        assert_eq!(
+            resync.action,
+            crate::sync::policy::SyncAction::Seek {
+                position_ms: 40_900
+            }
+        );
+
         let mut playback = crate::playback::runtime::RoomPlayback::new();
-        AppRuntime::apply_drift_correction(&mut playback, &player_arc, -900, 40_000);
+        AppRuntime::apply_drift_correction(&mut playback, &player_arc, resync);
 
         let seeks = seek_calls.lock().unwrap().clone();
         assert_eq!(seeks, vec![40_900]);
