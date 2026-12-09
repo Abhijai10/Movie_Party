@@ -81,6 +81,9 @@ in the Origin column so old reports stay searchable.
 | MP-046 | High | Supply chain | Shipped Windows `mpv-2.dll` was downloaded with **no integrity check** | ADV-08 | SHA-256 pin in `build.yml`/`release.yml`: "Refusing to stage an unverified DLL" |
 | MP-047 | Medium | Release | Release script masked a libmpv staging failure → could ship a degraded installer | ADV-06 | staging failure now fails the job |
 | MP-048 | Medium | Sync | Uncalibrated drift projection (`recalibrate_window` ignored → negative drift applied) | ADV-01 family | three red-first tests, mutation-controlled |
+| MP-056 | Medium | Friends | Interrupted acceptance marked the invite `ACCEPTED` before the friend row existed; the invitation was then unrecoverable and every retry refused as "already used" | M4A | `interrupted_acceptance_is_completed_without_consuming_it_twice`; one transaction in `accept_friend_invite` |
+| MP-057 | Low | Friends | Two live links from one device could both be accepted, creating two friendship rows for one identity | M4A | `a_newer_invitation_supersedes_the_stale_one_from_the_same_device` |
+| MP-058 | Low | Friends | An unanswered outgoing link could not be withdrawn; the pending queue carried no expiry or fingerprint | M4A | `revoke_sent_invite` + `outgoing_friend_invites`; browser fixture at 390/1280 px |
 
 ## M0B adversarial re-audit — verification of register entries (2026-12-09)
 
