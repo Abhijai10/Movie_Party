@@ -1,0 +1,87 @@
+# Movie Party — Master Implementation Roadmap (M0–M11)
+
+**Status of this document:** created 2026-12-09 by batch M0A from branch
+`integration/m0a-baseline` (commit `12efab6`). It is the master tracker the
+master instructions require; every claim here links to evidence in
+`docs/tracking/ISSUE_REGISTER.md`, `docs/tracking/PHYSICAL_VALIDATION_MATRIX.md`
+or one of the audit reports listed at the bottom of this file.
+
+**Product vision (unchanged, from `docs/core_docs/MASTER_PRD.md`):** a
+decentralized, two-person private cinema. Tauri + React + TypeScript + Rust.
+Tailscale + QUIC networking. Local SQLite. No cloud backend, no relay server, no
+paid service. The PRD's Phase ladder (0–32) stays the engineering source of
+truth; the milestones below group those phases into shippable batches.
+
+## Evidence classes used throughout
+
+Every status below uses exactly one of:
+
+- **IMPLEMENTED AND VERIFIED** — a check or physical run on this machine proves it.
+- **IMPLEMENTED BUT NOT PHYSICALLY VERIFIED** — automated tests pass; no real
+  device/account/browser has exercised it.
+- **PARTIALLY IMPLEMENTED** — some paths work with evidence, others do not.
+- **NOT IMPLEMENTED**
+- **BLOCKED** — cannot proceed without something only the owner can provide
+  (accounts, a second machine, signing credentials).
+
+A passing build or a mocked test is never recorded as proof of real playback,
+real synchronization, real browser compatibility or two-device communication.
+
+## The milestone ladder
+
+| ID | Name | Maps to PRD phases | Status | Definition of done (abridged) |
+|---|---|---|---|---|
+| **M0** | Foundation | 0 | IMPLEMENTED AND VERIFIED | App builds and runs on macOS; SQLite storage; identity; version 0.9.9 consistent. |
+| **M1** | Local playback engine | 3, 4 | IMPLEMENTED AND VERIFIED | libmpv runtime plays real media; range server streams; `real_*` tests pass on macOS (Windows runtime unexercised). |
+| **M2** | Networking & sync core | 1, 2, 7, 8 | IMPLEMENTED; PHYSICAL VALIDATION CONDITIONAL GO (M2B) | QUIC + Tailscale transport, sync state machine, drift guard, consensus — loopback-verified; sync controls re-audited and diagnostics panel + performance targets added in M2B; the two-device evidence run (`docs/M2B_TWO_DEVICE_PROCEDURE.md`) has not happened yet. |
+| **M3** | Transfer, cache, scheduling, cinema UI, chat, privacy | 5, 6, 9–13 | PARTIALLY IMPLEMENTED | Automated tests green; transfer/cache verified on loopback; onboarding copy 30/51 rows unverified on humans. |
+| **M4** | Calling & camera | 14, 15 | IMPLEMENTED BUT NOT PHYSICALLY VERIFIED | Call transport on QUIC with automated coverage; no real two-person call observed. |
+| **M5** | Managed Chrome + YouTube | 16, 18 | PARTIALLY IMPLEMENTED | Y1 live-verified on macOS (player detect, real currentTime, pause, seek); S1–S16 for YouTube flows need the remaining account checks. |
+| **M6** | Subscription provider sync | 17, 19 | PARTIALLY IMPLEMENTED | Netflix/Prime/JioHotstar adapters exist with automated coverage; **no real provider page has ever been loaded** (S1–S16 BLOCKED). |
+| **M7** | Provider Shared mode (capture) | 20, 21, 23, 24, 25 | GATED OFF, NOT IMPLEMENTED | Deliberately disabled (`shared_available: false`, `providers/sync.rs:316`); release rule §109 requires owner sign-off; Widevine capture likely black frames — see compatibility matrix. |
+| **M8** | Resilience & network certification | 28, 29 | PARTIALLY IMPLEMENTED | Chaos/robustness suites pass on loopback; the 10 Mbps college-network certification (§29) has never been run. |
+| **M9** | Cross-platform regression | 30 | PARTIALLY IMPLEMENTED | Windows build + full suite green in CI (2026-10-04 run, logged in the reconciliation report §8.1); **no human has used Windows builds**; macOS notarization absent. |
+| **M10** | Personal beta & release | 31, 32 | BLOCKED | Blocked on: two-device validation, provider accounts, Apple Developer ID ($99/yr) for signing/notarization, updater decision. Release gates now block on version consistency (ADV-03 fix). |
+| **M11** | Post-V1 backlog | 22, 26, 27, §112 | NOT IMPLEMENTED | Hardware encoding, automatic quality control, vBrowser R&D, V2 possibilities. Must not interfere with V1 completion (§111 out-of-scope list governs). |
+
+## Current position and the critical path
+
+The single largest open risk is that **the core promise — two people watching
+together — has never been observed on two machines**. Everything in M2/M8 is
+loopback-tested only, by design of the test environment. The critical path is:
+
+1. **M0 (this batch):** one baseline, every known issue tracked, no lost work.
+2. **Two-device manual validation** — run `docs/ONBOARDING_MANUAL_CHECKLIST.md`
+   rows O1–O51 and the physical validation matrix on two real Macs on a tailnet.
+3. **M6 provider accounts** — sign in once each to Netflix, Prime Video,
+   JioHotstar and settle S1–S16.
+4. **M9/M10** — notarization decision and the release ladder.
+
+## Why `integration/m0a-baseline` is the correct starting point
+
+Measured 2026-12-09 (`git rev-list --left-right --count origin/main...HEAD`):
+
+| Branch | Position | Verdict |
+|---|---|---|
+| `origin/main` = `0af3c54` | base | RC evidence recorded; everything here is contained in the codex branch (0 behind). |
+| `codex/integrated-youtube-player` = `12efab6` | **6 ahead of main, 0 behind** | Superset of `main`: audit remediation (23 findings incl. 2 critical), protocol v2, QUIC auth gate, range-server hardening, ffmpeg network protocols, release-gate wiring. **Chosen as the baseline.** |
+| `archive/freebuff-pre-canonical` = `2f1520f` | 1 ahead, 210 behind | Its only unique content is an early draft of two test files whose modern versions are 10× larger on the baseline; nothing to recover (ADR-0005). |
+| Every other local branch | 0 ahead of main | Fully contained in the baseline's history. |
+
+## Audit reports reconciled by this roadmap
+
+- `docs/AUDIT_REMEDIATION_2026-10-28.md` (findings 1–23, incl. finding 23: ffmpeg had no network protocols)
+- `POST_REMEDIATION_ADVERSARIAL_AUDIT.md` (ADV-01…ADV-07, AUD-08…AUD-16)
+- `FINAL_MAIN_RECONCILIATION_AND_RC_BUILD_REPORT.md` (2026-10-04 reconciliation + CI log analysis)
+- `PROVIDER_BASELINE_AUDIT.md` and `BATCH6_SUBSCRIPTION_PROVIDER_REPORT.md` (provider readiness)
+- `docs/PROVIDER_VERIFICATION_CHECKLIST.md`, `docs/ONBOARDING_MANUAL_CHECKLIST.md` (physical matrices)
+- `BATCH*_REPORT.md` files (historical batch evidence; superseded by this tracker as the *current* view)
+
+## Change control
+
+- Any change to the locked architectural decisions (PRD §114) requires an ADR in
+  `docs/architecture/adr/` **before** code changes.
+- New issues go into `ISSUE_REGISTER.md` with the next free `MP-###` id; never
+  close one without naming its acceptance test and its evidence.
+- This roadmap is updated at the end of every batch; batch reports remain as
+  historical records and are never edited after the fact.

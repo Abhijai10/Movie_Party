@@ -1,0 +1,155 @@
+# Movie Party — Central Issue & Security Register
+
+Created 2026-12-09 by batch M0A on `integration/m0a-baseline`. Every known bug,
+security finding, product decision and physical-validation gap lives here with a
+stable id. Historical ids (`AUD-n` from the 2026-10-28 audit, `ADV-n` from the
+post-remediation adversarial audit, `F-n` from the RC reconciliation) are kept
+in the Origin column so old reports stay searchable.
+
+**Rules**
+
+- Severity: **Critical** (exploitable or data-loss) / **High** (core promise
+  broken) / **Medium** (wrong behaviour with workaround) / **Low** (hygiene).
+- Status: OPEN · OPEN-PRODUCT-DECISION (owner must choose) · BLOCKED (needs an
+  external resource) · FIXED (evidence named).
+- Nothing is closed without naming the acceptance test that proves it.
+- Physical gaps are mirrored in `PHYSICAL_VALIDATION_MATRIX.md`.
+
+## Open — engineering work
+
+| ID | Sev | Component | Milestone | Issue | Evidence / origin | Acceptance test | Status |
+|---|---|---|---|---|---|---|---|
+| MP-001 | High | Compositor / sync | M2 | Drift-correction fallback relies on the sync coordinator's ready flag, not per-device confirmation; uncalibrated guests can be silently corrected. Coordinator still answers with `Default` on fallback paths. | ADV-01; `sync/consensus.rs` | `uncalibrated_guest_gets_no_drift_correction` (red before fix); then a two-device run shows no drift correction on the uncalibrated side | FIXED in code (2026-10-28); **two-device proof outstanding** |
+| MP-002 | High | Compositor / sync | M2 | A cold-started guest with a valid cached config could apply drift correction before calibration — fixed by refusing correction until the guest's own observation exists. | ADV-02 | `cold_start_cannot_inherit_calibration` | FIXED in code; two-device proof outstanding |
+| MP-003 | Medium | Range server | M1 | Bound memory/read path for HTTP range streaming (per-connection cap + deadline ceiling); previously unbounded buffers and read timeouts could pin memory. | AUD-03/11/12/13; `media/stream` | `real_range_server_playback_test` + bounded-buffer property tests | FIXED (automated); long-session memory profile unmeasured |
+| MP-004 | Medium | Sync / resilience | M2 | Cache-write retry used naive retry; now exponential backoff with cap. Retry storms under flaky tailnet links are untested physically. | AUD-10 | backoff unit tests | FIXED (automated); physical flaky-network run outstanding |
+| MP-005 | Medium | Companion host | M2 | Companion protocol v2 + signed handshake + strict frame gating shipped 2026-10-28; the *browser side* of the version bump (extension↔host mismatch UX) is only automated-tested. | remediation 6/6b/8; `extension/protocol.test.js` | protocol version-skew test + a manual pairing on real Chrome | FIXED (automated); physical pairing outstanding |
+| MP-006 | Low | Docs | M0 | `BATCH8_FRIENDSHIP_REPORT.md` contains an absolute `file:///Volumes/T7 Shield/...` link; not portable. | link check 2026-12-09 (1 broken of 8); re-confirmed by M0B adversarial re-audit (grep over root + `docs/`) | repo link check passes | OPEN |
+| MP-007 | Low | Tooling | M0 | `prettier --check .` fails on 81 files (42 TS/TSX) including 3 uncommitted frontend files. Fails at HEAD too; no workflow enforces formatting. | prettier run 2026-12-09; **M0B re-run: drift grew to 85 files** (now includes new tracking/report docs) | `npx prettier --check .` exit 0 | OPEN |
+| MP-049 | Medium | Reconnect | M2 | TOCTOU in `spawn_reconnect_worker`: the idle check (`reconnect_task` finished) runs under lock at `app_runtime.rs:3953-3960`, but the new handle is stored in a **separate** lock at `:3981`; two concurrent callers can both pass the check and spawn duplicate workers. Each worker also unconditionally clears `reconnect_task = None` at `:3979`, so the first finisher can erase the second worker's handle, hiding a live worker from teardown aborts (`app_runtime.rs:2768`). Bounded impact: guest-only, retries self-terminate after ≤8 s backoff or a terminal failure, and `reconnect_guest_transport` re-validates the invite. | M0B adversarial re-audit — code-inspection interleaving; no automated repro (private fn, no observable counter) | single-lock check-and-store; test that N concurrent `apply_disconnect` calls leave exactly one live worker and teardown aborts it | OPEN |
+| MP-050 | Medium | QUIC host | M1A | The QUIC accept loop spawned an unbounded task per incoming connection with no authentication deadline: a tailnet peer could open many TLS-complete-but-unauthenticated connections and hold each open indefinitely (quinn's default sets no idle timeout), exhausting connections/tasks. No room data leaked (event forwarding is auth-gated); this is a resource-exhaustion and DoS surface only. | M1A adversarial re-audit of `network/quic.rs` against master-instruction item 8 | `refuses_connections_beyond_the_concurrency_cap` and `closes_unauthenticated_connection_after_auth_deadline` in `network/quic.rs` | FIXED (automated) — accept loop refuses beyond `MAX_CONCURRENT_CONNECTIONS` (8) and a watchdog closes any connection not authenticated within `AUTH_DEADLINE` (10 s) with application code `0x4D50` |
+| MP-051 | High | Supply chain | M1B | Fresh `cargo audit` (advisory DB of 2026-12-09) found 8 advisories in the runtime tree: `serde_json 1.0.151` ×3 (untrusted-input stack exhaustion — directly reachable from QUIC/companion JSON), `url 2.5.8` (origin panic — reachable from URL validation), `quinn-udp 0.5.15` (busy-loop DoS), `libsqlite3-sys 0.28.0` (bundled SQLite CVE), `cookie 0.18.2`, `curve25519-dalek 4.1.3` (AVX-512 backend arithmetic bug). | `cargo audit` run with a writable `CARGO_HOME` (the sandbox blocks `~/.cargo`); log at `/tmp/cargo-audit.txt` of that run | re-run `cargo audit`: 1 vulnerability left (`curve25519-dalek`), see MP-051a | FIXED (6 of 7 crates) — `serde_json 1.0.157`, `url 2.5.9`, `quinn-udp 0.5.16`, `cookie 0.18.3`, `rusqlite 0.43`/`libsqlite3-sys 0.40` (u64 cache-size columns converted at the SQL boundary); full suite green |
+| MP-051a | Low | Supply chain | M9 | `curve25519-dalek 4.1.3` (RUSTSEC-2026-0620) has no 4.x fix; the fixed line is 5.1.0, which `ed25519-dalek 2.2` does not accept (`^4`). The advisory affects the AVX-512 backend, which is not built for aarch64 macOS or x86_64 without `-C target-feature=+avx512*`. | `cargo audit` residual output; ed25519-dalek 2.2 manifest requires `curve25519-dalek ^4.1` | follow ed25519-dalek when it adopts 5.x; add a `cargo audit` ignore with this justification until then | OPEN (upstream, not exploitable on supported targets) |
+| MP-052 | Low | Supply chain | M1B | `gitleaks detect`: 15 hits, all in two AI-session transcript markdown files (`deepseek usage finished mid session.md`, `issues analysis.md`) removed from the working tree in `2838bc0` but still in history (`f3e9a8c`). Content is debug output from a dev session, including a `movieparty://` invite link (room id + join secret) and API-key-shaped strings. No live credential is reused and rooms are ephemeral, but the material is public in the repository history. | `gitleaks detect --redact` report (files/line numbers only; values not printed) | history rewrite of those blobs, or accept with owner sign-off | OPEN (needs owner decision — history rewrite is not done unilaterally) |
+| MP-053 | High | Media / range server | M2A | `parse_http_range` rejected HTTP suffix ranges (`bytes=-N`). Demuxers legitimately probe the tail of an MP4 whose `moov` index sits at the end of the file; the 416 made libmpv treat the transferred source as non-seekable, degrading seek and the final-chunk probe on the guest. The 416 response also omitted the `Content-Range: bytes */<size>` header RFC 9110 §14.4 requires for the client to recover. | M2A playback-path audit of `media/stream/mod.rs` against `real_range_server_playback_test` | `suffix_range_selects_the_last_n_bytes` and `rejects_unsatisfiable_suffix_ranges` in `media/stream/mod.rs` (fail pre-fix) | FIXED — suffix form supported (clamped to the representation), invalid forms still 416, 416 now carries `Content-Range` |
+| MP-054 | Medium | Media / transfer | M2A | The guest's transfer worker trusted the host's per-chunk BLAKE3 hashes but never bound the reassembled bytes back to the manifest: a host whose file is replaced (same length) mid-transfer splices foreign bytes into the guest's cache, and playback silently shows a mixture of both files. | M2A transfer audit — no `full_hash`/`quick_fingerprint` verification anywhere on the guest side (grep of `app_runtime.rs`, `local_perfect.rs`) | `verifies_transferred_bytes_against_the_manifest_hashes`, `detects_a_host_file_replaced_during_transfer`, `defers_the_edge_check_until_the_edge_is_contiguous` in `media/transfer/mod.rs` (fail pre-fix) | FIXED — edge regions verified as they become contiguous; the whole file is hashed once via `verify_source_complete` after the last chunk, and a mismatch stops the transfer with `MP-MEDIA-005` |
+| MP-055 | Low | Media / player | M2A | Subtitle and audio-track selection is not implemented as a user-facing control: `CinemaView.tsx` hardcodes `subtitlesActive={false}` and the `LocalPlayer` trait exposes no track API; embedded tracks follow mpv's default selection. Per-participant independence holds by construction (each device drives its own libmpv instance; volume and track state are never synced in playback commits). | M2A audit of `media/player/mod.rs`, `CinemaView.tsx` | a track-selection command in the player abstraction plus frontend wiring | OPEN — needs a dedicated change (player trait + protocol + UI); not stubbed to avoid dead code |
+
+| MP-008 | Low | Supply chain | M9 | `pnpm audit`: 6 advisories, all dev-only (`brace-expansion` via transitive deps); job is `continue-on-error` by design. | F7; reconciliation report §8.2 | audit clean or each advisory triaged | OPEN (accepted risk) |
+| MP-009 | Medium | Tests/tooling | M0 | Test-media generator writes 15 fps but the committed video fixture is 30 fps/90 frames — the generator cannot reproduce the fixture of record. Pinned by a property test; the *intent* (which is right) is still an open question. | ADV-07 | `fixture_properties` pins committed artifact | FIXED (pinned); intent question OPEN-PRODUCT-DECISION |
+
+## Open — product decisions (owner must choose)
+
+| ID | Sev | Component | Milestone | Decision needed | Origin | Status |
+|---|---|---|---|---|---|---|
+| MP-010 | Low | media/shared_stream | M7 | `src-tauri/src/media/shared_stream.rs` is an orphaned module reachable by no caller — keep (future Provider Shared) or delete. | AUD-08 | OPEN-PRODUCT-DECISION |
+| MP-011 | Low | Telemetry | M2 | `reportPlayback` privacy-trap exists in the protocol but has no UI control to fire it. Ship the control or document it as dead surface. | AUD-10 | OPEN-PRODUCT-DECISION |
+| MP-012 | Medium | Sync | M2 | Micro-drift (<40 ms) corrections are deliberately suppressed. Confirm the threshold is the intended UX before beta. | AUD-12 | OPEN-PRODUCT-DECISION |
+| MP-013 | Medium | Provider Shared | M7 | Enable Provider Shared mode (Phases 20–27) or keep gated for V1. PRD §109 requires explicit owner sign-off; capture of Widevine pages commonly yields black frames. | PRD §109; `providers/sync.rs:316` | OPEN-PRODUCT-DECISION (gated off today) |
+| MP-014 | High | Release | M10 | Sign/notarize: ad-hoc signing today (`signingIdentity: "-"`); needs an Apple Developer ID ($99/yr). Updater (auto-update) not implemented — decide whether V1 ships without it. | PRD Phase 32 | OPEN-PRODUCT-DECISION |
+
+## Blocked — needs an external resource
+
+| ID | Sev | Component | Milestone | Blocker | Acceptance test | Status |
+|---|---|---|---|---|---|---|
+| MP-020 | High | Whole app | M2/M8 | **Two-device validation never performed.** All networking/sync evidence is loopback-based. Needs two real machines on a tailnet. | O1–O51 rows LIVE-VERIFIED in `ONBOARDING_MANUAL_CHECKLIST.md` | BLOCKED |
+| MP-021 | High | Provider sync | M6 | Netflix/Prime/JioHotstar: no real provider page has ever been loaded in tests. Needs signed-in accounts. | S1–S16 LIVE-VERIFIED in `PROVIDER_VERIFICATION_CHECKLIST.md` | BLOCKED |
+| MP-022 | Medium | Onboarding | M3 | 30/51 onboarding checklist rows need a human on real machines. | rows move to LIVE-VERIFIED | BLOCKED |
+| MP-023 | Medium | Network cert | M8 | 10 Mbps college-network certification (PRD §29) never run. | certification run logged | BLOCKED |
+| MP-024 | Medium | CI evidence | M0 | GitHub Actions results could not be queried in this batch (no `GH_TOKEN`; GitHub not connected to the workspace). Last verified CI: run `35508509335` @ `ac0f721` (2026-10) green on macOS+Windows. | fresh `gh run list` on the baseline SHA | BLOCKED (re-run when connected) |
+
+## Fixed — kept for the record (acceptance test named)
+
+| ID | Sev | Component | Issue (was) | Origin | Evidence it is fixed |
+|---|---|---|---|---|---|
+| MP-030 | Critical | Companion pairing | `InvalidCharacterError` on ~74% of pairing keys: unpadded base64url decoded as strict base64 | remediation 1 | `extension/background.test.js` + fix in protocol encode |
+| MP-031 | Critical | QUIC transport | Any handshake-completing peer received the full room event stream unauthenticated | remediation 2 | `an_unauthenticated_peer_never_receives_room_events`; fingerprint pinning verified (SHA-256, 0-RTT off); peer cap = 1 with compile-time assert |
+| MP-032 | High | Sync | `Lagged` receiver crash → session death | remediation 4 | unit + integration coverage |
+| MP-033 | High | Companion | Replay/MAC gaps; shared signing vector across message kinds | remediation 5/6/6b | protocol v2: per-kind MAC vector, strict kind gate, oversized/empty frame rejection |
+| MP-034 | High | Media | Guest mpv rendered black: ffmpeg built without network protocols | remediation 23; commit `12efab6` | runtime built with network protocols; `real_range_server_playback_test` passes on macOS. **Windows parity assumed from identical flag, not exercised** |
+| MP-035 | Medium | Chrome mgmt | Sequenced test flakiness on shared process-global Chrome state | 2026-12-09 session | chrome provider suites green across repeated runs |
+| MP-036 | Medium | Chrome mgmt | Spurious "profile busy" right after lease release; unbounded lock wait | 2026-12-09 session | bounded 2 s retry; suite green 8× |
+| MP-037 | High | Test infra | Every test binary unlocked the *real* Keychain, popping dialogs and wedging the suite | 2026-12-09 session | `AppRuntime::new_with_emitter` uses fakes under `cfg(test)`; suite green 12× |
+| MP-038 | High | Companion | macOS accepted sockets inherit the listener's non-blocking flag → slow extension handshakes dropped unanswered | 2026-12-09 session | flag cleared; regression test red without fix |
+| MP-039 | Medium | YouTube embed | Loopback read timeout 500 ms (set once, not renewed) → delayed requests hit BrokenPipe | 2026-12-09 session | 5 s per-connection timeout; suite green |
+| MP-040 | Medium | Sync | Deadline ceiling + chunk_index overflow + attempts saturation in transfer/cache paths | remediation 10/12/13/16 | unit tests |
+| MP-041 | Low | Quality | `mpv_set_option` handle leak (code-review only); clippy nonminimal_bool; README test guidance wrong | remediation 14/21/22 | clippy `-D warnings` clean |
+| MP-042 | Medium | Sync | SequenceTracker reorder window could be abused to bypass the strict watermark | ADV (audit §2) | strict watermark enforced at the choke point; mutation-tested |
+| MP-043 | Medium | QUIC | Stale session generations could cross-authenticate | ADV | generation rejection tests |
+| MP-044 | Medium | Chrome | Chrome process-tree cleanup leak (zombie renderer after abort) | ADV | process-tree kill test |
+| MP-045 | Medium | Release | Version gate lived in a `workflow_dispatch`-only workflow and could be bypassed by the release path | ADV-03; AUD-09 | `release.yml` now `uses: ./.github/workflows/version-consistency.yml` and `needs:` it before building |
+| MP-046 | High | Supply chain | Shipped Windows `mpv-2.dll` was downloaded with **no integrity check** | ADV-08 | SHA-256 pin in `build.yml`/`release.yml`: "Refusing to stage an unverified DLL" |
+| MP-047 | Medium | Release | Release script masked a libmpv staging failure → could ship a degraded installer | ADV-06 | staging failure now fails the job |
+| MP-048 | Medium | Sync | Uncalibrated drift projection (`recalibrate_window` ignored → negative drift applied) | ADV-01 family | three red-first tests, mutation-controlled |
+
+## M0B adversarial re-audit — verification of register entries (2026-12-09)
+
+Fresh audit of `integration/m0a-baseline` @ `12efab6` plus the uncommitted
+2026-12-09 session fixes. Full method, evidence and prioritised repair order
+live in `docs/M0B_REPORT.md`. Summary of what this re-audit changed:
+
+**Confirmed still accurate against current source**
+- MP-001/002/003/004/040/042/048 (sync family): drift/consensus/state-machine
+  re-read — `DriftCorrection` refuses uncalibrated correction, `V1_PARTICIPANT_COUNT = 2`
+  asserted, transfer validates `payload.len() == chunk_len(manifest, index)`
+  before writes (`media/transfer/mod.rs:245,266`).
+- MP-006, MP-007, MP-008: re-run — link still broken; prettier drift now 85
+  files; `pnpm audit --prod` reports **no known vulnerabilities** (all
+  advisories dev-only).
+- MP-015 (guest presenting host device id): guard present at `network/quic.rs:2562`.
+- MP-023 gate: Provider Shared mode still pinned off — `shared_available: false`
+  at `providers/sync.rs:316`, tests pin it.
+- MP-031: unauthenticated-peer isolation and duplicate/replay sequence gates
+  present (`validate_authenticated_sequence`, `quic.rs:2508`; tests
+  `quic.rs:3571,4045`).
+- MP-038/039: fixes intact (`companion.rs:235-237` non-blocking clear +
+  10 s socket timeouts; youtube embed 5 s per-connection timeout).
+- MP-003/F49: range server bounds + fd-exhaustion non-panic path intact
+  (`media/stream/range_server.rs:245`).
+
+**New findings (M1A)**: MP-050 (above) — QUIC accept-loop resource bound. No other new critical or high defect found; M1A re-verified MP-031 (pre-auth event gate), MP-15 (host-id binding), MP-16 (host-side invite expiry), MP-18 (single peer slot) and per-command sender+sequence binding still hold in `network/quic.rs`.
+
+**M1B re-audit result**: MP-051/MP-051a/MP-052 (above) — dependency and history findings; the companion stack (base64url keys, full-payload MAC with `sequence`+`kind` bound, protocol v2 check, persisted sequence, 32 KiB frame cap, worker-suspension recovery, constrained capabilities) and URL validation (`safe_url`: scheme allow-list, no credentials, no private/loopback in remote links) re-verified with their existing regression tests; no new defect found. `pnpm audit --prod` is clean.
+
+**New findings (M2A)**: MP-053 (suffix ranges), MP-054 (guest-side source-integrity binding), MP-055 (track-selection gap, open) — see `docs/M2A_REPORT.md` for the full Local Perfect playback-path audit and verification evidence.
+
+**Disproven / downgraded**: none — every M0A entry checked matched current
+source.
+
+**Not runnable in this environment (unchanged)**
+- `cargo audit`: advisory-db fetch is blocked by the workspace sandbox
+  (lock-file error); no RustSec scan this batch.
+- Real-provider acceptance rows in `PROVIDER_VERIFICATION_CHECKLIST.md`:
+  current counts 17 BLOCKED / 2 LIVE-VERIFIED / 1 UNVERIFIED (needs signed-in
+  provider accounts; not present).
+- `docs/ONBOARDING_MANUAL_CHECKLIST.md`: 36 UNVERIFIED / 20 AUTOMATED /
+  8 REASONED / 3 LIVE of 66 rows — physical onboarding proof outstanding.
+- GitHub Actions evidence (MP-024): still no `GH_TOKEN` in this workspace.
+
+**Updated test baseline (all run 2026-12-09 on the current tree)**
+- `npx vitest run` — 477 passed / 0 failed.
+- `npx tsc --noEmit` — exit 0. `npx eslint . --max-warnings=0` — exit 0.
+- `cargo test --lib --offline -- --test-threads=1` — 758 passed / 0 failed /
+  5 ignored.
+- All 16 integration binaries (`--test-threads=1`) — 99 passed / 0 failed,
+  including `real_audio_test`, `real_playback_smoke_test`,
+  `real_range_server_playback_test`, `real_native_surface_e2e`,
+  `real_sw_render_test`, `real_eof_detection_test`.
+- `cargo clippy --all-targets --all-features --offline -- -D warnings` — exit 0.
+  `cargo fmt --check` — exit 0.
+- `cargo build --release --offline` — exit 0 (finished, optimized).
+- `pnpm audit --prod` — no known vulnerabilities.
+
+## Where the user-named audit topics live
+
+- **Generic-link dispatch** → MP-021 context: `GenericProviderAdapter` targets a single visible tab and refuses to guess (`BATCH6_SUBSCRIPTION_PROVIDER_REPORT.md`); catalogue-vs-generic-error signal (S11) unverified; the no-universal-compatibility statement lives in `COMPATIBILITY_MATRIX.md`.
+- **Companion security** → MP-030/033/038/005.
+- **macOS HTTP playback** → MP-034 (fixed via `12efab6`).
+- **Range-server memory** → MP-003.
+- **QUIC authentication** → MP-031/043.
+- **Retry handling** → MP-004/040.
+- **Synchronization** → MP-001/002/012/042/048.
+- **Friend invitations** → pairing key fix MP-030; invitation expiry tested (`MP-FRIEND-*` codes); remaining gap is physical only (MP-020).
+- **Safari** → out of scope for V1 (see `COMPATIBILITY_MATRIX.md`); managed Chrome is the only sanctioned browser surface.
+- **Provider readiness** → MP-021; `PROVIDER_BASELINE_AUDIT.md`.
+- **Release integrity** → MP-045/046/047/014.

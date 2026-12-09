@@ -1,0 +1,65 @@
+# Movie Party — Feature Completeness Matrix
+
+Created 2026-12-09 by batch M0A. Statuses use the evidence classes from
+`MASTER_ROADMAP.md`. "Verified" always means: named test or physical run on
+this machine. PRD phase references in brackets.
+
+## Core cinema
+
+| Feature | PRD phase | Status | Evidence |
+|---|---|---|---|
+| Local playback (libmpv) incl. seek/pause/EOF | 3 | IMPLEMENTED AND VERIFIED | `real_range_server_playback_test`, `real_audio_test`, `real_eof_detection_test` |
+| Hardware/native-surface render | 3 | IMPLEMENTED AND VERIFIED (macOS) | `real_native_surface_e2e`, `real_sw_render_test` |
+| Local media identification | 4 | IMPLEMENTED BUT NOT PHYSICALLY VERIFIED | automated suites |
+| SQLite local storage + migrations | 0 | IMPLEMENTED AND VERIFIED | bundled rusqlite; migration tests |
+| Cinema UI (theatre view, overlays) | 11 | IMPLEMENTED BUT NOT PHYSICALLY VERIFIED | vitest component tests only |
+
+## Networking & synchronization
+
+| Feature | PRD phase | Status | Evidence |
+|---|---|---|---|
+| Tailscale detection/connect | 1 | IMPLEMENTED BUT NOT PHYSICALLY VERIFIED | `tailscale_probe` loopback; no real tailnet run (MP-020) |
+| QUIC transport | 1 | IMPLEMENTED BUT NOT PHYSICALLY VERIFIED | loopback framing tests; authentication gate proven (MP-031) |
+| Sync state machine + consensus | 2, 7 | IMPLEMENTED BUT NOT PHYSICALLY VERIFIED | 763 lib tests; two-device run outstanding |
+| Strict local sync / drift guard | 7, 8 | IMPLEMENTED BUT NOT PHYSICALLY VERIFIED | ADV fixes MP-001/002/048; physical proof outstanding |
+| P2P file transfer | 5 | IMPLEMENTED BUT NOT PHYSICALLY VERIFIED | transfer acceptance tests on loopback |
+| Cache-backed streaming | 6 | IMPLEMENTED AND VERIFIED (loopback) | range-server tests |
+| Network-aware preload | 8 | IMPLEMENTED BUT NOT PHYSICALLY VERIFIED | unit tests |
+| Scheduling | 9 | IMPLEMENTED BUT NOT PHYSICALLY VERIFIED | schedule acceptance tests |
+| Chat & reactions | 12 | IMPLEMENTED BUT NOT PHYSICALLY VERIFIED | vitest + Rust suites |
+| Ghost & privacy modes | 13 | IMPLEMENTED BUT NOT PHYSICALLY VERIFIED | acceptance tests §106/107 |
+| Calling (QUIC) + adaptive camera | 14, 15 | IMPLEMENTED BUT NOT PHYSICALLY VERIFIED | call transport tests |
+
+## Providers
+
+| Feature | PRD phase | Status | Evidence |
+|---|---|---|---|
+| Managed Chrome launcher/profiles | 16 | IMPLEMENTED AND VERIFIED (macOS, automated) | chrome suites; Y1 live-verified |
+| Browser extension (MV3) + companion host | 16 | IMPLEMENTED AND VERIFIED (protocol) | 6 host tests; extension vitest; physical pairing outstanding |
+| YouTube adapter + IFrame driver | 18 | IMPLEMENTED AND VERIFIED (macOS, real page once) | Y1 LIVE-VERIFIED 2026-10-26 |
+| Netflix adapter | 17, 19 | IMPLEMENTED BUT NOT PHYSICALLY VERIFIED | S-rows BLOCKED (MP-021) |
+| Prime Video adapter | 17, 19 | IMPLEMENTED BUT NOT PHYSICALLY VERIFIED | S-rows BLOCKED |
+| JioHotstar adapter | 17, 19 | IMPLEMENTED BUT NOT PHYSICALLY VERIFIED | S-rows BLOCKED |
+| Generic link adapter | 17 | PARTIALLY IMPLEMENTED | single-visible-tab design; refuses to guess; catalogue-vs-error signal (S11) UNVERIFIED |
+| Provider Shared (screen capture) | 20, 21, 23–25 | GATED OFF (NOT IMPLEMENTED for V1) | `shared_available: false` at `providers/sync.rs:316`; MP-013 |
+
+## Release engineering
+
+| Feature | PRD phase | Status | Evidence |
+|---|---|---|---|
+| macOS build (release) | 0 | IMPLEMENTED AND VERIFIED | `cargo build --release` exit 0, binary launches |
+| Windows build (CI) | 0 | IMPLEMENTED BUT NOT PHYSICALLY VERIFIED | CI run `35508509335` green 2026-10; no human Windows use |
+| Version consistency gate | — | IMPLEMENTED AND VERIFIED | `release.yml` needs `version-consistency.yml` (MP-045) |
+| DLL integrity pinning | — | IMPLEMENTED AND VERIFIED | SHA-256 refusal in workflows (MP-046) |
+| Signing | 32 | PARTIALLY IMPLEMENTED | ad-hoc only (`signingIdentity: "-"`) |
+| Notarization | 32 | NOT IMPLEMENTED | needs Apple Developer ID (MP-014) |
+| Auto-updater | 32 | NOT IMPLEMENTED | no `tauri-plugin-updater` (MP-014) |
+| Resilience/chaos suites | 28 | IMPLEMENTED AND VERIFIED (loopback) | chaos tests §103 |
+| 10 Mbps certification | 29 | NOT IMPLEMENTED | MP-023 |
+| Cross-platform regression pass | 30 | PARTIALLY IMPLEMENTED | CI green; no physical Windows/macOS pair run |
+
+## Post-V1 backlog (must not interfere with V1)
+
+Hardware encoding [22] · Automatic quality control [26] · vBrowser R&D [27] ·
+V2 possibilities [§112]. Tracked in `MASTER_ROADMAP.md` as M11; none may be
+started while M0–M10 acceptance criteria are open.
