@@ -5271,12 +5271,12 @@ input[type=range].mp-range::-webkit-slider-thumb {
 .provider-create-sources [data-testid^="source-"] h3 { font-size: 20px; }
 .provider-create-sources [data-testid^="source-"] p { font-size: 12px; margin-top: 4px; }
 .provider-create-panel { overflow-y: auto; padding-bottom: 24px; }
-.provider-chooser { color: #f4f1fa; display: grid; gap: 16px; padding: 0 8px 24px; min-width: 0; }
+.provider-chooser { color: #ede9f7; display: grid; gap: 16px; padding: 0 8px 24px; min-width: 0; }
 .provider-chooser h2 { font-size: 24px; font-weight: 600; line-height: 1.3; }
 .provider-chooser h3 { font-size: 18px; font-weight: 600; line-height: 1.4; }
-.provider-chooser p { color: #c6bed5; font-size: 14px; line-height: 1.6; }
+.provider-chooser p { color: rgba(237, 233, 247, 0.55); font-size: 14px; line-height: 1.6; }
 .provider-chooser label { font-size: 14px; font-weight: 600; }
-.provider-chooser select, .provider-chooser input { width: 100%; min-height: 44px; padding: 10px 12px; color: #f4f1fa; background: #171322; border: 1px solid #5c526b; border-radius: 10px; font: inherit; }
+.provider-chooser select, .provider-chooser input { width: 100%; min-height: 44px; padding: 10px 12px; color: #ede9f7; background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.10); border-radius: 12px; font: inherit; }
 .provider-chooser input::placeholder { color: #bdb3ce; }
 .provider-chooser :is(button, input, select):focus-visible { outline: 2px solid #c4a4ff; outline-offset: 3px; }
 .provider-chooser button:disabled { cursor: not-allowed; opacity: 0.55; }
@@ -5638,4 +5638,135 @@ input[type=range].mp-range::-webkit-slider-thumb {
 }
 .onboarding-connected {
   background: #2c1b2b;
+}
+
+/* ---------------------------------------------------------------------------
+   Provider chooser — brought onto the app's own type and colour scale.
+   The panel previously carried its own palette (#c6bed5 / #171322 / #5c526b)
+   and a native <select>, which read as a different application.
+   --------------------------------------------------------------------------- */
+.pc-head {
+  display: grid;
+  gap: 8px;
+  padding-bottom: 4px;
+}
+.pc-eyebrow {
+  margin: 0;
+  font-size: 11px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: rgba(237, 233, 247, 0.42);
+}
+.provider-chooser .pc-title {
+  margin: 0;
+  font-family: "Cormorant Garamond", Georgia, "Times New Roman", serif;
+  font-size: 34px;
+  font-weight: 400;
+  line-height: 1.05;
+  letter-spacing: -0.01em;
+  color: #ede9f7;
+}
+.provider-chooser .pc-sub {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: rgba(237, 233, 247, 0.5);
+}
+.provider-chooser .pc-label {
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: rgba(237, 233, 247, 0.42);
+}
+.pc-providers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.pc-provider {
+  min-height: 40px;
+  padding: 0 18px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.03);
+  color: rgba(237, 233, 247, 0.72);
+  font-size: 12px;
+  letter-spacing: 0.1em;
+  cursor: pointer;
+  transition:
+    border-color 140ms ease,
+    background 140ms ease,
+    color 140ms ease;
+}
+.pc-provider:hover:not(:disabled) {
+  border-color: rgba(196, 164, 255, 0.45);
+  color: #ede9f7;
+}
+.pc-provider.is-selected {
+  border-color: rgba(196, 164, 255, 0.75);
+  background: rgba(159, 122, 234, 0.16);
+  color: #f4f1fa;
+}
+.pc-provider:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.provider-chooser .pc-help {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: rgba(237, 233, 247, 0.45);
+}
+.pc-block-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+}
+.pc-num {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  border: 1px solid rgba(196, 164, 255, 0.45);
+  color: #c4a4ff;
+  font-size: 11px;
+  line-height: 1;
+}
+.provider-chooser .pc-block-head h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 500;
+  color: #ede9f7;
+}
+.pc-evidence summary {
+  font-size: 11.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: rgba(237, 233, 247, 0.35);
+  cursor: pointer;
+}
+
+.runtime-required {
+  min-height: 100vh;
+  display: grid;
+  place-content: center;
+  gap: 12px;
+  padding: 32px;
+  text-align: center;
+  background: var(--mp-bg);
+  color: #ede9f7;
+}
+.runtime-required h1 {
+  margin: 0;
+  font-size: 28px;
+  letter-spacing: 0.02em;
+}
+.runtime-required p {
+  margin: 0 auto;
+  max-width: 42ch;
+  color: rgba(237, 233, 247, 0.6);
+  line-height: 1.5;
 }

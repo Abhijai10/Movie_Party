@@ -1,13 +1,17 @@
 use std::{
     cmp::Ordering,
     collections::{BinaryHeap, HashSet},
+    io::Read,
     sync::Arc,
 };
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde::{Deserialize, Serialize};
 
-use crate::media::{cache::chunk_len, manifest::MediaManifest};
+use crate::media::{
+    cache::{chunk_len, SparseCache},
+    manifest::{MediaManifest, FINGERPRINT_EDGE_BYTES},
+};
 
 pub const CHUNK_MAGIC: &[u8; 4] = b"MPCK";
 pub const CHUNK_STREAM_VERSION: u8 = 1;
@@ -65,6 +69,10 @@ pub enum TransferError {
     HashMismatch,
     #[error("MP-MEDIA-002 chunk stream is malformed")]
     MalformedChunk,
+    #[error("MP-MEDIA-005 the host's copy of the movie changed during transfer")]
+    SourceChanged,
+    #[error("MP-MEDIA-002 cache could not be read back for verification")]
+    CacheUnreadable,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -344,6 +352,84 @@ fn chunk_hash(payload: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(blake3::hash(payload).as_bytes())
 }
 
+/// Outcome of binding the cached bytes to the manifest's content hashes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceIntegrity {
+    /// The checked bytes match the hashes recorded when the host prepared
+    /// the movie.
+    Verified,
+    /// The bytes for the check are not in the cache yet (edge regions not
+    /// contiguous, or the film is still downloading).
+    NotYetContiguous,
+}
+
+/// Verify the guest's cached copy against the content hashes in the manifest,
+/// so a host file that is replaced mid-transfer is caught instead of being
+/// spliced into the guest's cache.
+///
+/// Checks only the leading and trailing [`FINGERPRINT_EDGE_BYTES`] once they
+/// are contiguous, at bounded cost. The manifest's `full_hash` covers the
+/// whole film for the complete check, which [`verify_source_complete`] does.
+pub fn verify_source_transfer(
+    cache: &SparseCache,
+    manifest: &MediaManifest,
+) -> Result<SourceIntegrity, TransferError> {
+    let edge = manifest.file_size.min(FINGERPRINT_EDGE_BYTES);
+    let mut checked = false;
+    for (start, expected) in [
+        (0, &manifest.quick_fingerprint.first_hash),
+        (
+            manifest.file_size.saturating_sub(edge),
+            &manifest.quick_fingerprint.last_hash,
+        ),
+    ] {
+        let Some(bytes) = cache
+            .read_range(start, edge)
+            .map_err(|_| TransferError::CacheUnreadable)?
+        else {
+            continue;
+        };
+        if chunk_hash(&bytes) != *expected {
+            return Err(TransferError::SourceChanged);
+        }
+        checked = true;
+    }
+
+    Ok(if checked {
+        SourceIntegrity::Verified
+    } else {
+        SourceIntegrity::NotYetContiguous
+    })
+}
+
+/// Hash the fully transferred file and compare with the manifest.
+///
+/// Reads the data file directly instead of going through the cache so a large
+/// film does not stall the loopback range server behind the cache mutex. Only
+/// call once [`SparseCache::complete`] is true: every chunk is written and
+/// nothing is being written concurrently.
+pub fn verify_source_complete(
+    data_path: &std::path::Path,
+    expected_hash: &str,
+) -> Result<(), TransferError> {
+    let mut file = std::fs::File::open(data_path).map_err(|_| TransferError::CacheUnreadable)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|_| TransferError::CacheUnreadable)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    if URL_SAFE_NO_PAD.encode(hasher.finalize().as_bytes()) != expected_hash {
+        return Err(TransferError::SourceChanged);
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct QueuedChunk(ChunkRequest);
 
@@ -367,9 +453,80 @@ impl PartialOrd for QueuedChunk {
 mod tests {
     use super::{
         build_chunk_packet, decode_chunk_stream, encode_chunk_stream, validate_chunk_packet,
-        ChunkPriority, ChunkRequest, ChunkScheduler, TransferError,
+        verify_source_complete, verify_source_transfer, ChunkPriority, ChunkRequest,
+        ChunkScheduler, SourceIntegrity, TransferError,
     };
-    use crate::media::manifest::{MediaManifest, QuickFingerprint};
+    use crate::media::cache::SparseCache;
+    use crate::media::manifest::{build_manifest, MediaManifest, QuickFingerprint};
+
+    /// Open a cache for a manifest built from `contents` on disk and write the
+    /// cache's chunks from `served` (what a host would send).
+    fn cache_for(
+        contents: &[u8],
+        served: &[u8],
+    ) -> (SparseCache, MediaManifest, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(uuid::Uuid::now_v7().to_string());
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let media = dir.join("movie.bin");
+        std::fs::write(&media, contents).expect("media");
+        let manifest = build_manifest(&media).expect("manifest");
+        let root = dir.join("cache");
+        let mut cache = SparseCache::open(&root, manifest.clone()).expect("cache");
+        cache.write_chunk(0, served).expect("chunk");
+        (cache, manifest, media)
+    }
+
+    #[test]
+    fn verifies_transferred_bytes_against_the_manifest_hashes() {
+        let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let (cache, manifest, _media) = cache_for(&payload, &payload);
+
+        assert_eq!(
+            verify_source_transfer(&cache, &manifest).expect("integrity"),
+            SourceIntegrity::Verified
+        );
+        verify_source_complete(&cache.data_path(), &manifest.full_hash).expect("complete hash");
+    }
+
+    #[test]
+    fn detects_a_host_file_replaced_during_transfer() {
+        // Same length, different bytes: what a host serves no longer matches
+        // the hashes recorded when the movie was prepared.
+        let original: Vec<u8> = vec![0x11; 4096];
+        let replacement: Vec<u8> = vec![0x22; 4096];
+        let (cache, manifest, _media) = cache_for(&original, &replacement);
+
+        assert!(matches!(
+            verify_source_transfer(&cache, &manifest),
+            Err(TransferError::SourceChanged)
+        ));
+        assert!(matches!(
+            verify_source_complete(&cache.data_path(), &manifest.full_hash),
+            Err(TransferError::SourceChanged)
+        ));
+    }
+
+    #[test]
+    fn defers_the_edge_check_until_the_edge_is_contiguous() {
+        // Two chunks; only the first has arrived. The 2 MiB edge region
+        // needs both, so the check reports "not yet" instead of a spurious
+        // failure (or a false pass).
+        let dir = std::env::temp_dir().join(uuid::Uuid::now_v7().to_string());
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let media = dir.join("movie.bin");
+        let contents: Vec<u8> = (0..2 * 1_048_576u32).map(|i| (i % 200) as u8).collect();
+        std::fs::write(&media, &contents).expect("media");
+        let manifest = build_manifest(&media).expect("manifest");
+        let mut cache = SparseCache::open(dir.join("cache"), manifest.clone()).expect("cache");
+        cache
+            .write_chunk(0, &contents[..1_048_576])
+            .expect("chunk 0");
+
+        assert_eq!(
+            verify_source_transfer(&cache, &manifest).expect("integrity"),
+            SourceIntegrity::NotYetContiguous
+        );
+    }
 
     #[test]
     fn validates_and_round_trips_chunk_stream() {

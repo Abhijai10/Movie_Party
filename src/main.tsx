@@ -10,10 +10,25 @@ if (!rootElement) {
   throw new Error("Movie Party root element was not found.");
 }
 
+// The shell talks to the Rust half through the Tauri IPC bridge. Served as a
+// plain web page there is no bridge, so mounting it would throw on the first
+// snapshot, event or deep-link call. Say what is missing instead.
+const hasDesktopRuntime = "__TAURI_INTERNALS__" in window;
+
 createRoot(rootElement).render(
   <StrictMode>
     <ErrorBoundary>
-      <App />
+      {hasDesktopRuntime ? (
+        <App />
+      ) : (
+        <div className="runtime-required" role="status">
+          <h1>Movie Party</h1>
+          <p>
+            This preview is the web build. Open the Movie Party desktop app on this computer to
+            reach your cinema.
+          </p>
+        </div>
+      )}
     </ErrorBoundary>
   </StrictMode>,
 );

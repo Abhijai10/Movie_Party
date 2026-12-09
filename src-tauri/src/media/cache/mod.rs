@@ -193,6 +193,12 @@ impl SparseCache {
         self.chunk_map.missing_chunks()
     }
 
+    /// Path of the sparse data file, for whole-file verification reads that
+    /// must not block the range server behind the cache mutex.
+    pub fn data_path(&self) -> PathBuf {
+        self.root.join(CACHE_DATA_FILE)
+    }
+
     fn persist_chunk_map(&self) -> Result<(), CacheError> {
         fs::write(
             self.root.join(CACHE_CHUNK_MAP_FILE),
@@ -294,6 +300,49 @@ mod tests {
         // at byte 0 has a healthy contiguous run ahead of it.
         assert_eq!(cache.bytes_available(), 8);
         assert_eq!(cache.contiguous_bytes_from(0), 8);
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn reads_across_the_four_gibibyte_boundary() {
+        // Files larger than 4 GiB are an explicit M2A requirement: the byte
+        // offset must stay u64 everywhere (no u32 truncation at seek time).
+        const CHUNK: usize = crate::media::manifest::DEFAULT_CHUNK_SIZE_BYTES as usize;
+        let five_gib = 5 * 1024 * 1024 * 1024u64;
+        let manifest = MediaManifest {
+            media_id: "large".to_string(),
+            filename: "big.mkv".to_string(),
+            file_size: five_gib,
+            container: None,
+            full_hash: "hash".to_string(),
+            quick_fingerprint: crate::media::manifest::QuickFingerprint {
+                file_size: five_gib,
+                first_hash: "first".to_string(),
+                last_hash: "last".to_string(),
+            },
+            chunk_size: CHUNK as u64,
+            chunk_count: five_gib / CHUNK as u64,
+        };
+        let root = std::env::temp_dir().join(Uuid::now_v7().to_string());
+        let mut cache = SparseCache::open(&root, manifest).expect("open");
+
+        // Chunk 4095 ends exactly at 4 GiB; chunk 4096 starts there. The
+        // data file is sparse, so this allocates only the two written chunks.
+        let boundary_chunk = (4 * 1024 * 1024 * 1024u64) / CHUNK as u64;
+        cache
+            .write_chunk(boundary_chunk - 1, &vec![0xAB; CHUNK])
+            .expect("chunk before 4 GiB");
+        cache
+            .write_chunk(boundary_chunk, &vec![0xCD; CHUNK])
+            .expect("chunk after 4 GiB");
+
+        let bytes = cache
+            .read_range(4 * 1024 * 1024 * 1024 - 10, 20)
+            .expect("read")
+            .expect("range available");
+        assert_eq!(&bytes[..10], &[0xAB; 10]);
+        assert_eq!(&bytes[10..], &[0xCD; 10]);
+
         fs::remove_dir_all(&root).expect("cleanup");
     }
 }

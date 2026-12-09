@@ -57,6 +57,22 @@ pub fn parse_http_range(value: &str, file_size: u64) -> Result<RangeRequest, Str
         .strip_prefix("bytes=")
         .ok_or(StreamError::InvalidRange)?;
     let (start, end) = range.split_once('-').ok_or(StreamError::InvalidRange)?;
+
+    // Suffix form `bytes=-N`: the last N bytes (RFC 9110 §14.1.2). Demuxers
+    // probe the tail of an MP4 whose index (moov atom) sits at the end of the
+    // file; rejecting the probe made the source look non-seekable.
+    if start.is_empty() {
+        let n = end.parse::<u64>().map_err(|_| StreamError::InvalidRange)?;
+        if n == 0 || file_size == 0 {
+            return Err(StreamError::InvalidRange);
+        }
+        let start = file_size.saturating_sub(n.min(file_size));
+        return Ok(RangeRequest {
+            start,
+            end_inclusive: file_size - 1,
+        });
+    }
+
     let start = start
         .parse::<u64>()
         .map_err(|_| StreamError::InvalidRange)?;
@@ -141,6 +157,29 @@ mod tests {
         assert_eq!(range.start, 4);
         assert_eq!(range.end_inclusive, 7);
         assert_eq!(range.len(), 4);
+    }
+
+    #[test]
+    fn suffix_range_selects_the_last_n_bytes() {
+        // MP4 files with the index (moov) at the end are probed with a
+        // suffix range; rejecting it made the source look non-seekable.
+        let range = parse_http_range("bytes=-5", 12).expect("suffix range");
+
+        assert_eq!(range.start, 7);
+        assert_eq!(range.end_inclusive, 11);
+
+        // A suffix longer than the file selects the whole representation
+        // (RFC 9110 §14.1.2).
+        let whole = parse_http_range("bytes=-99", 12).expect("oversized suffix");
+        assert_eq!(whole.start, 0);
+        assert_eq!(whole.end_inclusive, 11);
+    }
+
+    #[test]
+    fn rejects_unsatisfiable_suffix_ranges() {
+        assert!(parse_http_range("bytes=-0", 12).is_err());
+        assert!(parse_http_range("bytes=-5", 0).is_err());
+        assert!(parse_http_range("bytes=-", 12).is_err());
     }
 
     #[test]

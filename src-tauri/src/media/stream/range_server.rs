@@ -323,8 +323,13 @@ fn handle_connection(
                 }
             }
             Err(_) => {
-                let _ = stream
-                    .write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n");
+                // RFC 9110 §14.4: a 416 carries the current length so the
+                // client can retry with an in-range request.
+                let response = format!(
+                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\n\r\n",
+                    manifest.file_size
+                );
+                let _ = stream.write_all(response.as_bytes());
             }
         },
         None => {
