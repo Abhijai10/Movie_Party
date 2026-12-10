@@ -27,6 +27,12 @@ export const CAMERA_CARD_MIN_PX = 120;
 export const CAMERA_CARD_MAX_PX = 360;
 /** Default card height: 16:9 stage for the default width plus the header. */
 export const CAMERA_CARD_DEFAULT_HEIGHT_PX = 190;
+/**
+ * Voice-only calls have no stage to show. Keeping the 16:9 hole would hide a
+ * film behind an empty rectangle, so the card collapses to a header-height
+ * bar: name, mute state and controls, nothing else.
+ */
+export const VOICE_CARD_DEFAULT_HEIGHT_PX = 68;
 /** Height clamp: the header row must stay visible and the card stays
  * meaningfully smaller than the movie surface. */
 export const CAMERA_CARD_MIN_HEIGHT_PX = 150;
@@ -42,7 +48,9 @@ export type RemoteCallPresentation = {
 
 const tileMargin = 12;
 
-export function createCallTileSessionState(): CallTileSessionState {
+export function createCallTileSessionState(
+  mode: "VIDEO_VOICE" | "VOICE_ONLY" | "OFF" = "VIDEO_VOICE",
+): CallTileSessionState {
   const viewportWidth = typeof window === "undefined" ? 1280 : window.innerWidth;
   // §28: top-right 24px margin default; a persisted location wins.
   const fallback = { x: viewportWidth - CAMERA_CARD_DEFAULT_PX - 24, y: 24 };
@@ -51,8 +59,40 @@ export function createCallTileSessionState(): CallTileSessionState {
     isMinimized: false,
     isHidden: false,
     sizePx: CAMERA_CARD_DEFAULT_PX,
-    heightPx: CAMERA_CARD_DEFAULT_HEIGHT_PX,
+    heightPx: defaultCallTileHeight(mode),
   };
+}
+
+/**
+ * The default card height for a call mode.
+ *
+ * A voice-only call has no video stage, so reserving one would cover the film
+ * for nothing. A video call gets the 16:9 stage.
+ */
+export function defaultCallTileHeight(mode: "VIDEO_VOICE" | "VOICE_ONLY" | "OFF"): number {
+  return mode === "VOICE_ONLY" ? VOICE_CARD_DEFAULT_HEIGHT_PX : CAMERA_CARD_DEFAULT_HEIGHT_PX;
+}
+
+/**
+ * Follow a call-mode change without discarding a size the user chose.
+ *
+ * Only a card still at the default height for the PREVIOUS mode is resized;
+ * once someone drags the card to a height they like, switching voice → video
+ * must not silently undo that choice.
+ */
+export function withModeDefaultHeight(
+  session: CallTileSessionState,
+  previousMode: "VIDEO_VOICE" | "VOICE_ONLY" | "OFF",
+  nextMode: "VIDEO_VOICE" | "VOICE_ONLY" | "OFF",
+): CallTileSessionState {
+  if (session.heightPx !== defaultCallTileHeight(previousMode)) {
+    return session;
+  }
+  const nextHeight = defaultCallTileHeight(nextMode);
+  if (nextHeight === session.heightPx) {
+    return session;
+  }
+  return { ...session, heightPx: nextHeight };
 }
 
 /**

@@ -9,6 +9,7 @@ import {
   deriveRemoteCallPresentation,
   minimizeCallTile,
   restoreCallTile,
+  withModeDefaultHeight,
   type CallTileSessionState,
 } from "./callTileState";
 
@@ -23,6 +24,11 @@ type CallTileProps = {
   localStream: MediaStream | null;
   session: CallTileSessionState;
   onSessionChange: (next: CallTileSessionState) => void;
+  /**
+   * Current call mode. Voice-only has no video stage, so the card collapses to
+   * a bar instead of reserving a 16:9 hole over the film.
+   */
+  callMode?: "VIDEO_VOICE" | "VOICE_ONLY" | "OFF";
   /**
    * Bottom strip the tile must never cover (the cinema control dock with
    * the final action button). 0 = nothing reserved.
@@ -39,9 +45,24 @@ export function CallTile({
   localStream,
   session,
   onSessionChange,
+  callMode = "VIDEO_VOICE",
   reservedBottomPx = 0,
 }: CallTileProps) {
   const tileRef = useRef<HTMLElement>(null);
+  // Voice ↔ video switches resize a card that is still at a default height,
+  // and leave a height the user chose alone.
+  const previousMode = useRef(callMode);
+  useEffect(() => {
+    const previous = previousMode.current;
+    if (previous === callMode) {
+      return;
+    }
+    previousMode.current = callMode;
+    const next = withModeDefaultHeight(session, previous, callMode);
+    if (next !== session) {
+      onSessionChange(next);
+    }
+  }, [callMode, session, onSessionChange]);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
   const selfViewRef = useRef<HTMLVideoElement | null>(null);

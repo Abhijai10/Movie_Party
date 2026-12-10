@@ -1,16 +1,21 @@
 import { describe, expect, it } from "vitest";
 import {
+  CAMERA_CARD_DEFAULT_HEIGHT_PX,
   CAMERA_CARD_DEFAULT_PX,
+  VOICE_CARD_DEFAULT_HEIGHT_PX,
   clampCallTilePosition,
   clampCameraCardHeight,
   clampCameraCardSize,
   closeCallTileLocally,
+  createCallTileSessionState,
+  defaultCallTileHeight,
   deriveRemoteCallPresentation,
   loadCallTilePosition,
   minimizeCallTile,
   restoreCallTile,
   saveCallTilePosition,
   showCallTile,
+  withModeDefaultHeight,
   type CallTileSessionState,
 } from "./callTileState";
 
@@ -233,5 +238,31 @@ describe("F12 — growing the call tile must not cover the reserved dock strip",
   it("without a reserved strip the tile may sit at the bottom", () => {
     const grown = clampCallTilePosition({ x: 900, y: 620 }, viewport, large, 0);
     expect(grown.y).toBeGreaterThan(viewport.height - large.height - 60);
+  });
+});
+
+describe("M8A — the overlay gives the movie its area back", () => {
+  it("collapses a voice-only card to a bar and restores a default video card", () => {
+    expect(defaultCallTileHeight("VOICE_ONLY")).toBe(VOICE_CARD_DEFAULT_HEIGHT_PX);
+    expect(defaultCallTileHeight("VIDEO_VOICE")).toBe(CAMERA_CARD_DEFAULT_HEIGHT_PX);
+    // A voice-only bar must be clearly smaller than the video stage, or it
+    // has not freed any of the movie.
+    expect(VOICE_CARD_DEFAULT_HEIGHT_PX).toBeLessThan(CAMERA_CARD_DEFAULT_HEIGHT_PX / 2);
+  });
+
+  it("follows a mode change while the card is still at its default size", () => {
+    const video = createCallTileSessionState("VIDEO_VOICE");
+    const voice = withModeDefaultHeight(video, "VIDEO_VOICE", "VOICE_ONLY");
+    expect(voice.heightPx).toBe(VOICE_CARD_DEFAULT_HEIGHT_PX);
+    const back = withModeDefaultHeight(voice, "VOICE_ONLY", "VIDEO_VOICE");
+    expect(back.heightPx).toBe(CAMERA_CARD_DEFAULT_HEIGHT_PX);
+  });
+
+  it("never overrides a height the user chose", () => {
+    const resized: CallTileSessionState = {
+      ...createCallTileSessionState("VIDEO_VOICE"),
+      heightPx: 132,
+    };
+    expect(withModeDefaultHeight(resized, "VIDEO_VOICE", "VOICE_ONLY")).toBe(resized);
   });
 });
