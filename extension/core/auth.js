@@ -4,8 +4,18 @@
 export function decodeSecret(text) {
   if (typeof text !== "string") return null;
   const trimmed = text.trim();
-  if (trimmed.length !== 43 || !/^[A-Za-z0-9_-]+$/.test(trimmed)) return null;
-  const binary = atob(trimmed.replace(/-/g, "+").replace(/_/g, "/") + "=");
+  // Any unpadded base64url of any length is accepted here; the key-size
+  // invariant is checked on the decoded bytes, where it actually holds.
+  const body = trimmed.replace(/=+$/, "");
+  if (body.length === 0 || !/^[A-Za-z0-9_-]+$/.test(body)) return null;
+  const encoded = body.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = encoded + "=".repeat((4 - (encoded.length % 4)) % 4);
+  let binary;
+  try {
+    binary = atob(padded);
+  } catch {
+    return null;
+  }
   const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
   return bytes.length === 32 ? bytes : null;
 }
