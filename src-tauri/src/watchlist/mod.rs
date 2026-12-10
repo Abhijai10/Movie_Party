@@ -428,7 +428,8 @@ mod tests {
         removed.updated_at_ms = 2_000;
         removed.updated_by_device_id = "device-b".to_string();
 
-        let (merged, report) = merge_lists(std::slice::from_ref(&live), std::slice::from_ref(&removed));
+        let (merged, report) =
+            merge_lists(std::slice::from_ref(&live), std::slice::from_ref(&removed));
         assert_eq!(merged.len(), 1);
         assert!(merged[0].deleted);
         assert_eq!(report.changed, 1);

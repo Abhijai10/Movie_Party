@@ -139,9 +139,9 @@ pub fn sanitize_source_url(raw: &str) -> SanitizedUrl {
         Some(url) => {
             let had_credentials = !url.username().is_empty()
                 || url.password().is_some()
-                || url.query_pairs().any(|(key, _)| {
-                    CREDENTIAL_KEYS.contains(&key.to_ascii_lowercase().as_str())
-                })
+                || url
+                    .query_pairs()
+                    .any(|(key, _)| CREDENTIAL_KEYS.contains(&key.to_ascii_lowercase().as_str()))
                 || url
                     .query()
                     .map(|query| query.split('&').any(looks_like_credential_pair))
@@ -327,7 +327,7 @@ pub struct ResumeView {
 
 /// Keep the newest `MAX_RECORDED_SESSIONS` records; older ones are dropped.
 pub fn bound_candidates(mut candidates: Vec<ContinueCandidate>) -> Vec<ContinueCandidate> {
-    candidates.sort_by(|left, right| right.updated_at_ms.cmp(&left.updated_at_ms));
+    candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.updated_at_ms));
     candidates.truncate(MAX_RECORDED_SESSIONS);
     candidates
 }
@@ -389,7 +389,10 @@ mod tests {
             5_000,
         )
         .expect("valid");
-        assert_eq!(recorded.source_label, None, "the credential must not be stored");
+        assert_eq!(
+            recorded.source_label, None,
+            "the credential must not be stored"
+        );
 
         let decision = resume_decision(&recorded, |_| true);
         assert!(!decision.can_resume);
@@ -400,9 +403,15 @@ mod tests {
 
     #[test]
     fn a_clean_link_can_resume() {
-        let recorded = new_candidate(candidate("link", Some("https://example.com/player/42?ep=3")), 5_000)
-            .expect("valid");
-        assert_eq!(recorded.source_label.as_deref(), Some("https://example.com/player/42"));
+        let recorded = new_candidate(
+            candidate("link", Some("https://example.com/player/42?ep=3")),
+            5_000,
+        )
+        .expect("valid");
+        assert_eq!(
+            recorded.source_label.as_deref(),
+            Some("https://example.com/player/42")
+        );
         let decision = resume_decision(&recorded, |_| false);
         assert!(decision.can_resume);
         assert_eq!(decision.blocked, None);
@@ -410,8 +419,11 @@ mod tests {
 
     #[test]
     fn provider_sessions_are_never_reopened_automatically() {
-        let recorded = new_candidate(candidate("provider", Some("https://www.youtube.com/watch?v=abc")), 5_000)
-            .expect("valid");
+        let recorded = new_candidate(
+            candidate("provider", Some("https://www.youtube.com/watch?v=abc")),
+            5_000,
+        )
+        .expect("valid");
         let decision = resume_decision(&recorded, |_| true);
         assert!(!decision.can_resume);
         assert_eq!(decision.blocked, Some(BlockReason::UnknownSource));
@@ -440,19 +452,31 @@ mod tests {
     fn invalid_records_are_refused_with_mp_codes() {
         let mut blank = candidate("localFile", None);
         blank.media_title = "   ".to_string();
-        assert_eq!(new_candidate(blank, 1).unwrap_err(), ContinueWatchingError::EmptyTitle);
+        assert_eq!(
+            new_candidate(blank, 1).unwrap_err(),
+            ContinueWatchingError::EmptyTitle
+        );
 
         let mut bad_kind = candidate("ftp", None);
         bad_kind.source_kind = "ftp".to_string();
-        assert_eq!(new_candidate(bad_kind, 1).unwrap_err(), ContinueWatchingError::InvalidSourceKind);
+        assert_eq!(
+            new_candidate(bad_kind, 1).unwrap_err(),
+            ContinueWatchingError::InvalidSourceKind
+        );
 
         let mut zero = candidate("localFile", None);
         zero.position_ms = 0;
-        assert_eq!(new_candidate(zero, 1).unwrap_err(), ContinueWatchingError::InvalidPosition);
+        assert_eq!(
+            new_candidate(zero, 1).unwrap_err(),
+            ContinueWatchingError::InvalidPosition
+        );
 
         let mut past_end = candidate("localFile", None);
         past_end.position_ms = 9_000_000;
-        assert_eq!(new_candidate(past_end, 1).unwrap_err(), ContinueWatchingError::InvalidPosition);
+        assert_eq!(
+            new_candidate(past_end, 1).unwrap_err(),
+            ContinueWatchingError::InvalidPosition
+        );
     }
 
     #[test]

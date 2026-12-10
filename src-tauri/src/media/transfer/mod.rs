@@ -776,7 +776,7 @@ mod tests {
         };
         // Edge = 4 MiB = 4 chunks at each end of 16.
         for index in 0..16u64 {
-            let expected = index < 4 || index >= 12;
+            let expected = !(4..12).contains(&index);
             assert_eq!(
                 super::chunk_touches_source_edges(&manifest, index),
                 expected,
