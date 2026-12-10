@@ -796,9 +796,10 @@ impl LocalPlayer for MpvPlayer {
             _ => return None,
         };
         let ctx = self.render_ctx?;
-        // Pump events to keep the mpv core alive during playback. A short
-        // timeout prevents blocking the player lock for too long.
-        unsafe { (fns.mpv_wait_event)(handle, 0.01) };
+        // Pump events to keep the mpv core alive during playback. Non-blocking:
+        // the loop ticks every 30 ms anyway, and a 10 ms blocking wait held the
+        // player lock for a third of every tick, delaying pause/seek behind it.
+        unsafe { (fns.mpv_wait_event)(handle, 0.0) };
         self.ensure_render_buf(handle, &fns);
         // Ask mpv whether there is anything new to draw before copying a frame.
         // The render loop calls this ~33 times a second, and a paused or idle
