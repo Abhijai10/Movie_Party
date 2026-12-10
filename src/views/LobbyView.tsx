@@ -3,10 +3,11 @@ import { ProviderRoomStatus } from "../providers/ProviderRoomStatus";
 import { motion } from "framer-motion";
 import { ArrowLeft, ArrowRight, Film, MessageCircle, Users, Video } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type SyntheticEvent } from "react";
-import type { AppSnapshot } from "../backend/appRuntime";
+import type { AppSnapshot, StoredFriend } from "../backend/appRuntime";
 import { sendChatMessage } from "../backend/appRuntime";
 import { enqueueChatBubble, emptyBubbleQueue, type ChatBubbleQueue } from "../chat/bubbleQueue";
 import { InviteCard } from "../components/mp/InviteCard";
+import { PartyInviteFriends } from "../components/mp/PartyInviteFriends";
 import { ChatCompose } from "../components/mp/ChatOverlay";
 import { CinemaButton } from "../components/mp/CinemaButton";
 import { ParticipantCard } from "../components/mp/ParticipantCard";
@@ -30,6 +31,8 @@ type LobbyViewProps = {
   error?: string | null;
   callTileSession: CallTileSessionState;
   onCallTileSessionChange: (next: CallTileSessionState) => void;
+  /** Saved friends the host can prepare a room invitation for. */
+  friends?: readonly StoredFriend[];
 };
 
 function formatBytes(bytes: number): string {
@@ -48,6 +51,7 @@ export function LobbyView({
   error,
   callTileSession,
   onCallTileSessionChange,
+  friends = [],
 }: LobbyViewProps) {
   const [draft, setDraft] = useState("");
   const [isChatOpen, setIsChatOpen] = useState(false);
@@ -279,6 +283,13 @@ export function LobbyView({
             <ProviderRoomStatus snapshot={snapshot} onSnapshot={onSnapshot} />
           )}
           <InviteCard inviteCode={inviteCode} />
+          {isHost ? (
+            <PartyInviteFriends
+              friends={friends}
+              inviteCode={inviteCode}
+              hostName={host?.displayName ?? null}
+            />
+          ) : null}
 
           {isHost ? (
             <div className="flex items-center justify-between rounded-2xl p-4 bg-white/[0.02] border border-white/10">
