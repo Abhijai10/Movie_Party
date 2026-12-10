@@ -118,7 +118,11 @@ impl MediaCandidate {
     /// A short human label for the chooser, built from facts only (no page
     /// strings, which could be crafted to look like app copy).
     pub fn label(&self) -> String {
-        let kind = if self.is_audio() { "Audio track" } else { "Video" };
+        let kind = if self.is_audio() {
+            "Audio track"
+        } else {
+            "Video"
+        };
         let size = if self.is_audio() {
             String::new()
         } else if self.area >= 1_000_000 {
@@ -571,7 +575,9 @@ impl GenericRoomMedia {
     }
 
     pub fn capability_set(&self) -> Option<CapabilitySet> {
-        self.capabilities.as_ref().map(MediaCapabilities::capability_set)
+        self.capabilities
+            .as_ref()
+            .map(MediaCapabilities::capability_set)
     }
 }
 
@@ -865,7 +871,11 @@ impl GenericProviderAdapter {
     }
 
     pub fn seek_for(&self, id: u64, token: &str, seconds: f64) -> CdpCommand {
-        let target = if seconds.is_finite() { seconds.max(0.0) } else { 0.0 };
+        let target = if seconds.is_finite() {
+            seconds.max(0.0)
+        } else {
+            0.0
+        };
         evaluate_command(
             id,
             &targeted_expression(
@@ -1119,14 +1129,8 @@ mod tests {
             ..candidate("mp:t:bbbb22")
         };
 
-        assert_eq!(
-            exclusion_for(&hidden),
-            Some(CandidateExclusion::Hidden)
-        );
-        assert_eq!(
-            exclusion_for(&tiny),
-            Some(CandidateExclusion::TooSmall)
-        );
+        assert_eq!(exclusion_for(&hidden), Some(CandidateExclusion::Hidden));
+        assert_eq!(exclusion_for(&tiny), Some(CandidateExclusion::TooSmall));
         assert_eq!(decide(&[hidden, tiny]), DiscoveryOutcome::Empty);
     }
 
@@ -1152,7 +1156,10 @@ mod tests {
     #[test]
     fn one_plausible_player_is_selected_automatically() {
         let only = candidate("mp:t:abcd12");
-        assert_eq!(decide(&[only.clone()]), DiscoveryOutcome::Selected { candidate: only });
+        assert_eq!(
+            decide(std::slice::from_ref(&only)),
+            DiscoveryOutcome::Selected { candidate: only }
+        );
     }
 
     #[test]

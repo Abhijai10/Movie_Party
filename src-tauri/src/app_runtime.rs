@@ -887,8 +887,7 @@ impl ProviderPollTarget {
     fn identity_command(&self, command_id: u64) -> Option<crate::providers::chrome::CdpCommand> {
         match self {
             Self::Provider(provider) => Some(crate::providers::sync::media_identity_command(
-                *provider,
-                command_id,
+                *provider, command_id,
             )),
             // GENERIC_LINK rooms have no negotiated provider content identity.
             Self::Generic { .. } => None,
@@ -6527,13 +6526,11 @@ impl AppRuntime {
                                 action,
                             ),
                             None => match generic_token.as_deref() {
-                                Some(token) => {
-                                    crate::providers::sync::generic_command_for_target(
-                                        page.next_command_id(),
-                                        action,
-                                        token,
-                                    )
-                                }
+                                Some(token) => crate::providers::sync::generic_command_for_target(
+                                    page.next_command_id(),
+                                    action,
+                                    token,
+                                ),
                                 None => crate::providers::sync::generic_command_for_action(
                                     page.next_command_id(),
                                     action,
@@ -8788,28 +8785,28 @@ fn snapshot_from_state(state: &AppRuntimeState) -> AppSnapshot {
         player: state.player_snapshot.clone(),
         playback: {
             let view = state
-            .playback
-            .view(
-                state.player_snapshot.playback_rate,
-                state.player_snapshot.position_ms,
-                state.player_snapshot.duration_ms,
-            )
-            .unwrap_or_else(|| {
-                playback::PlaybackView::from_runtime(
-                    &state.provider.mode,
-                    state.provider.provider_id.as_deref(),
-                    &format!("{:?}", state.room_state).to_ascii_uppercase(),
-                    &state.player_snapshot.state,
+                .playback
+                .view(
+                    state.player_snapshot.playback_rate,
                     state.player_snapshot.position_ms,
                     state.player_snapshot.duration_ms,
-                    state.player_snapshot.playback_rate,
-                    state
-                        .media
-                        .as_ref()
-                        .map(|manifest| playback::MediaId::new(manifest.media_id.clone())),
-                    state.error.clone(),
                 )
-            });
+                .unwrap_or_else(|| {
+                    playback::PlaybackView::from_runtime(
+                        &state.provider.mode,
+                        state.provider.provider_id.as_deref(),
+                        &format!("{:?}", state.room_state).to_ascii_uppercase(),
+                        &state.player_snapshot.state,
+                        state.player_snapshot.position_ms,
+                        state.player_snapshot.duration_ms,
+                        state.player_snapshot.playback_rate,
+                        state
+                            .media
+                            .as_ref()
+                            .map(|manifest| playback::MediaId::new(manifest.media_id.clone())),
+                        state.error.clone(),
+                    )
+                });
             match state.generic_media.capability_set() {
                 Some(capabilities) if state.provider.mode == "GENERIC_LINK" => {
                     view.with_observed_capabilities(capabilities)

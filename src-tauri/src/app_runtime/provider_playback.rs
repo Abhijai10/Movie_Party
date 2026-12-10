@@ -895,16 +895,14 @@ impl AppRuntime {
         }
 
         let response = match self.with_generic_page(|page| {
-            let command =
-                crate::providers::sync::generic_discovery_command(page.next_command_id());
+            let command = crate::providers::sync::generic_discovery_command(page.next_command_id());
             page.execute(&command)
         }) {
             Ok(response) => response,
             Err(error) => {
                 let mut state = self.lock();
                 state.generic_media.phase = GenericMediaPhase::Unavailable;
-                state.generic_media.message =
-                    Some(format!("Could not inspect the page: {error}"));
+                state.generic_media.message = Some(format!("Could not inspect the page: {error}"));
                 state.generic_media.candidates.clear();
                 state.generic_media.selected = None;
                 state.generic_media.capabilities = None;
@@ -912,7 +910,8 @@ impl AppRuntime {
             }
         };
 
-        let Some(discovery) = crate::providers::generic::parse_discovery(&response["result"]["value"])
+        let Some(discovery) =
+            crate::providers::generic::parse_discovery(&response["result"]["value"])
         else {
             let mut state = self.lock();
             state.generic_media.phase = GenericMediaPhase::Unavailable;
@@ -941,8 +940,7 @@ impl AppRuntime {
                     state.generic_media.candidates = vec![candidate];
                     state.generic_media.selected = None;
                     state.generic_media.capabilities = None;
-                    state.provider.readiness =
-                        crate::providers::sync::ProviderReadiness::Ready;
+                    state.provider.readiness = crate::providers::sync::ProviderReadiness::Ready;
                 }
             }
         }
@@ -1029,15 +1027,11 @@ impl AppRuntime {
         &self,
         work: impl FnOnce(
             &mut crate::providers::chrome::CdpPageSession,
-        )
-            -> Result<T, crate::providers::chrome::ManagedChromeError>,
+        ) -> Result<T, crate::providers::chrome::ManagedChromeError>,
     ) -> Result<T, String> {
         let (session, generation) = {
             let mut state = self.lock();
-            (
-                state.chrome_session.take(),
-                state.chrome_generation,
-            )
+            (state.chrome_session.take(), state.chrome_generation)
         };
         let Some(mut session) = session else {
             return Err("the managed browser is not open".to_string());

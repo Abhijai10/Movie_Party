@@ -2,9 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     chrome::CdpCommand,
-    generic::{
-        unsupported_operation, GenericOperation, GenericProviderAdapter, MediaCapabilities,
-    },
+    generic::{unsupported_operation, GenericOperation, GenericProviderAdapter, MediaCapabilities},
     hotstar::{self, HotstarAdapter},
     netflix::{self, NetflixAdapter},
     prime::{self, PrimeAdapter},
