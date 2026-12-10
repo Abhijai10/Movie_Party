@@ -665,10 +665,19 @@ export async function createLocalParty(
    * longer find it (the "Create party does nothing" defect).
    */
   keepProviderSession = false,
+  /** M9B: when resuming, reopen the movie at this position instead of 0. */
+  startPositionMs?: number | null,
 ): Promise<AppSnapshot> {
+  const startPosition =
+    typeof startPositionMs === "number" && startPositionMs > 0
+      ? Math.round(startPositionMs)
+      : null;
   return invokeSnapshot("create_local_party", {
     mediaPath: mediaPath && mediaPath.trim().length > 0 ? mediaPath : null,
     keepProviderSession,
+    // Only present when resuming: the ordinary room payload stays exactly
+    // what older builds send, and the command treats an absent value as 0.
+    ...(startPosition != null ? { startPositionMs: startPosition } : {}),
   });
 }
 
@@ -1101,6 +1110,79 @@ export type WatchlistInput = {
   sourceKind: string;
   mediaId: string | null;
 };
+
+/** M9B: one interrupted party Home can offer to continue. */
+export type ContinueCandidate = {
+  sessionId: string;
+  mediaId: string | null;
+  mediaTitle: string;
+  sourceKind: string;
+  /** Sanitized source URL — credential-bearing URLs are never stored. */
+  sourceLabel: string | null;
+  positionMs: number;
+  durationMs: number | null;
+  participants: string[];
+  updatedAtMs: number;
+  roomId: string | null;
+};
+
+/** The candidate plus the availability decision already made by the backend. */
+export type ResumeView = ContinueCandidate & {
+  canResume: boolean;
+  blocked: "mediaMissing" | "privateLink" | "unknownSource" | "finished" | null;
+};
+
+/** What the UI records when a party is interrupted mid-movie. */
+export type ContinueRecordInput = {
+  mediaId: string | null;
+  mediaTitle: string;
+  sourceKind: string;
+  sourceUrl: string | null;
+  positionMs: number;
+  durationMs: number | null;
+  participants: string[];
+  roomId: string | null;
+};
+
+function resumeCommandError(command: string, error: unknown): BackendCommandError {
+  const commandError = toBackendCommandError(command, error);
+  console.error(commandError.message, commandError);
+  return commandError;
+}
+
+export async function recordContinueWatching(
+  input: ContinueRecordInput,
+): Promise<ResumeView[]> {
+  try {
+    return await invoke<ResumeView[]>("record_continue_watching", { input });
+  } catch (error) {
+    throw resumeCommandError("record_continue_watching", error);
+  }
+}
+
+export async function refreshContinueWatching(): Promise<ResumeView[]> {
+  try {
+    return await invoke<ResumeView[]>("refresh_continue_watching");
+  } catch (error) {
+    throw resumeCommandError("refresh_continue_watching", error);
+  }
+}
+
+export async function dismissContinueWatching(sessionId: string): Promise<ResumeView[]> {
+  try {
+    return await invoke<ResumeView[]>("dismiss_continue_watching", { sessionId });
+  } catch (error) {
+    throw resumeCommandError("dismiss_continue_watching", error);
+  }
+}
+
+export async function clearContinueWatching(): Promise<ResumeView[]> {
+  try {
+    return await invoke<ResumeView[]>("clear_continue_watching");
+  } catch (error) {
+    throw resumeCommandError("clear_continue_watching", error);
+  }
+}
 
 function watchlistCommandError(command: string, error: unknown): BackendCommandError {
   const commandError = toBackendCommandError(command, error);

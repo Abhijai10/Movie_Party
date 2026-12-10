@@ -426,9 +426,15 @@ async fn create_local_party(
     // Optional so an older frontend build keeps working; absent means `false`,
     // which is the original tear-everything-down behaviour.
     keep_provider_session: Option<bool>,
+    // M9B: resuming an interrupted party reopens the movie at this position.
+    start_position_ms: Option<u64>,
 ) -> Result<app_runtime::AppSnapshot, String> {
     runtime
-        .create_local_party(media_path, keep_provider_session.unwrap_or(false))
+        .create_local_party_at(
+            media_path,
+            keep_provider_session.unwrap_or(false),
+            start_position_ms,
+        )
         .await
 }
 

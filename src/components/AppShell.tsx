@@ -5,8 +5,12 @@ import {
   backToLobby,
   cancelAndBroadcastSchedule,
   checkProviderStatus,
+  clearContinueWatching,
   commandErrorMessage,
   createLocalParty,
+  dismissContinueWatching,
+  refreshContinueWatching,
+  type ResumeView,
   type StoredFriend,
   enterCinema,
   requestPlayCountdown,
@@ -426,6 +430,70 @@ function AppShellContent({
     media: snapshot?.media ?? null,
     transfer: snapshot?.transfer ?? null,
   });
+
+  // M9B: interrupted parties. The backend records them when the room closes;
+  // this only reads them back (and hides ones the user removed).
+  const [resumeCandidates, setResumeCandidates] = useState<ResumeView[]>([]);
+  const [resumingSessionId, setResumingSessionId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!isHomeVisible) return;
+    let cancelled = false;
+    void refreshContinueWatching()
+      .then((views) => {
+        if (!cancelled) setResumeCandidates(views);
+      })
+      .catch(() => {
+        // An empty shelf is the honest fallback: nothing to offer.
+        if (!cancelled) setResumeCandidates([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isHomeVisible]);
+
+  const resumeCandidate = useCallback(
+    (candidate: ResumeView) => {
+      if (!candidate.canResume || resumingSessionId) return;
+      setResumingSessionId(candidate.sessionId);
+      const open =
+        candidate.sourceKind === "localFile" && candidate.mediaId
+          ? createLocalParty(candidate.mediaId, false, candidate.positionMs)
+          : candidate.sourceLabel
+            ? launchGenericLink(candidate.sourceLabel)
+            : Promise.reject(new Error("This session has no source to reopen."));
+      void open
+        .then((next) => {
+          setCommandError(null);
+          applySnapshot(next);
+        })
+        .catch((error: unknown) => {
+          const outcome = evaluateSnapshotOutcome(
+            null,
+            error,
+            "Movie Party could not reopen this movie.",
+          );
+          if (!outcome.ok) setCommandError(outcome.message);
+        })
+        .finally(() => {
+          setResumingSessionId(null);
+        });
+    },
+    [applySnapshot, resumingSessionId],
+  );
+
+  const dismissResumeCandidate = useCallback((sessionId: string) => {
+    setResumeCandidates((current) => current.filter((item) => item.sessionId !== sessionId));
+    void dismissContinueWatching(sessionId).catch(() => {
+      // Re-adding the card on the next refresh is the worst case.
+    });
+  }, []);
+
+  const clearResumeCandidates = useCallback(() => {
+    setResumeCandidates([]);
+    void clearContinueWatching().catch(() => {
+      // Re-adding the cards on the next refresh is the worst case.
+    });
+  }, []);
 
   // §69: window-close-during-party prompt. In a party, closing asks first —
   // Leave vs End-For-Everyone (host) vs just Leave (guest). The Tauri
@@ -1038,6 +1106,11 @@ function AppShellContent({
           onOpenFriends={goFriends}
           onOpenWatchlist={goWatchlist}
           onCancelSchedule={cancelSchedule}
+          resumeCandidates={resumeCandidates}
+          resumingSessionId={resumingSessionId}
+          onResume={resumeCandidate}
+          onDismissResume={dismissResumeCandidate}
+          onClearResume={clearResumeCandidates}
         />
         {debugHudEnabled ? <DebugHud snapshot={snapshot} /> : null}
       </>
@@ -1329,6 +1402,11 @@ function AppShellContent({
         onOpenFriends={goFriends}
         onOpenWatchlist={goWatchlist}
         onCancelSchedule={cancelSchedule}
+        resumeCandidates={resumeCandidates}
+        resumingSessionId={resumingSessionId}
+        onResume={resumeCandidate}
+        onDismissResume={dismissResumeCandidate}
+        onClearResume={clearResumeCandidates}
       />
       {debugHudEnabled ? <DebugHud snapshot={snapshot} /> : null}
       {retentionPrompt != null ? (

@@ -5,7 +5,7 @@ import { cinemaDockInteractionClass } from "../components/mp/CinemaControls";
 import { answerRecorded } from "../components/mp/GuestScheduleAccept";
 import { reconnectLatchAfter } from "../overlays/ReconnectOverlay";
 import { endPartyConfirmCopy } from "./EndPartyConfirmView";
-import { canCancelSchedule } from "./HomeView";
+import { canCancelSchedule, formatResumeClock, resumeBlockedCopy } from "./HomeView";
 import { PROVIDER_RECHECK_LABEL } from "./SettingsView";
 
 /**
@@ -181,5 +181,38 @@ describe("M9A — dialogs manage focus (WCAG 2.2)", () => {
   it("useDialogFocus restores focus to the opener on unmount", () => {
     const source = readFileSync(resolve(__dirname, "../components/useDialogFocus.ts"), "utf8");
     expect(source).toContain("previouslyFocused.focus()");
+  });
+});
+describe("M9B — Home offers interrupted parties to continue", () => {
+  it("declares and renders exactly the props the shell passes", () => {
+    const home = readFileSync(resolve(__dirname, "HomeView.tsx"), "utf8");
+    // The shell passes these; an undeclared prop used to fail the type check
+    // and a declared-but-unused one silently offered nothing.
+    for (const prop of [
+      "resumeCandidates",
+      "resumingSessionId",
+      "onResume",
+      "onDismissResume",
+      "onClearResume",
+    ]) {
+      expect(home).toContain(`${prop}?`);
+    }
+    expect(home).toContain('data-testid="home-resume"');
+    expect(home).toContain('data-testid={`resume-continue-${candidate.sessionId}`}');
+  });
+
+  it("formats the recorded position compactly and honestly", () => {
+    expect(formatResumeClock(0)).toBe("0:00");
+    expect(formatResumeClock(65_000)).toBe("1:05");
+    expect(formatResumeClock(3_725_000)).toBe("1:02:05");
+  });
+
+  it("explains every blocked reason the recorder can produce", () => {
+    for (const blocked of ["mediaMissing", "privateLink", "unknownSource", "finished"] as const) {
+      expect(resumeBlockedCopy(blocked)).not.toContain("can't be reopened here");
+    }
+    expect(resumeBlockedCopy("mediaMissing")).toMatch(/no longer on this device/);
+    // An unrecognised reason must not invent a cause.
+    expect(resumeBlockedCopy(null)).toMatch(/can't be reopened/);
   });
 });

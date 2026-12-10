@@ -1,7 +1,7 @@
 import { motion } from "framer-motion";
 import { ArrowRight, Bookmark, CalendarDays, Film, Play, Settings, Ticket, UserPlus, Users } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import type { StoredSchedule } from "../backend/appRuntime";
+import type { ResumeView, StoredSchedule } from "../backend/appRuntime";
 import { MovieCarouselHero } from "../components/mp/MovieCarouselHero";
 import { SilkBackground } from "../components/mp/SilkBackground";
 import { StatusIndicator } from "../components/mp/StatusIndicator";
@@ -31,6 +31,16 @@ type HomeViewProps = {
   onOpenWatchlist: () => void;
   /** F39: cancel a pending schedule. Absent when the caller cannot cancel. */
   onCancelSchedule?: (scheduleId: string) => void;
+  /** M9B: interrupted parties this device recorded, newest first. */
+  resumeCandidates?: ResumeView[];
+  /** Session id currently being reopened, so its button shows progress. */
+  resumingSessionId?: string | null;
+  /** M9B: reopen one interrupted party. Absent when the caller cannot. */
+  onResume?: (candidate: ResumeView) => void;
+  /** M9B: hide one card (the record is dismissed, not deleted). */
+  onDismissResume?: (sessionId: string) => void;
+  /** M9B: hide every card. */
+  onClearResume?: () => void;
 };
 
 /**
@@ -42,6 +52,38 @@ type HomeViewProps = {
  */
 export function canCancelSchedule(status: string): boolean {
   return status !== "Cancelled" && status !== "Completed";
+}
+
+/** m:ss (or h:mm:ss) for a resume position — compact and unambiguous. */
+export function formatResumeClock(ms: number): string {
+  const totalSeconds = Math.max(0, Math.round(ms / 1000));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const ss = String(seconds).padStart(2, "0");
+  if (hours > 0) return `${String(hours)}:${String(minutes).padStart(2, "0")}:${ss}`;
+  return `${String(minutes)}:${ss}`;
+}
+
+/**
+ * Why a recorded party cannot be reopened, in plain words (M9B).
+ *
+ * Only the four reasons the recorder can actually produce are named; an
+ * unrecognised one gets the generic line rather than a made-up explanation.
+ */
+export function resumeBlockedCopy(blocked: ResumeView["blocked"]): string {
+  switch (blocked) {
+    case "mediaMissing":
+      return "The file for this movie is no longer on this device.";
+    case "privateLink":
+      return "This link needed a sign-in, so it can't be reopened automatically.";
+    case "unknownSource":
+      return "Movie Party can no longer tell where this movie came from.";
+    case "finished":
+      return "This movie was watched to the end.";
+    default:
+      return "This movie can't be reopened here.";
+  }
 }
 
 /**
@@ -89,6 +131,11 @@ export function HomeView({
   onOpenFriends,
   onOpenWatchlist,
   onCancelSchedule,
+  resumeCandidates = [],
+  resumingSessionId = null,
+  onResume = () => undefined,
+  onDismissResume,
+  onClearResume,
 }: HomeViewProps) {
   const mediaNameFor = mediaNameById;
   const preloadPercentLabel = (scheduleId: string): string => {
@@ -258,6 +305,84 @@ export function HomeView({
             <span className="w-px h-3 bg-white/15" />
             <span>2 seats only</span>
           </div>
+
+          {/* M9B — interrupted parties. Only what this device actually
+              recorded: the movie that stopped mid-play, the position it
+              stopped at, and whether the source can still be reopened.
+              A blocked record is explained, never offered as a dead button. */}
+          {resumeCandidates.length > 0 ? (
+            <section className="mt-10" data-testid="home-resume" aria-label="Continue watching">
+              <div className="flex items-baseline justify-between gap-4 mb-3">
+                <p className="text-[11px] tracking-[0.28em] uppercase text-white/45">
+                  Continue watching
+                </p>
+                {onClearResume ? (
+                  <button
+                    type="button"
+                    onClick={onClearResume}
+                    className="text-xs tracking-wider uppercase text-white/50 hover:text-white transition"
+                    data-testid="home-resume-clear"
+                  >
+                    Clear all
+                  </button>
+                ) : null}
+              </div>
+              <ul className="space-y-3">
+                {resumeCandidates.map((candidate) => (
+                  <li
+                    key={candidate.sessionId}
+                    className="rounded-xl border border-white/10 bg-white/[0.03] px-5 py-4"
+                    data-testid={`resume-card-${candidate.sessionId}`}
+                  >
+                    <div className="flex items-baseline justify-between gap-4">
+                      <p className="text-sm text-white/85 truncate">{candidate.mediaTitle}</p>
+                      <p className="text-xs text-white/50 shrink-0">
+                        {formatResumeClock(candidate.positionMs)} in
+                      </p>
+                    </div>
+                    <div className="mt-1.5 flex items-end justify-between gap-4">
+                      <p className="text-xs text-white/45">
+                        {candidate.canResume
+                          ? `Resume where the party stopped${
+                              candidate.participants.length > 0
+                                ? ` · ${candidate.participants.join(", ")}`
+                                : ""
+                            }`
+                          : resumeBlockedCopy(candidate.blocked)}
+                      </p>
+                      <div className="flex items-center gap-4 shrink-0">
+                        {onDismissResume ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onDismissResume(candidate.sessionId);
+                            }}
+                            className="text-xs tracking-wider uppercase text-white/50 hover:text-white transition"
+                            data-testid={`resume-dismiss-${candidate.sessionId}`}
+                          >
+                            Not now
+                          </button>
+                        ) : null}
+                        {candidate.canResume ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onResume(candidate);
+                            }}
+                            disabled={resumingSessionId === candidate.sessionId}
+                            className="rounded-lg border border-white/20 bg-white/[0.08] hover:bg-white/[0.16] px-4 py-1.5 text-xs tracking-wider uppercase text-white transition disabled:opacity-50 disabled:cursor-wait"
+                            data-testid={`resume-continue-${candidate.sessionId}`}
+                          >
+                            {resumingSessionId === candidate.sessionId ? "Opening…" : "Continue"}
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
 
           {/* UI_UX_SPEC §53 — Upcoming parties with preload progress.
               Honest states only: a card shows the REAL schedule status

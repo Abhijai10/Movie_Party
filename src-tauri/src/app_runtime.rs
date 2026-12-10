@@ -3276,6 +3276,18 @@ impl AppRuntime {
         media_path: Option<String>,
         keep_provider_session: bool,
     ) -> Result<AppSnapshot, String> {
+        self.create_local_party_at(media_path, keep_provider_session, None)
+            .await
+    }
+
+    /// M9B: room creation with an optional starting position, so a resumed
+    /// party reopens the movie where it stopped instead of at the first frame.
+    pub async fn create_local_party_at(
+        &self,
+        media_path: Option<String>,
+        keep_provider_session: bool,
+        start_position_ms: Option<u64>,
+    ) -> Result<AppSnapshot, String> {
         // Lifecycle hygiene: a duplicate create call (double-tap, stale UI)
         // must never leave the previous host server running. Abort any
         // existing server and guest client before starting a fresh session.
@@ -3581,6 +3593,22 @@ impl AppRuntime {
                 // canonical commands and the playback view share one route.
                 if let Some(player) = state.player.clone() {
                     state.playback.install_native(player);
+                }
+                // M9B: a resumed party starts at the recorded position. The
+                // seek lands on the live player, so the canonical position and
+                // the guest's projection agree from the first frame.
+                if let Some(start_ms) = start_position_ms.filter(|ms| *ms > 0) {
+                    // Clone the handle out first: the mutex guard must not hold
+                    // a borrow of `state` while the canonical positions below
+                    // are written through it.
+                    let player = state.player.clone();
+                    if let Some(player) = player {
+                        let mut guard = player.lock().expect("player mutex");
+                        if guard.seek(start_ms).is_ok() {
+                            state.player_snapshot.position_ms = start_ms;
+                            state.sync.position_ms = start_ms;
+                        }
+                    }
                 }
             } else {
                 state.local_participant.media_ready = false;
