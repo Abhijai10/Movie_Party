@@ -53,6 +53,12 @@ export type ProviderStatus = {
 type CreatePartyViewProps = {
   isCreating: boolean;
   error: string | null;
+  /**
+   * M9A: the source the user already chose on Home ("Watch a local movie" /
+   * "Watch online"). When present the source chooser folds away, so the
+   * screen asks only for the movie.
+   */
+  initialSource?: SourceKind;
   providerCapabilities: ProviderCapability[];
   provider: ProviderStatus;
   onBack: () => void;
@@ -81,12 +87,17 @@ const sources = [
 export function CreatePartyView({
   isCreating,
   error,
+  initialSource,
   providerCapabilities,
   onBack,
   onCreateParty,
   onOpenProvider,
 }: CreatePartyViewProps) {
-  const [selected, setSelected] = useState<SourceKind>("local");
+  const [selected, setSelected] = useState<SourceKind>(initialSource ?? "local");
+  // M9A: a starter from Home pins the choice so the source cards do not
+  // re-ask a decision the user already made. "Change source" reopens them
+  // (the advanced path) without losing the preselected value.
+  const [sourcePinned, setSourcePinned] = useState(initialSource != null);
   const [dragOver, setDragOver] = useState(false);
   const [path, setPath] = useState("");
   const [providerId, setProviderId] = useState("");
@@ -193,10 +204,10 @@ export function CreatePartyView({
   };
 
   return (
-    <div className="relative w-screen h-screen overflow-hidden">
+    <div className="create-shell relative w-screen h-screen overflow-hidden">
       <SilkBackground variant="calm" />
 
-      <header className="relative z-10 flex items-center justify-between px-12 pt-8">
+      <header className="create-header relative z-10 flex items-center justify-between px-12 pt-8">
         <button
           type="button"
           onClick={onBack}
@@ -211,7 +222,7 @@ export function CreatePartyView({
       </header>
 
       <main
-        className={`relative z-10 max-w-[1300px] mx-auto px-12 mt-10 grid grid-cols-12 gap-10 h-[calc(100vh-130px)] ${selected === "stream" ? "provider-create-layout" : ""}`}
+        className={`create-main relative z-10 max-w-[1300px] mx-auto px-12 mt-10 grid grid-cols-12 gap-10 h-[calc(100vh-130px)] ${selected === "stream" ? "provider-create-layout" : ""}`}
       >
         <motion.section
           initial={{ opacity: 0, y: 20 }}
@@ -219,30 +230,68 @@ export function CreatePartyView({
           transition={{ duration: 0.7, ease: "easeOut" }}
           className={`col-span-12 ${selected === "stream" ? "provider-create-sources" : "lg:col-span-7"} flex flex-col`}
         >
-          <h1 className="font-serif-display text-white text-[56px] leading-[0.98] tracking-tight">
+          <h1 className="create-title font-serif-display text-white text-[56px] leading-[0.98] tracking-tight">
             What are we <span className="italic">watching</span> tonight?
           </h1>
           <p className="mt-5 text-white/55 text-base max-w-lg leading-relaxed">
-            Choose a source, prepare the room, and send the invitation when everything is ready.
+            {sourcePinned
+              ? "Pick the movie, prepare the room, and send the invitation when everything is ready."
+              : "Choose a source, prepare the room, and send the invitation when everything is ready."}
           </p>
 
-          <div
-            className={`mt-10 grid ${selected === "stream" ? "grid-cols-1" : "grid-cols-3"} gap-4`}
-          >
-            {sources.map((s) => (
-              <SourceCard
-                key={s.key}
-                icon={s.icon}
-                title={s.title}
-                description={s.desc}
-                active={selected === s.key}
-                onClick={() => {
-                  pick(s.key);
+          {sourcePinned && selected !== "stream" ? (
+            /* M9A: the starter from Home already answered "what kind of
+               source", so the cards fold into one quiet line. Change is one
+               click away for anyone who wants the full chooser. */
+            <div className="mt-10 flex items-center gap-3" data-testid="create-source-summary">
+              <span
+                className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0"
+                style={{
+                  background: "rgba(159,122,234,0.12)",
+                  border: "1px solid rgba(159,122,234,0.3)",
                 }}
-                testId={`source-${s.key}`}
-              />
-            ))}
-          </div>
+                aria-hidden="true"
+              >
+                {(() => {
+                  const active = sources.find((s) => s.key === selected);
+                  const Icon = active?.icon ?? Film;
+                  return <Icon className="w-4 h-4 text-white/85" strokeWidth={1.6} />;
+                })()}
+              </span>
+              <p className="text-white/70 text-sm">
+                {sources.find((s) => s.key === selected)?.title ?? "Local movie"}
+                <span className="text-white/40"> — already chosen</span>
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setSourcePinned(false);
+                }}
+                className="ml-auto inline-flex items-center gap-1.5 text-white/55 hover:text-white text-xs tracking-wider transition"
+                data-testid="create-change-source-btn"
+              >
+                Change source
+              </button>
+            </div>
+          ) : (
+            <div
+              className={`create-sources mt-10 grid ${selected === "stream" ? "grid-cols-1" : "grid-cols-3"} gap-4`}
+            >
+              {sources.map((s) => (
+                <SourceCard
+                  key={s.key}
+                  icon={s.icon}
+                  title={s.title}
+                  description={s.desc}
+                  active={selected === s.key}
+                  onClick={() => {
+                    pick(s.key);
+                  }}
+                  testId={`source-${s.key}`}
+                />
+              ))}
+            </div>
+          )}
 
           {/*
             Errors live HERE, directly under the source cards, rather than at
@@ -309,16 +358,7 @@ export function CreatePartyView({
                     // be opened, so say that instead of faking a selection.
                     applyDroppedPaths([]);
                   }}
-                  onClick={() => {
-                    void pickMediaFile().then((picked) => {
-                      if (picked) {
-                        setPath(picked);
-                        setSourceError(null);
-                        setStatus("idle");
-                      }
-                    });
-                  }}
-                  className={`relative flex-1 rounded-2xl cursor-pointer flex flex-col items-center justify-center gap-3 transition ${
+                  className={`relative flex-1 rounded-2xl flex flex-col items-center justify-center gap-3 transition ${
                     dragOver
                       ? "border border-[#9F7AEA] bg-[#150F24]"
                       : "border border-dashed border-white/15 bg-white/[0.02] hover:border-[#9F7AEA]/40"
@@ -326,13 +366,31 @@ export function CreatePartyView({
                   data-testid="upload-dropzone"
                 >
                   {!activeSource ? (
-                    <>
+                    /* M9A: this used to be a click-only <div>, so the one
+                       control that starts a local movie was invisible to the
+                       keyboard and to screen readers. It is a real button
+                       now, and it is the only thing in this card. */
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void pickMediaFile().then((picked) => {
+                          if (picked) {
+                            setPath(picked);
+                            setSourceError(null);
+                            setStatus("idle");
+                          }
+                        });
+                      }}
+                      className="flex flex-col items-center justify-center gap-3 w-full h-full rounded-2xl cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#9F7AEA]"
+                      data-testid="upload-pick-btn"
+                    >
                       <div
                         className="w-14 h-14 rounded-full flex items-center justify-center"
                         style={{
                           background: "rgba(159,122,234,0.12)",
                           border: "1px solid rgba(159,122,234,0.3)",
                         }}
+                        aria-hidden="true"
                       >
                         <Upload className="w-5 h-5 text-white/85" strokeWidth={1.5} />
                       </div>
@@ -342,11 +400,11 @@ export function CreatePartyView({
                           Click to browse · MP4 · MKV · MOV
                         </p>
                       </div>
-                    </>
+                    </button>
                   ) : (
                     <div className="w-full px-8 text-center">
                       <div className="flex items-center justify-center gap-2 text-[#34D399] text-[11px] tracking-[0.24em] uppercase mb-3">
-                        <CheckCircle2 className="w-3.5 h-3.5" /> Selected
+                        <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" /> Selected
                       </div>
                       <p className="font-serif-display text-2xl text-white truncate">
                         {selectedMovieName}
@@ -354,19 +412,36 @@ export function CreatePartyView({
                       <p className="text-white/45 text-xs mt-2">
                         Local playback is ready to prepare.
                       </p>
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setPath("");
-                          setSourceError(null);
-                          setStatus("idle");
-                        }}
-                        className="mt-4 inline-flex items-center gap-1.5 text-white/60 hover:text-white text-xs"
-                        data-testid="upload-clear-btn"
-                      >
-                        <X className="w-3 h-3" /> Clear
-                      </button>
+                      <div className="mt-4 flex items-center justify-center gap-4">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void pickMediaFile().then((picked) => {
+                              if (picked) {
+                                setPath(picked);
+                                setSourceError(null);
+                                setStatus("idle");
+                              }
+                            });
+                          }}
+                          className="inline-flex items-center gap-1.5 text-white/60 hover:text-white text-xs focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9F7AEA]"
+                          data-testid="upload-change-btn"
+                        >
+                          <Upload className="w-3 h-3" aria-hidden="true" /> Change movie
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPath("");
+                            setSourceError(null);
+                            setStatus("idle");
+                          }}
+                          className="inline-flex items-center gap-1.5 text-white/60 hover:text-white text-xs focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9F7AEA]"
+                          data-testid="upload-clear-btn"
+                        >
+                          <X className="w-3 h-3" aria-hidden="true" /> Clear
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>

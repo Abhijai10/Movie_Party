@@ -142,6 +142,9 @@ function AppShellContent({
   const [localScreen, setLocalScreen] = useState<LocalScreen>(null);
   const [isJoining, setIsJoining] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
+  // M9A: the home starter that opened this screen preselects the source, so
+  // "Watch a local movie" lands with Local already chosen (null = no default).
+  const [createSourceDefault, setCreateSourceDefault] = useState<"local" | "stream" | null>(null);
   const [joinError, setJoinError] = useState<string | null>(null);
   const [joinFailureCode, setJoinFailureCode] = useState<string | null>(null);
   /**
@@ -526,12 +529,13 @@ function AppShellContent({
     runSnapshotCommand(showHome, "Movie Party could not return to the home screen.");
   };
 
-  const goCreateParty = () => {
+  const goCreateParty = (source?: "local" | "stream") => {
     abandonFlows();
     setCommandError(null);
     setDevScreen(null);
     setCreateError(null);
     setCallTileSession(createCallTileSessionState());
+    setCreateSourceDefault(source ?? null);
     setLocalScreen("CREATE_PARTY");
   };
 
@@ -1183,6 +1187,7 @@ function AppShellContent({
       <CreatePartyView
         isCreating={isCreating}
         error={createError ?? snapshot.error}
+        initialSource={createSourceDefault ?? undefined}
         providerCapabilities={providerCapabilities}
         provider={snapshot.provider}
         onBack={goHome}
@@ -1352,7 +1357,10 @@ function joinFailureMessage(error: unknown): string {
     }
     if (error.code.startsWith("MP-NET-")) {
       if (error.code === "MP-NET-TS-005") {
-        return "MP-NET-TS-005 host is not reachable through Tailscale";
+        // M9A: this is the one failure that IS the Tailscale setup step —
+        // the join flow routes on it — so the words lead and the code stays
+        // in parentheses for the guided setup to match on.
+        return "We couldn't reach your friend yet — their device isn't connected to your Tailscale network. (MP-NET-TS-005)";
       }
       return "Movie Party could not reach the host. Check that both devices are online and connected to Tailscale.";
     }

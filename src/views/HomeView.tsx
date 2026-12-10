@@ -1,15 +1,19 @@
 import { motion } from "framer-motion";
-import { ArrowRight, CalendarDays, Settings, Ticket, Users } from "lucide-react";
+import { ArrowRight, CalendarDays, Film, Play, Settings, Ticket, UserPlus, Users } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import type { StoredSchedule } from "../backend/appRuntime";
-import { CinemaButton } from "../components/mp/CinemaButton";
 import { MovieCarouselHero } from "../components/mp/MovieCarouselHero";
 import { SilkBackground } from "../components/mp/SilkBackground";
 import { StatusIndicator } from "../components/mp/StatusIndicator";
 import logoMark from "../assets/logo_mark.png";
 
 type HomeViewProps = {
-  onCreate: () => void;
+  /**
+   * M9A: the four primary workflows start here. `source` is the intelligent
+   * default the starter carries into the create screen, so choosing "Watch a
+   * local movie" never asks the user to pick a source again.
+   */
+  onCreate: (source?: "local" | "stream") => void;
   onJoin: () => void;
   /** (§53): persisted upcoming schedules. */
   upcoming: StoredSchedule[];
@@ -94,7 +98,7 @@ export function HomeView({
         <SilkBackground />
       </div>
 
-      <header className="relative z-10 flex flex-wrap items-center justify-between gap-4 px-12 pt-8">
+      <header className="home-header relative z-10 flex flex-wrap items-center justify-between gap-4 px-12 pt-8">
         <div className="flex items-center gap-3">
           <img
             src={logoMark}
@@ -114,7 +118,7 @@ export function HomeView({
           <span className="w-px h-3 bg-white/10" />
           <span>Together</span>
         </div>
-        <div className="flex items-center gap-2.5">
+        <div className="home-header-actions flex items-center gap-2.5">
           <NavChip
             icon={CalendarDays}
             label="Schedule"
@@ -129,11 +133,11 @@ export function HomeView({
             testId="home-settings-btn"
             iconOnly
           />
-          <StatusIndicator state="sync" label="Strict Sync" />
+          <StatusIndicator state="sync" label="Strict Sync" className="home-header-status" />
         </div>
       </header>
 
-      <main className="relative z-10 max-w-[1300px] w-full mx-auto px-12 py-10 grid grid-cols-12 gap-10 items-center flex-1">
+      <main className="home-main relative z-10 max-w-[1300px] w-full mx-auto px-12 py-10 grid grid-cols-12 gap-10 items-center flex-1">
         <motion.section
           initial={{ opacity: 0, y: 24 }}
           animate={{ opacity: 1, y: 0 }}
@@ -144,7 +148,7 @@ export function HomeView({
             ● Welcome back
           </span>
 
-          <h1 className="font-serif-display text-white text-[68px] xl:text-[84px] leading-[0.94] tracking-[-0.02em]">
+          <h1 className="home-hero-title font-serif-display text-white text-[68px] xl:text-[84px] leading-[0.94] tracking-[-0.02em]">
             What are we
             <br />
             <span className="italic text-white/90">watching</span>{" "}
@@ -165,22 +169,80 @@ export function HomeView({
             dim the room and press play together.
           </p>
 
-          <div className="mt-10 flex items-center gap-4">
-            <CinemaButton onClick={onCreate} icon={ArrowRight} data-testid="home-create-party-btn">
-              Create Party
-            </CinemaButton>
-            <CinemaButton
-              variant="ghost"
-              onClick={onJoin}
-              icon={Ticket}
-              iconPos="left"
-              data-testid="home-join-party-btn"
-            >
-              Join Party
-            </CinemaButton>
-          </div>
+          {/* M9A: the four primary workflows, in the order the request names
+              them. Each row is one decision: the source (local / online) or
+              the direction (join / invite) — never a technical setting. */}
+          <section className="home-start" aria-labelledby="home-start-heading">
+            <h2 id="home-start-heading" className="home-start-eyebrow">
+              Start tonight
+            </h2>
+            <ul className="home-start-list">
+              {(
+                [
+                  {
+                    key: "local",
+                    icon: Film,
+                    title: "Watch a local movie",
+                    detail: "A film already on this device. No account needed.",
+                    testId: "home-create-party-btn",
+                    primary: true,
+                    onClick: () => {
+                      onCreate("local");
+                    },
+                  },
+                  {
+                    key: "online",
+                    icon: Play,
+                    title: "Watch online",
+                    detail: "Play from YouTube or a site you are already signed in to.",
+                    testId: "home-watch-online-btn",
+                    primary: false,
+                    onClick: () => {
+                      onCreate("stream");
+                    },
+                  },
+                  {
+                    key: "join",
+                    icon: Ticket,
+                    title: "Join a party",
+                    detail: "Use the invite a friend sent you.",
+                    testId: "home-join-party-btn",
+                    primary: false,
+                    onClick: onJoin,
+                  },
+                  {
+                    key: "invite",
+                    icon: UserPlus,
+                    title: "Invite a friend",
+                    detail: "Send one link over Messages or WhatsApp.",
+                    testId: "home-invite-friend-btn",
+                    primary: false,
+                    onClick: onOpenFriends,
+                  },
+                ] as const
+              ).map((option) => (
+                <li key={option.key}>
+                  <button
+                    type="button"
+                    className={`home-start-option${option.primary ? " is-primary" : ""}`}
+                    onClick={option.onClick}
+                    data-testid={option.testId}
+                  >
+                    <span className="home-start-icon" aria-hidden="true">
+                      <option.icon className="w-5 h-5" strokeWidth={1.6} />
+                    </span>
+                    <span className="home-start-text">
+                      <span className="home-start-title">{option.title}</span>
+                      <span className="home-start-detail">{option.detail}</span>
+                    </span>
+                    <ArrowRight className="home-start-go" aria-hidden="true" strokeWidth={1.6} />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </section>
 
-          <div className="mt-12 flex flex-wrap items-center gap-6 text-[11px] tracking-[0.24em] uppercase text-white/40">
+          <div className="home-trust mt-12 flex flex-wrap items-center gap-6 text-[11px] tracking-[0.24em] uppercase text-white/40">
             <StatusIndicator state="ready" label="Strict sync on" />
             <span className="w-px h-3 bg-white/15" />
             <span>End-to-end private</span>

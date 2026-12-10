@@ -7484,3 +7484,235 @@ main.lobby-board > section {
     animation-duration: 0.01ms !important;
   }
 }
+
+/* ============================================================
+   M9A — Home primary workflows
+   Same cinematic identity: deep cinema surface, violet accent,
+   serif display headline. One focal point (the hero) and a
+   quiet starter list instead of two competing buttons.
+   ============================================================ */
+.home-header {
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+.home-main {
+  padding-left: clamp(1.5rem, 5vw, 3rem);
+  padding-right: clamp(1.5rem, 5vw, 3rem);
+}
+.home-hero-title {
+  overflow-wrap: break-word;
+}
+.home-start {
+  margin-top: 2.5rem;
+  max-width: 30rem;
+}
+.home-start-eyebrow {
+  font-size: 11px;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: rgba(242, 242, 245, 0.45);
+  margin-bottom: 0.75rem;
+}
+.home-start-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.home-start-option {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 0.875rem;
+  padding: 0.875rem 1rem;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--mp-text, #f2f2f5);
+  text-align: left;
+  cursor: pointer;
+  transition: background 160ms ease, border-color 160ms ease, transform 160ms ease;
+}
+.home-start-option:hover {
+  background: rgba(159, 122, 234, 0.1);
+  border-color: rgba(159, 122, 234, 0.35);
+}
+.home-start-option:focus-visible {
+  outline: 2px solid var(--mp-violet, #9f7aea);
+  outline-offset: 2px;
+}
+.home-start-option:active {
+  transform: scale(0.99);
+}
+.home-start-option.is-primary {
+  background: linear-gradient(135deg, #6b46c1, #553592);
+  border-color: rgba(159, 122, 234, 0.5);
+}
+.home-start-option.is-primary:hover {
+  background: linear-gradient(135deg, #7b56d1, #6440a8);
+  border-color: rgba(159, 122, 234, 0.7);
+}
+.home-start-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  border-radius: 10px;
+  background: rgba(159, 122, 234, 0.14);
+  color: #cdbcF5;
+  flex-shrink: 0;
+}
+.home-start-option.is-primary .home-start-icon {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+.home-start-text {
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+  min-width: 0;
+}
+.home-start-title {
+  font-size: 0.9375rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+.home-start-detail {
+  font-size: 0.8125rem;
+  color: rgba(242, 242, 245, 0.55);
+  line-height: 1.4;
+}
+.home-start-option.is-primary .home-start-detail {
+  color: rgba(255, 255, 255, 0.72);
+}
+.home-start-go {
+  width: 1rem;
+  height: 1rem;
+  margin-left: auto;
+  color: rgba(242, 242, 245, 0.35);
+  flex-shrink: 0;
+  transition: transform 160ms ease, color 160ms ease;
+}
+.home-start-option:hover .home-start-go {
+  transform: translateX(2px);
+  color: rgba(242, 242, 245, 0.8);
+}
+@media (max-width: 640px) {
+  .home-start {
+    max-width: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .home-start-option,
+  .home-start-go {
+    transition: none;
+  }
+  .home-start-option:active {
+    transform: none;
+  }
+  .home-start-option:hover .home-start-go {
+    transform: none;
+  }
+}
+
+/* ============================================================
+   M9A — Cinema dock
+   The dock is `inert` while hidden, so it can never intercept a
+   click or hold focus. Visible targets are 44px; on narrow
+   windows the row wraps instead of squeezing the movie.
+   ============================================================ */
+.cinema-progress:focus-visible {
+  outline: 2px solid var(--mp-violet, #9f7aea);
+  outline-offset: 8px;
+  border-radius: 999px;
+}
+@media (max-width: 760px) {
+  .cinema-dock {
+    padding-left: 1rem;
+    padding-right: 1rem;
+    padding-bottom: 1.25rem;
+  }
+  .cinema-dock-row {
+    flex-wrap: wrap;
+    gap: 0.5rem 0.75rem;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .animate-pulse {
+    animation: none !important;
+  }
+  .cinema-progress > div > div {
+    transition: none;
+  }
+}
+
+/* M9A — Home at phone width (390px is the reference).
+   The hero headline used a fixed 68px and the header actions could not wrap,
+   so both were clipped below ~700px. Type scales with the viewport, the nav
+   group wraps, and the duplicated header status stands down because the
+   trust row below already states it in words. */
+@media (max-width: 767px) {
+  .home-hero-title {
+    font-size: clamp(2.375rem, 11vw, 3.5rem);
+    line-height: 0.98;
+  }
+}
+@media (max-width: 640px) {
+  .home-header {
+    padding-left: 1.25rem;
+    padding-right: 1.25rem;
+    padding-top: 1.25rem;
+    gap: 0.75rem;
+  }
+  .home-header-actions {
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+  .home-header-status {
+    display: none;
+  }
+  .home-trust {
+    gap: 0.5rem 0.75rem;
+    letter-spacing: 0.14em;
+  }
+  .home-main {
+    padding-top: 1.25rem;
+    padding-bottom: 1.5rem;
+    gap: 1.5rem;
+  }
+}
+
+/* M9A — Create screen at phone width (390px reference).
+   The fixed 56px headline and the 3-column source grid overflowed at 390px;
+   both now scale, and the screen scrolls instead of clipping. */
+@media (max-width: 767px) {
+  .create-title {
+    font-size: clamp(1.75rem, 8.5vw, 2.5rem);
+  }
+}
+@media (max-width: 640px) {
+  .create-shell {
+    height: auto;
+    min-height: 100vh;
+    overflow-y: auto;
+  }
+  .create-header {
+    padding-left: 1.25rem;
+    padding-right: 1.25rem;
+    padding-top: 1.25rem;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+  }
+  .create-main {
+    height: auto;
+    padding-left: 1.25rem;
+    padding-right: 1.25rem;
+    margin-top: 1.5rem;
+    gap: 1.25rem;
+  }
+  .create-sources {
+    grid-template-columns: 1fr;
+  }
+}
