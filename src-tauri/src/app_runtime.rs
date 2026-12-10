@@ -186,6 +186,7 @@ impl Default for AppSnapshot {
                 camera: CameraState::tier_b_enabled(),
                 microphone: MicState::default(),
                 camera_notice: None,
+                ducking: CallDuckingSnapshot::default(),
             },
             call_signals: vec![],
             provider_content: None,
@@ -350,6 +351,31 @@ pub struct CallSnapshot {
     /// disables the camera to protect movie continuity; cleared by the
     /// frontend consumer after display. None = nothing to show.
     pub camera_notice: Option<String>,
+    /// M8A: movie-volume ducking while a conversation is audible.
+    #[serde(default)]
+    pub ducking: CallDuckingSnapshot,
+}
+
+/// Whether the movie is currently ducked, and whether this playback source
+/// can duck at all. A browser-integrated player keeps its own mixer, so the
+/// answer is `supported: false` there rather than a silent no-op the user
+/// cannot see.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallDuckingSnapshot {
+    pub enabled: bool,
+    pub active: bool,
+    pub supported: bool,
+}
+
+impl Default for CallDuckingSnapshot {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            active: false,
+            supported: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -610,6 +636,11 @@ struct AppRuntimeState {
     call: CallSnapshot,
     call_signals: Vec<CallSignalSnapshot>,
     call_signal_ledger: CallSignalLedger,
+    /// M8A: the user's movie volume (0..=1), kept apart from the value
+    /// actually applied so a duck never overwrites the listener's choice.
+    movie_base_volume: f32,
+    /// M8A: whether the movie ducks while a conversation is audible.
+    call_ducking_enabled: bool,
     provider: ProviderSnapshot,
     /// M6A: the generic page's media elements and the one this room drives.
     generic_media: crate::providers::generic::GenericRoomMedia,
@@ -1100,9 +1131,14 @@ impl AppRuntime {
                         camera: CameraState::tier_b_enabled(),
                         microphone: MicState::default(),
                         camera_notice: None,
+                        ducking: CallDuckingSnapshot::default(),
                     },
                     call_signals: Vec::new(),
                     call_signal_ledger: CallSignalLedger::default(),
+                    movie_base_volume: 1.0,
+                    // On by default: a film plus a voice call in the same
+                    // speaker is unpleasant, and the setting is one toggle away.
+                    call_ducking_enabled: true,
                     provider_chooser: crate::providers::content::ChooserSnapshot::default(),
                     provider_room: Arc::new(Mutex::new(
                         crate::providers::selection::ProviderRoomAuthority::default(),
@@ -7544,6 +7580,8 @@ impl AppRuntime {
         state.call.connected = false;
         state.call.camera = CameraState::disabled();
         state.call.microphone.enabled = false;
+        // Leaving ends the conversation: the movie comes back to full volume.
+        apply_movie_ducking(&mut state);
         state.call_signals.clear();
         state.call_signal_ledger.reset();
         state.local_participant.camera_enabled = false;
@@ -7882,6 +7920,8 @@ impl AppRuntime {
         }
         state.local_participant.camera_enabled = state.call.camera.enabled;
         state.local_participant.microphone_enabled = state.call.microphone.enabled;
+        // Ending or changing the call changes what the listener should hear.
+        apply_movie_ducking(&mut state);
         snapshot_from_state(&state)
     }
 
@@ -7914,6 +7954,8 @@ impl AppRuntime {
                 data: data.clone(),
                 created_host_time_us: self.host_time_us(),
             });
+            // Connected/reconnecting changes whether a conversation is audible.
+            apply_movie_ducking(&mut state);
             snapshot_from_state(&state)
         };
 
@@ -7944,6 +7986,18 @@ impl AppRuntime {
             state.call.connected = false;
         }
         state.local_participant.microphone_enabled = state.call.microphone.enabled;
+        apply_movie_ducking(&mut state);
+        snapshot_from_state(&state)
+    }
+
+    /// M8A: turn movie-volume ducking on or off.
+    ///
+    /// Store the preference and apply it at once, so toggling it mid-film is
+    /// audible immediately rather than on the next state change.
+    pub fn set_call_ducking(&self, enabled: bool) -> AppSnapshot {
+        let mut state = self.lock();
+        state.call_ducking_enabled = enabled;
+        apply_movie_ducking(&mut state);
         snapshot_from_state(&state)
     }
 
@@ -8753,6 +8807,39 @@ impl DeferredTeardown {
 fn storage_failure_message(context: &str, error: &crate::storage::StorageError) -> String {
     eprintln!("MovieParty: MP-STORE-001 {context}: {error}");
     format!("MP-STORE-001 {context}")
+}
+
+/// M8A: apply the movie volume the listener should hear right now.
+///
+/// Ducking is local listening state, not sync state: it never enters the
+/// canonical playback contract, so it cannot move another participant's
+/// volume, cannot affect host authority, and cannot be mistaken for a seek or
+/// a pause. The native libmpv route has an independent movie volume and ducks;
+/// a browser-integrated player keeps its own mixer and is reported
+/// `supported: false` rather than silently doing nothing.
+fn apply_movie_ducking(state: &mut AppRuntimeState) {
+    let supported = state.player.is_some();
+    let active = supported
+        && crate::call::ducking::ducking_should_apply(
+            state.call_ducking_enabled,
+            state.call.connected,
+            state.call.microphone.enabled,
+        );
+    state.call.ducking = CallDuckingSnapshot {
+        enabled: state.call_ducking_enabled,
+        active,
+        supported,
+    };
+
+    let target = crate::call::ducking::effective_movie_volume(state.movie_base_volume, active);
+    if let Some(player) = state.player.as_ref() {
+        if let Ok(mut player) = player.lock() {
+            // A volume write that fails (player torn down mid-film) must not
+            // fail the call state change that asked for it.
+            let _ = player.set_volume(target);
+        }
+    }
+    state.player_snapshot.volume = target;
 }
 
 /// Spawn a detached task on a Tokio runtime, from **any** thread.
@@ -9979,6 +10066,56 @@ mod tests {
         assert!(snapshot.ghost_mode);
         assert!(snapshot.call.camera.enabled);
         assert!(snapshot.call.microphone.enabled);
+    }
+
+    #[test]
+    fn ducking_lowers_the_movie_only_while_the_microphone_is_open() {
+        let runtime = AppRuntime::new();
+        let player = ScriptedPlayer::new(0, 60_000, Default::default(), Default::default());
+        {
+            let mut state = runtime.lock();
+            state.player = Some(Arc::new(std::sync::Mutex::new(player)));
+            state.call.status = crate::call::CallRuntimeStatus::Connected;
+            state.call.connected = true;
+        }
+
+        // Connected but muted: nobody is talking, the film plays at full volume.
+        let muted = runtime.set_microphone_enabled(false);
+        assert!((muted.player.volume - 1.0).abs() < 1e-6);
+        assert!(!muted.call.ducking.active);
+
+        // Microphone open: the movie drops to a quarter.
+        let talking = runtime.set_microphone_enabled(true);
+        assert!((talking.player.volume - 0.25).abs() < 1e-6);
+        assert!(talking.call.ducking.active);
+        assert!(talking.call.ducking.supported);
+
+        // Turning the setting off restores the listener's own volume.
+        let off = runtime.set_call_ducking(false);
+        assert!((off.player.volume - 1.0).abs() < 1e-6);
+        assert!(!off.call.ducking.active);
+        assert!(!off.call.ducking.enabled);
+
+        // And leaving the room never strands the film at the ducked level.
+        runtime.set_call_ducking(true);
+        let left = runtime.leave_party();
+        assert!((left.player.volume - 1.0).abs() < 1e-6);
+        assert!(!left.call.ducking.active);
+    }
+
+    #[test]
+    fn ducking_is_reported_unsupported_without_a_local_player() {
+        // A browser-integrated player keeps its own mixer: the UI must say so
+        // instead of offering a toggle that silently does nothing.
+        let runtime = AppRuntime::new();
+        {
+            let mut state = runtime.lock();
+            state.call.status = crate::call::CallRuntimeStatus::Connected;
+            state.call.connected = true;
+        }
+        let snapshot = runtime.set_microphone_enabled(true);
+        assert!(!snapshot.call.ducking.supported);
+        assert!(!snapshot.call.ducking.active);
     }
 
     #[test]

@@ -162,6 +162,7 @@ pub fn run() {
             set_shared_controls,
             report_buffer_status,
             set_call_mode,
+            set_call_ducking,
             submit_call_signal,
             set_microphone_enabled,
             set_camera_enabled,
@@ -598,6 +599,15 @@ fn set_call_mode(
     mode: call::CallMode,
 ) -> app_runtime::AppSnapshot {
     runtime.set_call_mode(mode)
+}
+
+/// M8A: enable/disable movie-volume ducking while a conversation is audible.
+#[tauri::command]
+fn set_call_ducking(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    enabled: bool,
+) -> app_runtime::AppSnapshot {
+    runtime.set_call_ducking(enabled)
 }
 
 #[tauri::command]

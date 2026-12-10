@@ -1,3 +1,5 @@
+pub mod ducking;
+
 pub const MIC_ENABLED_INITIAL: bool = false;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

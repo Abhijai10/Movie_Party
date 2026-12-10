@@ -213,6 +213,12 @@ export type AppSnapshot = {
     };
     /** Once-per-event camera degradation notice (PRD §41). */
     cameraNotice: string | null;
+    /** M8A: movie-volume ducking while a conversation is audible. */
+    ducking?: {
+      enabled: boolean;
+      active: boolean;
+      supported: boolean;
+    };
   };
   callSignals: Array<{
     signalType: string;
@@ -960,6 +966,11 @@ export async function setMicrophoneEnabled(enabled: boolean): Promise<AppSnapsho
 
 export async function setCameraEnabled(enabled: boolean): Promise<AppSnapshot> {
   return invokeSnapshot("set_camera_enabled", { enabled });
+}
+
+/** M8A: duck the movie while a voice/video conversation is audible. */
+export async function setCallDucking(enabled: boolean): Promise<AppSnapshot> {
+  return invokeSnapshot("set_call_ducking", { enabled });
 }
 
 export async function setPrivacyMode(enabled: boolean): Promise<AppSnapshot> {
