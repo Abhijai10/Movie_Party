@@ -82,11 +82,12 @@ impl PlaybackRoute {
         }
     }
 
-    /// The companion extension is report-only today (its granted capability
-    /// set carries no command), so a companion route must never be installed
-    /// as a command sink and then pretend a pause was delivered.
+    /// A companion route is commandable: the extension applies play/pause/seek on
+    /// the tab's media element and acks by id, so the coordinator can route a
+    /// command there without inventing a second authority. A page that refuses is
+    /// reported as a failed command, never as a delivered pause.
     pub fn can_issue_commands(self) -> bool {
-        self != Self::Companion
+        true
     }
 }
 
@@ -653,9 +654,11 @@ mod tests {
     fn unsupported_capability_is_an_explicit_error() {
         let mut playback = RoomPlayback::new();
         playback.install_remote(PlaybackRoute::Companion, |_| CommandOutcome::Accepted);
+        // The companion now plays, pauses and seeks; a rate change it cannot do
+        // must still be an error rather than a silent success.
         let error = playback
-            .dispatch(PlaybackCommand::Pause)
-            .expect_err("companion cannot pause");
+            .dispatch(PlaybackCommand::SetRate { rate: 1.5 })
+            .expect_err("companion cannot change rate");
         assert!(matches!(
             error,
             PlaybackContractError::Unsupported {
@@ -663,6 +666,37 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_companion_route_reaches_its_sink() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let mut playback = RoomPlayback::new();
+        playback.install_remote(PlaybackRoute::Companion, move |envelope| {
+            recorded.lock().unwrap().push(envelope.command.clone());
+            CommandOutcome::Accepted
+        });
+        for command in [
+            PlaybackCommand::Pause,
+            PlaybackCommand::Seek { position_ms: 42_000 },
+            PlaybackCommand::Play,
+        ] {
+            assert_eq!(
+                playback.dispatch(command.clone()),
+                Ok(CommandOutcome::Accepted),
+                "{command:?} never reached the page's sink"
+            );
+        }
+        assert_eq!(
+            seen.lock().unwrap().clone(),
+            vec![
+                PlaybackCommand::Pause,
+                PlaybackCommand::Seek { position_ms: 42_000 },
+                PlaybackCommand::Play
+            ],
+            "the coordinator must hand the page the command it decided on"
+        );
     }
 
     #[test]

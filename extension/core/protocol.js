@@ -1,7 +1,7 @@
 // Companion protocol shared by the popup, the service worker and the tests.
 // Chrome frames native messages itself, so this module owns meaning, not bytes.
 
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 
 // Chrome caps a native message at 1 MB. Movie Party speaks far less; a bigger
 // payload is a bug or an attempt to make the bridge carry somebody's page.
@@ -35,6 +35,17 @@ export const SIGNED_FIELDS = Object.freeze([
   "durationMs",
   "title",
   "paused",
+  // v3: the live-player fields. A pause or a buffer figure rewritten in transit
+  // would move every guest's clock, so they are signed like the rest.
+  "bufferMs",
+  "readyState",
+  "seeking",
+  "ended",
+  "mediaCount",
+  "fullscreen",
+  "pictureInPicture",
+  "appliedCommand",
+  "commandError",
 ]);
 
 export function canonicalPayload(fields) {

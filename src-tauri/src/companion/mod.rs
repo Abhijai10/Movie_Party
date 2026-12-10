@@ -37,7 +37,7 @@ pub mod host;
 /// 2: the message MAC covers the payload as well as `sequence:kind`. A v1
 /// extension signs a different challenge, so this bump is what turns "every
 /// command mysteriously NotPaired" into an explicit version mismatch.
-pub const PROTOCOL_VERSION: u8 = 2;
+pub const PROTOCOL_VERSION: u8 = 3;
 /// A native message is JSON bounded by Chrome at 1 MB; Movie Party is far
 /// tighter because every legitimate message is small.
 pub const MAX_FRAME_BYTES: usize = 32 * 1024;

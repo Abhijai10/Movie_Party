@@ -908,19 +908,28 @@ enum ProviderCommitTarget {
     Generic {
         action: crate::providers::sync::ProviderSyncAction,
     },
+    /// The user's own browser tab, driven through the companion extension. There
+    /// is no browser process of ours to command, so the action is queued for the
+    /// page and settled by its ack.
+    Companion {
+        tab_id: u64,
+        action: crate::providers::sync::ProviderSyncAction,
+    },
 }
 
 impl ProviderCommitTarget {
     fn action(&self) -> crate::providers::sync::ProviderSyncAction {
         match self {
-            Self::Subscription { action, .. } | Self::Generic { action } => *action,
+            Self::Subscription { action, .. }
+            | Self::Generic { action }
+            | Self::Companion { action, .. } => *action,
         }
     }
 
     fn provider_id(&self) -> Option<&str> {
         match self {
             Self::Subscription { provider_id, .. } => Some(provider_id.as_str()),
-            Self::Generic { .. } => None,
+            Self::Generic { .. } | Self::Companion { .. } => None,
         }
     }
 
@@ -6294,7 +6303,15 @@ impl AppRuntime {
         // now a first-class route.
         let target = {
             let state = self.lock();
-            if !Self::provider_browser_is_media(&state) || state.chrome_session.is_none() {
+            if !Self::provider_browser_is_media(&state) {
+                return;
+            }
+            // A companion room has no browser process of ours: the tab is the
+            // player, and a missing `chrome_session` is normal there. Refusing on
+            // that alone is what kept Safari and the user's own Chrome from ever
+            // obeying a play or a seek.
+            let companion = Self::companion_selected_target(&state);
+            if companion.is_none() && state.chrome_session.is_none() {
                 return;
             }
             let Some(action) =
@@ -6314,8 +6331,50 @@ impl AppRuntime {
         let issued = {
             let mut state = self.lock();
             state.playback.install_remote(route, move |envelope| {
-                Self::spawn_provider_action(sink_inner.clone(), sink_target.clone(), envelope.id);
-                crate::playback::contract::CommandOutcome::Accepted
+                match &sink_target {
+                    // The extension collects the command on its next report and
+                    // acks the id. Nothing is spawned and nothing is claimed
+                    // delivered until that ack arrives.
+                    ProviderCommitTarget::Companion { tab_id, action } => {
+                        use crate::playback::contract::CommandOutcome;
+                        let (action, position_ms) = match action {
+                            crate::providers::sync::ProviderSyncAction::Play => ("play", None),
+                            crate::providers::sync::ProviderSyncAction::Pause => ("pause", None),
+                            crate::providers::sync::ProviderSyncAction::Seek { seconds } => (
+                                "seek",
+                                Some((seconds.max(0.0) * 1_000.0).round() as u64),
+                            ),
+                            // A companion page cannot be asked for a rate: HTML5
+                            // media would take it, but no provider player is
+                            // verified, so the contract says so instead of guessing.
+                            crate::providers::sync::ProviderSyncAction::SetPlaybackRate { .. } => {
+                                return CommandOutcome::Unsupported;
+                            }
+                        };
+                        let runtime = AppRuntime {
+                            inner: sink_inner.clone(),
+                        };
+                        match runtime.companion_queue_command(
+                            envelope.id,
+                            *tab_id,
+                            action,
+                            position_ms,
+                        ) {
+                            Ok(_) => CommandOutcome::Accepted,
+                            Err(_) => {
+                                Self::record_provider_command_failure(
+                                    &sink_inner,
+                                    crate::providers::sync::ProviderRuntimeError::PlayerCommandRejected,
+                                );
+                                CommandOutcome::Rejected
+                            }
+                        }
+                    }
+                    _ => {
+                        Self::spawn_provider_action(sink_inner.clone(), sink_target.clone(), envelope.id);
+                        crate::playback::contract::CommandOutcome::Accepted
+                    }
+                }
             });
             state.playback.dispatch(command)
         };
@@ -6383,6 +6442,14 @@ impl AppRuntime {
         crate::playback::runtime::PlaybackRoute,
         ProviderCommitTarget,
     )> {
+        // The tab the user committed decides first: a companion tab is played by
+        // the page itself, whatever provider it happens to be showing.
+        if let Some(tab_id) = Self::companion_selected_target(state) {
+            return Some((
+                crate::playback::runtime::PlaybackRoute::Companion,
+                ProviderCommitTarget::Companion { tab_id, action },
+            ));
+        }
         if state.provider.mode == "GENERIC_LINK" {
             return Some((
                 crate::playback::runtime::PlaybackRoute::GenericWeb,
@@ -6397,6 +6464,17 @@ impl AppRuntime {
                 action,
             },
         ))
+    }
+
+    /// The committed companion tab, if the room's content lives in the user's own
+    /// browser. `companion:<tabId>` is the only shape the extension reports.
+    fn companion_selected_target(state: &AppRuntimeState) -> Option<u64> {
+        state
+            .provider_chooser
+            .selected
+            .as_ref()
+            .and_then(|tab| tab.target_id.strip_prefix("companion:"))
+            .and_then(|id| id.parse::<u64>().ok())
     }
 
     /// Hand one canonical provider command to the browser exactly once. The
@@ -14223,6 +14301,44 @@ mod m3b_playback_integration_tests {
         state.provider.provider_id = None;
         assert!(AppRuntime::provider_commit_target(&state, ProviderSyncAction::Play).is_none());
         assert!(AppRuntime::provider_poll_target(&state).is_none());
+    }
+
+    #[test]
+    fn a_committed_companion_tab_routes_commands_to_the_page() {
+        let runtime = AppRuntime::new_without_emitter();
+        let mut state = runtime.lock();
+        state.provider.mode = "PROVIDER_SYNC".to_string();
+        state.provider.provider_id = Some("netflix".to_string());
+        state.provider_chooser.selected = Some(crate::providers::content::ContentTab {
+            player: None,
+            selection_key: "companion:12".to_string(),
+            target_id: "companion:12".to_string(),
+            title: "The Queen's Gambit".to_string(),
+            identity: None,
+            thumbnail_url: None,
+            document_id: "https://www.netflix.com/watch/1".to_string(),
+            focused: true,
+            visible: true,
+            playback_ready: true,
+            evidence: None,
+            issue: None,
+        });
+
+        // The tab the user committed wins over the room's provider: the page is
+        // the player, and there is no managed browser to command.
+        let (route, target) =
+            AppRuntime::provider_commit_target(&state, ProviderSyncAction::Seek { seconds: 12.5 })
+                .expect("companion target");
+        assert_eq!(route, PlaybackRoute::Companion);
+        assert_eq!(
+            AppRuntime::companion_selected_target(&state),
+            Some(12),
+            "the target id is the tab the extension named"
+        );
+        assert!(matches!(
+            target,
+            ProviderCommitTarget::Companion { tab_id: 12, .. }
+        ));
     }
 
     #[test]

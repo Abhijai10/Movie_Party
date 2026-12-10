@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 /// extension, so it is part of the product's public surface.
 pub const HOST_NAME: &str = "desktop.movieparty.companion";
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CompanionRequest {
     pub kind: String,
@@ -45,6 +45,35 @@ pub struct CompanionRequest {
     pub title: Option<String>,
     #[serde(default)]
     pub paused: Option<bool>,
+    /// Milliseconds the player has buffered ahead of the playhead. Without it
+    /// the app had to claim a perfect buffer, which hid every stall.
+    #[serde(default)]
+    pub buffer_ms: Option<u64>,
+    /// `HTMLMediaElement.readyState` (0-4) as the page reports it.
+    #[serde(default)]
+    pub ready_state: Option<u8>,
+    #[serde(default)]
+    pub seeking: Option<bool>,
+    #[serde(default)]
+    pub ended: Option<bool>,
+    /// How many candidate players the page exposed. More than one means the
+    /// extension picked the visible one and the app may say so, rather than
+    /// pretending there was only ever one.
+    #[serde(default)]
+    pub media_count: Option<u32>,
+    #[serde(default)]
+    pub fullscreen: Option<bool>,
+    #[serde(default)]
+    pub picture_in_picture: Option<bool>,
+    /// The command id the page finished applying, so the app can settle the
+    /// right pending command instead of assuming delivery.
+    #[serde(default)]
+    pub applied_command: Option<u64>,
+    /// Why a command was not applied (`Blocked`, `Unsupported`, `NoMedia`,
+    /// `NotReady`). A closed vocabulary: the app maps it to copy, never prints
+    /// a page-supplied string.
+    #[serde(default)]
+    pub command_error: Option<String>,
     /// Which browser the extension runs in, as the extension reports it
     /// (`chrome`, `edge`, `safari`). Display only: authorization never reads it,
     /// so a lying client gains nothing. Stored sanitized and bounded.
@@ -63,6 +92,22 @@ pub struct CompanionResponse {
     pub guidance: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capability: Option<String>,
+    /// One canonical command waiting for the next report. The extension polls,
+    /// so this is the only direction a command can travel: the app cannot reach
+    /// into a browser tab by itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<CompanionCommand>,
+}
+
+/// A command the app wants the page to perform. `positionMs` is only meaningful
+/// for a seek and is ignored otherwise.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionCommand {
+    pub id: u64,
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position_ms: Option<u64>,
 }
 
 impl CompanionResponse {
@@ -73,6 +118,7 @@ impl CompanionResponse {
             error: None,
             guidance: None,
             capability: None,
+            command: None,
         }
     }
 
@@ -83,6 +129,7 @@ impl CompanionResponse {
             error: Some(format!("{code:?}")),
             guidance: Some(code.guidance().to_string()),
             capability: capability.map(|value| value.as_str().to_string()),
+            command: None,
         }
     }
 }
@@ -145,6 +192,47 @@ pub fn canonical_payload(request: &CompanionRequest) -> String {
         &mut parts,
         "paused",
         request.paused.map(|value| value.to_string()),
+    );
+    push(
+        &mut parts,
+        "bufferMs",
+        request.buffer_ms.map(|value| value.to_string()),
+    );
+    push(
+        &mut parts,
+        "readyState",
+        request.ready_state.map(|value| value.to_string()),
+    );
+    push(
+        &mut parts,
+        "seeking",
+        request.seeking.map(|value| value.to_string()),
+    );
+    push(&mut parts, "ended", request.ended.map(|value| value.to_string()));
+    push(
+        &mut parts,
+        "mediaCount",
+        request.media_count.map(|value| value.to_string()),
+    );
+    push(
+        &mut parts,
+        "fullscreen",
+        request.fullscreen.map(|value| value.to_string()),
+    );
+    push(
+        &mut parts,
+        "pictureInPicture",
+        request.picture_in_picture.map(|value| value.to_string()),
+    );
+    push(
+        &mut parts,
+        "appliedCommand",
+        request.applied_command.map(|value| value.to_string()),
+    );
+    push(
+        &mut parts,
+        "commandError",
+        request.command_error.clone(),
     );
     parts.join("|")
 }
@@ -343,6 +431,7 @@ mod tests {
             title: None,
             paused: None,
             browser: None,
+            ..Default::default()
         };
         message.token = token_for(secret, sequence, kind, &canonical_payload(&message));
         message
@@ -517,7 +606,7 @@ mod tests {
         request.token = value["token"].as_str().expect("token").to_string();
         assert_eq!(
             authorize_command(&request, &secret, None, &ALL, 256),
-            Ok(Capability::ReportContent),
+            Ok(capability_for(&request.kind).expect("the vector names a known kind")),
             "the shared vector was refused"
         );
     }
@@ -581,6 +670,7 @@ mod tests {
             title: None,
             paused: None,
             browser: None,
+            ..Default::default()
         };
         assert_eq!(
             authorize_handshake(&hello(Some(&code), 1), &code, 256).unwrap(),

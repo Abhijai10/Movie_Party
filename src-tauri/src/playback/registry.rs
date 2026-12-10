@@ -49,8 +49,11 @@ pub struct AdapterDescriptor {
 ///   no real seekable ranges (only "loaded fraction").
 /// * Managed Chromium providers expose position/duration/buffer from their
 ///   own player UI; rate control is unverified, so it is not claimed.
-/// * The companion extension is report-only (`GRANTED_CAPABILITIES`), and no
-///   protected provider player has obeyed an injected playback command.
+/// * The companion extension can report position/duration/buffer/readiness and
+///   now applies play/pause/seek on the tab's own media element
+///   (`GRANTED_CAPABILITIES`), acking by id. It still cannot load a title, set a
+///   rate or expose seekable ranges, and a page that refuses is reported as a
+///   failed command rather than a delivered one.
 /// * A generic HTML5 `<video>` exposes all HTMLMediaElement features, driven by
 ///   the generic provider adapter over CDP (M3B wired it for generic-link
 ///   rooms, so it is no longer scaffolding).
@@ -86,16 +89,24 @@ pub fn capabilities_for(kind: AdapterKind) -> CapabilitySet {
             C::ReportErrors,
         ],
         AdapterKind::CompanionBrowser => &[
+            C::Play,
+            C::Pause,
+            C::Seek,
             C::ReportPosition,
             C::ReportDuration,
+            C::ReportBuffer,
             C::ReportReadiness,
             C::ReportEndOfMedia,
             C::ReportErrors,
         ],
         AdapterKind::GenericWeb => &C::ALL,
         AdapterKind::SafariCompanion => &[
+            C::Play,
+            C::Pause,
+            C::Seek,
             C::ReportPosition,
             C::ReportDuration,
+            C::ReportBuffer,
             C::ReportReadiness,
             C::ReportEndOfMedia,
             C::ReportErrors,
@@ -266,21 +277,28 @@ mod tests {
         assert_eq!(
             companion.iter().collect::<Vec<_>>(),
             vec![
+                PlaybackCapability::Play,
+                PlaybackCapability::Pause,
+                PlaybackCapability::Seek,
                 PlaybackCapability::ReportPosition,
                 PlaybackCapability::ReportDuration,
+                PlaybackCapability::ReportBuffer,
                 PlaybackCapability::ReportReadiness,
                 PlaybackCapability::ReportEndOfMedia,
                 PlaybackCapability::ReportErrors,
             ],
-            "the extension is report-only (GRANTED_CAPABILITIES)"
+            "the extension applies play/pause/seek on the tab's own media element"
         );
+        // Still absent: the extension cannot open a title, change a rate or
+        // enumerate seekable ranges, and a page that refuses says so.
         assert!(!companion.supports(PlaybackCapability::Load));
-        assert!(!companion.supports(PlaybackCapability::Play));
+        assert!(!companion.supports(PlaybackCapability::SetRate));
+        assert!(!companion.supports(PlaybackCapability::ReportSeekableRanges));
 
         let safari = capabilities_for(AdapterKind::SafariCompanion);
         assert_eq!(
             safari, companion,
-            "Safari starts from the same report-only surface"
+            "Safari runs the same extension core, so it promises the same surface"
         );
     }
 

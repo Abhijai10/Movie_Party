@@ -5,14 +5,39 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// What the companion can honestly do today. Reading a tab the user pointed at is
-/// the whole feature; controlling playback is not, because no provider's protected
-/// player has ever been observed obeying an injected command.
-pub const GRANTED_CAPABILITIES: [Capability; 3] = [
+/// What the companion can honestly do. Reading a tab the user pointed at, and
+/// operating the player inside it, are both refusals-by-omission candidates: the
+/// extension applies only play/pause/seek on a real media element, and reports
+/// `commandError` when the page refuses instead of pretending it worked.
+///
+/// Navigation stays off: opening a URL in the user's own browser is a different
+/// consent than playing the tab they already chose.
+pub const GRANTED_CAPABILITIES: [Capability; 4] = [
     Capability::IdentifyTab,
     Capability::ReportContent,
     Capability::ReportPlayback,
+    Capability::ControlPlayback,
 ];
+
+/// A canonical command on its way to the page. The app cannot push: the extension
+/// collects it on its next report, applies it, and acks by id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PendingCompanionCommand {
+    pub id: u64,
+    /// The coordinator's own command this answers, so the ack settles the right
+    /// canonical command instead of a lookalike.
+    pub command_id: crate::playback::contract::CommandId,
+    /// The tab this command belongs to. A command for a tab the user has since
+    /// left must never fire on the tab they are on now.
+    pub tab_id: u64,
+    pub action: String,
+    pub position_ms: Option<u64>,
+    pub issued_at: std::time::Instant,
+}
+
+/// A command that waited this long without being picked up is stale: the user has
+/// moved on (paused again, left the room) and replaying it later would fight them.
+const COMMAND_TTL: std::time::Duration = std::time::Duration::from_secs(4);
 
 #[derive(Default)]
 pub(super) struct CompanionState {
@@ -26,6 +51,29 @@ pub(super) struct CompanionState {
     pub last_error: Option<CompanionErrorCode>,
     pub stop: Option<Arc<AtomicBool>>,
     pub task: Option<std::thread::JoinHandle<()>>,
+    /// Command channel: one command in flight at a time, newest wins.
+    pub next_command_id: u64,
+    pub pending_command: Option<PendingCompanionCommand>,
+    /// Highest command id the page reported applying or refusing.
+    pub last_applied: u64,
+    /// Why the page refused the last command, in the closed vocabulary.
+    pub last_command_error: Option<String>,
+    /// What the page last told us, so the UI can show the live tab honestly.
+    pub last_report: Option<CompanionReport>,
+}
+
+/// The last accepted report, kept small and numeric: diagnostics without content.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompanionReport {
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub buffer_ms: u64,
+    pub ready_state: u8,
+    pub paused: bool,
+    pub fullscreen: bool,
+    pub picture_in_picture: bool,
+    pub media_count: u32,
+    pub title: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -77,6 +125,138 @@ impl AppRuntime {
     /// extension so the UI can say why instead of hiding a button.
     pub fn companion_refused() -> Vec<RefusedCapability> {
         refused_capabilities()
+    }
+
+    /// True when this build accepts commands for a companion-watched tab. The
+    /// coordinator asks before routing, so a report-only build says so instead of
+    /// dropping commands silently.
+    pub fn companion_accepts_commands() -> bool {
+        GRANTED_CAPABILITIES.contains(&Capability::ControlPlayback)
+    }
+
+    /// Queue one canonical command for the page. The newest command replaces an
+    /// older one: a pause that arrives after a seek must not be overtaken by it.
+    /// Returns the id the page will ack.
+    pub fn companion_queue_command(
+        &self,
+        command_id: crate::playback::contract::CommandId,
+        tab_id: u64,
+        action: &str,
+        position_ms: Option<u64>,
+    ) -> Result<u64, String> {
+        let mut state = self.lock();
+        if state.companion.secret.is_none() {
+            return Err("No browser is paired with Movie Party yet.".to_string());
+        }
+        state.companion.next_command_id += 1;
+        let id = state.companion.next_command_id;
+        state.companion.pending_command = Some(PendingCompanionCommand {
+            id,
+            command_id,
+            tab_id,
+            action: action.to_string(),
+            position_ms,
+            issued_at: std::time::Instant::now(),
+        });
+        Ok(id)
+    }
+
+    /// Hand the pending command to the next report, dropping it when stale or when
+    /// it belongs to a tab other than the one reporting.
+    fn take_companion_command(&self, tab_id: u64) -> Option<crate::companion::host::CompanionCommand> {
+        let mut state = self.lock();
+        let pending = state.companion.pending_command.take()?;
+        if pending.issued_at.elapsed() > COMMAND_TTL || pending.tab_id != tab_id {
+            state.companion.pending_command = None;
+            return None;
+        }
+        Some(crate::companion::host::CompanionCommand {
+            id: pending.id,
+            action: pending.action,
+            position_ms: pending.position_ms,
+        })
+    }
+
+    /// The page's answer to a command: settle the coordinator's canonical command
+    /// with the outcome the page actually reported. A refused command settles as a
+    /// failure, never as delivery.
+    fn settle_companion_command(&self, applied: Option<u64>, error: Option<&str>) {
+        use crate::playback::contract::CommandOutcome;
+        let mut state = self.lock();
+        let Some(pending) = state.companion.pending_command.clone() else {
+            if let Some(error) = error {
+                state.companion.last_command_error = Some(error.to_string());
+            }
+            if let Some(id) = applied {
+                state.companion.last_applied = state.companion.last_applied.max(id);
+            }
+            return;
+        };
+        let matched = applied.is_some_and(|id| id >= pending.id) || error.is_some();
+        if !matched {
+            return;
+        }
+        state.companion.pending_command = None;
+        let outcome = match error {
+            Some(error) => {
+                state.companion.last_command_error = Some(error.to_string());
+                // Autoplay and gesture blocks clear on the next click; an
+                // unsupported operation never will.
+                if error == "Unsupported" {
+                    CommandOutcome::Unsupported
+                } else {
+                    CommandOutcome::Rejected
+                }
+            }
+            None => {
+                state.companion.last_command_error = None;
+                state.companion.last_applied =
+                    state.companion.last_applied.max(applied.unwrap_or(pending.id));
+                CommandOutcome::Applied
+            }
+        };
+        state.playback.finish(pending.command_id, outcome);
+    }
+
+    /// The live tab as the page last described it (for the UI and diagnostics).
+    pub fn companion_report(&self) -> Option<CompanionReport> {
+        self.lock().companion.last_report.clone()
+    }
+
+    /// Has a command been delivered but never acknowledged? The UI says "waiting"
+    /// rather than claiming the tab obeyed.
+    pub fn companion_command_pending(&self) -> bool {
+        self.lock().companion.pending_command.is_some()
+    }
+
+    /// Feed a report into the one playback authority. The companion is a sink:
+    /// it never schedules, never corrects drift and never decides a play.
+    fn publish_companion_observation(&self, report: &CompanionReport, seeking: bool) {
+        use crate::playback::contract::PlaybackEventKind;
+        let mut state = self.lock();
+        state.sync.position_ms = report.position_ms;
+        state.buffer.guest_buffer_ahead_ms = report.buffer_ms;
+        state.playback.observe(PlaybackEventKind::Position {
+            position_ms: report.position_ms,
+        });
+        state.playback.observe(PlaybackEventKind::Buffer {
+            buffered_ahead_ms: Some(report.buffer_ms),
+        });
+        if report.duration_ms > 0 {
+            state.playback.observe(PlaybackEventKind::Duration {
+                duration_ms: report.duration_ms,
+            });
+        }
+        let lifecycle = if seeking {
+            crate::playback::contract::PlaybackLifecycle::Seeking
+        } else if report.paused {
+            crate::playback::contract::PlaybackLifecycle::Paused
+        } else {
+            crate::playback::contract::PlaybackLifecycle::Playing
+        };
+        state
+            .playback
+            .observe(PlaybackEventKind::Lifecycle { state: lifecycle });
     }
 
     /// Begin accepting companion connections. The port is ephemeral and loopback
@@ -346,35 +526,32 @@ impl AppRuntime {
                 return refuse(kind, error);
             }
         };
-        // Reuse the provider the room is already about, so a companion tab cannot
-        // quietly retarget a session that is under way.
-        // The room decides which provider this is. A companion message cannot
-        // retarget a session that is already under way, so with no provider chosen
-        // yet the reported host decides nothing on its own.
-        let provider = self
-            .lock()
-            .provider
-            .provider_id
-            .clone()
-            .ok_or(CompanionErrorCode::NotPaired);
-        let provider = match provider {
-            Ok(provider) => provider,
-            Err(error) => {
-                self.lock().companion.last_error = Some(error);
-                return refuse(kind, error);
-            }
+        // The page's answer to a command settles the id it names. Doing this
+        // before anything else means a refused command is recorded even on a
+        // report that carries no position (the extension acks immediately).
+        self.settle_companion_command(request.applied_command, request.command_error.as_deref());
+        let report = CompanionReport {
+            position_ms: request.position_ms.unwrap_or(0),
+            duration_ms: request.duration_ms.unwrap_or(0),
+            buffer_ms: request.buffer_ms.unwrap_or(0),
+            ready_state: request.ready_state.unwrap_or(0),
+            paused: request.paused.unwrap_or(true),
+            fullscreen: request.fullscreen.unwrap_or(false),
+            picture_in_picture: request.picture_in_picture.unwrap_or(false),
+            media_count: request.media_count.unwrap_or(1),
+            title: request.title.clone(),
         };
         let observation =
             request
                 .position_ms
                 .map(|position_ms| crate::providers::playback::Observation {
                     position_ms,
-                    duration_ms: request.duration_ms.unwrap_or(position_ms.saturating_add(1)),
-                    buffer_ms: 0,
-                    ready_state: 4,
-                    paused: request.paused.unwrap_or(true),
-                    ended: false,
-                    seeking: false,
+                    duration_ms: request.duration_ms.unwrap_or(0),
+                    buffer_ms: report.buffer_ms,
+                    ready_state: report.ready_state,
+                    paused: report.paused,
+                    ended: request.ended.unwrap_or(false),
+                    seeking: request.seeking.unwrap_or(false),
                 });
 
         // A playback report names no destination: it updates the tab the user
@@ -397,23 +574,36 @@ impl AppRuntime {
             // A report that carries no position says nothing new about the
             // player: it must not wipe the observation the previous report
             // supplied (the extension sends `{ tabId }` on a bare report).
-            if let Some(observation) = observation {
-                existing.player = Some(observation);
-                existing.playback_ready = true;
-                existing.document_id = format!("v{}", request.sequence);
+            if observation.is_some() {
+                existing.player = observation;
+                // Absent `readyState` means the extension did not say — not that
+                // the page is empty: a position is already evidence of media.
+                existing.playback_ready = request.ready_state.map_or(true, |state| state >= 2);
             }
+            // `document_id` and `title` are part of the tab's selection key, so a
+            // tick must never rewrite them: doing that dropped the confirmed
+            // content with "the selected tab changed" once a second.
             let title = existing.title.clone();
             let content_ready = state.provider_chooser.content_ready;
             state.companion.sequence = Some(request.sequence);
+            if request.position_ms.is_some() {
+                state.companion.last_report = Some(report.clone());
+            }
             drop(state);
-            let reply = serde_json::json!({
-                "kind": kind,
-                "ok": true,
-                "contentReady": content_ready,
-                "title": title,
-            });
-            return serde_json::to_vec(&reply)
-                .unwrap_or_else(|_| refuse(kind, CompanionErrorCode::MalformedFrame));
+            if request.position_ms.is_some() {
+                self.publish_companion_observation(&report, request.seeking.unwrap_or(false));
+            }
+            let reply = self.companion_reply(
+                kind,
+                request.tab_id.unwrap_or(0),
+                serde_json::json!({
+                    "kind": kind,
+                    "ok": true,
+                    "contentReady": content_ready,
+                    "title": title,
+                }),
+            );
+            return reply;
         }
 
         let Some(url) = request.url.as_deref() else {
@@ -423,14 +613,35 @@ impl AppRuntime {
             }
             return refuse(kind, CompanionErrorCode::MalformedFrame);
         };
-        let identity = match crate::providers::content::parse_content(&provider, url) {
-            Ok(identity) => identity,
-            Err(_) => {
-                self.lock().companion.last_error = Some(CompanionErrorCode::OriginNotAllowed);
-                return refuse(kind, CompanionErrorCode::OriginNotAllowed);
+        let provider_id = self.lock().provider.provider_id.clone();
+        let provider_mode = self.lock().provider.mode.clone();
+        let identity = match provider_id {
+            Some(provider) => match crate::providers::content::parse_content(&provider, url) {
+                Ok(identity) => identity,
+                Err(_) => {
+                    self.lock().companion.last_error = Some(CompanionErrorCode::OriginNotAllowed);
+                    return refuse(kind, CompanionErrorCode::OriginNotAllowed);
+                }
+            },
+            // A plain website has no subscription provider. In a generic room the
+            // tab is identified by its own URL instead of being refused: that is
+            // what "generic media compatibility" means for a tab the user chose.
+            None if provider_mode == "GENERIC_LINK" => match generic_identity(url) {
+                Some(identity) => identity,
+                None => {
+                    self.lock().companion.last_error = Some(CompanionErrorCode::OriginNotAllowed);
+                    return refuse(kind, CompanionErrorCode::OriginNotAllowed);
+                }
+            },
+            None => {
+                self.lock().companion.last_error = Some(CompanionErrorCode::NotPaired);
+                return refuse(kind, CompanionErrorCode::NotPaired);
             }
         };
         let playback_ready = request.position_ms.is_some() && authorised != Capability::IdentifyTab;
+        // Stable while the same document is showing: derived from the URL, not
+        // from the message counter, so ticking does not change the selection key.
+        let document_id = identity.allowed_url.clone();
         let tab = crate::providers::content::ContentTab {
             player: observation,
             selection_key: String::new(),
@@ -442,33 +653,76 @@ impl AppRuntime {
                 .unwrap_or_else(|| identity.content_id.clone()),
             identity: Some(identity),
             thumbnail_url: None,
-            document_id: format!("v{}", request.sequence),
+            document_id,
             focused: true,
             visible: true,
             playback_ready,
             evidence: None,
             issue: None,
         };
-        {
+        let content_ready = {
             let mut state = self.lock();
             state.companion.sequence = Some(request.sequence);
+            if request.position_ms.is_some() {
+                state.companion.last_report = Some(report.clone());
+            }
             state.provider_chooser.reconcile(vec![tab]);
+            state.provider_chooser.content_ready
+        };
+        if request.position_ms.is_some() {
+            self.publish_companion_observation(&report, request.seeking.unwrap_or(false));
         }
-        let reply = serde_json::json!({
-            "kind": kind,
-            "ok": true,
-            "contentReady": self.lock().provider_chooser.content_ready,
-            "title": request.title.clone(),
-        });
-        serde_json::to_vec(&reply)
-            .unwrap_or_else(|_| refuse(kind, CompanionErrorCode::MalformedFrame))
+        self.companion_reply(
+            kind,
+            request.tab_id.unwrap_or(0),
+            serde_json::json!({
+                "kind": kind,
+                "ok": true,
+                "contentReady": content_ready,
+                "title": request.title.clone(),
+            }),
+        )
+    }
+
+    /// Every companion reply goes through here so the command channel cannot be
+    /// forgotten on one path: whatever was queued for this tab rides out with the
+    /// next report.
+    fn companion_reply(&self, kind: &str, tab_id: u64, mut body: serde_json::Value) -> Vec<u8> {
+        if let Some(command) = self.take_companion_command(tab_id) {
+            if let Ok(value) = serde_json::to_value(command) {
+                body["command"] = value;
+            }
+        }
+        serde_json::to_vec(&body).unwrap_or_else(|_| refuse(kind, CompanionErrorCode::MalformedFrame))
     }
 }
+
+/// A generic page's identity: its own URL, with no provider to parse it against.
+fn generic_identity(input: &str) -> Option<crate::providers::content::ContentIdentity> {
+    let url = url::Url::parse(input.trim()).ok()?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host = url.host_str()?.to_string();
+    let mut content_id = format!("{host}{}", url.path());
+    if let Some(query) = url.query() {
+        content_id.push('?');
+        content_id.push_str(query);
+    }
+    Some(crate::providers::content::ContentIdentity {
+        provider_id: "generic".to_string(),
+        content_id,
+        allowed_url: url.to_string(),
+        playlist_id: None,
+        episode_id: None,
+    })
+}
+
 
 const HOST_FILE_NAME: &str = "desktop.movieparty.companion";
 
 fn refused_capabilities() -> Vec<RefusedCapability> {
-    [Capability::RequestNavigation, Capability::ControlPlayback]
+    [Capability::RequestNavigation]
         .iter()
         .map(|capability| RefusedCapability {
             capability: capability.as_str().to_string(),
@@ -647,18 +901,20 @@ mod tests {
 
         let (runtime, _) = companion_ready("netflix");
         assert!(runtime.companion_status().listening);
-        // The granted set is a promise about evidence, not about what a button
-        // could do, so the two that have never been observed must be refused.
+        // The granted set is a promise, so it names exactly what the extension
+        // implements: reading the tab and now operating its player. Navigation
+        // stays refused, and is listed with its reason.
         let status = runtime.companion_status();
         assert_eq!(
             status.granted,
             vec![
                 "identify_tab".to_string(),
                 "report_content".to_string(),
-                "report_playback".to_string()
+                "report_playback".to_string(),
+                "control_playback".to_string()
             ]
         );
-        assert_eq!(status.refused.len(), 2);
+        assert_eq!(status.refused.len(), 1);
         runtime.companion_stop();
         let after = runtime.companion_status();
         assert!(!after.listening);
@@ -874,28 +1130,32 @@ mod tests {
     }
 
     #[test]
-    fn capabilities_that_were_never_observed_stay_switched_off() {
+    fn navigation_stays_switched_off_while_control_playback_is_granted() {
         let (runtime, code) = companion_ready("youtube");
         let (secret, sequence) = paired(&runtime, &code);
-        for (kind, capability) in [
-            ("controlPlayback", "control_playback"),
-            ("requestNavigation", "request_navigation"),
-        ] {
-            let reply = command(
-                &runtime,
-                &secret,
-                sequence + 1,
-                kind,
-                serde_json::json!({"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}),
-            );
-            assert_eq!(
-                reply["error"],
-                "CapabilityDisabled".to_string(),
-                "{kind} was allowed"
-            );
-            assert_eq!(reply["capability"], capability.to_string());
-            assert!(reply["guidance"].as_str().unwrap().contains("switched off"));
-        }
+        // Opening a URL in the user's own browser is a different consent than
+        // operating the tab they already chose, so it keeps saying no.
+        let reply = command(
+            &runtime,
+            &secret,
+            sequence + 1,
+            "requestNavigation",
+            serde_json::json!({"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}),
+        );
+        assert_eq!(reply["error"], "CapabilityDisabled".to_string());
+        assert_eq!(reply["capability"], "request_navigation".to_string());
+        assert!(reply["guidance"].as_str().unwrap().contains("switched off"));
+
+        // Control is granted: the frame is authorized and answered, never
+        // refused as a disabled capability.
+        let reply = command(
+            &runtime,
+            &secret,
+            sequence + 2,
+            "controlPlayback",
+            serde_json::json!({"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}),
+        );
+        assert_ne!(reply["error"], "CapabilityDisabled".to_string(), "{reply}");
     }
 
     #[test]
@@ -1062,6 +1322,157 @@ mod tests {
     /// destination: it updates the tab the user already selected. The
     /// authorization layer always allowed this; the command layer used to
     /// refuse it, which made `report_playback` unusable.
+    #[test]
+    fn a_queued_command_rides_out_with_the_next_report_and_settles_on_the_ack() {
+        let (runtime, code) = companion_ready("netflix");
+        let (secret, sequence) = paired(&runtime, &code);
+        command(
+            &runtime,
+            &secret,
+            sequence + 1,
+            "reportContent",
+            serde_json::json!({
+                "url": "https://www.netflix.com/watch/80181170",
+                "title": "A Real Series",
+                "tabId": 12,
+                "positionMs": 10_000,
+                "durationMs": 1_800_000,
+            }),
+        );
+
+        // The coordinator decides a pause. The app cannot reach into the tab, so
+        // it queues the command for the page's next report.
+        runtime
+            .companion_queue_command(
+                crate::playback::contract::CommandId(9),
+                12,
+                "pause",
+                None,
+            )
+            .expect("queued");
+        assert!(runtime.companion_command_pending());
+
+        let report = command(
+            &runtime,
+            &secret,
+            sequence + 2,
+            "reportPlayback",
+            serde_json::json!({
+                "tabId": 12,
+                "positionMs": 95_000,
+                "durationMs": 1_800_000,
+                "paused": false,
+                "bufferMs": 40_000,
+                "readyState": 4,
+                "mediaCount": 2,
+                "fullscreen": true,
+                "pictureInPicture": false,
+            }),
+        );
+        assert_eq!(report["command"]["action"], "pause", "{report}");
+        let id = report["command"]["id"].as_u64().expect("command id");
+        // Handing the command to the page is not the same as the page applying
+        // it: nothing is recorded as applied until the ack arrives.
+        assert_eq!(
+            runtime.lock().companion.last_applied,
+            0,
+            "delivery must not be recorded as application"
+        );
+        // The buffer the page reported is the buffer the app records: no more
+        // claiming a perfect buffer for every browser.
+        let live = runtime.companion_report().expect("report");
+        assert_eq!(live.buffer_ms, 40_000);
+        assert_eq!(live.ready_state, 4);
+        assert_eq!(live.media_count, 2);
+        assert!(live.fullscreen);
+
+        let ack = command(
+            &runtime,
+            &secret,
+            sequence + 3,
+            "reportPlayback",
+            serde_json::json!({ "tabId": 12, "appliedCommand": id }),
+        );
+        assert_eq!(ack["ok"], serde_json::Value::Bool(true), "{ack}");
+        assert_eq!(
+            runtime.lock().companion.last_applied,
+            id,
+            "the page's ack settles the canonical command"
+        );
+        // And the observation survives a bare ack report.
+        assert_eq!(runtime.companion_report().expect("report").position_ms, 95_000);
+    }
+
+    #[test]
+    fn a_refused_command_is_recorded_as_refused_and_a_stale_one_is_dropped() {
+        let (runtime, code) = companion_ready("netflix");
+        let (secret, sequence) = paired(&runtime, &code);
+        command(
+            &runtime,
+            &secret,
+            sequence + 1,
+            "reportContent",
+            serde_json::json!({
+                "url": "https://www.netflix.com/watch/80181170",
+                "title": "A Real Series",
+                "tabId": 12,
+            }),
+        );
+
+        runtime
+            .companion_queue_command(
+                crate::playback::contract::CommandId(11),
+                12,
+                "seek",
+                Some(30_000),
+            )
+            .expect("queued");
+        let report = command(
+            &runtime,
+            &secret,
+            sequence + 2,
+            "reportPlayback",
+            serde_json::json!({ "tabId": 12, "positionMs": 95_000 }),
+        );
+        assert_eq!(report["command"]["action"], "seek", "{report}");
+        assert_eq!(report["command"]["positionMs"], 30_000);
+
+        // Safari blocks autoplay on a page the user has not touched: the page
+        // says so, and the app records a refusal instead of a delivered seek.
+        command(
+            &runtime,
+            &secret,
+            sequence + 3,
+            "reportPlayback",
+            serde_json::json!({ "tabId": 12, "commandError": "Blocked" }),
+        );
+        assert!(!runtime.companion_command_pending());
+        assert_eq!(
+            runtime.lock().companion.last_command_error.as_deref(),
+            Some("Blocked")
+        );
+
+        // A command for a tab the user has left must never fire on the tab they
+        // are on now.
+        runtime
+            .companion_queue_command(
+                crate::playback::contract::CommandId(12),
+                99,
+                "play",
+                None,
+            )
+            .expect("queued");
+        let reply = command(
+            &runtime,
+            &secret,
+            sequence + 4,
+            "reportPlayback",
+            serde_json::json!({ "tabId": 12, "positionMs": 96_000 }),
+        );
+        assert!(reply.get("command").is_none(), "{reply}");
+        assert!(!runtime.companion_command_pending());
+    }
+
     #[test]
     fn a_playback_report_updates_the_selected_tab_without_naming_a_url() {
         let (runtime, code) = companion_ready("netflix");

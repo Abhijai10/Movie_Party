@@ -8,7 +8,7 @@
 import { createHmac } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const PROTOCOL_VERSION = 2;
+const PROTOCOL_VERSION = 3;
 const PROVIDER_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
 
 function base64url(bytes) {
