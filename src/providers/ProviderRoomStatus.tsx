@@ -43,6 +43,9 @@ export function ProviderRoomStatus({
   const needsAttention = content.localState === "ERROR" || content.localState === "AUTH_REQUIRED";
   return (
     <section aria-label="Provider content loading" className="space-y-3 text-sm text-white/80">
+      <p className="text-[11px] tracking-[0.28em] uppercase text-white/50">
+        Provider content loading
+      </p>
       <p role="status">
         {providerContentLabel(content.localState)} · Partner:{" "}
         {providerContentLabel(content.peerState)}
@@ -65,9 +68,10 @@ export function ProviderRoomStatus({
       {snapshot.provider.manualSync ? (
         <div className="provider-manual-sync" role="status">
           <p>
-            <strong>Manual sync (limited).</strong> Movie Party reports both positions but does not
-            control either player. Match the host by hand — pause and seek in Chrome when the room
-            does.
+            <strong>Manual sync (limited).</strong>{" "}
+            {snapshot.room.role === "HOST"
+              ? "Movie Party reports both positions but does not control either player. Match the host by hand — pause and seek in Chrome when the room does."
+              : "The host is driving playback by hand. Movie Party reports both positions but does not control either player — pause and seek in your player when the host does."}
           </p>
           {snapshot.room.role === "HOST" && (
             <CinemaButton

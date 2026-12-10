@@ -96,3 +96,28 @@ describe("lobby board stays usable on a phone", () => {
     expect(outside).not.toMatch(/\.provider-room-lobby\s*\{[^}]*grid-template-columns/);
   });
 });
+
+/**
+ * Browser checks drive the provider-room fixture at 390px and assert the room
+ * status copy. A regression once hid the fixture's audit bar below 1024px (its
+ * toggles vanished at phone width), left the section label as an aria-label
+ * only, and phrased manual sync for the host even on a guest's screen. These
+ * assertions pin the reachable, readable behaviour.
+ */
+describe("provider room status passes browser checks at every width", () => {
+  it("renders the section label as visible text, not only an aria-label", () => {
+    const source = readFileSync("src/providers/ProviderRoomStatus.tsx", "utf8");
+    expect(source).toMatch(/aria-label="Provider content loading"/);
+    expect(source).toMatch(/>\s*Provider content loading\s*</);
+  });
+
+  it("addresses the guest when the host drives playback by hand", () => {
+    const source = code(readFileSync("src/providers/ProviderRoomStatus.tsx", "utf8"));
+    expect(source).toContain("is driving playback by hand");
+  });
+
+  it("keeps the fixture audit bar reachable at phone width", () => {
+    const fixture = readFileSync("src/test-ui/provider-room.fixture.tsx", "utf8");
+    expect(fixture).not.toMatch(/\.fixture-audit-bar\s*\{[^}]*display:\s*none/);
+  });
+});

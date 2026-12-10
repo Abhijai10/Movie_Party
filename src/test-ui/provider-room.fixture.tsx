@@ -8,8 +8,9 @@ import { LobbyView } from "../views/LobbyView";
 import { createCallTileSessionState } from "../overlays/callTileState";
 import "../styles.css";
 // §M5B: `?role=HOST&provider=netflix&manual=1` seeds the initial snapshot. The
-// fixture's audit bar is hidden below 1024px, so a phone-width check could not
-// reach its toggles; URL params let the same states render at 390px.
+// fixture's audit bar stays in the page flow below 1024px (not fixed over the
+// lobby controls), so a phone-width check can scroll to and reach its toggles;
+// URL params let the same states render at 390px.
 function withQueryParams(snapshot: AppSnapshot): AppSnapshot {
   const params = new URLSearchParams(window.location.search);
   const role = params.get("role");
@@ -264,7 +265,7 @@ function Fixture() {
     <>
       <style>{`
         .fixture-audit-bar { position: fixed; z-index: 100; bottom: 0; left: 0; padding: 8px; background: #171322; color: #fff; }
-        @media (max-width: 1023px) { .fixture-audit-bar { display: none; } }
+        @media (max-width: 1023px) { .fixture-audit-bar { position: relative; } }
       `}</style>
       {cinemaRecovery ? (
         <ProviderStatusOverlay snapshot={snapshot} />
