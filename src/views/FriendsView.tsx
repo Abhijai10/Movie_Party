@@ -503,7 +503,7 @@ export function FriendsView({
                   />
                   <p className="text-xs text-white/45 leading-relaxed">
                     This link is your device&apos;s invitation, signed by your Movie Party identity
-                    key — {fingerprintHelp(invite.fingerprint)} It holds no network key, no
+                    key. {fingerprintHelp(invite.fingerprint)} It holds no network key, no
                     password and no Tailscale credential. Movie Party cannot see whether your
                     messaging app delivered it: it becomes a friendship only when they accept it on
                     their own device, and one link can only be accepted once.{' '}
