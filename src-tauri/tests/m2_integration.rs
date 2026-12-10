@@ -123,7 +123,7 @@ async fn ready_both(host: &AppRuntime, guest: &AppRuntime) {
     let _ = poll_guest(guest, std::time::Duration::from_secs(30), |s| {
         s.participants
             .iter()
-            .any(|p| p.role == "Guest" && p.media_ready)
+            .any(|p| p.role == "GUEST" && p.media_ready)
     })
     .await;
     guest.report_buffer_status(0, 8_000, false);
@@ -153,7 +153,7 @@ async fn test_a_ready_reaches_host() {
         s.room.state == "LOBBY"
             && s.participants
                 .iter()
-                .any(|p| p.role == "Guest" && p.connected)
+                .any(|p| p.role == "GUEST" && p.connected)
     })
     .await;
 
@@ -362,7 +362,7 @@ async fn test_f_disconnect_triggers_host_pause() {
         _lobby
             .participants
             .iter()
-            .any(|p| p.role == "Guest" && p.connected),
+            .any(|p| p.role == "GUEST" && p.connected),
         "guest must be connected in LOBBY"
     );
 
@@ -1152,7 +1152,7 @@ mod env_tests {
             s.network.connected
                 && s.participants
                     .iter()
-                    .any(|p| p.role == "Guest" && p.connected)
+                    .any(|p| p.role == "GUEST" && p.connected)
         })
         .await;
         assert!(host_snap.network.connected);
@@ -1361,7 +1361,7 @@ async fn test_w_guest_joins_second_room_cleanly_from_running_app() {
         .expect("guest join A");
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let snap = guest.snapshot();
-    assert_eq!(snap.room.role, "Guest");
+    assert_eq!(snap.room.role, "GUEST");
     assert_eq!(
         snap.room.invite_code.as_deref(),
         Some(invite_a.as_str()),
@@ -1395,7 +1395,7 @@ async fn test_w_guest_joins_second_room_cleanly_from_running_app() {
         Some(invite_b.as_str()),
         "guest must now be in room B"
     );
-    assert_eq!(snap.room.role, "Guest");
+    assert_eq!(snap.room.role, "GUEST");
     assert!(
         snap.chat.is_empty(),
         "joining a new room must clear the previous room's chat"

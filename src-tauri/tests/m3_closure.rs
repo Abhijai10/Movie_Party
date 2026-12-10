@@ -569,7 +569,7 @@ async fn guest_starvation_pauses_host_and_guest_with_consensus_resume() {
     poll_guest(&guest, std::time::Duration::from_secs(30), |s| {
         s.participants
             .iter()
-            .any(|p| p.role == "Guest" && p.media_ready)
+            .any(|p| p.role == "GUEST" && p.media_ready)
     });
     guest.report_buffer_status(0, 8_000, false);
     guest.set_ready();
