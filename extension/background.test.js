@@ -42,6 +42,7 @@ function chromeStub({
 } = {}) {
   const sent = [];
   const scriptCalls = [];
+  let removable = null;
   let onMessage = null;
 
   const chrome = {
@@ -82,6 +83,10 @@ function chromeStub({
         return { id: 4, url: tabUrl };
       },
     },
+    permissions: {
+      onRemoved: { addListener(listener) { removable = listener; } },
+      async remove() {},
+    },
     scripting: {
       async executeScript(request) {
         scriptCalls.push(request);
@@ -96,6 +101,10 @@ function chromeStub({
     sent,
     scriptCalls,
     storage,
+    /** The listener the extension registered for a permission change. */
+    revokePermission() {
+      removable?.();
+    },
     ask(message) {
       return new Promise((resolve) => {
         if (!onMessage) throw new Error("the worker never registered a message listener");
@@ -246,9 +255,11 @@ describe("companion service worker", () => {
           : [{ result: { ok: true, positionMs: 42_000 } }],
     });
     await mock.ask({ type: "PAIR", code: "ABCD2345" });
+    const started = performance.now();
     await mock.ask({ type: "USE_ACTIVE_TAB" });
     // The tick is fire-and-forget: report, apply, then the ack report.
     await new Promise((resolve) => setTimeout(resolve, 60));
+    const roundTripMs = performance.now() - started;
 
     const reports = mock.sent
       .map((entry) => entry.message)
@@ -274,6 +285,29 @@ describe("companion service worker", () => {
     const acks = reports.filter((report) => report.appliedCommand === 7);
     expect(acks).toHaveLength(1);
     expect(acks[0].tabId).toBe(4);
+
+    // What the companion adds to a command's path: report out, command back,
+    // applied in the page, ack out — inside one tick, no extra second. A loose
+    // bound so a loaded machine does not fail the suite; the figure is printed so
+    // the number in the M7B report can be traced to a run.
+    console.log(`companion command round trip: ${roundTripMs.toFixed(1)} ms`);
+    expect(roundTripMs).toBeLessThan(250);
+  });
+
+  it("ends the session when the user takes site access away", async () => {
+    const { text } = urlCharSecret();
+    await startWorker({ nativeReply: handshakeReply(text) });
+    await mock.ask({ type: "PAIR", code: "ABCD2345" });
+    const used = await mock.ask({ type: "USE_ACTIVE_TAB" });
+    expect(used.phase).toBe("ACTIVE");
+    expect(mock.storage.has("companionTab")).toBe(true);
+
+    // Safari's per-site switch or Chrome's Site access: the user has taken the
+    // permission back, so reading the tab is no longer something they agreed to.
+    mock.revokePermission();
+    const status = await mock.ask({ type: "STATUS" });
+    expect(status.phase).not.toBe("ACTIVE");
+    expect(mock.storage.has("companionTab")).toBe(false);
   });
 
   it("drops a stored tab that navigated somewhere else while the worker slept", async () => {

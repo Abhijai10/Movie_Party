@@ -552,7 +552,10 @@ mod tests {
 
         let companion =
             SyncCapabilities::from_capability_set(&capabilities_for(AdapterKind::CompanionBrowser));
-        assert_eq!(companion, SyncCapabilities::REPORT_ONLY);
+        // Since M7B the extension applies play/pause/seek on the tab's own media
+        // element, so drift is corrected by seeking — the same lever a managed
+        // browser gives. It still cannot change rate, and it says so.
+        assert_eq!(companion, SyncCapabilities::SEEK_ONLY);
     }
 
     /// The measurement behind `SyncPolicy::TUNED`.

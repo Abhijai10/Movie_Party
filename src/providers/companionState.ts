@@ -45,7 +45,7 @@ export function companionSubline(status: CompanionStatus | null): string {
   if (!status.paired) {
     return "The code expires after five attempts and is replaced when you unlink the browser.";
   }
-  return "Movie Party reads only the tab you choose, and only on a provider page.";
+  return "Movie Party reads and plays only the tab you choose, and only on a provider page.";
 }
 
 /**
