@@ -132,7 +132,7 @@ autoplay-blocked mapping, and `Unsupported`/`NotReady` answers.
   real 2 s VP8 clip recorded in-page): **17/17 checks** at 390, 768 and 1440 px —
   duration, seek, pause, buffer, clamp, `NoMedia`, `Unsupported`, `NotReady`.
 - **Rust lib**: `cargo test --lib --offline -- --test-threads=1` →
-  **875 passed, 0 failed, 5 ignored** (57.39 s).
+  **875 passed, 0 failed, 5 ignored** (60.63 s).
 - **Extension**: `npx vitest run extension` → **7 files, 48 tests passed**.
 - **Front end**: `npx vitest run` → **48 files, 539 tests passed**;
   `npx tsc --noEmit` clean; `npx eslint . --max-warnings=0` clean.
