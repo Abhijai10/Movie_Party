@@ -783,6 +783,13 @@ export function CinemaView({
         target instanceof HTMLTextAreaElement ||
         target instanceof HTMLSelectElement;
 
+      // M9A: the dock is `inert` while idle, so Tab alone would find nothing.
+      // Any key from the movie surface wakes it, which keeps the keyboard
+      // route into Play / Seek / Chat intact without a visible button.
+      if (!isTextInput) {
+        setControlsVisible(true);
+      }
+
       if (event.key === "Escape") {
         setChatVisibility(closedChatOverlay);
         return;

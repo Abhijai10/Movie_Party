@@ -114,14 +114,39 @@ export function CinemaControls({
       />
 
       <div
-        // F5: the wrapper is `pointer-events-none`, but this container used to
-        // stay `pointer-events-auto`, so a visually hidden dock still swallowed
-        // clicks — including Leave. Interactivity now follows visibility, and
-        // the hidden dock leaves the accessibility tree with it.
-        aria-hidden={!visible}
-        className={`relative px-10 pb-8 pt-6 ${cinemaDockInteractionClass(visible)}`}
+        // M9A: `inert` (not just `aria-hidden`) removes the hidden dock from
+        // the accessibility tree AND from hit-testing, so a focus attempt
+        // cannot land on controls the user cannot see (previously an
+        // `aria-hidden` element could still hold or receive focus — an
+        // aria-hidden/focus axe violation). Interaction follows visibility
+        // exactly.
+        inert={!visible}
+        className={`relative px-10 pb-8 pt-6 cinema-dock ${cinemaDockInteractionClass(visible)}`}
       >
-        <div className="relative group cursor-pointer" data-testid="cinema-progress">
+        <div
+          className="relative cinema-progress group cursor-pointer"
+          data-testid="cinema-progress"
+          role="slider"
+          tabIndex={playbackDisabled ? -1 : 0}
+          aria-label="Playback position"
+          aria-valuemin={0}
+          aria-valuemax={durationMs ?? 0}
+          aria-valuenow={currentMs}
+          aria-valuetext={`${formatMs(currentMs)} of ${durationMs == null ? "unknown" : formatMs(durationMs)}`}
+          aria-disabled={playbackDisabled ? "true" : undefined}
+          onKeyDown={(event) => {
+            if (playbackDisabled) {
+              return;
+            }
+            if (event.key === "ArrowLeft") {
+              event.preventDefault();
+              onSeekRelative(-10_000);
+            } else if (event.key === "ArrowRight") {
+              event.preventDefault();
+              onSeekRelative(10_000);
+            }
+          }}
+        >
           <div className="h-[3px] rounded-full bg-white/12">
             <div
               className="h-full rounded-full transition-[width] duration-100"
@@ -138,7 +163,7 @@ export function CinemaControls({
           />
         </div>
 
-        <div className="mt-5 flex items-center justify-between">
+        <div className="mt-5 flex items-center justify-between gap-4 cinema-dock-row">
           <div className="flex items-center gap-3">
             {/* AUD-16: an ended room must not offer "Play", which reads as
                 resume. The label states that playback is unavailable rather
@@ -283,7 +308,7 @@ function IconBtn({
       disabled={disabled}
       aria-label={label}
       data-testid={testId}
-      className={`relative w-10 h-10 rounded-full flex items-center justify-center transition ${
+      className={`relative w-11 h-11 rounded-full flex items-center justify-center transition ${
         active ? "bg-[#6B46C1] text-white" : "text-white/85 hover:bg-white/10"
       }`}
     >

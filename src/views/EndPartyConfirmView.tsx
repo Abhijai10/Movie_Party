@@ -1,4 +1,6 @@
+import { useRef } from "react";
 import { Button } from "../components/Button";
+import { useDialogFocus } from "../components/useDialogFocus";
 
 type EndPartyConfirmViewProps = {
   /**
@@ -45,9 +47,17 @@ export function EndPartyConfirmView({
   error,
 }: EndPartyConfirmViewProps) {
   const copy = endPartyConfirmCopy(isHost);
+  const dialogRef = useRef<HTMLElement>(null);
+  useDialogFocus(dialogRef, { onEscape: onCancel });
   return (
     <main className="centered-shell">
-      <section className="modal-panel" role="dialog" aria-modal="true" aria-labelledby="end-title">
+      <section
+        ref={dialogRef}
+        className="modal-panel"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="end-title"
+      >
         <h1 id="end-title">{copy.title}</h1>
         <div className="modal-body">
           <p>{copy.body}</p>

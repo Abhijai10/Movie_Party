@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { FolderOpen, Trash2 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -6,6 +6,7 @@ import {
   retentionRemove,
   retentionSaveAs,
 } from "../../backend/appRuntime";
+import { useDialogFocus } from "../useDialogFocus";
 
 /**
  * §52 LOCAL MEDIA RETENTION PROMPT — asked once when a Local Perfect party
@@ -56,12 +57,21 @@ export function RetentionPrompt({
     if (saved != null) {
       onDecided();
     } else {
-      setNotice("MP-MEDIA-002 the export failed — choose the folder again.");
+      // M9A: raw backend codes do not belong in front of the user. The code
+      // stays in logs (the runtime already logged it); the screen says what
+      // happened and what to do next.
+      setNotice("The export failed — choose the folder again.");
     }
   };
 
+  const dialogRef = useRef<HTMLDivElement>(null);
+  // M9A: this prompt has no cancel path, so Escape is intentionally not
+  // wired — but Tab stays inside and focus returns to the page on close.
+  useDialogFocus(dialogRef);
+
   return (
     <div
+      ref={dialogRef}
       className="fixed inset-0 z-[70] flex items-center justify-center p-6"
       style={{ background: "rgba(5,4,8,0.78)", backdropFilter: "blur(8px)" }}
       role="dialog"

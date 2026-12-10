@@ -29,11 +29,17 @@ export function StatusIndicator({
       <span
         className={`status-dot inline-block w-2 h-2 rounded-full ${cfg.pulse ? "animate-pulse" : ""}`}
         style={{ background: cfg.color, color: cfg.color }}
+        aria-hidden="true"
       />
-      {showLabel && (
+      {showLabel ? (
         <span className="text-[11px] tracking-[0.22em] uppercase text-white/70">
           {label ?? cfg.label}
         </span>
+      ) : (
+        /* M9A: icon-only mode used to carry no accessible name at all, so a
+           screen reader got silence inside the live region. The state is
+           still announced in words; only the visible text is dropped. */
+        <span className="sr-only">{label ?? cfg.label}</span>
       )}
     </div>
   );
