@@ -35,9 +35,9 @@ function withQueryParams(snapshot: AppSnapshot): AppSnapshot {
       state: netflix ? "SYNCED · Provider playback confirmed" : snapshot.provider.state,
     },
     providerContent:
-      netflix && selection
+      netflix && selection && snapshot.providerContent
         ? {
-            ...snapshot.providerContent!,
+            ...snapshot.providerContent,
             selection: {
               ...selection,
               provider: "netflix",
