@@ -4580,17 +4580,22 @@ impl AppRuntime {
     }
 
     fn spawn_reconnect_worker(&self) {
-        if Self::is_host_role(&self.lock()) || self.lock().invite.is_none() {
+        // MP-049: the guard and the handle store must share one lock. Checked
+        // across separate locks, two callers could both observe "no worker"
+        // and start two loops racing on the same transport state.
+        let mut state = self.lock();
+        if Self::is_host_role(&state) || state.invite.is_none() {
             return;
         }
-        if self
-            .lock()
+        if state
             .reconnect_task
             .as_ref()
             .is_some_and(|task| !task.is_finished())
         {
             return;
         }
+        #[cfg(test)]
+        tests::RECONNECT_WORKERS_SPAWNED.fetch_add(1, Ordering::SeqCst);
         let runtime = self.clone();
         let task = tokio::spawn(async move {
             // A short retry gets transient path changes quickly; later attempts
@@ -4611,7 +4616,7 @@ impl AppRuntime {
             }
             runtime.lock().reconnect_task = None;
         });
-        self.lock().reconnect_task = Some(task);
+        state.reconnect_task = Some(task);
     }
 
     async fn reconnect_guest_transport(&self) -> Result<(), ReconnectFailure> {
@@ -9590,6 +9595,10 @@ mod tests {
     /// races two loopback-bind scenarios against each other.
     static LOOPBACK_ENV_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
         std::sync::OnceLock::new();
+
+    /// MP-049 regression counter: how many reconnect workers actually started.
+    pub(super) static RECONNECT_WORKERS_SPAWNED: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
     fn loopback_env_lock() -> &'static tokio::sync::Mutex<()> {
         LOOPBACK_ENV_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
     }
@@ -9860,6 +9869,49 @@ mod tests {
                 .unwrap_or(false);
             assert!(alive, "original worker must still be running after guard");
         }
+        runtime.leave_party();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reconnect_worker_guard_is_atomic_under_concurrent_calls() {
+        let runtime = AppRuntime::new();
+        {
+            let mut state = runtime.lock();
+            state.local_participant.role = "Guest".to_string();
+            state.invite = Some(MoviePartyInvite {
+                v: 1,
+                protocol_major: 1,
+                protocol_minor: 0,
+                room_id: "AAAAAAAAAAAAAAAAAAAAAA".to_string(),
+                join_secret: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+                host_device_id: "host-dev".to_string(),
+                host_ip: "127.0.0.1".to_string(),
+                host_port: 1,
+                server_certificate_fingerprint: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                    .to_string(),
+                expires_at_ms: i64::MAX,
+            });
+        }
+        RECONNECT_WORKERS_SPAWNED.store(0, std::sync::atomic::Ordering::SeqCst);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
+        let handle = tokio::runtime::Handle::current();
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                let barrier = barrier.clone();
+                let runtime = runtime.clone();
+                let handle = handle.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    let _entered = handle.enter();
+                    runtime.spawn_reconnect_worker();
+                });
+            }
+        });
+        assert_eq!(
+            RECONNECT_WORKERS_SPAWNED.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "concurrent callers must observe one atomic guard, not one per lock"
+        );
         runtime.leave_party();
     }
 
