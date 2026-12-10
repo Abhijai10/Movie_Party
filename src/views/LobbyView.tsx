@@ -42,6 +42,15 @@ function formatBytes(bytes: number): string {
   return `${(bytes / 1_000_000_000).toFixed(1)} GB`;
 }
 
+/** A bare link's site name, so the headline reads as a name, not a raw URL. */
+function linkLabel(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, "") || url;
+  } catch {
+    return url;
+  }
+}
+
 export function LobbyView({
   snapshot,
   onBack,
@@ -59,11 +68,12 @@ export function LobbyView({
   const encodedDraftLength = useMemo(() => new TextEncoder().encode(draft).length, [draft]);
   const isDraftTooLong = encodedDraftLength > 2_000;
 
+  // A direct link has no title of its own: the headline shows the site, not a
+  // 44px wall of unbroken URL (the full address stays in the status row).
   const title =
     snapshot.media?.filename ??
     snapshot.providerContent?.selection?.title ??
-    snapshot.provider.url ??
-    "A Private Cinema";
+    (snapshot.provider.url ? linkLabel(snapshot.provider.url) : "A Private Cinema");
   const source =
     snapshot.media != null
       ? "Local file"
@@ -180,11 +190,11 @@ export function LobbyView({
           <span className="text-[11px] tracking-[0.32em] uppercase text-white/50">
             Tonight's feature
           </span>
-          <h1 className="font-serif-display text-white text-[44px] xl:text-[56px] leading-[0.98] tracking-tight mt-4 max-w-3xl">
+          <h1 className="font-serif-display text-white text-[44px] xl:text-[56px] leading-[0.98] tracking-tight mt-4 max-w-3xl break-words">
             {title}
           </h1>
 
-          <div className="mt-6 flex items-center gap-4 text-white/50 text-sm">
+          <div className="mt-6 flex flex-wrap items-center gap-x-4 gap-y-2 text-white/50 text-sm">
             <div className="flex items-center gap-2">
               <Film className="w-4 h-4" strokeWidth={1.5} />
               <span className="uppercase tracking-[0.2em] text-xs">{source}</span>
@@ -242,12 +252,12 @@ export function LobbyView({
               </div>
             </div>
           )}
-          <div className="mt-6 flex items-center gap-6 text-[11px] tracking-[0.2em] uppercase text-white/40">
-            <span>{mediaState}</span>
+          <div className="mt-6 flex flex-wrap items-center gap-x-4 gap-y-2 text-[11px] tracking-[0.2em] uppercase text-white/40">
+            <span className="min-w-0 break-all">{mediaState}</span>
             <span className="w-px h-3 bg-white/15" />
-            <span>{bufferSeconds}s prepared</span>
+            <span className="whitespace-nowrap">{bufferSeconds}s prepared</span>
             <span className="w-px h-3 bg-white/15" />
-            <span>{network}</span>
+            <span className="whitespace-nowrap">{network}</span>
           </div>
         </motion.section>
 
