@@ -6191,6 +6191,21 @@ main.lobby-board > section {
   gap: 16px;
   padding: 24px;
 }
+
+/* Below the app's minimum window width the 300px side column squeezed the
+   stage into a few pixels and the player copy overlapped it. */
+@media (max-width: 900px) {
+  .youtube-cinema,
+  .youtube-ready {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto;
+    padding: 12px;
+  }
+  .youtube-ready > .youtube-player-slot {
+    grid-column: 1;
+    grid-row: auto;
+  }
+}
 .youtube-stage {
   z-index: 1;
   min-width: 0;
