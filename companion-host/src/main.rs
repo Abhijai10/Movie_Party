@@ -20,9 +20,9 @@
 //!   There is no code path here that could do any of those.
 
 use movie_party_lib::companion::host::{self, CompanionRequest, CompanionResponse};
-use movie_party_lib::companion::{
-    decode_frame, CompanionErrorCode, MAX_FRAME_BYTES, PROTOCOL_VERSION,
-};
+#[cfg(test)]
+use movie_party_lib::companion::PROTOCOL_VERSION;
+use movie_party_lib::companion::{decode_frame, CompanionErrorCode, MAX_FRAME_BYTES};
 use serde_json::Value;
 use std::io::{self, Read, Write};
 use std::time::Duration;

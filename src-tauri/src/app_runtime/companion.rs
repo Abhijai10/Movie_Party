@@ -583,7 +583,7 @@ impl AppRuntime {
                 existing.player = observation;
                 // Absent `readyState` means the extension did not say — not that
                 // the page is empty: a position is already evidence of media.
-                existing.playback_ready = request.ready_state.map_or(true, |state| state >= 2);
+                existing.playback_ready = request.ready_state.is_none_or(|state| state >= 2);
             }
             // `document_id` and `title` are part of the tab's selection key, so a
             // tick must never rewrite them: doing that dropped the confirmed
