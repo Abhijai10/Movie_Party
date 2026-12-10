@@ -16,6 +16,36 @@ criteria that require a second physical device, a Windows host, live provider
 accounts, or a multi-hour session are **blocked** — no simulated substitute is
 claimed for them.
 
+## Scope and acceptance criteria
+
+**Goal:** decide, from source and executed checks, whether this candidate can
+be released for the four core workflows — watch a local movie, watch online,
+join a party, invite a friend — without unresolved serious defects.
+
+**Non-goals:** redesigning the UX, adding features, substituting simulated
+devices for physical validation, or re-litigating milestone scope.
+
+**User stories and acceptance criteria**
+
+1. *As a host, I create a party around my own file and it plays.* Done when a
+   real MP4 decodes, renders, pauses, seeks and reaches EOF through the bundled
+   runtime — `real_playback_smoke_test`, `real_native_surface_e2e`,
+   `real_eof_detection_test`.
+2. *As a guest, I join and stay in sync.* Done when two independent
+   `AppRuntime`s over real loopback QUIC reach LOBBY, play/pause/seek together,
+   survive disconnect/reconnect and finish/leave cleanly — `m2_integration`
+   28/28, `m3_closure` 7/7.
+3. *As a user, I can invite a friend without weakening access control.* Done
+   when invites are signed, expiring and identity-bound, and tailnet sharing
+   stays a separate user action — friendship tests + `tailscale_access.rs`.
+
+**Edge cases in scope:** expired and tampered invites, duplicate joins,
+unauthenticated peers, reconnects, corrupt cache, malformed messages.
+
+**Success measure:** zero unresolved Critical/High, no Medium that breaks a
+core workflow, every supported workflow carrying real evidence, and every
+blocked item named rather than implied.
+
 ## Defects found and fixed
 
 | ID | Sev | Defect | Fix | Evidence |
