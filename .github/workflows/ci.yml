@@ -34,6 +34,34 @@ jobs:
       - run: pnpm lint
       - run: pnpm test
       - run: pnpm build
+      # M10A performance budget: the compiled shell is what a cold start has to
+      # parse, and the logo/photo assets are what it has to decode. Measured
+      # 2026-12-11: 714 KiB JS, 130 KiB CSS, largest asset 19 KiB. The budget
+      # leaves ~6% headroom on JS so a real regression fails while noise does
+      # not; raise it only together with a measurement in the PR.
+      - name: Performance budget (bundle size)
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const dir = "dist/assets";
+            const files = fs.readdirSync(dir);
+            const size = (f) => fs.statSync(path.join(dir, f)).size;
+            const js = files.filter((f) => f.endsWith(".js")).reduce((n, f) => n + size(f), 0);
+            const css = files.filter((f) => f.endsWith(".css")).reduce((n, f) => n + size(f), 0);
+            const media = files.filter((f) => /\.(png|jpe?g|webp|avif|woff2)$/.test(f));
+            const largest = media.map((f) => [f, size(f)]).sort((a, b) => b[1] - a[1])[0];
+            const budget = { jsKiB: 760, cssKiB: 160, assetKiB: 128 };
+            console.log(`JS ${(js / 1024).toFixed(1)} KiB (budget ${budget.jsKiB})`);
+            console.log(`CSS ${(css / 1024).toFixed(1)} KiB (budget ${budget.cssKiB})`);
+            if (largest) console.log(`largest asset ${largest[0]} ${(largest[1] / 1024).toFixed(1)} KiB (budget ${budget.assetKiB})`);
+            const over = [];
+            if (js / 1024 > budget.jsKiB) over.push(`JS ${(js / 1024).toFixed(1)} KiB > ${budget.jsKiB} KiB`);
+            if (css / 1024 > budget.cssKiB) over.push(`CSS ${(css / 1024).toFixed(1)} KiB > ${budget.cssKiB} KiB`);
+            if (largest && largest[1] / 1024 > budget.assetKiB) over.push(`${largest[0]} ${(largest[1] / 1024).toFixed(1)} KiB > ${budget.assetKiB} KiB`);
+            if (over.length) { for (const o of over) console.error(`::error::over budget: ${o}`); process.exit(1); }
+          '
 
   rust:
     name: Rust (${{ matrix.os }})
