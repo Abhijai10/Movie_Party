@@ -79,6 +79,13 @@ npx eslint . --max-warnings=0
 npm run build
 ```
 
+Browser (built-in Playwright) on `tests/ui/provider-room.html` at 390/768/1280,
+host and guest: banner "Manual sync (limited)" renders on both roles, the host
+can resume automatic sync and switch back, and the run reports no page or
+console errors, no horizontal overflow, no clipped text, no overlaps. The
+fixture accepts `?role=HOST|GUEST&provider=netflix&manual=1` to seed these
+states, because its toggle bar is hidden below 1024 px.
+
 Real provider rows still need a machine with the user's own authorized sessions
 and a second device; run them against `PROVIDER_VERIFICATION_CHECKLIST.md` and
 replace the `BLOCKED` cells with what you actually saw.

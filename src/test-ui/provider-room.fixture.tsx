@@ -7,7 +7,50 @@ import { ProviderStatusOverlay } from "../overlays/ProviderStatusOverlay";
 import { LobbyView } from "../views/LobbyView";
 import { createCallTileSessionState } from "../overlays/callTileState";
 import "../styles.css";
-const initial: AppSnapshot = {
+// §M5B: `?role=HOST&provider=netflix&manual=1` seeds the initial snapshot. The
+// fixture's audit bar is hidden below 1024px, so a phone-width check could not
+// reach its toggles; URL params let the same states render at 390px.
+function withQueryParams(snapshot: AppSnapshot): AppSnapshot {
+  const params = new URLSearchParams(window.location.search);
+  const role = params.get("role");
+  const provider = params.get("provider");
+  const manual = params.get("manual");
+  if (!role && !provider && !manual) return snapshot;
+  const netflix = provider === "netflix";
+  const selection = snapshot.providerContent?.selection;
+  return {
+    ...snapshot,
+    room: {
+      ...snapshot.room,
+      role: role === "HOST" ? "HOST" : role === "GUEST" ? "GUEST" : snapshot.room.role,
+    },
+    provider: {
+      ...snapshot.provider,
+      manualSync: manual === null ? snapshot.provider.manualSync : manual === "1",
+      providerId: netflix ? "netflix" : snapshot.provider.providerId,
+      url:
+        netflix && selection
+          ? "https://www.netflix.com/watch/80100172"
+          : snapshot.provider.url,
+      state: netflix ? "SYNCED · Provider playback confirmed" : snapshot.provider.state,
+    },
+    providerContent:
+      netflix && selection
+        ? {
+            ...snapshot.providerContent!,
+            selection: {
+              ...selection,
+              provider: "netflix",
+              content_id: "80100172",
+              canonical_url: "https://www.netflix.com/watch/80100172",
+              title: "Fixture title — isolated",
+            },
+            localState: "CONTENT_CONFIRMED",
+          }
+        : snapshot.providerContent,
+  };
+}
+const baseSnapshot: AppSnapshot = {
   screen: "LOBBY",
   room: {
     roomId: "fixture",
@@ -142,6 +185,7 @@ const initial: AppSnapshot = {
   pendingGuestSchedule: null,
   retentionPrompt: null,
 };
+const initial = withQueryParams(baseSnapshot);
 mockWindows("main");
 let fail = false;
 // §M5B: the IPC mock lives outside React, so the component publishes its current
