@@ -102,7 +102,7 @@ export function GenericMediaChooser({
           disabled={busy}
           onClick={() => void run(discoverGenericMedia)}
         >
-          {searching ? "Checking…" : phase === "READY" ? "Choose a different player" : "Check the page again"}
+          {busy ? "Checking…" : phase === "READY" ? "Choose a different player" : "Check the page again"}
         </CinemaButton>
       )}
 
