@@ -9,6 +9,11 @@ export const MAX_MESSAGE_BYTES = 32 * 1024;
 
 export const HOST_NAME = "desktop.movieparty.companion";
 
+// The session key is exactly the Rust side's `Pairing::secret: [u8; 32]`, so a
+// decoded secret that is any other size can never verify a single frame. The
+// size is declared here, once, next to the other wire invariants.
+export const SESSION_KEY_BYTES = 32;
+
 /**
  * Fields covered by the message MAC, in the one order both ends must use.
  *

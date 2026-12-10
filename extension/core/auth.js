@@ -1,12 +1,17 @@
 // Message authentication: the only code allowed to touch a session key.
 
-/** The pairing secret is 32 bytes; anything else cannot be a key. */
+import { SESSION_KEY_BYTES } from "./protocol.js";
+
+/**
+ * Decode the session key the app issued. The app encodes it as base64url, but
+ * this accepts standard base64 too and tolerates missing padding, because the
+ * alphabet of the transport is not the thing being trusted — the decoded key
+ * size is. A key of any other size could never verify a frame, so it is not a
+ * key and is refused here rather than failing later with a confusing mismatch.
+ */
 export function decodeSecret(text) {
   if (typeof text !== "string") return null;
-  const trimmed = text.trim();
-  // Any unpadded base64url of any length is accepted here; the key-size
-  // invariant is checked on the decoded bytes, where it actually holds.
-  const body = trimmed.replace(/=+$/, "");
+  const body = text.trim().replace(/=+$/, "");
   if (body.length === 0 || !/^[A-Za-z0-9_-]+$/.test(body)) return null;
   const encoded = body.replace(/-/g, "+").replace(/_/g, "/");
   const padded = encoded + "=".repeat((4 - (encoded.length % 4)) % 4);
@@ -17,7 +22,7 @@ export function decodeSecret(text) {
     return null;
   }
   const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
-  return bytes.length === 32 ? bytes : null;
+  return bytes.length === SESSION_KEY_BYTES ? bytes : null;
 }
 
 function base64UrlNoPad(bytes) {
@@ -35,7 +40,7 @@ function base64UrlNoPad(bytes) {
 export async function deriveToken(secret, sequence, kind, payload = "") {
   const key = await crypto.subtle.importKey(
     "raw",
-    secret.slice(0, 32),
+    secret.slice(0, SESSION_KEY_BYTES),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign"],

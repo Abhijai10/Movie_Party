@@ -22,6 +22,62 @@ async function ask(type, extra = {}) {
   return api.runtime.sendMessage({ type, ...extra });
 }
 
+function start() {
+  document.getElementById("pair").addEventListener("click", async () => {
+    const code = document.getElementById("code").value.trim().toUpperCase();
+    const reply = await ask("PAIR", { code });
+    show(reply?.ok ? "READY" : "ERROR", reply ?? {});
+  });
+
+  document.getElementById("use-tab").addEventListener("click", async () => {
+    const reply = await ask("USE_ACTIVE_TAB");
+    show(
+      reply?.ok ? "ACTIVE" : "ERROR",
+      reply?.ok ? { granted: reply.granted, host: reply.host } : reply,
+    );
+  });
+
+  document.getElementById("again").addEventListener("click", async () => {
+    await ask("BACK");
+    refresh();
+  });
+
+  // The worker has always been able to report content on request; nothing in the
+  // popup ever asked it to. This is that control: a deliberate click sends the
+  // current position and paused state for the tab the user selected, and says so.
+  document.getElementById("update").addEventListener("click", async () => {
+    const reply = await ask("REPORT_CONTENT");
+    const note = document.getElementById("update-note");
+    note.hidden = false;
+    note.textContent = reply?.ok
+      ? "Movie Party has the latest position for this tab."
+      : (reply?.guidance ?? "Movie Party could not read this tab just now.");
+  });
+
+  document.getElementById("retry").addEventListener("click", async () => {
+    await ask("BACK");
+    refresh();
+  });
+
+  document.getElementById("disconnect").addEventListener("click", async () => {
+    await ask("DISCONNECT");
+    show("OFF");
+  });
+
+  refresh();
+}
+
+// Opened as a plain file instead of from the browser's extensions page there is
+// no messaging API. Saying so beats throwing before anything renders, which is
+// what a person would otherwise see as a blank panel.
+if (!api?.runtime?.sendMessage) {
+  show("ERROR", {
+    guidance: "Open this from your browser's extensions page. It is the companion popup, not a website.",
+  });
+} else {
+  start();
+}
+
 function show(phase, payload = {}) {
   for (const panel of Object.values(panels)) panel.hidden = true;
   if (phase === "OFF" || phase === "NEEDS_PAIRING") panels.needsPairing.hidden = false;
@@ -66,46 +122,3 @@ async function refresh() {
   }
   show(status.phase, status);
 }
-
-document.getElementById("pair").addEventListener("click", async () => {
-  const code = document.getElementById("code").value.trim().toUpperCase();
-  const reply = await ask("PAIR", { code });
-  show(reply?.ok ? "READY" : "ERROR", reply ?? {});
-});
-
-document.getElementById("use-tab").addEventListener("click", async () => {
-  const reply = await ask("USE_ACTIVE_TAB");
-  show(
-    reply?.ok ? "ACTIVE" : "ERROR",
-    reply?.ok ? { granted: reply.granted, host: reply.host } : reply,
-  );
-});
-
-document.getElementById("again").addEventListener("click", async () => {
-  await ask("BACK");
-  refresh();
-});
-
-// The worker has always been able to report content on request; nothing in the
-// popup ever asked it to. This is that control: a deliberate click sends the
-// current position and paused state for the tab the user selected, and says so.
-document.getElementById("update").addEventListener("click", async () => {
-  const reply = await ask("REPORT_CONTENT");
-  const note = document.getElementById("update-note");
-  note.hidden = false;
-  note.textContent = reply?.ok
-    ? "Movie Party has the latest position for this tab."
-    : (reply?.guidance ?? "Movie Party could not read this tab just now.");
-});
-
-document.getElementById("retry").addEventListener("click", async () => {
-  await ask("BACK");
-  refresh();
-});
-
-document.getElementById("disconnect").addEventListener("click", async () => {
-  await ask("DISCONNECT");
-  show("OFF");
-});
-
-refresh();
