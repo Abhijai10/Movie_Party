@@ -33,8 +33,15 @@ function urlCharSecret() {
   throw new Error("no candidate key contained both base64url characters");
 }
 
-function chromeStub({ storage = new Map(), nativeReply, storageWrite } = {}) {
+function chromeStub({
+  storage = new Map(),
+  nativeReply,
+  storageWrite,
+  tabUrl = PROVIDER_URL,
+  scripting,
+} = {}) {
   const sent = [];
+  const scriptCalls = [];
   let onMessage = null;
 
   const chrome = {
@@ -72,11 +79,13 @@ function chromeStub({ storage = new Map(), nativeReply, storageWrite } = {}) {
         return [{ id: 4, url: PROVIDER_URL }];
       },
       async get() {
-        return { id: 4, url: PROVIDER_URL };
+        return { id: 4, url: tabUrl };
       },
     },
     scripting: {
-      async executeScript() {
+      async executeScript(request) {
+        scriptCalls.push(request);
+        if (scripting) return scripting(request);
         return [{ result: null }];
       },
     },
@@ -85,6 +94,7 @@ function chromeStub({ storage = new Map(), nativeReply, storageWrite } = {}) {
   return {
     chrome,
     sent,
+    scriptCalls,
     storage,
     ask(message) {
       return new Promise((resolve) => {
@@ -95,7 +105,10 @@ function chromeStub({ storage = new Map(), nativeReply, storageWrite } = {}) {
   };
 }
 
-const handshakeReply = (secretText, capabilities = ["identify_tab", "report_content"]) => () => ({
+const handshakeReply = (
+  secretText,
+  capabilities = ["identify_tab", "report_content", "report_playback", "control_playback"],
+) => () => ({
   kind: "handshake",
   ok: true,
   secret: secretText,
@@ -182,12 +195,107 @@ describe("companion service worker", () => {
     expect(revived).toBeDefined();
     const begun = await mock.ask({ type: "BEGIN" });
     expect(begun.ok).toBe(true);
-    expect(begun.phase).toBe("READY");
+    // M7B: the tab comes back with the session. The app cannot push into a
+    // browser, so a worker that forgot its tab would stop reporting mid-film and
+    // nothing on the other end would notice.
+    expect(begun.phase).toBe("ACTIVE");
+    expect(begun.host).toBe("www.youtube.com");
 
-    await mock.ask({ type: "USE_ACTIVE_TAB" });
     const resumedSequence = mock.sent.at(-1).message.sequence;
     expect(resumedSequence).toBeGreaterThan(firstSequence);
     expect(mock.storage.get("companionSequence")).toBe(resumedSequence);
+    // No sequence is reused: a frame that verified once must never verify again.
+    const sequences = mock.sent.map((entry) => entry.message.sequence);
+    expect(new Set(sequences).size).toBe(sequences.length);
+  });
+
+  it("reports the page's real numbers and applies the command the app sends", async () => {
+    const { text } = urlCharSecret();
+    const probe = {
+      ok: true,
+      url: PROVIDER_URL,
+      title: "A Film",
+      count: 1,
+      media: {
+        positionMs: 42_000,
+        durationMs: 600_000,
+        bufferMs: 9_000,
+        readyState: 4,
+        paused: false,
+        ended: false,
+        seeking: false,
+        muted: false,
+        rate: 1,
+      },
+      fullscreen: false,
+      pictureInPicture: false,
+    };
+    let delivered = false;
+    await startWorker({
+      nativeReply: (message) => {
+        if (message.kind === "handshake") return handshakeReply(text)(message);
+        if (message.kind === "reportPlayback" && !delivered) {
+          delivered = true;
+          return { kind: "reportPlayback", ok: true, command: { id: 7, action: "pause" } };
+        }
+        return { kind: message.kind, ok: true };
+      },
+      scripting: (request) =>
+        request.func?.name === "probeMedia"
+          ? [{ result: probe }]
+          : [{ result: { ok: true, positionMs: 42_000 } }],
+    });
+    await mock.ask({ type: "PAIR", code: "ABCD2345" });
+    await mock.ask({ type: "USE_ACTIVE_TAB" });
+    // The tick is fire-and-forget: report, apply, then the ack report.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    const reports = mock.sent
+      .map((entry) => entry.message)
+      .filter((message) => message.kind === "reportPlayback");
+    expect(reports.length).toBeGreaterThanOrEqual(1);
+    const first = reports[0];
+    // The page's numbers, not a claimed perfect buffer.
+    expect(first.positionMs).toBe(42_000);
+    expect(first.durationMs).toBe(600_000);
+    expect(first.bufferMs).toBe(9_000);
+    expect(first.readyState).toBe(4);
+    expect(first.mediaCount).toBe(1);
+    expect(first.tabId).toBe(4);
+
+    // The command was applied in the page, by name, with the seek argument.
+    const applied = mock.scriptCalls.filter((call) => call.func?.name === "applyMediaCommand");
+    expect(applied).toHaveLength(1);
+    expect(applied[0].args).toEqual(["pause", null]);
+    // Every read addressed the tab the user chose, and no other.
+    for (const call of mock.scriptCalls) expect(call.target.tabId).toBe(4);
+
+    // And the ack went out immediately, not a tick later.
+    const acks = reports.filter((report) => report.appliedCommand === 7);
+    expect(acks).toHaveLength(1);
+    expect(acks[0].tabId).toBe(4);
+  });
+
+  it("drops a stored tab that navigated somewhere else while the worker slept", async () => {
+    const { text } = urlCharSecret();
+    await startWorker({ nativeReply: handshakeReply(text) });
+    await mock.ask({ type: "PAIR", code: "ABCD2345" });
+    await mock.ask({ type: "USE_ACTIVE_TAB" });
+    expect(mock.storage.get("companionTab")?.tabId).toBe(4);
+
+    vi.resetModules();
+    await startWorker(
+      {
+        nativeReply: () => ({ kind: "identifyTab", ok: true }),
+        tabUrl: "https://example.com/somewhere-else",
+      },
+      mock.storage,
+    );
+    const begun = await mock.ask({ type: "BEGIN" });
+    expect(begun.ok).toBe(true);
+    // The tab still exists, but it is not the page the user allowed any more.
+    expect(begun.phase).toBe("READY");
+    expect(mock.storage.has("companionTab")).toBe(false);
   });
 
   it("refuses a stored key that is not 32 bytes instead of resurrecting a session", async () => {

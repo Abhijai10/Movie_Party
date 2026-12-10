@@ -31,7 +31,18 @@ describe("extension manifest and privacy surface", () => {
   });
 
   it("requests no permission that could read credentials or browsing", () => {
-    expect(manifest.permissions).toEqual(["activeTab", "scripting", "storage", "nativeMessaging"]);
+    // `alarms` is the one addition since M7A, and it is a timer, not a reader:
+    // M7B needs a suspended worker to wake and resume the tab the user already
+    // chose, because the app cannot push into a browser. Every alarm path checks
+    // the paired key and the stored tab first, and the read stops the moment the
+    // session ends. No permission here can enumerate or watch other tabs.
+    expect(manifest.permissions).toEqual([
+      "activeTab",
+      "scripting",
+      "storage",
+      "nativeMessaging",
+      "alarms",
+    ]);
     for (const forbidden of [
       "cookies",
       "history",
@@ -39,7 +50,6 @@ describe("extension manifest and privacy surface", () => {
       "webRequestBlocking",
       "debugger",
       "tabs",
-      "alarms",
       "bookmarks",
       "downloads",
       "management",

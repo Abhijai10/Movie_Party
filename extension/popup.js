@@ -106,6 +106,36 @@ function show(phase, payload = {}) {
       }),
     );
     document.getElementById("active-note").textContent = `Using: ${payload.host ?? "provider tab"}`;
+    // What the page last said, and the one thing that needs the user: a browser
+    // that refused an automatic play waits for a click in the tab itself.
+    const live = document.getElementById("live-note");
+    const media = payload.media;
+    const clock = (ms) => {
+      const total = Math.max(0, Math.round(ms / 1000));
+      const minutes = Math.floor(total / 60);
+      const seconds = String(total % 60).padStart(2, "0");
+      return `${minutes}:${seconds}`;
+    };
+    const lines = [];
+    if (media) {
+      lines.push(
+        `${media.paused ? "Paused" : "Playing"} at ${clock(media.positionMs)}` +
+          (media.durationMs > 0 ? ` of ${clock(media.durationMs)}` : "") +
+          (media.bufferMs > 0 ? `, ${clock(media.bufferMs)} buffered ahead` : ""),
+      );
+      if (payload.fullscreen) lines.push("The tab is in fullscreen.");
+      if (payload.pictureInPicture) lines.push("The tab is in picture-in-picture.");
+      if (payload.mediaCount > 1) lines.push(`${payload.mediaCount} players on the page; using the largest.`);
+    }
+    if (payload.lastCommandError === "Blocked") {
+      lines.push("Safari blocked an automatic play. Press play in the tab once and it will follow again.");
+    } else if (payload.lastCommandError === "Unsupported") {
+      lines.push("This page does not accept playback commands; use the tab's own controls.");
+    } else if (payload.lastCommandError === "NoMedia") {
+      lines.push("No player on this tab yet. Start the title and it will be picked up.");
+    }
+    live.textContent = lines.join(" ");
+    live.hidden = lines.length === 0;
   }
 }
 
@@ -117,7 +147,14 @@ async function refresh() {
   }
   if (status.phase === "READY" || status.phase === "ACTIVE") {
     const begun = await ask("BEGIN");
-    show(begun?.phase ?? status.phase, begun ?? {});
+    const payload = { ...status, ...begun };
+    if (payload.phase === "ACTIVE") {
+      // One read of the page, so the popup shows the film's real clock rather
+      // than whatever the last report happened to be.
+      const live = await ask("SESSION_STATUS");
+      Object.assign(payload, live ?? {});
+    }
+    show(payload.phase ?? status.phase, payload);
     return;
   }
   show(status.phase, status);

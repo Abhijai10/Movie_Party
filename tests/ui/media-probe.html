@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Companion media probe — isolated DOM test</title>
+    <style>
+      :root {
+        --bg: #faf8f4;
+        --surface: #ffffff;
+        --text: #191713;
+        --muted: #5b554c;
+        --border: #e2dcd2;
+        --ok: #1f6f4a;
+        --bad: #a12622;
+        --accent: #b4471f;
+        --radius: 10px;
+        --space: 16px;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        padding: var(--space);
+        background: var(--bg);
+        color: var(--text);
+        font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      }
+      main { max-width: 720px; margin: 0 auto; display: grid; gap: var(--space); }
+      h1 { font-size: 1.35rem; letter-spacing: -0.01em; margin: 0; }
+      p.lede { margin: 0; color: var(--muted); }
+      video { width: 100%; max-width: 480px; border-radius: var(--radius); background: #000; }
+      ol { margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; }
+      li {
+        display: grid;
+        grid-template-columns: 2.6rem 1fr;
+        gap: 10px;
+        padding: 8px 10px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        font-variant-numeric: tabular-nums;
+      }
+      li b { color: var(--ok); }
+      li.fail b { color: var(--bad); }
+      li span { color: var(--muted); overflow-wrap: anywhere; }
+      #verdict { font-weight: 600; }
+      #verdict.pass { color: var(--ok); }
+      #verdict.fail { color: var(--bad); }
+      button {
+        font: inherit;
+        padding: 10px 14px;
+        min-height: 44px;
+        border-radius: var(--radius);
+        border: 1px solid var(--accent);
+        background: var(--accent);
+        color: #fff;
+        cursor: pointer;
+      }
+      button:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+      @media (prefers-reduced-motion: no-preference) {
+        li { transition: background-color 160ms ease-out; }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Companion media probe</h1>
+      <p class="lede">
+        The same functions the extension injects, run against a real media element in this page.
+        A synthesised two-second clip is recorded in the browser, so no fixture file is needed.
+      </p>
+      <div id="stage"></div>
+      <p id="verdict" role="status">Running…</p>
+      <ol id="results" aria-label="Checks"></ol>
+      <button id="again" type="button">Run again</button>
+    </main>
+    <script type="module">
+      import {
+        ackFromOutcome,
+        applyMediaCommand,
+        parseCommand,
+        probeMedia,
+        reportFromProbe,
+      } from "/extension/core/media.js";
+
+      const stage = document.getElementById("stage");
+      const results = document.getElementById("results");
+      const verdict = document.getElementById("verdict");
+      // Created by `run`, so the page can genuinely have no player for the first
+      // two checks. A static element would make "no player" untestable.
+      let player = null;
+
+      /** A real two-second VP8 clip, recorded in this page. */
+      async function makeClip() {
+        const canvas = document.createElement("canvas");
+        canvas.width = 160;
+        canvas.height = 90;
+        const context = canvas.getContext("2d");
+        let frame = 0;
+        const paint = setInterval(() => {
+          frame += 1;
+          context.fillStyle = frame % 2 === 0 ? "#1f6f4a" : "#b4471f";
+          context.fillRect(0, 0, canvas.width, canvas.height);
+        }, 50);
+        const stream = canvas.captureStream(20);
+        const chunks = [];
+        const recorder = new MediaRecorder(stream, { mimeType: "video/webm;codecs=vp8" });
+        recorder.ondataavailable = (event) => {
+          if (event.data.size > 0) chunks.push(event.data);
+        };
+        const recorded = new Promise((resolve) => {
+          recorder.onstop = () => resolve(new Blob(chunks, { type: "video/webm" }));
+        });
+        recorder.start();
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        recorder.stop();
+        clearInterval(paint);
+        stream.getTracks().forEach((track) => track.stop());
+        return recorded;
+      }
+
+      function load(blob) {
+        return new Promise((resolve, reject) => {
+          player.src = URL.createObjectURL(blob);
+          player.addEventListener("loadeddata", () => resolve(), { once: true });
+          player.addEventListener("error", () => reject(new Error("the clip did not load")), {
+            once: true,
+          });
+          player.load();
+        });
+      }
+
+      const rows = [];
+      function check(name, ok, detail) {
+        rows.push({ name, ok, detail: String(detail) });
+      }
+
+      async function waitFor(predicate, timeoutMs = 3000) {
+        const started = Date.now();
+        while (Date.now() - started < timeoutMs) {
+          if (predicate()) return true;
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        return false;
+      }
+
+      async function run() {
+        results.innerHTML = "";
+        rows.length = 0;
+        if (player) {
+          player.remove();
+          player = null;
+        }
+        verdict.textContent = "Recording a clip…";
+        verdict.className = "";
+
+        const probeEmpty = probeMedia();
+        check(
+          "empty page reports no player",
+          probeEmpty.count === 0 && probeEmpty.media === null,
+          `count=${probeEmpty.count}`,
+        );
+        const emptyAck = ackFromOutcome(1, await applyMediaCommand("pause", null));
+        check("empty page refuses a command", emptyAck.commandError === "NoMedia", JSON.stringify(emptyAck));
+
+        const blob = await makeClip();
+        player = document.createElement("video");
+        player.id = "player";
+        player.muted = true;
+        player.playsInline = true;
+        player.controls = true;
+        stage.append(player);
+        await load(blob);
+
+        const probe = probeMedia();
+        check("probe finds the player", probe.count === 1 && Boolean(probe.media), `count=${probe.count}`);
+        check("duration is real", probe.media && probe.media.durationMs > 1500, `${probe.media?.durationMs}ms`);
+        check("player is ready", probe.media && probe.media.readyState >= 2, `readyState=${probe.media?.readyState}`);
+        check("title is this page", probe.title.includes("Companion media probe"), probe.title);
+
+        const fields = reportFromProbe(probe);
+        check("report has signed fields", Number.isInteger(fields.positionMs) && Number.isInteger(fields.bufferMs), JSON.stringify(fields));
+
+        let outcome = await applyMediaCommand("play", null);
+        await waitFor(() => !player.paused);
+        check("play starts the clip", outcome.ok === true && player.paused === false, JSON.stringify(outcome));
+
+        outcome = await applyMediaCommand("seek", 1200);
+        await waitFor(() => Math.abs(player.currentTime - 1.2) < 0.15);
+        check(
+          "seek moves the playhead",
+          outcome.ok === true && Math.abs(player.currentTime - 1.2) < 0.15,
+          `currentTime=${player.currentTime.toFixed(2)}`,
+        );
+
+        outcome = await applyMediaCommand("seek", 999000);
+        await waitFor(() => player.currentTime > 0);
+        check(
+          "a seek past the end is clamped",
+          outcome.ok === true && player.currentTime <= player.duration + 0.05,
+          `currentTime=${player.currentTime.toFixed(2)} of ${player.duration.toFixed(2)}`,
+        );
+
+        outcome = await applyMediaCommand("pause", null);
+        check("pause stops the clip", outcome.ok === true && player.paused === true, JSON.stringify(outcome));
+
+        const after = probeMedia();
+        check("a paused report says paused", after.media?.paused === true, JSON.stringify(after.media));
+        check(
+          "buffer is measured, not assumed",
+          typeof after.media?.bufferMs === "number" && after.media.bufferMs >= 0,
+          `${after.media?.bufferMs}ms`,
+        );
+
+        const command = parseCommand({ command: { id: 4, action: "seek", positionMs: 500 } });
+        check("a reply command is accepted", command?.id === 4 && command.positionMs === 500, JSON.stringify(command));
+        check("an unknown action is refused", parseCommand({ command: { id: 4, action: "load" } }) === null, "load");
+
+        const unsupported = ackFromOutcome(5, await applyMediaCommand("setRate", null));
+        check("an unsupported action says so", unsupported.commandError === "Unsupported", JSON.stringify(unsupported));
+
+        // The last case needs the page to have no player at all.
+        player.remove();
+        player = null;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        const gone = probeMedia();
+        check("a removed player is reported as gone", gone.count === 0 && gone.media === null, `count=${gone.count}`);
+
+        const passed = rows.filter((row) => row.ok).length;
+        for (const row of rows) {
+          const item = document.createElement("li");
+          item.className = row.ok ? "ok" : "fail";
+          const name = document.createElement("b");
+          name.textContent = row.ok ? "PASS" : "FAIL";
+          const detail = document.createElement("span");
+          detail.textContent = `${row.name}: ${row.detail}`;
+          item.append(name, detail);
+          results.append(item);
+        }
+        verdict.textContent = `${passed}/${rows.length} checks passed`;
+        verdict.className = passed === rows.length ? "pass" : "fail";
+        verdict.dataset.passed = String(passed);
+        verdict.dataset.total = String(rows.length);
+      }
+
+      document.getElementById("again").addEventListener("click", () => {
+        void run();
+      });
+      void run();
+    </script>
+  </body>
+</html>

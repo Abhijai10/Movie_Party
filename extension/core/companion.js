@@ -19,7 +19,13 @@ import {
 import { canSend, initialState, nextSequence, reduce, Phase } from "./session.js";
 import { decodeSecret, deriveToken } from "./auth.js";
 import { isProviderUrl } from "./permissions.js";
-import { observeTab } from "./discovery.js";
+import { applyCommand, observeTab } from "./discovery.js";
+import { ackFromOutcome, parseCommand, reportFromProbe } from "./media.js";
+
+/** How often an active session reports. One second is what the app's clock
+ * correction expects from any player; a coarser tick makes drift look larger
+ * than it is. */
+export const TICK_MS = 1000;
 
 /** Which known browser this worker runs in, from the worker's own UA string.
  * Chrome's UA also says "Safari", so the checks run most-specific first. */
@@ -109,6 +115,154 @@ export function createCompanion(api, options = {}) {
     return parsed;
   }
 
+  // ---- the active session: one tab, one report a second, one command at a time
+
+  let timer = null;
+  let inFlight = false;
+  let misses = 0;
+  // An ack or a refusal rides on the next report, then is forgotten. Holding it
+  // for a second report would make the app settle the same command twice.
+  let pendingAck = null;
+  let pendingError = null;
+  let lastCommandError = null;
+  let lastProbe = null;
+
+  async function rememberTab(tabId, url) {
+    try {
+      await api.storage.local.set({ companionTab: { tabId, url } });
+    } catch {
+      // Without the stored tab a suspended worker cannot resume the session; the
+      // user points the popup at the tab again, which costs one click.
+    }
+  }
+
+  async function forgetTab() {
+    try {
+      await api.storage.local.remove(["companionTab"]);
+    } catch {
+      // Nothing to do: a stale entry is checked against `tabs.get` on resume.
+    }
+  }
+
+  function stopTicking() {
+    if (timer !== null) {
+      clearInterval(timer);
+      timer = null;
+    }
+  }
+
+  function startTicking() {
+    stopTicking();
+    timer = setInterval(() => {
+      void tick();
+    }, TICK_MS);
+  }
+
+  /**
+   * One read, one report, at most one command applied. Nothing here decides what
+   * should play: the app is the only authority and this tick only answers it.
+   */
+  async function tick(depth = 0) {
+    if (session.phase !== Phase.Active || session.tabId === null) {
+      stopTicking();
+      return;
+    }
+    if (inFlight) return;
+    inFlight = true;
+    try {
+      const probe = await observeTab(api, session.tabId);
+      if (probe === null) {
+        // A page mid-navigation refuses scripting for a moment. Only a run of
+        // failures means the tab is really gone.
+        misses += 1;
+        if (misses >= 5) {
+          stopTicking();
+          session = reduce(session, { type: "TAB_CHANGED" });
+        }
+        return;
+      }
+      misses = 0;
+      lastProbe = probe;
+      const fields = { tabId: session.tabId, ...reportFromProbe(probe) };
+      if (pendingAck !== null) {
+        fields.appliedCommand = pendingAck;
+        pendingAck = null;
+      }
+      if (pendingError !== null) {
+        fields.commandError = pendingError;
+        pendingError = null;
+      }
+      const reply = await send("reportPlayback", fields);
+      if (!reply.ok) {
+        if (["NotPaired", "ExtensionMissing", "VersionMismatch"].includes(reply.error)) {
+          stopTicking();
+        }
+        return;
+      }
+      const command = parseCommand(reply);
+      if (command === null) return;
+
+      const outcome = await applyCommand(api, session.tabId, command);
+      const ack = ackFromOutcome(command.id, outcome);
+      if ("appliedCommand" in ack) {
+        pendingAck = ack.appliedCommand;
+        lastCommandError = null;
+      } else {
+        pendingError = ack.commandError;
+        lastCommandError = ack.commandError;
+      }
+
+      // Hands the ack over at once: a pause that reports a second late is a
+      // second of film the room watched at the wrong time.
+      if (depth < 2) {
+        inFlight = false;
+        await tick(depth + 1);
+      }
+    } finally {
+      inFlight = false;
+    }
+  }
+
+  /**
+   * Resume the tab this session was watching, if it is still there. A worker is
+   * suspended at any time (Safari after seconds, Chrome after thirty), so the
+   * session has to be able to come back without the user doing anything.
+   */
+  async function resumeTab() {
+    let stored;
+    try {
+      stored = (await api.storage.local.get(["companionTab"])).companionTab;
+    } catch {
+      return false;
+    }
+    const tabId = stored && Number.isSafeInteger(stored.tabId) ? stored.tabId : null;
+    if (tabId === null) return false;
+    let tab;
+    try {
+      tab = await api.tabs.get(tabId);
+    } catch {
+      await forgetTab();
+      return false;
+    }
+    const url = typeof tab?.url === "string" ? tab.url : "";
+    if (!isProviderUrl(url)) {
+      // The tab navigated somewhere else while the worker slept: that is a
+      // different page, and it is not this user's consent any more.
+      await forgetTab();
+      return false;
+    }
+    session = reduce(session, { type: "SELECT_TAB", tabId, url });
+    const identified = await send("identifyTab", { url, tabId });
+    if (!identified.ok) {
+      await forgetTab();
+      return false;
+    }
+    await rememberTab(tabId, url);
+    startTicking();
+    void tick();
+    return true;
+  }
+
   async function activateTab(tabId, url) {
     if (!isProviderUrl(url)) {
       session = reduce(session, { type: "SELECT_TAB", tabId, url });
@@ -116,7 +270,13 @@ export function createCompanion(api, options = {}) {
     }
     session = reduce(session, { type: "SELECT_TAB", tabId, url });
     const identified = await send("identifyTab", { url, tabId });
-    if (!identified.ok) return identified;
+    if (!identified.ok) {
+      await forgetTab();
+      return identified;
+    }
+    await rememberTab(tabId, url);
+    startTicking();
+    void tick();
     return {
       ok: true,
       phase: session.phase,
@@ -161,6 +321,17 @@ export function createCompanion(api, options = {}) {
               startSequence: stored.sequence,
             },
           );
+          // Resuming also resumes the tab: a suspended worker that woke up is
+          // the same session, not a new one, so the movie keeps reporting.
+          if (await resumeTab()) {
+            return {
+              ok: true,
+              phase: session.phase,
+              capabilities: [...session.available],
+              granted: [...session.granted],
+              host: session.url ? new URL(session.url).host : undefined,
+            };
+          }
           return { ok: true, phase: session.phase, capabilities: [...session.available] };
         }
         session = reduce(session, { type: "ENABLE" });
@@ -222,17 +393,26 @@ export function createCompanion(api, options = {}) {
       }
       case "REPORT_CONTENT": {
         const observed = await observeTab(api, session.tabId);
+        if (observed !== null) lastProbe = observed;
         return send("reportContent", {
           url: observed?.url ?? session.url,
           tabId: session.tabId,
           title: observed?.title,
-          durationMs: observed?.durationMs,
-          positionMs: observed?.positionMs,
-          paused: observed?.paused,
+          durationMs: observed?.media?.durationMs,
+          positionMs: observed?.media?.positionMs,
+          paused: observed?.media?.paused,
         });
       }
-      case "REPORT_PLAYBACK":
-        return send("reportPlayback", { tabId: session.tabId });
+      case "REPORT_PLAYBACK": {
+        // A manual report still reads the page: the popup's numbers must be the
+        // ones the app has, not a stale copy.
+        const probe = await observeTab(api, session.tabId);
+        if (probe !== null) lastProbe = probe;
+        return send("reportPlayback", {
+          tabId: session.tabId,
+          ...reportFromProbe(probe),
+        });
+      }
       case "NAVIGATE":
         return send("requestNavigation", { url: message.url, tabId: session.tabId });
       case "CONTROL":
@@ -243,9 +423,26 @@ export function createCompanion(api, options = {}) {
         });
       case "BACK":
         session = reduce(session, { type: "BACK_TO_READY" });
+        // Nothing may keep reading a tab the user has stepped back from.
+        stopTicking();
         return { ok: true, phase: session.phase };
-      case "DISCONNECT":
+      case "DISCONNECT": {
+        stopTicking();
+        await forgetTab();
         return disconnect();
+      }
+      case "SESSION_STATUS":
+        return {
+          ok: true,
+          phase: session.phase,
+          tabId: session.tabId,
+          // What the page last said, for the popup and the app's own panel.
+          media: lastProbe?.media ?? null,
+          mediaCount: lastProbe?.count ?? 0,
+          fullscreen: Boolean(lastProbe?.fullscreen),
+          pictureInPicture: Boolean(lastProbe?.pictureInPicture),
+          lastCommandError,
+        };
       default:
         return { ok: false, error: "MalformedFrame", guidance: guidanceFor("MalformedFrame") };
     }
@@ -262,20 +459,68 @@ export function createCompanion(api, options = {}) {
         .get(tabId)
         .then((tab) => {
           if (typeof tab.url === "string" && isProviderUrl(tab.url)) {
-            session = { ...session, url: tab.url };
-            void send("reportContent", { url: tab.url, tabId });
+            // Same allowlisted provider, new document: the player state is
+            // fresh, so one immediate report re-arms the session instead of
+            // waiting for the next tick to discover it.
+            misses = 0;
+            void send("reportContent", { url: tab.url, tabId }).then(() => {
+              if (timer === null) startTicking();
+              void tick();
+            });
           } else {
+            stopTicking();
+            void forgetTab();
             session = reduce(session, { type: "TAB_CHANGED" });
           }
         })
-        .catch(() => reduce(session, { type: "TAB_CHANGED" }));
+        .catch(() => {
+          stopTicking();
+          void forgetTab();
+          session = reduce(session, { type: "TAB_CHANGED" });
+        });
     });
 
     api.tabs.onRemoved.addListener((tabId) => {
       if (session.phase === Phase.Active && tabId === session.tabId) {
+        stopTicking();
+        void forgetTab();
         session = reduce(session, { type: "BROWSER_CLOSED" });
       }
     });
+
+    // The user can take site access back at any time (Safari: the extension's
+    // "Allow" switch, Chrome: Site access). Once it is gone, reading the tab is
+    // no longer something this user agreed to, so the session ends.
+    if (api.permissions?.onRemoved?.addListener) {
+      api.permissions.onRemoved.addListener(() => {
+        if (session.phase === Phase.Active) {
+          stopTicking();
+          void forgetTab();
+          session = reduce(session, { type: "TAB_CHANGED" });
+        }
+      });
+    }
+
+    // Safari suspends a content-blocking service worker within seconds, and
+    // Chrome after about thirty idle ones. The alarm is what brings the session
+    // back without the user noticing: the worker wakes, sees the paired key and
+    // the tab still on the allowlisted page, and resumes reporting. Missed alarms
+    // are honest slack — Safari may coalesce a 1-minute alarm to a few.
+    if (api.alarms?.create) {
+      api.alarms.create("companion-resume", { periodInMinutes: 1 });
+      api.alarms.onAlarm.addListener((alarm) => {
+        if (alarm?.name !== "companion-resume") return;
+        if (secret === null) return;
+        if (session.phase === Phase.Active && session.tabId !== null) {
+          if (timer === null) {
+            startTicking();
+            void tick();
+          }
+          return;
+        }
+        void resumeTab();
+      });
+    }
 
     api.runtime.onMessage.addListener((message, _sender, respond) => {
       // A rejected handler used to close the port with no reply at all, which the

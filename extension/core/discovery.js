@@ -1,43 +1,52 @@
-// Media discovery: the one read of a provider tab the companion ever performs.
+// Media discovery and control: the only two things the companion does to a tab.
 //
 // The extension never reads a tab on a timer and never watches the rest of the
-// browser. This runs because the user clicked, which is what `activeTab` pays
-// for. Nothing else on the page is read or stored. The browser namespace is
-// injected so the same code serves Chrome, Edge and Safari.
+// browser. Both calls here happen because the user clicked, which is what
+// `activeTab` pays for, or because the session they started is still running for
+// that same tab. The browser namespace is injected so one implementation serves
+// Chrome, Edge and Safari.
+
+import { applyMediaCommand, probeMedia } from "./media.js";
 
 /**
- * Read only what a provider page must expose to be selected: its address, title
- * and the single visible media element. Returns null when nothing can be read —
- * the caller reports that rather than inventing a reading.
+ * Read the tab's address, title and player state. Returns null when the page
+ * cannot be read — the caller reports that rather than inventing a reading.
  */
 export async function observeTab(api, tabId) {
   if (tabId === null || tabId === undefined) return null;
+  if (typeof api?.scripting?.executeScript !== "function") return null;
   try {
     const [injection] = await api.scripting.executeScript({
       target: { tabId },
-      func: () => {
-        const visible = [...document.querySelectorAll("video")].filter((node) => {
-          const box = node.getBoundingClientRect();
-          return box.width > 0 && box.height > 0;
-        });
-        const media = visible.length === 1 ? visible[0] : null;
-        return {
-          url: location.href,
-          title:
-            document.querySelector('meta[property="og:title"]')?.content || document.title || "",
-          durationMs:
-            media && Number.isFinite(media.duration) ? Math.round(media.duration * 1000) : null,
-          positionMs:
-            media && Number.isFinite(media.currentTime)
-              ? Math.round(media.currentTime * 1000)
-              : null,
-          paused: media ? media.paused : null,
-        };
-      },
+      func: probeMedia,
     });
     return injection?.result ?? null;
   } catch {
     // The page refused, or the user has since moved off it.
     return null;
+  }
+}
+
+/**
+ * Apply one canonical command in the page. A page that cannot be scripted, a
+ * closed tab or a player that refuses all come back as an outcome the app can
+ * show, never as a thrown error the popup would report as a dead connection.
+ */
+export async function applyCommand(api, tabId, command) {
+  if (tabId === null || tabId === undefined) return { ok: false, reason: "NoMedia" };
+  if (typeof api?.scripting?.executeScript !== "function") {
+    return { ok: false, reason: "Unsupported" };
+  }
+  try {
+    const [injection] = await api.scripting.executeScript({
+      target: { tabId },
+      func: applyMediaCommand,
+      args: [command.action, command.positionMs],
+    });
+    const result = injection?.result;
+    if (!result || typeof result !== "object") return { ok: false, reason: "NotReady" };
+    return result;
+  } catch {
+    return { ok: false, reason: "NotReady" };
   }
 }
