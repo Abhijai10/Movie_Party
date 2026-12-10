@@ -22,13 +22,16 @@ impl ChunkMap {
         }
     }
 
-    pub fn mark_available(&mut self, index: u64) -> Result<(), CacheError> {
+    /// Mark a chunk available. Returns true when this call changed the map
+    /// (so callers can keep an O(1) running byte total without rescanning).
+    pub fn mark_available(&mut self, index: u64) -> Result<bool, CacheError> {
         let chunk = self
             .chunks
             .get_mut(index as usize)
             .ok_or(CacheError::ChunkOutOfRange)?;
+        let changed = !*chunk;
         *chunk = true;
-        Ok(())
+        Ok(changed)
     }
 
     pub fn is_available(&self, index: u64) -> bool {
@@ -75,6 +78,11 @@ pub struct SparseCache {
     root: PathBuf,
     manifest: MediaManifest,
     chunk_map: ChunkMap,
+    /// Running total of available bytes, maintained on write so
+    /// [`SparseCache::bytes_available`] is O(1) instead of O(chunk_count).
+    available_bytes: u64,
+    /// A write changed the in-memory map since the last full rewrite.
+    map_dirty: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -102,13 +110,24 @@ impl SparseCache {
 
         let chunk_map = match read_chunk_map(&root) {
             Ok(map) if map.chunks.len() == manifest.chunk_count as usize => map,
-            _ => ChunkMap::new(manifest.chunk_count),
+            _ => {
+                // A full-length zero map lets each write persist one byte at
+                // its own offset instead of rewriting the whole bitmap.
+                fs::write(
+                    root.join(CACHE_CHUNK_MAP_FILE),
+                    vec![0u8; manifest.chunk_count as usize],
+                )?;
+                ChunkMap::new(manifest.chunk_count)
+            }
         };
+        let available_bytes = chunk_map.bytes_available(&manifest);
 
         Ok(Self {
             root,
             manifest,
             chunk_map,
+            available_bytes,
+            map_dirty: false,
         })
     }
 
@@ -127,8 +146,11 @@ impl SparseCache {
             .open(self.root.join(CACHE_DATA_FILE))?;
         data.seek(SeekFrom::Start(index * self.manifest.chunk_size))?;
         data.write_all(bytes)?;
-        self.chunk_map.mark_available(index)?;
-        self.persist_chunk_map()?;
+        if self.chunk_map.mark_available(index)? {
+            self.available_bytes += expected;
+            self.persist_chunk_index(index)?;
+            self.map_dirty = true;
+        }
         Ok(())
     }
 
@@ -154,7 +176,7 @@ impl SparseCache {
     }
 
     pub fn bytes_available(&self) -> u64 {
-        self.chunk_map.bytes_available(&self.manifest)
+        self.available_bytes
     }
 
     /// Number of contiguous verified bytes beginning at `offset`. This is a
@@ -206,6 +228,26 @@ impl SparseCache {
         )?;
         Ok(())
     }
+    /// Write the one byte this chunk owns, so the on-disk map matches the
+    /// in-memory map after every chunk without rewriting the whole bitmap.
+    fn persist_chunk_index(&self, index: u64) -> Result<(), CacheError> {
+        let mut map = OpenOptions::new()
+            .write(true)
+            .open(self.root.join(CACHE_CHUNK_MAP_FILE))?;
+        map.seek(SeekFrom::Start(index))?;
+        map.write_all(&[1])?;
+        Ok(())
+    }
+}
+
+impl Drop for SparseCache {
+    /// Rewrite the map once when the cache goes away, so a torn or short byte
+    /// write cannot leave a resume point that claims unwritten data.
+    fn drop(&mut self) {
+        if self.map_dirty {
+            let _ = self.persist_chunk_map();
+        }
+    }
 }
 
 pub fn chunk_len(manifest: &MediaManifest, index: u64) -> u64 {
@@ -247,6 +289,33 @@ mod tests {
         let resumed = SparseCache::open(&root, manifest).expect("resume");
         assert!(resumed.chunk_map().is_available(1));
         assert_eq!(resumed.missing_chunks(), vec![0, 2]);
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn every_written_chunk_is_durable_for_a_reopened_cache() {
+        let root = std::env::temp_dir().join(Uuid::now_v7().to_string());
+        fs::create_dir_all(&root).expect("temp");
+        let manifest = manifest();
+        {
+            let mut cache = SparseCache::open(&root, manifest.clone()).expect("open");
+            // Several writes inside one burst must all be visible to a second
+            // cache instance opened on the same directory (the reconnect path
+            // compares the two byte totals).
+            cache.write_chunk(0, b"aaaa").expect("write 0");
+            assert_eq!(cache.bytes_available(), 4);
+            cache.write_chunk(1, b"bbbb").expect("write 1");
+            cache.write_chunk(2, b"cccc").expect("write 2");
+            assert_eq!(cache.bytes_available(), 12);
+            // Rewriting an available chunk must not inflate the O(1) total.
+            cache.write_chunk(0, b"aaaa").expect("rewrite 0");
+            assert_eq!(cache.bytes_available(), 12);
+            let reopened = SparseCache::open(&root, manifest.clone()).expect("reopen");
+            assert_eq!(reopened.bytes_available(), 12);
+        }
+        let resumed = SparseCache::open(&root, manifest).expect("resume");
+        assert!(resumed.chunk_map().complete());
+        assert_eq!(resumed.bytes_available(), 12);
         fs::remove_dir_all(&root).expect("cleanup");
     }
 
