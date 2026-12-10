@@ -31,6 +31,9 @@ function Fixture(): JSX.Element {
         onOpenFriends={() => {
           setNote("friends");
         }}
+        onOpenWatchlist={() => {
+          setNote("watchlist");
+        }}
         onCancelSchedule={(scheduleId) => {
           setNote(`cancel:${scheduleId}`);
         }}

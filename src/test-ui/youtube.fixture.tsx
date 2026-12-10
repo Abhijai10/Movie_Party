@@ -142,6 +142,7 @@ const initial: AppSnapshot = {
   },
   pendingGuestSchedule: null,
   retentionPrompt: null,
+  watchlist: [],
 };
 
 initial.youtube = {

@@ -76,6 +76,7 @@ import { CreatePartyView, type CreatePartyRequest } from "../views/CreatePartyVi
 import { EndPartyConfirmView } from "../views/EndPartyConfirmView";
 import { HomeView } from "../views/HomeView";
 import { FriendsView } from "../views/FriendsView";
+import { WatchlistView } from "../views/WatchlistView";
 import { OnboardingWizardView } from "../views/OnboardingWizardView";
 import { JoinPartyView } from "../views/JoinPartyView";
 import { LobbyView } from "../views/LobbyView";
@@ -100,6 +101,8 @@ type LocalScreen =
   | "SETTINGS"
   | "SCHEDULE"
   | "FRIENDS"
+  /** M9B: the shared watchlist. */
+  | "WATCHLIST"
   /** Batch 9: the guided friend + Tailscale wizard. */
   | "ONBOARDING"
   | "FIRST_RUN"
@@ -559,6 +562,13 @@ function AppShellContent({
     setCommandError(null);
     setDevScreen(null);
     setLocalScreen("FRIENDS");
+  };
+
+  const goWatchlist = () => {
+    abandonFlows();
+    setCommandError(null);
+    setDevScreen(null);
+    setLocalScreen("WATCHLIST");
   };
 
   /** One in-flight wizard action at a time; any failure stays readable. */
@@ -1026,6 +1036,7 @@ function AppShellContent({
           onOpenSettings={goSettings}
           onOpenSchedule={goSchedule}
           onOpenFriends={goFriends}
+          onOpenWatchlist={goWatchlist}
           onCancelSchedule={cancelSchedule}
         />
         {debugHudEnabled ? <DebugHud snapshot={snapshot} /> : null}
@@ -1081,6 +1092,21 @@ function AppShellContent({
           readiness={tailscaleReadiness}
           onRecheckNetwork={() => {
             void refreshConnectivity();
+          }}
+        />
+        {debugHudEnabled ? <DebugHud snapshot={snapshot} /> : null}
+      </>
+    );
+  }
+
+  // M9B: the shared watchlist — propose movies for future movie nights.
+  if (appScreen === "WATCHLIST") {
+    return (
+      <>
+        <WatchlistView
+          onBack={goHome}
+          onSchedule={() => {
+            goSchedule();
           }}
         />
         {debugHudEnabled ? <DebugHud snapshot={snapshot} /> : null}
@@ -1301,6 +1327,7 @@ function AppShellContent({
         onOpenSettings={goSettings}
         onOpenSchedule={goSchedule}
         onOpenFriends={goFriends}
+        onOpenWatchlist={goWatchlist}
         onCancelSchedule={cancelSchedule}
       />
       {debugHudEnabled ? <DebugHud snapshot={snapshot} /> : null}

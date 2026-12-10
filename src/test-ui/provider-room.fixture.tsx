@@ -284,6 +284,7 @@ const baseSnapshot: AppSnapshot = {
   },
   pendingGuestSchedule: null,
   retentionPrompt: null,
+  watchlist: [],
 };
 const initial = withQueryParams(baseSnapshot);
 mockWindows("main");

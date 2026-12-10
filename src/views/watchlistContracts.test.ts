@@ -1,0 +1,123 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import { splitWatchlist, watchlistErrorCopy } from "./WatchlistView";
+import type { WatchlistEntry } from "../backend/appRuntime";
+
+function read(path: string): string {
+  return readFileSync(fileURLToPath(new URL(path, import.meta.url)), "utf8");
+}
+
+function entry(overrides: Partial<WatchlistEntry>): WatchlistEntry {
+  return {
+    entryId: "a",
+    title: "Dune",
+    year: 2021,
+    tmdbId: null,
+    posterPath: null,
+    sourceKind: "online",
+    mediaId: null,
+    priority: 1,
+    watched: false,
+    addedByDeviceId: "device-a",
+    addedByName: "Ada",
+    createdAtMs: 1_000,
+    updatedAtMs: 1_000,
+    updatedByDeviceId: "device-a",
+    deleted: false,
+    ...overrides,
+  };
+}
+
+describe("watchlist screen contracts", () => {
+  it("splits proposed and watched without reordering either", () => {
+    const entries = [
+      entry({ entryId: "1", title: "Dune" }),
+      entry({ entryId: "2", title: "Heat", watched: true }),
+      entry({ entryId: "3", title: "Alien" }),
+    ];
+    const { proposed, watched } = splitWatchlist(entries);
+    expect(proposed.map((item) => item.title)).toEqual(["Dune", "Alien"]);
+    expect(watched.map((item) => item.title)).toEqual(["Heat"]);
+  });
+
+  it("explains each backend watchlist code in plain words", () => {
+    expect(watchlistErrorCopy("MP-WATCH-001 empty title")).toContain("title");
+    expect(watchlistErrorCopy("MP-WATCH-008 unknown entry")).toContain("another device");
+    expect(watchlistErrorCopy("MP-STORE-001 io")).toContain("could not be saved");
+    expect(watchlistErrorCopy("something else")).toContain("Try again");
+  });
+
+  it("calls the real backend commands, never a local stub", () => {
+    const view = read("./WatchlistView.tsx");
+    for (const command of [
+      "listWatchlist",
+      "addWatchlistEntry",
+      "moveWatchlistEntry",
+      "setWatchlistWatched",
+      "removeWatchlistEntry",
+    ]) {
+      expect(view).toContain(command);
+    }
+    // A locally invented list would make the screen lie about persistence.
+    expect(view).not.toContain("localStorage");
+  });
+
+  it("offers manual entry as the fallback when movie search is unavailable", () => {
+    const view = read("./WatchlistView.tsx");
+    expect(view).toContain("searchTmdbMovies");
+    expect(view).toContain("Movie search is unavailable right now");
+    // The add button stays enabled on a plain title.
+    expect(view).toContain('disabled={busy || draft.title.trim().length === 0}');
+  });
+
+  it("labels every icon-only control for screen readers", () => {
+    const view = read("./WatchlistView.tsx");
+    expect(view).toContain("aria-label={`Move ${entry.title} up`}");
+    expect(view).toContain("aria-label={`Move ${entry.title} down`}");
+    expect(view).toContain("aria-label={`Remove ${entry.title} from the list`}");
+    expect(view).toContain("aria-pressed={entry.watched}");
+  });
+
+  it("a proposal keeps the local file path on this device", () => {
+    const view = read("./WatchlistView.tsx");
+    // Only the basename is stored/synced; the full path must never travel.
+    expect(view).toContain("path.split(/[/\\\\]/).pop()");
+    expect(view).toContain("The basename is all a friend needs");
+  });
+
+  it("is reachable from Home and mounted by the shell", () => {
+    const home = read("./HomeView.tsx");
+    expect(home).toContain('testId="home-watchlist-btn"');
+    expect(home).toContain("onOpenWatchlist");
+    const shell = read("../components/AppShell.tsx");
+    expect(shell).toContain('import { WatchlistView } from "../views/WatchlistView";');
+    expect(shell).toContain('if (appScreen === "WATCHLIST")');
+    expect(shell).toContain("onOpenWatchlist={goWatchlist}");
+  });
+
+  it("the backend binding names match the Tauri command names", () => {
+    const backend = read("../backend/appRuntime.ts");
+    for (const command of [
+      '"list_watchlist"',
+      '"add_watchlist_entry"',
+      '"set_watchlist_priority"',
+      '"move_watchlist_entry"',
+      '"set_watchlist_watched"',
+      '"remove_watchlist_entry"',
+    ]) {
+      expect(backend).toContain(command);
+    }
+    const rust = read("../../src-tauri/src/lib.rs");
+    for (const command of [
+      "list_watchlist,",
+      "add_watchlist_entry,",
+      "set_watchlist_priority,",
+      "move_watchlist_entry,",
+      "set_watchlist_watched,",
+      "remove_watchlist_entry,",
+    ]) {
+      expect(rust).toContain(command);
+    }
+  });
+});

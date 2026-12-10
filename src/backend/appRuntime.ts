@@ -260,6 +260,24 @@ export type AppSnapshot = {
     body: string;
     createdHostTimeUs: number;
   }>;
+  /** M9B: the shared watchlist (live entries, highest priority first). */
+  watchlist: Array<{
+    entryId: string;
+    title: string;
+    year: number | null;
+    tmdbId: number | null;
+    posterPath: string | null;
+    sourceKind: string;
+    mediaId: string | null;
+    priority: number;
+    watched: boolean;
+    addedByDeviceId: string;
+    addedByName: string;
+    createdAtMs: number;
+    updatedAtMs: number;
+    updatedByDeviceId: string;
+    deleted: boolean;
+  }>;
   reactions: Array<{
     id: string;
     sender: string;
@@ -1052,6 +1070,89 @@ export async function getAppMetadataInfo(): Promise<AppMetadataInfo | null> {
     const commandError = toBackendCommandError("app_metadata", error);
     console.error(commandError.message, commandError);
     return null;
+  }
+}
+
+/** M9B: a proposed movie on the shared watchlist. */
+export type WatchlistEntry = {
+  entryId: string;
+  title: string;
+  year: number | null;
+  tmdbId: number | null;
+  posterPath: string | null;
+  sourceKind: string;
+  mediaId: string | null;
+  priority: number;
+  watched: boolean;
+  addedByDeviceId: string;
+  addedByName: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+  updatedByDeviceId: string;
+  deleted: boolean;
+};
+
+/** M9B: what proposing a movie sends (identity and stamps are assigned by the backend). */
+export type WatchlistInput = {
+  title: string;
+  year: number | null;
+  tmdbId: number | null;
+  posterPath: string | null;
+  sourceKind: string;
+  mediaId: string | null;
+};
+
+function watchlistCommandError(command: string, error: unknown): BackendCommandError {
+  const commandError = toBackendCommandError(command, error);
+  console.error(commandError.message, commandError);
+  return commandError;
+}
+
+export async function listWatchlist(): Promise<WatchlistEntry[]> {
+  try {
+    return await invoke<WatchlistEntry[]>("list_watchlist");
+  } catch (error) {
+    throw watchlistCommandError("list_watchlist", error);
+  }
+}
+
+export async function addWatchlistEntry(input: WatchlistInput): Promise<WatchlistEntry[]> {
+  try {
+    return await invoke<WatchlistEntry[]>("add_watchlist_entry", { input });
+  } catch (error) {
+    throw watchlistCommandError("add_watchlist_entry", error);
+  }
+}
+
+export async function setWatchlistPriority(entryId: string, priority: number): Promise<WatchlistEntry[]> {
+  try {
+    return await invoke<WatchlistEntry[]>("set_watchlist_priority", { entryId, priority });
+  } catch (error) {
+    throw watchlistCommandError("set_watchlist_priority", error);
+  }
+}
+
+export async function moveWatchlistEntry(entryId: string, delta: number): Promise<WatchlistEntry[]> {
+  try {
+    return await invoke<WatchlistEntry[]>("move_watchlist_entry", { entryId, delta });
+  } catch (error) {
+    throw watchlistCommandError("move_watchlist_entry", error);
+  }
+}
+
+export async function setWatchlistWatched(entryId: string, watched: boolean): Promise<WatchlistEntry[]> {
+  try {
+    return await invoke<WatchlistEntry[]>("set_watchlist_watched", { entryId, watched });
+  } catch (error) {
+    throw watchlistCommandError("set_watchlist_watched", error);
+  }
+}
+
+export async function removeWatchlistEntry(entryId: string): Promise<WatchlistEntry[]> {
+  try {
+    return await invoke<WatchlistEntry[]>("remove_watchlist_entry", { entryId });
+  } catch (error) {
+    throw watchlistCommandError("remove_watchlist_entry", error);
   }
 }
 

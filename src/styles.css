@@ -7716,3 +7716,199 @@ main.lobby-board > section {
     grid-template-columns: 1fr;
   }
 }
+
+/* ============================================================
+   M9B — Shared watchlist
+   Same paper sheet as Friends/Schedule: one list, quiet rows,
+   the movie title is the loudest thing on the line.
+   ============================================================ */
+.wl-screen .qi-shell {
+  max-width: 820px;
+}
+.wl-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.wl-field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.wl-label {
+  font-size: 0.78rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--qi-ink-soft, var(--qi-ink));
+}
+.wl-search {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border: 1px solid var(--qi-rule);
+  border-radius: calc(var(--qi-radius) * 0.6);
+  background: var(--qi-paper-sunk);
+  color: var(--qi-ink-soft, var(--qi-ink));
+}
+.wl-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--qi-ink);
+  font: inherit;
+  font-size: 1rem;
+}
+.wl-search input:focus-visible {
+  outline: none;
+}
+.wl-search:focus-within {
+  border-color: var(--qi-accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--qi-accent) 22%, transparent);
+}
+.wl-suggestions {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--qi-rule);
+  border-radius: calc(var(--qi-radius) * 0.6);
+  background: var(--qi-sheet);
+  overflow: hidden;
+}
+.wl-suggestion {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  width: 100%;
+  padding: 10px 14px;
+  border: 0;
+  border-bottom: 1px solid var(--qi-rule);
+  background: transparent;
+  color: var(--qi-ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.wl-suggestion:hover {
+  background: var(--qi-paper-sunk);
+}
+.wl-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+.wl-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--qi-rule);
+  border-radius: 999px;
+  font-size: 0.82rem;
+  color: var(--qi-ink);
+  background: var(--qi-paper-sunk);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wl-hint {
+  margin: 0;
+  font-size: 0.9rem;
+  color: var(--qi-ink-soft, var(--qi-ink));
+}
+.wl-section-title {
+  margin: 26px 0 10px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--qi-accent-deep);
+}
+.wl-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.wl-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--qi-rule);
+  border-radius: calc(var(--qi-radius) * 0.7);
+  background: var(--qi-sheet);
+  box-shadow: var(--qi-shadow-1, none);
+  min-width: 0;
+}
+.wl-list--watched .wl-row {
+  opacity: 0.62;
+}
+.wl-poster {
+  flex: 0 0 44px;
+  width: 44px;
+  height: 60px;
+  display: grid;
+  place-items: center;
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--qi-paper-sunk);
+  color: var(--qi-accent-deep);
+  font-weight: 700;
+  font-size: 1.1rem;
+}
+.wl-poster img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.wl-body {
+  flex: 1;
+  min-width: 0;
+}
+.wl-title {
+  margin: 0;
+  font-weight: 600;
+  font-size: 1rem;
+  color: var(--qi-ink);
+  overflow-wrap: anywhere;
+}
+.wl-year {
+  color: var(--qi-ink-soft, var(--qi-ink));
+  font-weight: 400;
+}
+.wl-meta {
+  margin: 2px 0 0;
+  font-size: 0.82rem;
+  color: var(--qi-ink-soft, var(--qi-ink));
+}
+.wl-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.wl-screen .qi-note[data-tone="danger"] {
+  border-color: color-mix(in srgb, #b3261e 45%, var(--qi-rule));
+  color: #7f1d1d;
+}
+.wl-screen .qi-note[data-tone="ready"] {
+  border-color: color-mix(in srgb, #15803d 40%, var(--qi-rule));
+  color: #14532d;
+}
+@media (max-width: 560px) {
+  .wl-row {
+    flex-wrap: wrap;
+  }
+  .wl-actions {
+    width: 100%;
+    justify-content: flex-start;
+  }
+}

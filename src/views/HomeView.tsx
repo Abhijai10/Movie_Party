@@ -1,5 +1,5 @@
 import { motion } from "framer-motion";
-import { ArrowRight, CalendarDays, Film, Play, Settings, Ticket, UserPlus, Users } from "lucide-react";
+import { ArrowRight, Bookmark, CalendarDays, Film, Play, Settings, Ticket, UserPlus, Users } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import type { StoredSchedule } from "../backend/appRuntime";
 import { MovieCarouselHero } from "../components/mp/MovieCarouselHero";
@@ -27,6 +27,8 @@ type HomeViewProps = {
   onOpenSchedule: () => void;
   /** Open the Friends tab (invite links + friend list). */
   onOpenFriends: () => void;
+  /** M9B: open the shared watchlist. */
+  onOpenWatchlist: () => void;
   /** F39: cancel a pending schedule. Absent when the caller cannot cancel. */
   onCancelSchedule?: (scheduleId: string) => void;
 };
@@ -85,6 +87,7 @@ export function HomeView({
   onOpenSettings,
   onOpenSchedule,
   onOpenFriends,
+  onOpenWatchlist,
   onCancelSchedule,
 }: HomeViewProps) {
   const mediaNameFor = mediaNameById;
@@ -126,6 +129,12 @@ export function HomeView({
             testId="home-schedule-btn"
           />
           <NavChip icon={Users} label="Friends" onClick={onOpenFriends} testId="home-friends-btn" />
+          <NavChip
+            icon={Bookmark}
+            label="Watchlist"
+            onClick={onOpenWatchlist}
+            testId="home-watchlist-btn"
+          />
           <NavChip
             icon={Settings}
             label="Settings"
