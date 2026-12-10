@@ -1,4 +1,4 @@
-import { unobscured } from "./visibility";
+import { messageDue, sameSlotBox, unobscured, type SlotBox } from "./visibility";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { AppSnapshot } from "../backend/appRuntime";
@@ -160,6 +160,15 @@ export function YoutubeRuntime({
         });
     };
     window.addEventListener("message", receive);
+    // Sample the slot at 10 Hz so hiding the player still pauses it promptly,
+    // but only send or re-render when something changed: the previous tick
+    // re-sent `visible` and the same command, and allocated a new box object,
+    // ten times a second for the whole film.
+    let lastBox: SlotBox | null | undefined;
+    let lastVisible = false;
+    let lastVisibleAt = Number.NEGATIVE_INFINITY;
+    let lastCommandKey: string | null = null;
+    let lastCommandAt = Number.NEGATIVE_INFINITY;
     const timer = window.setInterval(() => {
       const node = document.querySelector<HTMLElement>("[data-youtube-slot]");
       const rect = node?.getBoundingClientRect();
@@ -175,18 +184,39 @@ export function YoutubeRuntime({
         node &&
         unobscured(node),
       );
+      let nextBox: SlotBox | null = null;
       if (rect) {
         const parent = node?.parentElement?.getBoundingClientRect();
         if (parent && (rect.top < parent.top || rect.bottom > parent.bottom)) visible = false;
-        setBox({ left: rect.left, top: rect.top, width: rect.width, height: rect.height, visible });
+        nextBox = {
+          left: rect.left,
+          top: rect.top,
+          width: rect.width,
+          height: rect.height,
+          visible,
+        };
       } else {
-        setBox(null);
         visible = false;
       }
-      send({ type: "visible", visible });
+      if (!sameSlotBox(lastBox, nextBox)) {
+        lastBox = nextBox;
+        setBox(nextBox);
+      }
+      const now = Date.now();
+      if (messageDue(visible !== lastVisible, lastVisibleAt, now)) {
+        lastVisible = visible;
+        lastVisibleAt = now;
+        send({ type: "visible", visible });
+      }
       const command = current.current?.youtube?.command;
-      if (command && visible) send({ type: "command", ...command });
-      else if (command?.action === "PAUSE") send({ type: "command", ...command });
+      if (!command) return;
+      const commandKey = [command.serial, command.action, command.target_ms].join(":");
+      const sendable = visible || command.action === "PAUSE";
+      if (sendable && messageDue(commandKey !== lastCommandKey, lastCommandAt, now)) {
+        lastCommandKey = commandKey;
+        lastCommandAt = now;
+        send({ type: "command", ...command });
+      }
     }, 100);
     return () => {
       clearInterval(timer);

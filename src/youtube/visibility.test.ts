@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { unobscured } from "./visibility";
+import { messageDue, sameSlotBox, unobscured } from "./visibility";
 
 type Box = { left: number; right: number; top: number; bottom: number };
 
@@ -125,5 +125,42 @@ describe("player-obstruction guard", () => {
       element({ left: 100, right: 1400, top: 100, bottom: 400 }, { parent: dockClip }),
     ];
     expect(unobscured(element(SLOT))).toBe(true);
+  });
+});
+
+describe("player slot message gating", () => {
+  const box = { left: 0, top: 0, width: 800, height: 450, visible: true };
+
+  it("treats an equal slot as unchanged, including the null-ish first tick", () => {
+    expect(sameSlotBox(undefined, null)).toBe(true);
+    expect(sameSlotBox(null, null)).toBe(true);
+    expect(sameSlotBox(box, { ...box })).toBe(true);
+    expect(sameSlotBox(box, { ...box, visible: false })).toBe(false);
+    expect(sameSlotBox(box, null)).toBe(false);
+    expect(sameSlotBox(null, box)).toBe(false);
+  });
+
+  it("re-sends an unchanged message only on the heartbeat", () => {
+    expect(messageDue(false, 0, 999)).toBe(false);
+    expect(messageDue(false, 0, 1000)).toBe(true);
+    expect(messageDue(true, 0, 1)).toBe(true);
+  });
+
+  it("collapses a 10 s idle playback to 10 messages instead of 100", () => {
+    // The pre-fix tick sent `visible` and the same command on every 100 ms
+    // tick; a settled, visible player now converges on the 1 s heartbeat.
+    let gated = 0;
+    let ungated = 0;
+    let lastSent = Number.NEGATIVE_INFINITY;
+    for (let tick = 0; tick < 100; tick += 1) {
+      const now = tick * 100;
+      ungated += 2; // visible + command, every tick, before the fix
+      if (messageDue(false, lastSent, now)) {
+        gated += 2; // visible + command, on change or heartbeat
+        lastSent = now;
+      }
+    }
+    expect(ungated).toBe(200);
+    expect(gated).toBe(20);
   });
 });

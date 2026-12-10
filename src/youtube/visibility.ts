@@ -50,3 +50,42 @@ export function unobscured(slot: HTMLElement): boolean {
   }
   return true;
 }
+
+/** Where the player slot sits, and whether it is allowed to play. */
+export type SlotBox = {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  visible: boolean;
+};
+
+/** How often an unchanged `visible` / command is re-asserted, so a reloaded
+ * frame still converges after a dropped message. */
+export const PLAYER_MESSAGE_HEARTBEAT_MS = 1000;
+
+/** True when both boxes describe the same slot; a new object with equal
+ * numbers must not re-render the runtime. */
+export function sameSlotBox(
+  a: SlotBox | null | undefined,
+  b: SlotBox | null | undefined,
+): boolean {
+  if (a == null || b == null) return (a ?? null) === (b ?? null);
+  return (
+    a.left === b.left &&
+    a.top === b.top &&
+    a.width === b.width &&
+    a.height === b.height &&
+    a.visible === b.visible
+  );
+}
+
+/** True when a message must be sent: it changed, or the heartbeat is due. */
+export function messageDue(
+  changed: boolean,
+  lastSentAt: number,
+  now: number,
+  heartbeatMs = PLAYER_MESSAGE_HEARTBEAT_MS,
+): boolean {
+  return changed || now - lastSentAt >= heartbeatMs;
+}
