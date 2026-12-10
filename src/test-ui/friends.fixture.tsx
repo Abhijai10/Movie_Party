@@ -100,9 +100,25 @@ const friends: StoredFriend[] = [
 const pseudoQr = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 21 21" shape-rendering="crispEdges"><rect width="21" height="21" fill="#fff"/><path fill="#000" d="M1 1h7v7H1zM13 1h7v7h-7zM1 13h7v7H1zM4 4h1v1H4zM16 4h1v1h-1zM4 16h1v1H4zM9 9h1v1H9zM11 9h1v1h-1zM13 11h2v2h-2zM16 13h1v1h-1zM18 16h2v2h-2zM9 13h1v1H9zM11 16h1v1h-1zM14 18h1v1h-1z"/></svg>`;
 
 const revoked = new Set<string>();
+/** Invitations the user has already answered in this page session. */
+const settled = new Set<string>();
+
+/**
+ * `?empty=1` starts the screen with no saved friends, so the first-run copy
+ * (a person who has never invited anyone) is reachable in the browser check.
+ * It is a harness switch only; the production entry point never imports this.
+ */
+const startEmpty = new URLSearchParams(window.location.search).has("empty");
+/** Identities accepted in this page session (empty mode starts with none). */
+const added = new Set<string>();
+
+/** The friend list as it exists right now: the seeded rows, plus anyone accepted here. */
+function visibleFriends(): StoredFriend[] {
+  return startEmpty ? friends.filter((row) => added.has(row.peerKey)) : friends;
+}
 
 function Fixture(): JSX.Element {
-  const [friendList, setFriendList] = useState<StoredFriend[]>(friends);
+  const [friendList, setFriendList] = useState<StoredFriend[]>(startEmpty ? [] : friends);
 
   return (
     <FriendsView
@@ -127,7 +143,7 @@ function Fixture(): JSX.Element {
 mockIPC((command, payload) => {
   switch (command) {
     case "refresh_friend_states":
-      return friends;
+      return [...visibleFriends()];
     case "tailnet_peers":
       return {
         candidates: [
@@ -139,15 +155,22 @@ mockIPC((command, payload) => {
             path: "direct",
           },
         ],
-        saved: friends,
+        saved: visibleFriends(),
       };
-    case "friendship_states":
-      return [
+    case "friendship_states": {
+      // Acceptance records the identity as ACCEPTED; an unaccepted invitation
+      // must stay absent rather than guessing a trust position.
+      const states: [string, string][] = [
         ["priya.tailc930b7.ts.net.", "ACCEPTED"],
         ["sam.tailc930b7.ts.net.", "ACCEPTED"],
         ["nadia.tailc930b7.ts.net.", "ACCEPTED"],
         ["vik.tailc930b7.ts.net.", "BLOCKED"],
       ];
+      if (friends.some((row) => row.peerKey === "rohan.tailc930b7.ts.net.")) {
+        states.push(["rohan.tailc930b7.ts.net.", "ACCEPTED"]);
+      }
+      return states;
+    }
     case "outgoing_friend_invites":
       return [liveInvite, addressedOutgoing, olderOutgoing]
         .filter((invite) => !revoked.has(invite.nonce))
@@ -155,19 +178,45 @@ mockIPC((command, payload) => {
           nonce: invite.nonce,
           recipientPeerKey:
             invite === addressedOutgoing ? addressedOutgoing.recipientPeerKey : null,
-          recipientName:
-            invite === addressedOutgoing ? addressedOutgoing.recipientName : null,
+          recipientName: invite === addressedOutgoing ? addressedOutgoing.recipientName : null,
           issuedAtMs: now - 5 * 60 * 1000,
           expiresAtMs: invite.expiresAtMs,
         }));
     case "pending_friend_invites":
-      return [waitingInvite];
+      return [waitingInvite].filter((row) => !settled.has(row.nonce));
     case "friend_invite_signed": {
       const nonce = `minted-${String(Date.now())}`;
       return { ...liveInvite, nonce };
     }
     case "preview_friend_invite":
       throw new Error("MP-FRIEND-004: that invitation has expired");
+    // Acceptance is the one path that writes a friend, so the harness answers it
+    // with the same StoredFriend shape the real command returns: the review card
+    // then resolves into the list instead of the fixture's generic fallback.
+    case "accept_friend_invitation": {
+      const args = payload as { nonce?: string } | undefined;
+      if (args?.nonce != null) settled.add(args.nonce);
+      const accepted: StoredFriend = {
+        peerKey: "rohan.tailc930b7.ts.net.",
+        displayName: "Rohan",
+        ip: null,
+        addedAtMs: Date.now(),
+        lastVerifiedAtMs: null,
+        lastPath: null,
+        lastLatencyMs: null,
+        connectionState: "INVITED",
+      };
+      if (!friends.some((row) => row.peerKey === accepted.peerKey)) {
+        friends.push(accepted);
+      }
+      added.add(accepted.peerKey);
+      return accepted;
+    }
+    case "decline_friend_invitation": {
+      const args = payload as { nonce?: string } | undefined;
+      if (args?.nonce != null) settled.add(args.nonce);
+      return null;
+    }
     case "revoke_friend_invite": {
       const args = payload as { nonce?: string } | undefined;
       if (args?.nonce != null) revoked.add(args.nonce);

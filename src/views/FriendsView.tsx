@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
-import { motion } from "framer-motion";
 import {
   ArrowLeft,
   Check,
   ChevronRight,
+  Clock,
   ExternalLink,
   Link2Off,
   Loader2,
@@ -18,10 +18,7 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
-import { CinemaButton } from "../components/mp/CinemaButton";
 import { InviteCard } from "../components/mp/InviteCard";
-import { SilkBackground } from "../components/mp/SilkBackground";
-import { StatusIndicator } from "../components/mp/StatusIndicator";
 import {
   acceptFriendInvitation,
   blockFriend,
@@ -81,6 +78,10 @@ export const NETWORK_SHARING_URL = "https://tailscale.com/kb/1084/sharing";
  *
  * Removal and blocking are recorded as positions on the identity, not as deleted
  * rows, so a revoked friendship cannot be re-created by the link that started it.
+ *
+ * Presentation follows the "Quiet Invitation" direction (see `src/styles.css`):
+ * the invitation is a paper note with one clear action, and everything that is
+ * still unanswered is said in the same plain voice.
  */
 type FriendsViewProps = {
   onBack: () => void;
@@ -430,360 +431,364 @@ export function FriendsView({
   ]);
 
   return (
-    <div className="relative w-full min-h-screen flex flex-col" data-testid="friends-screen">
-      <div className="fixed inset-0 pointer-events-none">
-        <SilkBackground variant="calm" />
-      </div>
-
-      <header className="relative z-10 flex items-center justify-between px-12 pt-8">
-        <button
-          type="button"
-          onClick={onBack}
-          className="flex items-center gap-2 text-white/60 hover:text-white transition text-sm tracking-wider"
-          data-testid="friends-back-btn"
-        >
-          <ArrowLeft className="w-4 h-4" strokeWidth={1.6} /> Back
-        </button>
-        <div className="flex items-center gap-3">
-          {onOpenOnboarding ? (
-            <CinemaButton
-              variant="neutral"
-              className="!min-h-11 !px-5"
-              onClick={onOpenOnboarding}
-              data-testid="friends-onboarding-btn"
+    <div className="qi-screen" data-testid="friends-screen">
+      <div className="qi-shell">
+        <header className="qi-topbar">
+          <div className="qi-topbar__left">
+            <button
+              type="button"
+              onClick={onBack}
+              className="qi-back"
+              data-testid="friends-back-btn"
             >
-              Guided setup
-            </CinemaButton>
-          ) : null}
-          <StatusIndicator state="sync" label="Strict Sync" />
-        </div>
-      </header>
+              <ArrowLeft className="w-4 h-4" strokeWidth={1.6} /> Back
+            </button>
+            <span className="qi-brand">Friends</span>
+          </div>
+          <div className="qi-inline">
+            {onOpenOnboarding ? (
+              <button
+                type="button"
+                onClick={onOpenOnboarding}
+                className="qi-btn"
+                data-testid="friends-onboarding-btn"
+              >
+                Guided setup
+              </button>
+            ) : null}
+            <span className="qi-net" data-tone={network.tone}>
+              <span className="qi-net__dot" aria-hidden="true" />
+              {network.label}
+            </span>
+          </div>
+        </header>
 
-      <main className="relative z-10 max-w-[1100px] w-full mx-auto px-12 mt-6 pb-20 flex-1 flex flex-col">
-        <motion.section
-          initial={{ opacity: 0, y: 14 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.5 }}
-          className="my-auto"
-        >
-          <h1 className="font-serif-display text-white text-4xl tracking-[-0.02em]">Friends</h1>
-          <p className="mt-3 text-white/50 text-sm max-w-lg leading-relaxed">
-            Share your link — your friend scans the QR or opens it on a device with Movie Party.
-            Movie Party cannot see whether your messaging app delivered it: they appear here only
-            after they accept, under a name you can edit.
-          </p>
+        <main className="flex-1">
+          <section className="qi-hero" data-testid="friends-grid" aria-labelledby="friends-title">
+            <div className="flex min-w-0 flex-col gap-5">
+              <div className="qi-note">
+                <p className="qi-eyebrow">Invite a friend</p>
+                <h1 id="friends-title" className="qi-title">
+                  One link, then the lights go down.
+                </h1>
+                <p className="qi-lead">
+                  Your invite carries your device&apos;s signature and expires on its own. Nothing
+                  to install for them, nothing to host for you.
+                </p>
+                <ul className="qi-promises">
+                  <li>
+                    <Check className="w-4 h-4" strokeWidth={1.8} />
+                    Signed by your device
+                  </li>
+                  <li>
+                    <Clock className="w-4 h-4" strokeWidth={1.8} />
+                    Expires without a reminder
+                  </li>
+                  <li>
+                    <Link2Off className="w-4 h-4" strokeWidth={1.8} />
+                    Revoke any time before acceptance
+                  </li>
+                </ul>
+                <hr className="qi-tear" />
 
-          {notice != null ? (
-            <p
-              role="status"
-              data-testid="friends-notice"
-              className="mt-4 text-sm text-emerald-300/85"
-            >
-              {notice}
-            </p>
-          ) : null}
-          {actionError != null ? (
-            <p
-              role="alert"
-              data-testid="friends-action-error"
-              className="mt-4 text-sm text-[#FCA5A5]"
-            >
-              {actionError}
-            </p>
-          ) : null}
-
-          <div className="mt-8 friends-layout" data-testid="friends-grid">
-            <div className="space-y-6">
-              {invite != null ? (
-                <div className="space-y-3 min-w-0 friends-card" data-testid="friends-invite-block">
-                  <InviteCard
-                    inviteCode={invite.link}
-                    title="Your signed invitation"
-                    qrHint="Scan to accept"
-                  />
-                  <p className="text-xs text-white/45 leading-relaxed">
-                    This link is your device&apos;s invitation, signed by your Movie Party identity
-                    key. {fingerprintHelp(invite.fingerprint)} It holds no network key, no
-                    password and no Tailscale credential. Movie Party cannot see whether your
-                    messaging app delivered it: it becomes a friendship only when they accept it on
-                    their own device, and one link can only be accepted once.{' '}
-                    {inviteExpiryCopy(invite.expiresAtMs, Date.now())}
-                  </p>
-                  <p
-                    className="text-xs font-mono-mp text-white/55"
-                    data-testid="friends-my-fingerprint"
-                  >
-                    Your fingerprint: {invite.fingerprint}
-                  </p>
-                  <CinemaButton
-                    variant="neutral"
-                    icon={Link2Off}
-                    iconPos="left"
-                    disabled={revoking === invite.nonce}
-                    onClick={() => {
-                      void doRevoke(invite.nonce);
-                    }}
-                    data-testid="friends-revoke-link"
-                  >
-                    {revoking === invite.nonce ? "Revoking…" : "Revoke this link"}
-                  </CinemaButton>
-                </div>
-              ) : revoked ? (
-                <div
-                  className="rounded-2xl border border-white/10 bg-white/[0.03] p-5 friends-card"
-                  data-testid="friends-link-revoked"
-                >
-                  <p className="text-sm text-white/70">
-                    That link is revoked and can no longer be accepted. Create a new one to invite
-                    someone.
-                  </p>
-                  <div className="mt-3">
-                    <CinemaButton onClick={newLink} data-testid="friends-new-link">
-                      Create a new link
-                    </CinemaButton>
+                {invite != null ? (
+                  <div className="min-w-0" data-testid="friends-invite-block">
+                    <InviteCard
+                      tone="paper"
+                      inviteCode={invite.link}
+                      title="Your signed invitation"
+                      qrHint="Scan to accept"
+                    />
+                    <p className="qi-fine">
+                      {fingerprintHelp(invite.fingerprint)} It holds no network key, no password and
+                      no Tailscale credential. Movie Party cannot see whether your messaging app
+                      delivered it: it becomes a friendship only when they accept it on their own
+                      device, and one link can only be accepted once.{" "}
+                      {inviteExpiryCopy(invite.expiresAtMs, Date.now())}
+                    </p>
+                    <div className="qi-inline mt-4">
+                      <span
+                        className="qi-chip"
+                        data-testid="friends-my-fingerprint"
+                        title="This device's public identity fingerprint"
+                      >
+                        Your fingerprint: {invite.fingerprint}
+                      </span>
+                      <button
+                        type="button"
+                        className="qi-btn qi-btn--danger"
+                        disabled={revoking === invite.nonce}
+                        onClick={() => {
+                          void doRevoke(invite.nonce);
+                        }}
+                        data-testid="friends-revoke-link"
+                      >
+                        {revoking === invite.nonce ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Link2Off className="w-3.5 h-3.5" />
+                        )}
+                        {revoking === invite.nonce ? "Revoking…" : "Revoke this link"}
+                      </button>
+                    </div>
                   </div>
-                </div>
-              ) : inviteError != null ? (
-                <div
-                  className="rounded-2xl border border-amber-400/25 bg-amber-400/[0.06] p-5"
-                  data-testid="friends-invite-error"
-                >
-                  <p className="text-sm text-amber-100/90">{inviteError}</p>
-                </div>
-              ) : (
-                <div
-                  className="rounded-2xl border border-white/10 bg-white/[0.03] p-5 text-sm text-white/50"
-                  data-testid="friends-invite-loading"
-                >
-                  Creating your friend link…
-                </div>
-              )}
-
-              {outgoing.filter((row) => row.nonce !== invite?.nonce).length > 0 ? (
-                <div
-                  className="rounded-2xl border border-white/10 bg-white/[0.03] p-5 friends-card"
-                  data-testid="friends-issued-list"
-                >
-                  <span className="flex items-center gap-2 text-[11px] tracking-[0.28em] uppercase text-white/50">
-                    <Link2Off className="w-3.5 h-3.5 shrink-0" /> Links waiting for an answer
-                  </span>
-                  <p className="mt-2 text-[11px] text-white/45 leading-relaxed">
-                    &ldquo;Created&rdquo; only means the link exists on this device. Nothing here
-                    says it reached anyone.
+                ) : revoked ? (
+                  <div data-testid="friends-link-revoked">
+                    <p className="qi-text">
+                      That link is revoked and can no longer be accepted. Create a new one to invite
+                      someone.
+                    </p>
+                    <div className="mt-4">
+                      <button
+                        type="button"
+                        className="qi-cta"
+                        onClick={newLink}
+                        data-testid="friends-new-link"
+                      >
+                        <Plus className="w-4 h-4" /> Create a new link
+                      </button>
+                    </div>
+                  </div>
+                ) : inviteError != null ? (
+                  <div data-testid="friends-invite-error">
+                    <p role="alert" className="qi-alert qi-flush">
+                      {inviteError}
+                    </p>
+                    <p className="qi-fine">Nothing was shared. Your identity is untouched.</p>
+                  </div>
+                ) : (
+                  <p
+                    className="qi-text qi-flush"
+                    role="status"
+                    data-testid="friends-invite-loading"
+                  >
+                    Sealing your invitation…
                   </p>
-                  <ul className="mt-3 space-y-2">
-                    {outgoing
-                      .filter((row) => row.nonce !== invite?.nonce)
-                      .map((row) => (
-                        <li
-                          key={row.nonce}
-                          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-white/[0.02] px-3 py-2.5"
-                        >
-                          <div className="min-w-0">
-                            <p className="text-sm text-white/80 truncate">
-                              {row.recipientName ?? "Not addressed to one device"}
-                            </p>
-                            <p className="text-[11px] text-white/45">
-                              {inviteExpiryCopy(row.expiresAtMs, Date.now())}
-                            </p>
+                )}
+              </div>
+
+              {notice != null ? (
+                <p role="status" className="qi-ok-line qi-flush" data-testid="friends-notice">
+                  {notice}
+                </p>
+              ) : null}
+              {actionError != null ? (
+                <p role="alert" className="qi-alert qi-flush" data-testid="friends-action-error">
+                  {actionError}
+                </p>
+              ) : null}
+
+              <div className="qi-queues">
+                {outgoing.filter((row) => row.nonce !== invite?.nonce).length > 0 ? (
+                  <div className="qi-card" data-testid="friends-issued-list">
+                    <span className="qi-card__title">
+                      <Link2Off className="w-3.5 h-3.5 shrink-0" /> Links waiting for an answer
+                    </span>
+                    <p className="qi-fine">
+                      &ldquo;Created&rdquo; only means the link exists on this device. Nothing here
+                      says it reached anyone.
+                    </p>
+                    <ul className="qi-stack">
+                      {outgoing
+                        .filter((row) => row.nonce !== invite?.nonce)
+                        .map((row) => (
+                          <li key={row.nonce}>
+                            <div className="qi-stack__row">
+                              <div className="min-w-0">
+                                <p className="qi-strong truncate">
+                                  {row.recipientName ?? "Not addressed to one device"}
+                                </p>
+                                <p className="qi-fine">
+                                  {inviteExpiryCopy(row.expiresAtMs, Date.now())}
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={revoking === row.nonce}
+                                onClick={() => {
+                                  void doRevoke(row.nonce);
+                                }}
+                                className="qi-btn qi-btn--danger"
+                                data-testid={`friends-revoke-${row.nonce}`}
+                              >
+                                {revoking === row.nonce ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <Link2Off className="w-3 h-3" />
+                                )}
+                                Revoke
+                              </button>
+                            </div>
+                          </li>
+                        ))}
+                    </ul>
+                  </div>
+                ) : null}
+
+                {waiting.length > 0 ? (
+                  <div className="qi-card" data-testid="friends-waiting-list">
+                    <span className="qi-card__title">
+                      <UserPlus className="w-3.5 h-3.5 shrink-0" /> Waiting for your decision
+                    </span>
+                    <p className="qi-fine">
+                      Saved on this device, so they survive going offline or restarting. Nothing is
+                      added until you review one and accept.
+                    </p>
+                    <ul className="qi-stack">
+                      {waiting.map((row) => (
+                        <li key={row.nonce}>
+                          <div className="qi-stack__row">
+                            <div className="min-w-0">
+                              <p className="qi-strong truncate">{row.displayName || "A device"}</p>
+                              <p className="qi-mono break-all">{row.fingerprint}</p>
+                              <p className="qi-fine">
+                                {inviteExpiryCopy(row.expiresAtMs, Date.now())}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIncoming(row);
+                              }}
+                              className="qi-btn"
+                              data-testid={`friends-waiting-review-${row.nonce}`}
+                            >
+                              Review
+                              <ChevronRight className="w-3.5 h-3.5" />
+                            </button>
                           </div>
-                          <button
-                            type="button"
-                            disabled={revoking === row.nonce}
-                            onClick={() => {
-                              void doRevoke(row.nonce);
-                            }}
-                            className="flex items-center gap-1.5 px-3 py-2 rounded-full bg-white/5 hover:bg-white/10 border border-white/10 transition text-[10px] tracking-widest uppercase text-white/70 disabled:opacity-40"
-                            data-testid={`friends-revoke-${row.nonce}`}
-                          >
-                            {revoking === row.nonce ? (
-                              <Loader2 className="w-3 h-3 animate-spin" />
-                            ) : (
-                              <Link2Off className="w-3 h-3" />
-                            )}
-                            Revoke
-                          </button>
                         </li>
                       ))}
-                  </ul>
-                </div>
-              ) : null}
-
-              {waiting.length > 0 ? (
-                <div
-                  className="rounded-2xl border border-white/10 bg-white/[0.03] p-5 friends-card"
-                  data-testid="friends-waiting-list"
-                >
-                  <span className="flex items-center gap-2 text-[11px] tracking-[0.28em] uppercase text-white/50">
-                    <UserPlus className="w-3.5 h-3.5 shrink-0" /> Waiting for your decision
-                  </span>
-                  <p className="mt-2 text-[11px] text-white/45 leading-relaxed">
-                    Saved on this device, so they survive going offline or restarting. Nothing is
-                    added until you review one and accept.
-                  </p>
-                  <ul className="mt-3 space-y-2">
-                    {waiting.map((row) => (
-                      <li
-                        key={row.nonce}
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-white/[0.02] px-3 py-2.5"
-                      >
-                        <div className="min-w-0">
-                          <p className="text-sm text-white/80 truncate">
-                            {row.displayName || "A device"}
-                          </p>
-                          <p className="text-[11px] text-white/45 font-mono-mp break-all">
-                            {row.fingerprint}
-                          </p>
-                          <p className="text-[11px] text-white/45">
-                            {inviteExpiryCopy(row.expiresAtMs, Date.now())}
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setIncoming(row);
-                          }}
-                          className="flex items-center gap-1.5 px-3 py-2 rounded-full bg-white/5 hover:bg-white/10 border border-white/10 transition text-[10px] tracking-widest uppercase text-white/70"
-                          data-testid={`friends-waiting-review-${row.nonce}`}
-                        >
-                          Review
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              ) : null}
-
-              <div
-                className="rounded-2xl border border-white/10 bg-white/[0.03] p-5 friends-card"
-                data-testid="friends-add-from-link"
-              >
-                <span className="flex items-center gap-2 text-[11px] tracking-[0.28em] uppercase text-white/50">
-                  <UserPlus className="w-3.5 h-3.5 shrink-0" /> Have a friend's link?
-                </span>
-                <div className="mt-3 flex flex-wrap gap-3 min-w-0">
-                  <input
-                    value={pasteValue}
-                    onChange={(event) => {
-                      setPasteValue(event.target.value);
-                    }}
-                    placeholder="Paste movieparty://friend/…"
-                    data-testid="friends-paste-input"
-                    className={`mp-input font-mono-mp${
-                      pasteValue.trim().length > 0 ? " mp-input--filled" : ""
-                    }`}
-                  />
-                  <CinemaButton
-                    onClick={() => {
-                      void previewInvite(pasteValue);
-                    }}
-                    disabled={busyAction === "add" || pasteValue.trim().length === 0}
-                    icon={busyAction === "add" ? undefined : Plus}
-                    data-testid="friends-paste-add-btn"
-                  >
-                    {busyAction === "add" ? "Reading…" : "Review"}
-                  </CinemaButton>
-                </div>
-                {pasteError != null ? (
-                  <p
-                    role="alert"
-                    className="mt-3 text-sm text-[#FCA5A5]"
-                    data-testid="friends-paste-error"
-                  >
-                    {pasteError}
-                  </p>
+                    </ul>
+                  </div>
                 ) : null}
-              </div>
 
-              {/*
-                An invitation the user has read but not answered. This card is the
-                only way in: no code path reaches acceptFriendInvitation without
-                the user pressing Accept here, which is what the previous version
-                of this screen did not have.
-              */}
-              {incoming != null ? (
-                <div
-                  className="rounded-2xl border border-[#9F7AEA]/35 bg-[#241d31] p-5 friends-card"
-                  role="dialog"
-                  aria-label="Friend invitation"
-                  data-testid="friends-invite-review"
-                >
-                  <span className="flex items-center gap-2 text-[11px] tracking-[0.28em] uppercase text-white/60">
-                    <UserPlus className="w-3.5 h-3.5 shrink-0" /> Invitation to review
+                <div className="qi-card qi-card--sunk" data-testid="friends-add-from-link">
+                  <span className="qi-card__title">
+                    <UserPlus className="w-3.5 h-3.5 shrink-0" /> Have a friend&apos;s link?
                   </span>
-                  <p className="mt-3 text-base text-white/90">{invitePrompt(incoming)}</p>
-                  <dl className="mt-3 grid gap-1.5 text-[12px] text-white/55">
-                    <div className="flex flex-wrap gap-2">
-                      <dt className="tracking-[0.2em] uppercase text-white/40">Identity</dt>
-                      <dd className="font-mono-mp">{incoming.fingerprint}</dd>
-                    </div>
-                  </dl>
-                  <p className="mt-2 text-[11px] text-white/45">
-                    {fingerprintHelp(incoming.fingerprint)}
-                  </p>
-                  <p className="mt-1 text-[11px] text-white/45">
-                    {inviteExpiryCopy(incoming.expiresAtMs, Date.now())}
-                  </p>
-                  {incoming.knownState === "BLOCKED" || incoming.knownState === "REMOVED" ? (
-                    <p role="alert" className="mt-3 text-sm text-[#FCD34D]">
-                      {incoming.warning}
+                  <div className="mt-3 flex flex-wrap gap-2.5">
+                    <input
+                      value={pasteValue}
+                      onChange={(event) => {
+                        setPasteValue(event.target.value);
+                      }}
+                      placeholder="Paste movieparty://friend/…"
+                      aria-label="Friend invitation link"
+                      data-testid="friends-paste-input"
+                      className={`mp-input font-mono-mp min-w-0 flex-1${
+                        pasteValue.trim().length > 0 ? " mp-input--filled" : ""
+                      }`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void previewInvite(pasteValue);
+                      }}
+                      disabled={busyAction === "add" || pasteValue.trim().length === 0}
+                      className="qi-cta"
+                      data-testid="friends-paste-add-btn"
+                    >
+                      {busyAction === "add" ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Plus className="w-4 h-4" />
+                      )}
+                      {busyAction === "add" ? "Reading…" : "Review"}
+                    </button>
+                  </div>
+                  {pasteError != null ? (
+                    <p role="alert" className="qi-alert" data-testid="friends-paste-error">
+                      {pasteError}
                     </p>
                   ) : null}
-                  <div className="mt-4 flex flex-wrap gap-3">
-                    <CinemaButton
-                      disabled={busyAction === "decide"}
-                      onClick={() => {
-                        void decide(true);
-                      }}
-                      data-testid="friends-invite-accept"
-                    >
-                      {busyAction === "decide" ? "Saving…" : "Accept invitation"}
-                    </CinemaButton>
-                    <CinemaButton
-                      variant="neutral"
-                      icon={X}
-                      iconPos="left"
-                      disabled={busyAction === "decide"}
-                      onClick={() => {
-                        void decide(false);
-                      }}
-                      data-testid="friends-invite-decline"
-                    >
-                      Decline
-                    </CinemaButton>
-                  </div>
                 </div>
-              ) : null}
+
+                {/*
+                  An invitation the user has read but not answered. This card is the
+                  only way in: no code path reaches acceptFriendInvitation without
+                  the user pressing Accept here, which is what the previous version
+                  of this screen did not have.
+                */}
+                {incoming != null ? (
+                  <div
+                    className="qi-card"
+                    role="dialog"
+                    aria-label="Friend invitation"
+                    data-testid="friends-invite-review"
+                  >
+                    <span className="qi-card__title">
+                      <UserPlus className="w-3.5 h-3.5 shrink-0" /> Invitation to review
+                    </span>
+                    <p className="qi-h3">{invitePrompt(incoming)}</p>
+                    <dl className="mt-3 grid gap-1.5">
+                      <div className="flex flex-wrap items-baseline gap-2">
+                        <dt className="qi-card__count">Identity</dt>
+                        <dd className="qi-mono break-all">{incoming.fingerprint}</dd>
+                      </div>
+                    </dl>
+                    <p className="qi-fine">{fingerprintHelp(incoming.fingerprint)}</p>
+                    <p className="qi-fine">{inviteExpiryCopy(incoming.expiresAtMs, Date.now())}</p>
+                    {incoming.knownState === "BLOCKED" || incoming.knownState === "REMOVED" ? (
+                      <p role="alert" className="qi-alert">
+                        {incoming.warning}
+                      </p>
+                    ) : null}
+                    <div className="mt-4 flex flex-wrap gap-2.5">
+                      <button
+                        type="button"
+                        className="qi-cta"
+                        disabled={busyAction === "decide"}
+                        onClick={() => {
+                          void decide(true);
+                        }}
+                        data-testid="friends-invite-accept"
+                      >
+                        {busyAction === "decide" ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <Check className="w-4 h-4" />
+                        )}
+                        {busyAction === "decide" ? "Saving…" : "Accept invitation"}
+                      </button>
+                      <button
+                        type="button"
+                        className="qi-btn qi-btn--danger"
+                        disabled={busyAction === "decide"}
+                        onClick={() => {
+                          void decide(false);
+                        }}
+                        data-testid="friends-invite-decline"
+                      >
+                        <X className="w-3.5 h-3.5" /> Decline
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
             </div>
 
-            <div
-              className="rounded-2xl border border-white/10 bg-white/[0.03] p-5 friends-card"
-              data-testid="friends-list-card"
-            >
-              <div className="flex items-center justify-between">
-                <span className="flex items-center gap-2 text-[11px] tracking-[0.28em] uppercase text-white/50">
+            <aside className="qi-card" data-testid="friends-list-card">
+              <div className="qi-card__head">
+                <span className="qi-card__title">
                   <Users className="w-3.5 h-3.5" /> Your friends
                 </span>
-                <span className="text-[10px] tracking-widest uppercase text-white/35">
-                  {String(friends.length)} saved
-                </span>
+                <span className="qi-card__count">{String(friends.length)} saved</span>
               </div>
 
-              <div
-                className="mt-4 rounded-xl border border-white/10 bg-white/[0.02] px-4 py-3.5"
-                data-testid="friends-network-card"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="qi-card qi-card--sunk mt-4" data-testid="friends-network-card">
+                <div className="qi-net-row">
                   <span
-                    className="flex items-center gap-2 text-sm text-white/80"
+                    className="qi-net-name"
+                    data-tone={network.tone}
                     data-testid="friends-network-label"
                   >
                     {network.tone === "ready" ? (
-                      <Wifi className="w-4 h-4 text-emerald-300/80" />
+                      <Wifi className="w-4 h-4" />
                     ) : network.tone === "off" ? (
-                      <WifiOff className="w-4 h-4 text-amber-200/80" />
+                      <WifiOff className="w-4 h-4" />
                     ) : (
-                      <RefreshCw className="w-4 h-4 animate-spin text-white/50" />
+                      <RefreshCw className="w-4 h-4 animate-spin" />
                     )}
                     {network.label}
                   </span>
@@ -791,14 +796,14 @@ export function FriendsView({
                     <button
                       type="button"
                       onClick={onRecheckNetwork}
-                      className="text-[10px] tracking-widest uppercase text-white/55 hover:text-white transition"
+                      className="qi-linkbtn"
                       data-testid="friends-network-recheck"
                     >
                       Check again
                     </button>
                   ) : null}
                 </div>
-                <p className="mt-1 text-[11px] text-white/45" data-testid="friends-network-detail">
+                <p className="qi-fine" data-testid="friends-network-detail">
                   {network.detail}
                 </p>
                 <button
@@ -807,7 +812,7 @@ export function FriendsView({
                     setTroubleshooting((open) => !open);
                   }}
                   aria-expanded={troubleshooting}
-                  className="mt-2 flex items-center gap-1 text-[10px] tracking-widest uppercase text-white/45 hover:text-white/75 transition"
+                  className="qi-linkbtn"
                   data-testid="friends-network-troubleshoot"
                 >
                   {troubleshooting ? "Hide network details" : "Troubleshooting"}
@@ -816,33 +821,23 @@ export function FriendsView({
                   />
                 </button>
                 {troubleshooting ? (
-                  <div
-                    className="mt-3 space-y-2 rounded-lg border border-white/10 bg-black/20 px-3.5 py-3 text-[11px] text-white/55"
-                    data-testid="friends-network-details"
-                  >
+                  <div className="qi-details" data-testid="friends-network-details">
                     <p>
-                      Status:{" "}
-                      <span className="font-mono-mp text-white/75">
-                        {readiness?.state ?? "reading"}
-                      </span>
+                      Status: <span className="qi-mono">{readiness?.state ?? "reading"}</span>
                     </p>
                     <p>
-                      This device:{" "}
-                      <span className="font-mono-mp text-white/75">
-                        {readiness?.deviceName ?? "—"}
-                      </span>
+                      This device: <span className="qi-mono">{readiness?.deviceName ?? "—"}</span>
                     </p>
                     <p>
-                      Address:{" "}
-                      <span className="font-mono-mp text-white/75">{readiness?.ip ?? "—"}</span>
+                      Address: <span className="qi-mono">{readiness?.ip ?? "—"}</span>
                     </p>
                     {readiness?.message ? <p>{readiness.message}</p> : null}
-                    <div className="flex flex-wrap gap-3 pt-1">
+                    <div className="qi-details__links">
                       {onRecheckNetwork ? (
                         <button
                           type="button"
                           onClick={onRecheckNetwork}
-                          className="underline underline-offset-2 hover:text-white"
+                          className="qi-linkbtn"
                           data-testid="friends-network-details-recheck"
                         >
                           Recheck now
@@ -853,7 +848,7 @@ export function FriendsView({
                         onClick={() => {
                           void openTailscaleSetup("OPEN_APP");
                         }}
-                        className="underline underline-offset-2 hover:text-white"
+                        className="qi-linkbtn"
                         data-testid="friends-network-open-app"
                       >
                         Open network app
@@ -862,7 +857,7 @@ export function FriendsView({
                         href={NETWORK_HELP_URL}
                         target="_blank"
                         rel="noreferrer"
-                        className="inline-flex items-center gap-1 underline underline-offset-2 hover:text-white"
+                        className="qi-linkbtn gap-1"
                         data-testid="friends-network-help-link"
                       >
                         Install on this device <ExternalLink className="w-3 h-3" />
@@ -871,7 +866,7 @@ export function FriendsView({
                         href={NETWORK_SHARING_URL}
                         target="_blank"
                         rel="noreferrer"
-                        className="inline-flex items-center gap-1 underline underline-offset-2 hover:text-white"
+                        className="qi-linkbtn gap-1"
                         data-testid="friends-network-sharing-link"
                       >
                         Share this device <ExternalLink className="w-3 h-3" />
@@ -882,19 +877,19 @@ export function FriendsView({
               </div>
 
               {friends.length === 0 ? (
-                <div className="mt-4 space-y-2" data-testid="friends-empty">
-                  <p className="text-sm text-white/60">No friends yet. One link is all it takes:</p>
-                  <ol className="space-y-1.5 text-sm leading-relaxed text-white/45">
-                    <li>1. Your invitation link above is ready — copy it or show the QR.</li>
-                    <li>2. Send it to them in any chat app and ask them to open it.</li>
+                <div className="qi-empty" data-testid="friends-empty">
+                  <p className="qi-text qi-flush">No friends yet. One link is all it takes:</p>
+                  <ol className="qi-steps">
+                    <li>Your invitation above is ready — copy it or show the QR.</li>
+                    <li>Send it to them in any chat app and ask them to open it.</li>
                     <li>
-                      3. They review and approve it on their device. Movie Party sets up the
-                      private connection once, then they appear here.
+                      They review and approve it on their device. Movie Party sets up the private
+                      connection once, then they appear here.
                     </li>
                   </ol>
                 </div>
               ) : (
-                <ul className="mt-4 space-y-3 friends-scroll">
+                <ul className="qi-scroll mt-4 space-y-2">
                   {orderedEntries.map((entry) => {
                     if (entry.kind === "header") {
                       return (
@@ -904,14 +899,12 @@ export function FriendsView({
                           data-testid={`friends-section-${entry.section.id}`}
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <span className="text-[11px] tracking-[0.22em] uppercase text-white/55">
-                              {entry.section.title}
-                            </span>
-                            <span className="text-[10px] tracking-widest uppercase text-white/35">
+                            <span className="qi-card__title">{entry.section.title}</span>
+                            <span className="qi-card__count">
                               {String(entry.section.friends.length)}
                             </span>
                           </div>
-                          <p className="mt-0.5 text-[11px] text-white/35">{entry.section.hint}</p>
+                          <p className="qi-fine">{entry.section.hint}</p>
                         </li>
                       );
                     }
@@ -922,11 +915,11 @@ export function FriendsView({
                     return (
                       <li
                         key={friend.peerKey}
-                        className="rounded-xl border border-white/10 bg-white/[0.02] px-4 py-3.5"
+                        className="qi-friend"
                         data-testid={`friend-row-${friend.peerKey}`}
                       >
                         {renaming ? (
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             <input
                               value={renameValue}
                               onChange={(event) => {
@@ -934,7 +927,7 @@ export function FriendsView({
                               }}
                               aria-label="Friend name"
                               data-testid={`friend-rename-input-${friend.peerKey}`}
-                              className="mp-input font-mono-mp"
+                              className="mp-input font-mono-mp min-w-0 flex-1"
                             />
                             <button
                               type="button"
@@ -942,7 +935,7 @@ export function FriendsView({
                               onClick={() => {
                                 void saveRename(friend.peerKey);
                               }}
-                              className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/5 hover:bg-white/10 border border-white/10 transition text-[10px] tracking-widest uppercase text-white/70 disabled:opacity-40"
+                              className="qi-btn"
                               data-testid={`friend-rename-save-${friend.peerKey}`}
                             >
                               {busy && busyAction === "rename" ? (
@@ -957,7 +950,7 @@ export function FriendsView({
                               onClick={() => {
                                 setRenamingKey(null);
                               }}
-                              className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/5 hover:bg-white/10 border border-white/10 transition text-[10px] tracking-widest uppercase text-white/50"
+                              className="qi-btn"
                               data-testid={`friend-rename-cancel-${friend.peerKey}`}
                             >
                               <X className="w-3 h-3" /> Cancel
@@ -965,11 +958,9 @@ export function FriendsView({
                           </div>
                         ) : (
                           <div className="min-w-0">
-                            <div className="flex items-center justify-between gap-3">
-                              <div className="flex items-center gap-2 min-w-0">
-                                <p className="text-sm text-white/85 truncate">
-                                  {friend.displayName}
-                                </p>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex min-w-0 items-center gap-1">
+                                <p className="qi-friend__name">{friend.displayName}</p>
                                 <button
                                   type="button"
                                   onClick={() => {
@@ -978,13 +969,13 @@ export function FriendsView({
                                   }}
                                   title="Edit name"
                                   aria-label={`Rename ${friend.displayName}`}
-                                  className="text-white/35 hover:text-white transition shrink-0"
+                                  className="qi-icon-btn"
                                   data-testid={`friend-rename-btn-${friend.peerKey}`}
                                 >
                                   <Pencil className="w-3.5 h-3.5" />
                                 </button>
                               </div>
-                              <div className="flex items-center gap-2 shrink-0 friends-row-actions">
+                              <div className="qi-friend__actions">
                                 <button
                                   type="button"
                                   disabled={busy}
@@ -992,7 +983,7 @@ export function FriendsView({
                                     void doVerify(friend.peerKey);
                                   }}
                                   title="Verify the real tunnel connection"
-                                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/5 hover:bg-white/10 border border-white/10 transition text-[10px] tracking-widest uppercase text-white/70 disabled:opacity-40"
+                                  className="qi-btn"
                                   data-testid={`friend-verify-btn-${friend.peerKey}`}
                                 >
                                   {busy && busyAction === "verify" ? (
@@ -1008,18 +999,19 @@ export function FriendsView({
                                 </button>
                                 {confirming?.peerKey === friend.peerKey ? (
                                   <div
-                                    className="flex items-center gap-2"
+                                    className="qi-inline"
                                     role="alertdialog"
                                     aria-label={`Confirm ${confirming.action} for ${friend.displayName}`}
                                     data-testid={`friend-confirm-${friend.peerKey}`}
                                   >
-                                    <span className="text-[11px] text-white/70 max-w-[220px]">
+                                    <span className="qi-fine max-w-[220px]">
                                       {confirming.action === "block"
                                         ? blockWarning(friend.displayName)
                                         : removalWarning(friend.displayName)}
                                     </span>
-                                    <CinemaButton
-                                      variant="neutral"
+                                    <button
+                                      type="button"
+                                      className="qi-btn qi-btn--accent"
                                       disabled={busy}
                                       onClick={() => {
                                         void doTrustAction(
@@ -1031,14 +1023,14 @@ export function FriendsView({
                                       data-testid={`friend-confirm-yes-${friend.peerKey}`}
                                     >
                                       Yes, {confirming.action}
-                                    </CinemaButton>
+                                    </button>
                                     <button
                                       type="button"
                                       onClick={() => {
                                         setConfirming(null);
                                       }}
                                       aria-label="Cancel"
-                                      className="text-white/40 hover:text-white transition"
+                                      className="qi-icon-btn"
                                     >
                                       <X className="w-4 h-4" />
                                     </button>
@@ -1057,10 +1049,10 @@ export function FriendsView({
                                       }}
                                       title="Block this device"
                                       aria-label={`Block ${friend.displayName}`}
-                                      className="flex items-center px-2.5 py-1.5 rounded-full bg-white/5 hover:bg-white/10 border border-white/10 transition text-white/40 hover:text-[#FCD34D] disabled:opacity-40"
+                                      className="qi-icon-btn"
                                       data-testid={`friend-block-btn-${friend.peerKey}`}
                                     >
-                                      <ShieldOff className="w-3 h-3" />
+                                      <ShieldOff className="w-3.5 h-3.5" />
                                     </button>
                                     <button
                                       type="button"
@@ -1073,36 +1065,34 @@ export function FriendsView({
                                       }}
                                       title="Remove friend"
                                       aria-label={`Remove ${friend.displayName}`}
-                                      className="flex items-center px-2.5 py-1.5 rounded-full bg-white/5 hover:bg-white/10 border border-white/10 transition text-white/40 hover:text-[#FCA5A5] disabled:opacity-40"
+                                      className="qi-icon-btn"
                                       data-testid={`friend-remove-btn-${friend.peerKey}`}
                                     >
                                       {busy && busyAction === "remove" ? (
-                                        <Loader2 className="w-3 h-3 animate-spin" />
+                                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
                                       ) : (
-                                        <Trash2 className="w-3 h-3" />
+                                        <Trash2 className="w-3.5 h-3.5" />
                                       )}
                                     </button>
                                   </>
                                 )}
                               </div>
                             </div>
-                            <p className="mt-1 text-[11px] text-white/45">
-                              {friendStatusCopy(friend, status)}
-                            </p>
+                            <p className="qi-fine">{friendStatusCopy(friend, status)}</p>
                             {/*
                               Trust and reachability are shown separately: a
                               blocked device is still reachable, and a friend
                               who is offline is still a friend.
                             */}
-                            <p
-                              className="mt-1 text-[10px] tracking-[0.22em] uppercase text-white/40"
-                              data-testid={`friend-trust-${friend.peerKey}`}
-                            >
-                              {FRIENDSHIP_LABELS[trust[friend.peerKey] ?? "NOT_FRIENDS"]}
+                            <p className="mt-1" data-testid={`friend-trust-${friend.peerKey}`}>
+                              <span className="qi-chip">
+                                {FRIENDSHIP_LABELS[trust[friend.peerKey] ?? "NOT_FRIENDS"]}
+                              </span>
                             </p>
                             {trust[friend.peerKey] === "BLOCKED" ? (
-                              <CinemaButton
-                                variant="neutral"
+                              <button
+                                type="button"
+                                className="qi-btn mt-2"
                                 disabled={busy}
                                 onClick={() => {
                                   void doTrustAction(friend.peerKey, friend.displayName, "unblock");
@@ -1110,7 +1100,7 @@ export function FriendsView({
                                 data-testid={`friend-unblock-btn-${friend.peerKey}`}
                               >
                                 Unblock
-                              </CinemaButton>
+                              </button>
                             ) : null}
                             {/*
                               A tombstone can be erased, but only once the trust
@@ -1124,7 +1114,7 @@ export function FriendsView({
                                 onClick={() => {
                                   void doPurge(friend.peerKey, friend.displayName);
                                 }}
-                                className="mt-1 block text-[11px] tracking-[0.18em] uppercase text-white/35 hover:text-white/70 transition disabled:opacity-40"
+                                className="qi-linkbtn mt-1"
                                 data-testid={`friend-purge-btn-${friend.peerKey}`}
                               >
                                 {busyKey === friend.peerKey && busyAction === "remove"
@@ -1134,32 +1124,32 @@ export function FriendsView({
                             ) : null}
                             {status === "TAILSCALE_PENDING" ? (
                               <div
-                                className="mt-2.5 rounded-lg border border-amber-400/25 bg-amber-400/[0.05] px-3.5 py-3"
+                                className="qi-card qi-card--sunk mt-3"
                                 data-testid={`friend-pending-help-${friend.peerKey}`}
                               >
-                                <p className="text-[11px] leading-relaxed text-amber-100/80">
-                                  <strong className="text-amber-200/90">Two separate steps.</strong>{" "}
-                                  If {friend.displayName} accepted your link, Movie Party still
-                                  cannot reach their device until they join your private network
-                                  themselves in the Tailscale app — using the Tailscale invite your
-                                  network sends them (email or invite link), not this app. Movie
-                                  Party cannot and will never join for them.
+                                <p className="qi-fine qi-flush">
+                                  <strong className="qi-strong">Two separate steps.</strong> If{" "}
+                                  {friend.displayName} accepted your link, Movie Party still cannot
+                                  reach their device until they join your private network themselves
+                                  in the Tailscale app — using the Tailscale invite your network
+                                  sends them (email or invite link), not this app. Movie Party
+                                  cannot and will never join for them.
                                   {onOpenOnboarding
                                     ? " Guided setup (top right) walks both steps in one place."
                                     : ""}
                                 </p>
-                                <div className="mt-2.5 flex flex-wrap items-center gap-2.5">
+                                <div className="mt-3 flex flex-wrap items-center gap-2.5">
                                   <button
                                     type="button"
                                     onClick={() => {
                                       void openTailscaleSetup("OPEN_APP");
                                     }}
-                                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-amber-300/30 bg-amber-300/10 hover:bg-amber-300/20 transition text-[10px] tracking-widest uppercase text-amber-100/90"
+                                    className="qi-btn"
                                     data-testid={`friend-open-tailscale-${friend.peerKey}`}
                                   >
                                     Open Tailscale
                                   </button>
-                                  <span className="text-[10px] text-white/40">
+                                  <span className="qi-fine qi-flush">
                                     Then hit Verify to test the real connection.
                                   </span>
                                 </div>
@@ -1172,10 +1162,10 @@ export function FriendsView({
                   })}
                 </ul>
               )}
-            </div>
-          </div>
-        </motion.section>
-      </main>
+            </aside>
+          </section>
+        </main>
+      </div>
     </div>
   );
 }
