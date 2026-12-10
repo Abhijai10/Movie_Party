@@ -197,6 +197,7 @@ impl Default for AppSnapshot {
                 state: "Idle".to_string(),
                 readiness: crate::providers::sync::ProviderReadiness::NotStarted,
                 manual_sync: false,
+                generic_media: None,
             },
             chat: vec![],
             reactions: vec![],
@@ -364,6 +365,10 @@ pub struct ProviderSnapshot {
     /// older snapshots parsed by newer viewers stay valid.
     #[serde(default)]
     pub manual_sync: bool,
+    /// M6A: what the generic page exposed and which element the room drives.
+    /// `None` outside a GENERIC_LINK room.
+    #[serde(default)]
+    pub generic_media: Option<crate::providers::generic::GenericRoomMedia>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -606,6 +611,8 @@ struct AppRuntimeState {
     call_signals: Vec<CallSignalSnapshot>,
     call_signal_ledger: CallSignalLedger,
     provider: ProviderSnapshot,
+    /// M6A: the generic page's media elements and the one this room drives.
+    generic_media: crate::providers::generic::GenericRoomMedia,
     provider_chooser: crate::providers::content::ChooserSnapshot,
     provider_room: Arc<Mutex<crate::providers::selection::ProviderRoomAuthority>>,
     guest_provider: crate::providers::selection::GuestSelection,
@@ -829,42 +836,62 @@ impl std::fmt::Debug for AppRuntimeState {
 /// Position/buffer poll target for the provider watch worker (M3B). The
 /// generic route has no subscription provider id, so it is named separately
 /// instead of being skipped.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ProviderPollTarget {
     Provider(crate::providers::sync::ProviderId),
-    Generic,
+    Generic {
+        /// M6A: the element discovery/resolution picked for this room. `None`
+        /// keeps the legacy single-visible-player read until a selection
+        /// exists, which is the pre-ready window only.
+        token: Option<String>,
+    },
 }
 
 impl ProviderPollTarget {
-    fn position_command(self, command_id: u64) -> crate::providers::chrome::CdpCommand {
+    fn position_command(&self, command_id: u64) -> crate::providers::chrome::CdpCommand {
         match self {
             Self::Provider(provider) => {
-                crate::providers::sync::position_command(provider, command_id)
+                crate::providers::sync::position_command(*provider, command_id)
             }
-            Self::Generic => crate::providers::sync::generic_position_command(command_id),
+            Self::Generic { token: Some(token) } => {
+                crate::providers::sync::generic_position_command_for(command_id, token)
+            }
+            Self::Generic { token: None } => {
+                crate::providers::sync::generic_position_command(command_id)
+            }
         }
     }
 
-    fn buffer_command(self, command_id: u64) -> crate::providers::chrome::CdpCommand {
+    fn buffer_command(&self, command_id: u64) -> crate::providers::chrome::CdpCommand {
         match self {
             Self::Provider(provider) => {
-                crate::providers::sync::buffer_command(provider, command_id)
+                crate::providers::sync::buffer_command(*provider, command_id)
             }
-            Self::Generic => crate::providers::sync::generic_buffer_command(command_id),
+            Self::Generic { token: Some(token) } => {
+                crate::providers::sync::generic_buffer_command_for(command_id, token)
+            }
+            Self::Generic { token: None } => {
+                crate::providers::sync::generic_buffer_command(command_id)
+            }
         }
+    }
+
+    fn is_generic(&self) -> bool {
+        matches!(self, Self::Generic { .. })
     }
 
     /// M5B: the provider page's own identity report, polled alongside the
     /// position so a content replacement (auto-play next episode, navigation,
     /// a redirect) is caught instead of silently drift-correcting two
     /// different titles against each other.
-    fn identity_command(self, command_id: u64) -> Option<crate::providers::chrome::CdpCommand> {
+    fn identity_command(&self, command_id: u64) -> Option<crate::providers::chrome::CdpCommand> {
         match self {
             Self::Provider(provider) => Some(crate::providers::sync::media_identity_command(
-                provider, command_id,
+                *provider,
+                command_id,
             )),
             // GENERIC_LINK rooms have no negotiated provider content identity.
-            Self::Generic => None,
+            Self::Generic { .. } => None,
         }
     }
 }
@@ -1091,7 +1118,9 @@ impl AppRuntime {
                         state: "Idle".to_string(),
                         readiness: crate::providers::sync::ProviderReadiness::NotStarted,
                         manual_sync: false,
+                        generic_media: None,
                     },
+                    generic_media: crate::providers::generic::GenericRoomMedia::default(),
                     chat: Vec::new(),
                     reactions: Vec::new(),
                     ghost_mode: false,
@@ -1950,6 +1979,9 @@ impl AppRuntime {
         state.provider.readiness = crate::providers::sync::ProviderReadiness::Ready;
         state.provider.state =
             format!("Chrome launched on CDP port {cdp_port}; waiting for media detection");
+        // M6A: a new page has no selected element yet. The previous room's
+        // token must not leak into it — the element it named is gone.
+        state.generic_media.clear();
         state.screen = "LOBBY".to_string();
         state.local_participant.media_ready = false;
         state.error = None;
@@ -2922,6 +2954,7 @@ impl AppRuntime {
             state: "Idle".to_string(),
             readiness: crate::providers::sync::ProviderReadiness::NotStarted,
             manual_sync: false,
+            generic_media: None,
         };
         state.chat.clear();
         state.reactions.clear();
@@ -3404,6 +3437,7 @@ impl AppRuntime {
                 state: "Idle".to_string(),
                 readiness: crate::providers::sync::ProviderReadiness::NotStarted,
                 manual_sync: false,
+                generic_media: None,
             };
             state.chat.clear();
             state.reactions.clear();
@@ -6008,6 +6042,10 @@ impl AppRuntime {
                 let Some(session) = session_taken else {
                     continue;
                 };
+                // M6A: read the route before the blocking poll takes ownership
+                // of the target, so the empty-result arm still knows whether a
+                // vanished element is a generic selection to re-discover.
+                let poll_is_generic = poll_target.is_generic();
                 let polled = tokio::task::spawn_blocking(move || {
                     let execution = match session.connect_page() {
                         Ok(mut page) => {
@@ -6159,11 +6197,25 @@ impl AppRuntime {
                         );
                     }
                     Ok((None, None, _)) => {
-                        // No media element on the page: honest failure.
-                        Self::record_provider_command_failure(
-                            &runtime.inner,
-                            crate::providers::sync::ProviderRuntimeError::MediaNotDetected,
-                        );
+                        if poll_is_generic {
+                            // M6A: the element this room selected is gone —
+                            // a player that rebuilt itself, a page that
+                            // replaced its video, or a token from a previous
+                            // document. Re-run discovery once; if it resolves
+                            // cleanly the NEXT poll drives the new element.
+                            // Nothing is commanded in the meantime.
+                            let runtime = runtime.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                runtime.discover_generic_media();
+                            })
+                            .await;
+                        } else {
+                            // No media element on the page: honest failure.
+                            Self::record_provider_command_failure(
+                                &runtime.inner,
+                                crate::providers::sync::ProviderRuntimeError::MediaNotDetected,
+                            );
+                        }
                     }
                     Err(error) => {
                         let mapped = crate::providers::sync::command_error_to_runtime_error(&error);
@@ -6195,7 +6247,9 @@ impl AppRuntime {
     /// generic-link fix is testable without a browser.
     fn provider_poll_target(state: &AppRuntimeState) -> Option<ProviderPollTarget> {
         if state.provider.mode == "GENERIC_LINK" {
-            return Some(ProviderPollTarget::Generic);
+            return Some(ProviderPollTarget::Generic {
+                token: state.generic_media.selected.clone(),
+            });
         }
         state
             .provider
@@ -6383,6 +6437,49 @@ impl AppRuntime {
             None => None,
         };
 
+        // M6A: a GENERIC_LINK room drives exactly one discovered element. Its
+        // measured capabilities decide whether an operation exists at all, so
+        // an unsupported seek or rate change is refused here with a stable
+        // code instead of being issued and presumed to have worked.
+        let mut generic_token: Option<String> = None;
+        if provider.is_none() {
+            let state = inner.lock();
+            let mode_is_generic = state.provider.mode == "GENERIC_LINK";
+            let selected = state.generic_media.selected.clone();
+            let capabilities = state.generic_media.capabilities;
+            drop(state);
+
+            if mode_is_generic {
+                let Some(token) = selected else {
+                    Self::record_provider_command_failure(
+                        &inner,
+                        crate::providers::sync::ProviderRuntimeError::MediaNotDetected,
+                    );
+                    inner
+                        .lock()
+                        .playback
+                        .finish(command_id, CommandOutcome::Rejected);
+                    return;
+                };
+                if let Some(capabilities) = capabilities {
+                    if crate::providers::sync::generic_unsupported_action(&action, &capabilities)
+                        .is_some()
+                    {
+                        Self::record_provider_command_failure(
+                            &inner,
+                            crate::providers::sync::ProviderRuntimeError::UnsupportedOperation,
+                        );
+                        inner
+                            .lock()
+                            .playback
+                            .finish(command_id, CommandOutcome::Rejected);
+                        return;
+                    }
+                }
+                generic_token = Some(token);
+            }
+        }
+
         // Snapshot execution context under the lock, run CDP outside it.
         let session_alive = {
             let mut state = inner.lock();
@@ -6429,10 +6526,19 @@ impl AppRuntime {
                                 page.next_command_id(),
                                 action,
                             ),
-                            None => crate::providers::sync::generic_command_for_action(
-                                page.next_command_id(),
-                                action,
-                            ),
+                            None => match generic_token.as_deref() {
+                                Some(token) => {
+                                    crate::providers::sync::generic_command_for_target(
+                                        page.next_command_id(),
+                                        action,
+                                        token,
+                                    )
+                                }
+                                None => crate::providers::sync::generic_command_for_action(
+                                    page.next_command_id(),
+                                    action,
+                                ),
+                            },
                         };
                         page.execute(&command).and_then(|result| {
                             crate::providers::sync::verify_action_result(&result)
@@ -7354,6 +7460,7 @@ impl AppRuntime {
             state: "Idle".to_string(),
             readiness: crate::providers::sync::ProviderReadiness::NotStarted,
             manual_sync: false,
+            generic_media: None,
         };
         state.chat.clear();
         state.reactions.clear();
@@ -8664,7 +8771,13 @@ fn snapshot_from_state(state: &AppRuntimeState) -> AppSnapshot {
         call: state.call.clone(),
         provider_content: AppRuntime::provider_content_snapshot(state),
         youtube: AppRuntime::youtube_snapshot(state),
-        provider: state.provider.clone(),
+        provider: {
+            let mut provider = state.provider.clone();
+            if provider.mode == "GENERIC_LINK" {
+                provider.generic_media = Some(state.generic_media.clone());
+            }
+            provider
+        },
         call_signals: state.call_signals.clone(),
         chat: state.chat.clone(),
         reactions: state.reactions.clone(),
@@ -8673,7 +8786,8 @@ fn snapshot_from_state(state: &AppRuntimeState) -> AppSnapshot {
         last_recovery: state.last_recovery.clone(),
         error: state.error.clone(),
         player: state.player_snapshot.clone(),
-        playback: state
+        playback: {
+            let view = state
             .playback
             .view(
                 state.player_snapshot.playback_rate,
@@ -8695,7 +8809,14 @@ fn snapshot_from_state(state: &AppRuntimeState) -> AppSnapshot {
                         .map(|manifest| playback::MediaId::new(manifest.media_id.clone())),
                     state.error.clone(),
                 )
-            }),
+            });
+            match state.generic_media.capability_set() {
+                Some(capabilities) if state.provider.mode == "GENERIC_LINK" => {
+                    view.with_observed_capabilities(capabilities)
+                }
+                _ => view,
+            }
+        },
         pending_guest_schedule: state.pending_guest_schedule.as_deref().and_then(|id| {
             state
                 .db
@@ -14066,9 +14187,19 @@ mod m3b_playback_integration_tests {
             assert_eq!(target.playback_command(), expected);
         }
 
+        // Before a selection exists the room polls the page's single visible
+        // player; once discovery picks one, polling is addressed to that token.
         assert_eq!(
             AppRuntime::provider_poll_target(&state),
-            Some(ProviderPollTarget::Generic)
+            Some(ProviderPollTarget::Generic { token: None })
+        );
+
+        state.generic_media.selected = Some("mp:t:movie1".to_string());
+        assert_eq!(
+            AppRuntime::provider_poll_target(&state),
+            Some(ProviderPollTarget::Generic {
+                token: Some("mp:t:movie1".to_string()),
+            })
         );
     }
 

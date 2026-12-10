@@ -2,7 +2,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     chrome::CdpCommand,
-    generic::GenericProviderAdapter,
+    generic::{
+        unsupported_operation, GenericOperation, GenericProviderAdapter, MediaCapabilities,
+    },
     hotstar::{self, HotstarAdapter},
     netflix::{self, NetflixAdapter},
     prime::{self, PrimeAdapter},
@@ -274,6 +276,10 @@ pub enum ProviderRuntimeError {
     /// an auto-play "next episode", a participant browsing elsewhere, or a
     /// redirect away from the confirmed title. Never silently resynced.
     ContentReplaced,
+    /// M6A: the generic page's media element cannot do what the canonical
+    /// command asks (seek, rate change, play/pause). Reported before dispatch
+    /// instead of being issued and pretending to succeed.
+    UnsupportedOperation,
     Unknown,
 }
 
@@ -858,6 +864,10 @@ pub fn provider_runtime_error_response(error: ProviderRuntimeError) -> (&'static
             "MP-PROVIDER-008 the provider is now playing different content",
             "Content changed in the provider. Auto-play may have moved to the next episode, or someone picked another title. Return both players to the agreed title, then retry.".to_string(),
         ),
+        ProviderRuntimeError::UnsupportedOperation => (
+            "MP-PROVIDER-011 this page cannot do that playback operation",
+            "This page's player does not support that operation. Playback continues without it.".to_string(),
+        ),
         ProviderRuntimeError::Unknown => (
             "MP-PROVIDER-003 provider command failed",
             "Provider command failed".to_string(),
@@ -992,6 +1002,57 @@ pub fn generic_position_command(command_id: u64) -> CdpCommand {
 /// M3B: generic-link buffer poll (see [`generic_command_for_action`]).
 pub fn generic_buffer_command(command_id: u64) -> CdpCommand {
     GenericProviderAdapter.get_buffer_state(command_id)
+}
+
+/// M6A: the same commands, addressed to the element the user (or discovery)
+/// selected. A token that no longer resolves fails explicitly instead of
+/// landing on whatever element the page happens to expose next.
+pub fn generic_command_for_target(
+    command_id: u64,
+    action: ProviderSyncAction,
+    token: &str,
+) -> CdpCommand {
+    let adapter = GenericProviderAdapter;
+
+    match action {
+        ProviderSyncAction::Play => adapter.play_for(command_id, token),
+        ProviderSyncAction::Pause => adapter.pause_for(command_id, token),
+        ProviderSyncAction::Seek { seconds } => adapter.seek_for(command_id, token, seconds),
+        ProviderSyncAction::SetPlaybackRate { rate } => {
+            adapter.set_playback_rate_for(command_id, token, rate)
+        }
+    }
+}
+
+pub fn generic_position_command_for(command_id: u64, token: &str) -> CdpCommand {
+    GenericProviderAdapter.get_position_for(command_id, token)
+}
+
+pub fn generic_buffer_command_for(command_id: u64, token: &str) -> CdpCommand {
+    GenericProviderAdapter.get_buffer_state_for(command_id, token)
+}
+
+pub fn generic_discovery_command(command_id: u64) -> CdpCommand {
+    GenericProviderAdapter.discovery(command_id)
+}
+
+pub fn generic_capability_command(command_id: u64, token: &str) -> CdpCommand {
+    GenericProviderAdapter.capability_probe(command_id, token)
+}
+
+/// M6A: the honest reason a canonical action cannot run on this page, or
+/// `None` when it can. Unsupported operations are reported, never issued.
+pub fn generic_unsupported_action(
+    action: &ProviderSyncAction,
+    capabilities: &MediaCapabilities,
+) -> Option<&'static str> {
+    let operation = match action {
+        ProviderSyncAction::Play => GenericOperation::Play,
+        ProviderSyncAction::Pause => GenericOperation::Pause,
+        ProviderSyncAction::Seek { .. } => GenericOperation::Seek,
+        ProviderSyncAction::SetPlaybackRate { .. } => GenericOperation::SetRate,
+    };
+    unsupported_operation(capabilities, operation)
 }
 
 #[cfg(test)]
@@ -1257,6 +1318,10 @@ mod tests {
             let (code, _) = provider_runtime_error_response(error);
             assert!(code.starts_with("MP-PROVIDER-003"), "code: {code}");
         }
+        let (code, description) =
+            provider_runtime_error_response(ProviderRuntimeError::UnsupportedOperation);
+        assert!(code.starts_with("MP-PROVIDER-011"), "code: {code}");
+        assert!(description.contains("does not support"));
     }
 
     #[test]
@@ -1646,6 +1711,53 @@ mod tests {
             assert_eq!(position_command(provider, 4).method, "Runtime.evaluate");
             assert_eq!(buffer_command(provider, 5).method, "Runtime.evaluate");
         }
+    }
+
+    #[test]
+    fn targeted_generic_commands_address_the_selected_element() {
+        let token = "mp:t:movie1";
+        for action in [
+            ProviderSyncAction::Play,
+            ProviderSyncAction::Pause,
+            ProviderSyncAction::Seek { seconds: 12.0 },
+            ProviderSyncAction::SetPlaybackRate { rate: 1.25 },
+        ] {
+            let command = generic_command_for_target(1, action, token);
+            assert_eq!(command.method, "Runtime.evaluate");
+            assert!(expression(&command).contains(token));
+        }
+
+        assert!(expression(&generic_position_command_for(2, token)).contains(token));
+        assert!(expression(&generic_buffer_command_for(3, token)).contains(token));
+        assert!(expression(&generic_capability_command(4, token)).contains("durationFinite"));
+        assert!(expression(&generic_discovery_command(5)).contains("candidates"));
+    }
+
+    #[test]
+    fn unsupported_generic_operations_are_named_before_dispatch() {
+        let plain = MediaCapabilities {
+            position: true,
+            play_pause: true,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            generic_unsupported_action(&ProviderSyncAction::Seek { seconds: 4.0 }, &plain),
+            Some("this player does not allow seeking")
+        );
+        assert_eq!(
+            generic_unsupported_action(&ProviderSyncAction::SetPlaybackRate { rate: 2.0 }, &plain),
+            Some("this player does not allow playback-rate changes")
+        );
+        assert!(generic_unsupported_action(&ProviderSyncAction::Play, &plain).is_none());
+        assert!(generic_unsupported_action(
+            &ProviderSyncAction::Seek { seconds: 4.0 },
+            &MediaCapabilities {
+                seekable: true,
+                ..plain
+            }
+        )
+        .is_none());
     }
 
     #[test]

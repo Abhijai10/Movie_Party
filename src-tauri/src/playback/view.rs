@@ -76,6 +76,19 @@ impl PlaybackView {
     }
 }
 
+impl PlaybackView {
+    /// M6A: replace the registry's static adapter capabilities with what the
+    /// page actually measured for the selected element, and describe the rest
+    /// as a limitation instead of claiming it works.
+    pub fn with_observed_capabilities(mut self, capabilities: CapabilitySet) -> Self {
+        self.limitation = crate::sync::policy::SyncCapabilities::from_capability_set(&capabilities)
+            .limitation_summary()
+            .map(str::to_string);
+        self.capabilities = capabilities;
+        self
+    }
+}
+
 fn native_lifecycle(player_state: &str, room_state: &str) -> PlaybackLifecycle {
     match player_state {
         "STOPPED" => match room_state {

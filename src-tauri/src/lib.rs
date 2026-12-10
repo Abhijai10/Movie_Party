@@ -174,6 +174,8 @@ pub fn run() {
             pick_save_folder,
             launch_provider,
             launch_generic_link,
+            discover_generic_media,
+            select_generic_media,
             open_provider_browser,
             check_provider_status,
             navigate_provider_title,
@@ -1380,6 +1382,25 @@ fn launch_generic_link(
     };
 
     Ok(runtime.store_launched_generic_link(url, session))
+}
+
+/// M6A: ask the launched generic page which media elements it exposes. The
+/// page is only made playback-ready when the choice is unambiguous.
+#[tauri::command]
+fn discover_generic_media(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> app_runtime::AppSnapshot {
+    runtime.discover_generic_media()
+}
+
+/// M6A: the user's explicit choice among ambiguous candidates. Only tokens the
+/// last discovery pass surfaced are accepted.
+#[tauri::command]
+fn select_generic_media(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    token: String,
+) -> app_runtime::AppSnapshot {
+    runtime.select_generic_media(token)
 }
 
 #[tauri::command]

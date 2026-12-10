@@ -871,6 +871,198 @@ fn play_deadline_valid(deadline: Option<Instant>, now: Instant) -> bool {
     })
 }
 
+// ── M6A: generic website media discovery ────────────────────────────────────
+
+use crate::providers::generic::{
+    DiscoveryOutcome, GenericMediaPhase, MediaCandidate, MediaCapabilities,
+};
+
+impl AppRuntime {
+    /// One discovery pass against the live generic page.
+    ///
+    /// Records what the page exposes, measures the chosen element, and marks the
+    /// room playback-ready only when the choice is unambiguous (one plausible
+    /// player, or one decisively ahead of the rest). Two plausible players leave
+    /// the room in `AMBIGUOUS` until the user picks — the adapter never guesses.
+    pub fn discover_generic_media(&self) -> AppSnapshot {
+        {
+            let mut state = self.lock();
+            if state.provider.mode != "GENERIC_LINK" {
+                return snapshot_from_state(&state);
+            }
+            state.generic_media.phase = GenericMediaPhase::Searching;
+            state.generic_media.message = None;
+        }
+
+        let response = match self.with_generic_page(|page| {
+            let command =
+                crate::providers::sync::generic_discovery_command(page.next_command_id());
+            page.execute(&command)
+        }) {
+            Ok(response) => response,
+            Err(error) => {
+                let mut state = self.lock();
+                state.generic_media.phase = GenericMediaPhase::Unavailable;
+                state.generic_media.message =
+                    Some(format!("Could not inspect the page: {error}"));
+                state.generic_media.candidates.clear();
+                state.generic_media.selected = None;
+                state.generic_media.capabilities = None;
+                return snapshot_from_state(&state);
+            }
+        };
+
+        let Some(discovery) = crate::providers::generic::parse_discovery(&response["result"]["value"])
+        else {
+            let mut state = self.lock();
+            state.generic_media.phase = GenericMediaPhase::Unavailable;
+            state.generic_media.message =
+                Some("The page did not answer the media check.".to_string());
+            return snapshot_from_state(&state);
+        };
+
+        let outcome = {
+            let mut state = self.lock();
+            state.generic_media.apply_discovery(discovery)
+        };
+
+        if let DiscoveryOutcome::Selected { candidate } = outcome {
+            match self.probe_generic_capabilities(&candidate.token) {
+                Some(capabilities) => {
+                    let mut state = self.lock();
+                    Self::apply_generic_selection(&mut state, candidate, capabilities);
+                }
+                None => {
+                    let mut state = self.lock();
+                    state.generic_media.phase = GenericMediaPhase::Unavailable;
+                    state.generic_media.message = Some(
+                        "The selected player did not answer the capability check.".to_string(),
+                    );
+                    state.generic_media.candidates = vec![candidate];
+                    state.generic_media.selected = None;
+                    state.generic_media.capabilities = None;
+                    state.provider.readiness =
+                        crate::providers::sync::ProviderReadiness::Ready;
+                }
+            }
+        }
+
+        self.snapshot()
+    }
+
+    /// The user's explicit choice among ambiguous candidates.
+    ///
+    /// Only a token this pass surfaced can be chosen: a crafted token for a
+    /// hidden or unrelated element is refused, so the chooser cannot be turned
+    /// into "play anything on the page".
+    pub fn select_generic_media(&self, token: String) -> AppSnapshot {
+        let candidate = {
+            let state = self.lock();
+            if state.provider.mode != "GENERIC_LINK" {
+                return snapshot_from_state(&state);
+            }
+            state
+                .generic_media
+                .candidates
+                .iter()
+                .find(|candidate| candidate.token == token)
+                .cloned()
+        };
+
+        let Some(candidate) = candidate else {
+            let (code, message) = crate::providers::sync::provider_runtime_error_response(
+                crate::providers::sync::ProviderRuntimeError::MediaNotDetected,
+            );
+            let mut state = self.lock();
+            state.error = Some(format!("{code} {message}"));
+            return snapshot_from_state(&state);
+        };
+
+        match self.probe_generic_capabilities(&candidate.token) {
+            Some(capabilities) => {
+                let mut state = self.lock();
+                Self::apply_generic_selection(&mut state, candidate, capabilities);
+                snapshot_from_state(&state)
+            }
+            None => {
+                let mut state = self.lock();
+                state.generic_media.message =
+                    Some("That player stopped answering. Check the page again.".to_string());
+                snapshot_from_state(&state)
+            }
+        }
+    }
+
+    /// Commit a resolved candidate: refresh the token, the measured
+    /// capabilities and the provider readiness the lobby gates on.
+    fn apply_generic_selection(
+        state: &mut AppRuntimeState,
+        candidate: MediaCandidate,
+        capabilities: MediaCapabilities,
+    ) {
+        let limitation = capabilities.limitation_summary();
+        state.generic_media.selected(candidate, capabilities);
+        state.provider.readiness = crate::providers::sync::ProviderReadiness::PlaybackReady;
+        state.provider.state = match limitation {
+            Some(limitation) => format!("PLAYBACK_READY · {limitation}"),
+            None => "PLAYBACK_READY · page media selected".to_string(),
+        };
+    }
+
+    fn probe_generic_capabilities(&self, token: &str) -> Option<MediaCapabilities> {
+        let response = self
+            .with_generic_page(|page| {
+                let command = crate::providers::sync::generic_capability_command(
+                    page.next_command_id(),
+                    token,
+                );
+                page.execute(&command)
+            })
+            .ok()?;
+        MediaCapabilities::from_wire(&response["result"]["value"])
+    }
+
+    /// Run CDP against the current provider page without holding the runtime
+    /// lock across the round-trip, and put the session back unless teardown
+    /// closed or replaced the browser while the probe was in flight (MP-08).
+    fn with_generic_page<T>(
+        &self,
+        work: impl FnOnce(
+            &mut crate::providers::chrome::CdpPageSession,
+        )
+            -> Result<T, crate::providers::chrome::ManagedChromeError>,
+    ) -> Result<T, String> {
+        let (session, generation) = {
+            let mut state = self.lock();
+            (
+                state.chrome_session.take(),
+                state.chrome_generation,
+            )
+        };
+        let Some(mut session) = session else {
+            return Err("the managed browser is not open".to_string());
+        };
+
+        let result = if session.is_alive() {
+            session
+                .connect_page()
+                .map_err(|error| error.to_string())
+                .and_then(|mut page| work(&mut page).map_err(|error| error.to_string()))
+        } else {
+            Err("the managed browser is not running".to_string())
+        };
+
+        {
+            let mut state = self.lock();
+            if state.chrome_generation == generation && state.chrome_session.is_none() {
+                state.chrome_session = Some(session);
+            }
+        }
+
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
