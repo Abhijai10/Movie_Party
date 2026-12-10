@@ -48,6 +48,16 @@ export function companionSubline(status: CompanionStatus | null): string {
   return "Movie Party reads only the tab you choose, and only on a provider page.";
 }
 
+/**
+ * Which browser is paired, once the handshake has said. "unknown" means the
+ * extension did not name one (an older build); that is shown as such rather
+ * than guessed.
+ */
+export function companionBrowserLine(status: CompanionStatus | null): string | null {
+  if (!status?.paired || !status.browser) return null;
+  return `Paired with ${status.browser}.`;
+}
+
 /** Refused capabilities are shown with their reason instead of hidden. */
 export function companionCapabilityLines(status: CompanionStatus): string[] {
   const on = status.granted.map((name) => `${CAPABILITY_LABELS[name] ?? name}: allowed`);

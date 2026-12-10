@@ -6369,6 +6369,12 @@ main.lobby-board > section {
 .companion-settings strong {
   color: #f4f1fa;
 }
+.companion-note {
+  font-size: 13px;
+  line-height: 1.55;
+  color: #9d93ad;
+  margin: 0;
+}
 .companion-settings [role="alert"] {
   color: #fecaca;
   background: #2c1b2b;

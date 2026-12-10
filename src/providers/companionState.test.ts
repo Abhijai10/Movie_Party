@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { CompanionStatus } from "../backend/appRuntime";
 import {
   CAPABILITY_LABELS,
+  companionBrowserLine,
   companionCapabilityLines,
   companionHeadline,
   companionStep,
@@ -49,6 +50,16 @@ describe("companion settings copy", () => {
     expect(companionSubline(status({ listening: true }))).toMatch(/five attempts/);
     expect(companionSubline(status({ listening: true, paired: true }))).toMatch(
       /only the tab you choose/,
+    );
+  });
+
+  it("names the paired browser only once it is known and paired", () => {
+    expect(companionBrowserLine(status())).toBeNull();
+    expect(companionBrowserLine(status({ listening: true }))).toBeNull();
+    // An older extension that never sent a name must not be guessed at.
+    expect(companionBrowserLine(status({ listening: true, paired: true, browser: null }))).toBeNull();
+    expect(companionBrowserLine(status({ listening: true, paired: true, browser: "Safari" }))).toBe(
+      "Paired with Safari.",
     );
   });
 

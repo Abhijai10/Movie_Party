@@ -11,6 +11,7 @@ import {
 } from "../backend/appRuntime";
 import { CinemaButton } from "../components/mp/CinemaButton";
 import {
+  companionBrowserLine,
   companionCapabilityLines,
   companionHeadline,
   companionSubline,
@@ -64,6 +65,7 @@ export function CompanionSettings() {
     <section className="companion-settings" aria-label="Existing browser companion">
       <p role="status">{companionHeadline(status)}</p>
       <p>{companionSubline(status)}</p>
+      {companionBrowserLine(status) && <p>{companionBrowserLine(status)}</p>}
 
       <div className="companion-actions">
         {status?.listening ? (
@@ -107,7 +109,7 @@ export function CompanionSettings() {
 
       {status?.listening && (
         <div className="companion-install">
-          <label htmlFor="companion-extension-id">Extension ID from your browser</label>
+          <label htmlFor="companion-extension-id">Extension ID from Chrome or Edge</label>
           <input
             id="companion-extension-id"
             value={extensionId}
@@ -141,6 +143,11 @@ export function CompanionSettings() {
             </CinemaButton>
           </div>
           {installedPath && <p role="status">Host manifest written to {installedPath}</p>}
+          <p className="companion-note">
+            Safari needs no host manifest: it loads the companion from the packaged Movie Party
+            app. Enable it in Safari › Settings › Extensions, allow the provider sites, then pair
+            with the code above.
+          </p>
         </div>
       )}
 

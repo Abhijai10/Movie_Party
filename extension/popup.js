@@ -16,8 +16,10 @@ const CAPABILITY_LABELS = {
   control_playback: "Play, pause or seek",
 };
 
+const api = globalThis.browser ?? globalThis.chrome;
+
 async function ask(type, extra = {}) {
-  return chrome.runtime.sendMessage({ type, ...extra });
+  return api.runtime.sendMessage({ type, ...extra });
 }
 
 function show(phase, payload = {}) {
@@ -82,6 +84,18 @@ document.getElementById("use-tab").addEventListener("click", async () => {
 document.getElementById("again").addEventListener("click", async () => {
   await ask("BACK");
   refresh();
+});
+
+// The worker has always been able to report content on request; nothing in the
+// popup ever asked it to. This is that control: a deliberate click sends the
+// current position and paused state for the tab the user selected, and says so.
+document.getElementById("update").addEventListener("click", async () => {
+  const reply = await ask("REPORT_CONTENT");
+  const note = document.getElementById("update-note");
+  note.hidden = false;
+  note.textContent = reply?.ok
+    ? "Movie Party has the latest position for this tab."
+    : (reply?.guidance ?? "Movie Party could not read this tab just now.");
 });
 
 document.getElementById("retry").addEventListener("click", async () => {
