@@ -178,6 +178,42 @@ describe("official YouTube bridge", () => {
     h.block();
     expect(h.messages.at(-1)?.error).toBe(1000);
   });
+  it("a live edge plays without seeking and refuses seeks honestly", async () => {
+    vi.useFakeTimers();
+    const h = harness();
+    h.api.getDuration = () => 0;
+    h.send({ type: "visible", visible: true });
+    void h.send({
+      type: "command",
+      serial: 1,
+      action: "PLAY",
+      target_ms: 90_000,
+      expires_at_ms: Date.now() + 5000,
+    });
+    await vi.advanceTimersByTimeAsync(400);
+    expect(h.messages.at(-1)?.result).toMatchObject({ outcome: "APPLIED" });
+    expect(h.api.seekTo).not.toHaveBeenCalled();
+    void h.send({
+      type: "command",
+      serial: 2,
+      action: "SEEK",
+      target_ms: 90_000,
+      expires_at_ms: Date.now() + 5000,
+    });
+    await vi.advanceTimersByTimeAsync(400);
+    expect(h.messages.at(-1)?.result).toMatchObject({ outcome: "REJECTED" });
+    expect(h.api.seekTo).not.toHaveBeenCalled();
+  });
+  it("ad playback is forwarded and commands ride the official player only", () => {
+    vi.useFakeTimers();
+    const h = harness();
+    h.send({ type: "visible", visible: true });
+    h.setState(1);
+    h.setState(5);
+    expect(h.messages.at(-1)).toMatchObject({ playable: false, player: { paused: true } });
+    expect(h.api.pauseVideo).not.toHaveBeenCalled();
+    expect(h.api.playVideo).not.toHaveBeenCalled();
+  });
   it("repeated hidden visibility updates do not cancel verified recovery pause", async () => {
     vi.useFakeTimers();
     const h = harness();

@@ -128,38 +128,50 @@
       }
       if (command.action === "PLAY" && !visible) throw new Error("not visible");
       const startPosition = player.getCurrentTime();
-      if (command.action === "PAUSE") player.pauseVideo();
-      else if (command.action === "SEEK") {
-        player.pauseVideo();
-        player.seekTo(command.target_ms / 1000, true);
+      // A live edge reports no duration, so it exposes no seekable range: a
+      // seek can be neither honoured nor verified, and is refused honestly.
+      // Ads stay YouTube's own content — only the official player API is used,
+      // never ad elements, so nothing here blocks, skips or bypasses them.
+      const live = (player.getDuration() || 0) === 0;
+      if (command.action === "SEEK" && live) {
+        outcome = "REJECTED";
       } else {
-        if (Math.abs(startPosition - command.target_ms / 1000) > 0.25)
+        if (command.action === "PAUSE") player.pauseVideo();
+        else if (command.action === "SEEK") {
+          player.pauseVideo();
           player.seekTo(command.target_ms / 1000, true);
-        player.playVideo();
-      }
-      let stable = 0;
-      for (let n = 0; n < 30 && !stopped && own === execution; n++) {
-        await wait();
-        if (blocked) {
-          outcome = "GESTURE_REQUIRED";
-          break;
+        } else {
+          if (!live && Math.abs(startPosition - command.target_ms / 1000) > 0.25)
+            player.seekTo(command.target_ms / 1000, true);
+          player.playVideo();
         }
-        const state = player.getPlayerState(),
-          position = player.getCurrentTime();
-        const close = Math.abs(position * 1000 - command.target_ms) <= 1500;
-        if (command.action === "SEEK" && state === 1) player.pauseVideo();
-        if (
-          close &&
-          (command.action === "PLAY"
-            ? state === 1 && position > command.target_ms / 1000 + 0.05
-            : state === 2 || state === 0)
-        ) {
-          if (++stable >= 3) {
-            outcome = "APPLIED";
+        let stable = 0;
+        for (let n = 0; n < 30 && !stopped && own === execution; n++) {
+          await wait();
+          if (blocked) {
+            outcome = "GESTURE_REQUIRED";
             break;
           }
-        } else {
-          stable = 0;
+          const state = player.getPlayerState(),
+            position = player.getCurrentTime();
+          // A live position keeps moving while the command travels, so its
+          // target is the moment playback began, not an absolute position.
+          const close =
+            live || Math.abs(position * 1000 - command.target_ms) <= 1500;
+          const advanced =
+            position > (live ? startPosition : command.target_ms / 1000) + 0.05;
+          if (command.action === "SEEK" && state === 1) player.pauseVideo();
+          if (
+            close &&
+            (command.action === "PLAY" ? state === 1 && advanced : state === 2 || state === 0)
+          ) {
+            if (++stable >= 3) {
+              outcome = "APPLIED";
+              break;
+            }
+          } else {
+            stable = 0;
+          }
         }
       }
     } catch {

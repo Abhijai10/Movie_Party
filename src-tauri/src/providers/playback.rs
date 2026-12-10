@@ -126,22 +126,36 @@ pub struct Observation {
     pub seeking: bool,
 }
 impl Observation {
+    /// A zero duration is what the official players report for content with no
+    /// known length (a live edge, or a live event before metadata). Such a
+    /// route has no seekable range and no finish line, so it is judged by its
+    /// state alone.
+    pub fn live(&self) -> bool {
+        self.duration_ms == 0
+    }
     pub fn ready(&self) -> bool {
         !self.ended
             && !self.seeking
             && self.ready_state >= 3
-            && self.duration_ms > 0
-            && (self.buffer_ms >= 3000
-                || self.buffer_ms >= self.duration_ms.saturating_sub(self.position_ms))
+            && (self.live()
+                || (self.duration_ms > 0
+                    && (self.buffer_ms >= 3000
+                        || self.buffer_ms >= self.duration_ms.saturating_sub(self.position_ms))))
     }
     pub fn verifies(&self, action: Action, target: u64) -> bool {
-        !self.seeking
-            && self.position_ms.abs_diff(target) <= 1500
-            && match action {
-                Action::Play => self.ready() && !self.paused,
-                Action::Pause => self.paused,
-                Action::Seek => self.ready() && self.paused,
-            }
+        if self.seeking {
+            return false;
+        }
+        // A live edge moves while the command travels, so its position cannot
+        // be checked against a target. Its state still can, and a seek is
+        // never verifiable because there is no seekable range.
+        let live = self.live();
+        let near = live || self.position_ms.abs_diff(target) <= 1500;
+        near && match action {
+            Action::Play => self.ready() && !self.paused,
+            Action::Pause => self.paused,
+            Action::Seek => !live && self.ready() && self.paused,
+        }
     }
 }
 
@@ -256,6 +270,33 @@ mod tests {
         p.ended = true;
         assert!(!p.ready());
         assert!(p.ended);
+    }
+    #[test]
+    fn live_edge_is_ready_by_state_and_never_seekable() {
+        // The official player reports no duration for a live edge and no
+        // seekable range for it. Play and pause stay verifiable; a seek stays
+        // unverifiable so the coordinator never claims a jump it cannot make.
+        let mut p = Observation {
+            position_ms: 42_000,
+            duration_ms: 0,
+            buffer_ms: 0,
+            ready_state: 4,
+            paused: false,
+            ended: false,
+            seeking: false,
+        };
+        assert!(p.live());
+        assert!(p.ready());
+        assert!(p.verifies(Action::Play, 9_000));
+        p.paused = true;
+        assert!(p.verifies(Action::Pause, 9_000));
+        assert!(!p.verifies(Action::Seek, 9_000));
+        p.ended = true;
+        assert!(!p.ready());
+        // A stream that has not loaded metadata is not a live edge yet.
+        p.ended = false;
+        p.ready_state = 1;
+        assert!(!p.ready());
     }
     #[test]
     fn terminal_decisions_cannot_rewind_and_reports_cannot_smuggle_secrets() {

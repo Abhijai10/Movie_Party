@@ -79,7 +79,7 @@ export function youtubeError(code: number | null | undefined): string | null {
     case 153:
       return "YouTube could not identify this desktop player. Try managed Chrome.";
     case 100:
-      return "This video is unavailable or private. Use your own authorized account in Chrome, or choose another video.";
+      return "This video is unavailable: it may be private, removed, age-restricted or not available in this region. Use your own authorized account in Chrome, or choose another video.";
     case 2:
       return "YouTube rejected this video ID. Choose a supported video URL.";
     case 5:

@@ -29,6 +29,14 @@ impl AppRuntime {
             }
             return None;
         }
+        // A live edge has no seekable range (it reports no duration), so it
+        // accepts rate correction but never a positional jump.
+        let live = state
+            .provider_chooser
+            .selected
+            .as_ref()
+            .and_then(|selected| selected.evidence.as_ref())
+            .is_some_and(|evidence| evidence.duration_ms == 0);
         let route = state.playback.route()?;
         let capabilities = SyncCapabilities::from_capability_set(
             &crate::playback::registry::capabilities_for(route.adapter()),
@@ -45,7 +53,9 @@ impl AppRuntime {
             .1
             .decide(at_host_mono_us / 1_000, drift_ms, position_ms as i64);
         Self::record_drift_observation(state, drift_ms, decision, at_host_mono_us);
-        if matches!(decision.action, SyncAction::None) {
+        if matches!(decision.action, SyncAction::None)
+            || (live && matches!(decision.action, SyncAction::Seek { .. }))
+        {
             None
         } else {
             Some(decision)

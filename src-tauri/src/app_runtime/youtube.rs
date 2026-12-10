@@ -353,7 +353,7 @@ impl AppRuntime {
                 }
                 state.youtube.error = Some(error);
                 state.provider_gesture_required = error == 1000;
-                state.error=Some(if error==1000 {"Click the YouTube play button to enable playback, then retry Ready."}else{"YouTube could not play this embed. Use managed Chrome for the selected video if it is available there."}.into());
+                state.error=Some(if error==1000 {"Click the YouTube play button to enable playback, then retry Ready."}else if error==100 {"This video is unavailable: it may be private, removed, age-restricted or not available in this region. Use your own authorized account in Chrome, or choose another video."}else{"YouTube could not play this embed. Use managed Chrome for the selected video if it is available there."}.into());
                 state.provider.readiness = crate::providers::sync::ProviderReadiness::Error;
                 Self::invalidate_youtube_content(&mut state);
                 state.room_state = RoomState::Buffering;
@@ -469,6 +469,9 @@ impl AppRuntime {
 mod tests {
     use super::*;
     fn host() -> AppRuntime {
+        host_with_duration(90_000)
+    }
+    fn host_with_duration(duration_ms: u64) -> AppRuntime {
         let runtime = AppRuntime::new();
         let credentials = RoomCredentials::generate();
         {
@@ -490,7 +493,7 @@ mod tests {
                     .unwrap(),
                     ContentEvidence {
                         title: "Fixture".into(),
-                        duration_ms: 90000,
+                        duration_ms,
                         player_content_id: Some("abcdefghijk".into()),
                     },
                 )
@@ -570,6 +573,51 @@ mod tests {
         e.player.ready_state = 2;
         let s = r.youtube_event(context(&r), e).unwrap();
         assert_ne!(
+            s.provider.readiness,
+            crate::providers::sync::ProviderReadiness::PlaybackReady
+        );
+    }
+    #[test]
+    fn live_edge_reaches_playback_ready_without_a_duration() {
+        // The official player reports elapsed-stream time and no duration for
+        // a live edge. It is the confirmed video, so the route becomes ready,
+        // and a play command is applied without seeking a live position.
+        let r = host_with_duration(0);
+        let a = r.youtube_attach().unwrap();
+        let mut e = event(&a.lease, 1);
+        e.player.duration_ms = 0;
+        e.player.position_ms = 42_000;
+        e.player.buffer_ms = 0;
+        let s = r.youtube_event(context(&r), e).unwrap();
+        assert_eq!(
+            s.provider.readiness,
+            crate::providers::sync::ProviderReadiness::PlaybackReady
+        );
+        assert!(r.lock().youtube.error.is_none());
+        assert!(r.queue_youtube_command(Action::Play, 42_500, None));
+    }
+    #[test]
+    fn an_advertisement_on_the_same_video_does_not_lose_the_room() {
+        // An ad shortens the reported duration. The player still confirms the
+        // selected id, so the room keeps its readiness instead of treating the
+        // ad as a different film.
+        let r = host();
+        let a = r.youtube_attach().unwrap();
+        r.youtube_event(context(&r), event(&a.lease, 1)).unwrap();
+        let mut ad = event(&a.lease, 2);
+        ad.player.duration_ms = 30_000;
+        ad.playable = false;
+        ad.player.ready_state = 2;
+        r.youtube_event(context(&r), ad).unwrap();
+        assert!(r.lock().youtube.error.is_none());
+        assert_eq!(
+            r.lock().provider.readiness,
+            crate::providers::sync::ProviderReadiness::Navigating
+        );
+        let mut back = event(&a.lease, 3);
+        back.player.position_ms = 2000;
+        let s = r.youtube_event(context(&r), back).unwrap();
+        assert_eq!(
             s.provider.readiness,
             crate::providers::sync::ProviderReadiness::PlaybackReady
         );

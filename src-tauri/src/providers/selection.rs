@@ -40,7 +40,9 @@ impl ContentEvidence {
         !self.title.trim().is_empty()
             && self.title.len() <= 1200
             && !self.title.chars().any(char::is_control)
-            && self.duration_ms > 0
+            // A YouTube live edge reports no length; every other provider must
+            // still prove the media it found.
+            && (self.duration_ms > 0 || provider == "youtube")
             && self.duration_ms < 7 * 24 * 60 * 60 * 1000
             && (provider != "youtube" || self.player_content_id.as_deref() == Some(content_id))
             && self
@@ -48,13 +50,25 @@ impl ContentEvidence {
                 .as_ref()
                 .is_none_or(|id| id == content_id)
     }
+    /// A live edge reports no length. It is still the same film for everyone,
+    /// so two participants agree on identity through the title and the player
+    /// id instead of a duration neither of them can know.
+    pub fn live(&self) -> bool {
+        self.duration_ms == 0
+    }
     pub fn matches(&self, other: &Self, provider: &str, content_id: &str) -> bool {
         self.valid_for(provider, content_id)
             && other.valid_for(provider, content_id)
             && self.title.split_whitespace().collect::<Vec<_>>()
                 == other.title.split_whitespace().collect::<Vec<_>>()
-            && self.duration_ms.abs_diff(other.duration_ms) <= 1500
             && self.player_content_id == other.player_content_id
+            // The YouTube player confirms the exact 11-character video id, and
+            // that id is the identity. A duration that differs while the id is
+            // equal is YouTube's own timeline — an advertisement before the
+            // film, or a live window that has moved — not a different film.
+            && (provider == "youtube" && self.player_content_id.is_some()
+                || self.live() == other.live()
+                    && (self.live() || self.duration_ms.abs_diff(other.duration_ms) <= 1500))
     }
 }
 impl ProviderSelection {
@@ -490,7 +504,7 @@ mod tests {
         assert_eq!(guest.selection(), Some(&x));
     }
     #[test]
-    fn same_url_with_wrong_actual_player_identity_title_or_duration_never_acknowledges_ready() {
+    fn same_url_with_wrong_actual_player_identity_or_title_never_acknowledges_ready() {
         let mut host = ProviderRoomAuthority::default();
         let x = publish(&mut host, "abcdefghijk");
         let mut guest = GuestSelection::default();
@@ -500,7 +514,7 @@ mod tests {
             match kind {
                 0 => e.player_content_id = Some("dQw4w9WgXcQ".into()),
                 1 => e.title = "An advertisement".into(),
-                2 => e.duration_ms = 30_000,
+                2 => e.title = "Fixture\u{7}".into(),
                 _ => e.player_content_id = None,
             }
             assert!(guest
@@ -511,6 +525,28 @@ mod tests {
             .observe(ContentLoadingState::PlaybackReady, None)
             .is_err());
         assert!(!host.guest_ready());
+    }
+    #[test]
+    fn an_advertisement_or_a_moved_live_window_keeps_the_confirmed_video() {
+        // The player confirms the exact video id; its own timeline (a pre-roll
+        // ad, or a live window that has moved) is not a different film. The
+        // room must not reject the guest for it, and must not seek the ad.
+        let mut host = ProviderRoomAuthority::default();
+        let x = publish(&mut host, "abcdefghijk");
+        let mut guest = GuestSelection::default();
+        guest.apply(host.descriptor.clone(), "room").unwrap();
+        let mut advertising = x.evidence.clone();
+        advertising.duration_ms = 30_000;
+        let ack = guest
+            .observe(ContentLoadingState::PlaybackReady, Some(advertising))
+            .unwrap();
+        assert!(!host.guest_ready());
+        host.acknowledge(ack).unwrap();
+        assert!(host.guest_ready());
+        // A different, unconfirmed id is still refused outright.
+        let mut swapped = x.evidence.clone();
+        swapped.player_content_id = Some("dQw4w9WgXcQ".into());
+        assert!(!x.evidence.matches(&swapped, "youtube", "abcdefghijk"));
     }
     #[test]
     fn lost_ack_resends_idempotently_and_old_ack_cannot_regress_state_or_cross_revisions() {
@@ -549,7 +585,10 @@ mod tests {
                 3 => selection.canonical_url = "javascript:alert(1)".into(),
                 4 => selection.content_id = "dQw4w9WgXcQ".into(),
                 5 => selection.host_sequence = 0,
-                _ => selection.evidence.duration_ms = 0,
+                // A zero duration is only ever valid for a YouTube live edge;
+                // this room is a normal video, so the test poisons the title
+                // with a control character instead.
+                _ => selection.evidence.title = "Bad\u{7}".into(),
             }
             let mut guest = GuestSelection::default();
             assert!(guest.apply(descriptor, "room").is_err());
@@ -610,5 +649,37 @@ mod tests {
         assert!(host.descriptor.selection.is_none());
         host.peer_version = Some(SELECTION_VERSION);
         publish(&mut host, "abcdefghijk");
+    }
+    #[test]
+    fn youtube_live_edge_publishes_and_guests_agree_without_a_duration() {
+        // A live stream reports no length. The host publishes it, the guest
+        // observes the same title and player id, and both reach PlaybackReady.
+        // The same zero duration on a subscription provider stays invalid.
+        let mut host = ProviderRoomAuthority::default();
+        let identity =
+            parse_content("youtube", "https://www.youtube.com/watch?v=abcdefghijk").unwrap();
+        let live = ContentEvidence {
+            title: "Launch of the DAWN mission".into(),
+            duration_ms: 0,
+            player_content_id: Some("abcdefghijk".into()),
+        };
+        host.publish("room", &identity, live.clone()).unwrap();
+        assert!(host.descriptor.selection.as_ref().unwrap().evidence.live());
+        let mut guest = GuestSelection::default();
+        guest.apply(host.descriptor.clone(), "room").unwrap();
+        let ack = guest
+            .observe(ContentLoadingState::PlaybackReady, Some(live.clone()))
+            .unwrap();
+        host.acknowledge(ack).unwrap();
+        assert!(host.guest_ready());
+        // The same confirmed id with another length is the player's timeline;
+        // another id is somebody else's video.
+        let mut replay = live.clone();
+        replay.duration_ms = 3_600_000;
+        assert!(live.matches(&replay, "youtube", "abcdefghijk"));
+        replay.player_content_id = Some("zzzzzzzzzzz".into());
+        assert!(!live.matches(&replay, "youtube", "abcdefghijk"));
+        // A live edge is not a licence for zero-length subscription media.
+        assert!(!live.valid_for("netflix", "81234567"));
     }
 }
