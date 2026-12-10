@@ -78,33 +78,38 @@ export function GenericMediaChooser({
 
       {phase === "READY" && message && <p className="text-white/60">{message}</p>}
 
-      {phase === "AMBIGUOUS" && media ? (
+      {/* Every discovered player stays reachable: in a generic room the page can
+          swap elements at any time, and re-committing the current one is a
+          no-op, so the host can switch without another discovery round-trip. */}
+      {media && media.candidates.length > 0 ? (
         <ul className="flex flex-col gap-2">
-          {media.candidates.map((candidate) => (
-            <li key={candidate.token}>
-              <CinemaButton
-                variant="ghost"
-                className="w-full px-6 text-xs"
-                disabled={busy}
-                onClick={() => void run(() => selectGenericMedia(candidate.token))}
-              >
-                {genericCandidateLabel(candidate)}
-              </CinemaButton>
-            </li>
-          ))}
+          {media.candidates.map((candidate) => {
+            const current = candidate.token === media.selected;
+            return (
+              <li key={candidate.token}>
+                <CinemaButton
+                  variant="ghost"
+                  className="w-full px-6 text-xs"
+                  disabled={busy}
+                  onClick={() => void run(() => selectGenericMedia(candidate.token))}
+                >
+                  {genericCandidateLabel(candidate)}
+                  {current ? " · current" : ""}
+                </CinemaButton>
+              </li>
+            );
+          })}
         </ul>
       ) : null}
 
-      {phase !== "AMBIGUOUS" && (
-        <CinemaButton
-          variant="ghost"
-          className="px-6 py-2 text-xs"
-          disabled={busy}
-          onClick={() => void run(discoverGenericMedia)}
-        >
-          {busy ? "Checking…" : phase === "READY" ? "Choose a different player" : "Check the page again"}
-        </CinemaButton>
-      )}
+      <CinemaButton
+        variant="ghost"
+        className="px-6 py-2 text-xs"
+        disabled={busy}
+        onClick={() => void run(discoverGenericMedia)}
+      >
+        {busy ? "Checking…" : "Check the page again"}
+      </CinemaButton>
 
       {error && (
         <p role="alert" className="text-amber-200/90">
