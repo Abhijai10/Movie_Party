@@ -182,7 +182,14 @@ function Fixture() {
         <LobbyView
           snapshot={snapshot}
           onBack={() => {}}
-          onReady={() => {}}
+          onReady={() => {
+            setSnapshot((current) => ({
+              ...current,
+              participants: current.participants.map((participant) =>
+                participant.id === "guest" ? { ...participant, mediaReady: true } : participant,
+              ),
+            }));
+          }}
           onCinema={() => {}}
           onToggleSharedControls={() => {}}
           onSnapshot={setSnapshot}
