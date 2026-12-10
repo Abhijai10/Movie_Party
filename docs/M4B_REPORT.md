@@ -80,17 +80,23 @@ listed in `docs/tracking/PHYSICAL_VALIDATION_MATRIX.md`.
 
 ## Checks (run 2026-12-10 on this tree)
 
-- `npx vitest run` — 47 files, **513 passed / 0 failed** (baseline before this
-  pass: 496; the difference is the restored onboarding tests and the lobby
-  presence contract).
+- `npx vitest run` — 47 files, **518 passed / 0 failed** (baseline before the
+  M4B passes: 496; the difference is the restored onboarding tests, the lobby
+  presence contract and the friends-harness acceptance pin).
 - `npx tsc --noEmit` — exit 0. `npx eslint . --max-warnings=0` — exit 0.
 - Browser, `friends.html` and `join.html` at 390×844 / 768×1024 / 1440×900: no
   page errors, no console errors, no horizontal overflow, 0 clipped text,
-  0 overlaps, 0 low-contrast samples. Exercised: review → decline, network
+  0 low-contrast samples. Exercised: review → decline, network
   details toggle, paste → expired-invitation message, room preview → join.
+  Recheck note (2026-12-10, later run): `join.html` at 1440×900 reports one
+  overlap — the rotated movie-ticket graphic's own "Invite code" label and code
+  line share axis-aligned boxes because the ticket rests at −2° to −4°
+  (`src/components/mp/MovieTicket.tsx:12`). Decorative, contained to the
+  ticket, and separate from the form column; not a layout collision.
 - Browser, `tests/ui/provider-room.html` at 1280×900: room link, QR and copy
-  render with 0 overlaps. The fixture logs one `get_provider_capabilities`
-  IPC gap — a harness omission in that fixture, unrelated to friends.
+  render with 0 overlaps; zero page and console errors (the fixture answers
+  `get_provider_capabilities`, so the IPC gap recorded on 2026-12-10 earlier
+  today no longer exists).
 - Rust was not touched by M4B; the M4A Rust numbers stand (`cargo test --lib`:
   838 passed / 0 failed / 5 ignored).
 - Advisory only: 46 text items under 12 px on the friends screen (11 px
@@ -101,8 +107,15 @@ listed in `docs/tracking/PHYSICAL_VALIDATION_MATRIX.md`.
 
 - Physical: two-device acceptance and joining with real Tailscale is still
   unrun in this environment.
-- `tests/ui/provider-room.fixture.tsx` does not answer
-  `get_provider_capabilities`, so that page logs a console error.
+- `tests/ui/provider-room.fixture.tsx` answers `get_provider_capabilities`;
+  rechecked 2026-12-10 with zero console errors on that page. (Resolved — kept
+  for the record.)
+- Deep links: `movieparty://` is registered in `tauri.conf.json` (desktop
+  schemes) and `register_all()` runs at startup with a Windows fallback warning
+  (`src-tauri/src/lib.rs:110`); the frontend polls `take_pending_deep_links`
+  and Paste Invite is the documented fallback. Real macOS/Windows
+  registration-on-launch behaviour still needs an installer run (no second
+  device / packaged build in this environment).
 - The lobby's friend card shows "presence unknown" until the first
   `tailnet_peers` read returns, and stays there when the read fails — by design,
   but it means the first render of the lobby is always undecided.
