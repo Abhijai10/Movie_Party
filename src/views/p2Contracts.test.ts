@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { cinemaDockInteractionClass } from "../components/mp/CinemaControls";
 import { answerRecorded } from "../components/mp/GuestScheduleAccept";
 import { reconnectLatchAfter } from "../overlays/ReconnectOverlay";
@@ -100,5 +102,84 @@ describe("F10 — the provider control does not promise a logout", () => {
     expect(label).not.toContain("logout");
     expect(label).not.toContain("reset");
     expect(label).toContain("re-check");
+  });
+});
+
+/**
+ * M9A — the primary-workflow contracts. Each pins a rule from the UX
+ * refinement pass; the repo has no DOM harness, so these are source
+ * contracts, the same pattern the other *Contracts tests use.
+ */
+describe("M9A — home organizes the four primary workflows", () => {
+  const homeSource = (): string =>
+    readFileSync(resolve(__dirname, "HomeView.tsx"), "utf8");
+
+  it("exposes all four starters with stable test ids", () => {
+    const source = homeSource();
+    // The starters come from one mapped array, so the ids appear as its
+    // testId values and flow into data-testid at render time.
+    expect(source).toContain('"home-create-party-btn"');
+    expect(source).toContain('"home-watch-online-btn"');
+    expect(source).toContain('"home-join-party-btn"');
+    expect(source).toContain('"home-invite-friend-btn"');
+  });
+
+  it("renders the starters as real buttons in a labelled group, not divs", () => {
+    const source = homeSource();
+    // The list is one labelled section; each option is a native <button>.
+    expect(source).toContain('aria-labelledby="home-start-heading"');
+    expect(source).not.toContain("home-start-option`");
+    const optionButtons = source.match(/className=\{`home-start-option/g) ?? [];
+    expect(optionButtons.length).toBe(1);
+    expect(source).toContain("<button\n                    type=\"button\"");
+  });
+
+  it("hands the chosen source to the create screen instead of re-asking", () => {
+    const source = homeSource();
+    expect(source).toContain('onCreate("local")');
+    expect(source).toContain('onCreate("stream")');
+  });
+});
+
+describe("M9A — create screen honours the starter's source", () => {
+  const shellSource = (): string =>
+    readFileSync(resolve(__dirname, "../components/AppShell.tsx"), "utf8");
+  const createSource = (): string =>
+    readFileSync(resolve(__dirname, "CreatePartyView.tsx"), "utf8");
+
+  it("the shell passes the preselected source down", () => {
+    expect(shellSource()).toContain("initialSource={createSourceDefault ?? undefined}");
+  });
+
+  it("a pinned source folds the chooser into a summary with a way back", () => {
+    const source = createSource();
+    expect(source).toContain('data-testid="create-source-summary"');
+    expect(source).toContain('data-testid="create-change-source-btn"');
+  });
+
+  it("the local file picker is a real button, keyboard-reachable", () => {
+    const source = createSource();
+    // The old click-only <div> is gone; the pick affordance is a <button>.
+    expect(source).toContain('data-testid="upload-pick-btn"');
+    const pick = source.indexOf('data-testid="upload-pick-btn"');
+    const openTag = source.lastIndexOf("<button", pick);
+    expect(openTag).toBeGreaterThan(-1);
+  });
+});
+
+describe("M9A — dialogs manage focus (WCAG 2.2)", () => {
+  it("EndPartyConfirmView traps focus and returns it on close", () => {
+    const source = readFileSync(resolve(__dirname, "EndPartyConfirmView.tsx"), "utf8");
+    expect(source).toContain("useDialogFocus(dialogRef, { onEscape: onCancel })");
+  });
+
+  it("RetentionPrompt keeps Tab inside even though it has no cancel path", () => {
+    const source = readFileSync(resolve(__dirname, "../components/mp/RetentionPrompt.tsx"), "utf8");
+    expect(source).toContain("useDialogFocus(dialogRef)");
+  });
+
+  it("useDialogFocus restores focus to the opener on unmount", () => {
+    const source = readFileSync(resolve(__dirname, "../components/useDialogFocus.ts"), "utf8");
+    expect(source).toContain("previouslyFocused.focus()");
   });
 });
