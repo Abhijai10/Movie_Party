@@ -161,6 +161,9 @@ mockIPC((command) => {
     if (fail) throw new Error("Isolated fixture: Chrome is busy");
     return initial;
   }
+  if (command === "get_provider_capabilities") {
+    return [];
+  }
   throw new Error(`Unexpected fixture IPC: ${command}`);
 });
 function Fixture() {
@@ -169,17 +172,25 @@ function Fixture() {
   const [call, setCall] = useState({ ...createCallTileSessionState(), isHidden: true });
   return (
     <>
-      <aside
-        style={{
-          position: "fixed",
-          zIndex: 100,
-          bottom: 0,
-          left: 0,
-          padding: 8,
-          background: "#171322",
-          color: "white",
-        }}
-      >
+      <style>{`
+        .fixture-audit-bar { position: fixed; z-index: 100; bottom: 0; left: 0; padding: 8px; background: #171322; color: #fff; }
+        @media (max-width: 1023px) { .fixture-audit-bar { display: none; } }
+      `}</style>
+      {cinemaRecovery ? (
+        <ProviderStatusOverlay snapshot={snapshot} />
+      ) : (
+        <LobbyView
+          snapshot={snapshot}
+          onBack={() => {}}
+          onReady={() => {}}
+          onCinema={() => {}}
+          onToggleSharedControls={() => {}}
+          onSnapshot={setSnapshot}
+          callTileSession={call}
+          onCallTileSessionChange={setCall}
+        />
+      )}
+      <aside className="fixture-audit-bar">
         Isolated mocked IPC fixture ·{" "}
         <button
           onClick={() => {
@@ -225,20 +236,6 @@ function Fixture() {
           Toggle cinema recovery
         </button>
       </aside>
-      {cinemaRecovery ? (
-        <ProviderStatusOverlay snapshot={snapshot} />
-      ) : (
-        <LobbyView
-          snapshot={snapshot}
-          onBack={() => {}}
-          onReady={() => {}}
-          onCinema={() => {}}
-          onToggleSharedControls={() => {}}
-          onSnapshot={setSnapshot}
-          callTileSession={call}
-          onCallTileSessionChange={setCall}
-        />
-      )}
     </>
   );
 }

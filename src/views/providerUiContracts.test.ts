@@ -39,3 +39,60 @@ describe("provider and YouTube control uniformity", () => {
     expect(competing).toEqual([]);
   });
 });
+
+/**
+ * The lobby board is a fixed-height composition. The friend-invite card made
+ * the host column taller than a short window, pushing READY CHECK under the
+ * floating chat/call dock; and the provider two-column split, applied at every
+ * width, collapsed each column to one character per line on a phone.
+ */
+function mediaBlocks(css: string, query: string): string[] {
+  const blocks: string[] = [];
+  let from = 0;
+  for (;;) {
+    const start = css.indexOf(query, from);
+    if (start === -1) return blocks;
+    const open = css.indexOf("{", start);
+    let depth = 0;
+    let end = open;
+    for (let i = open; i < css.length; i += 1) {
+      if (css[i] === "{") depth += 1;
+      else if (css[i] === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          end = i;
+          break;
+        }
+      }
+    }
+    blocks.push(css.slice(open + 1, end));
+    from = end + 1;
+  }
+}
+
+describe("lobby board stays usable on a phone", () => {
+  const css = readFileSync("src/styles.css", "utf8");
+
+  it("marks the board so it can reserve the social dock strip", () => {
+    expect(readFileSync("src/views/LobbyView.tsx", "utf8")).toContain("lobby-board");
+    expect(css).toMatch(/main\.lobby-board \{\n {2}padding-bottom: 104px;/);
+  });
+
+  it("stacks the board into one column on phones", () => {
+    const mobile = mediaBlocks(css, "@media (max-width: 1023px)").find((block) =>
+      block.includes("main.lobby-board"),
+    );
+    expect(mobile).toBeDefined();
+    expect(mobile).toMatch(/grid-template-columns: minmax\(0, 1fr\)/);
+    expect(mobile).toMatch(/max-height: calc\(100vh - 208px\)/);
+  });
+
+  it("applies the provider two-column split on desktop only", () => {
+    const blocks = mediaBlocks(css, "@media (min-width: 1024px)");
+    const desktop = blocks.filter((block) => block.includes(".provider-room-lobby"));
+    expect(desktop.length).toBe(1);
+    expect(desktop[0]).toContain("grid-template-columns: minmax(0, 1fr) minmax(340px, 1fr)");
+    const outside = blocks.reduce((rest, block) => rest.replace(block, ""), css);
+    expect(outside).not.toMatch(/\.provider-room-lobby\s*\{[^}]*grid-template-columns/);
+  });
+});

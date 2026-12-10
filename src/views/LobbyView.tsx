@@ -168,7 +168,7 @@ export function LobbyView({
       </header>
 
       <main
-        className={`relative z-10 max-w-[1300px] mx-auto px-12 mt-6 h-[calc(100vh-120px)] grid grid-cols-12 gap-10 ${snapshot.providerContent ? "provider-room-lobby" : ""}`}
+        className={`lobby-board relative z-10 max-w-[1300px] mx-auto px-12 mt-6 h-[calc(100vh-120px)] grid grid-cols-12 gap-10 ${snapshot.providerContent ? "provider-room-lobby" : ""}`}
       >
         <motion.section
           initial={{ opacity: 0, y: 20 }}
