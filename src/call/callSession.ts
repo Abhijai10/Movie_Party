@@ -28,10 +28,20 @@ import {
   acquireRealCallMedia,
   cameraToggleAction,
   createMoviePartyPeerConnection,
+  microphoneToggleAction,
   stopCallStream,
   type CallMode,
   type CallConnectionStatus,
 } from "./webrtc";
+import {
+  DEFAULT_CALL_DEVICE_PREFERENCES,
+  buildAudioOnlyConstraints,
+  buildVideoOnlyConstraints,
+  enumerateCallDevices,
+  resolveCallDevicePreferences,
+  type CallDeviceKind,
+  type CallDevicePreferences,
+} from "./mediaDevices";
 
 export type CallRole = "HOST" | "GUEST";
 
@@ -247,6 +257,20 @@ export type LiveCallSession = {
   /** MP-CALL error code if media acquisition degraded. */
   mediaErrorCode: string | null;
   /**
+   * True when a chosen device was gone at acquisition and the system default
+   * was used instead. The picker must show what actually happened.
+   */
+  mediaDeviceFallback: boolean;
+  /**
+   * Apply a new device choice to the live call: a changed camera or microphone
+   * is swapped through the existing sender (`replaceTrack`), so no
+   * renegotiation is needed and the movie keeps playing. A device that is gone
+   * leaves that kind as it was and reports back through `onDeviceLost`.
+   */
+  applyDevicePreferences: (preferences: CallDevicePreferences) => Promise<void>;
+  /** The device choice this session is currently holding. */
+  devicePreferences: () => CallDevicePreferences;
+  /**
    * (PRD §41): apply an adaptive-camera-tier state to
    * the LIVE sender. Movie-first: the runtime ladder decides the tier;
    * this maps it onto WebRTC sender parameters + track constraints.
@@ -282,6 +306,13 @@ export type LiveCallSession = {
 export type CallSessionEvents = {
   onSignal: (signal: WellFormedCallSignal) => Promise<void> | void;
   onStatusChange: (status: CallConnectionStatus) => void;
+  /**
+   * A local capture track ended without this session stopping it: the user
+   * revoked the OS/browser permission, or the device was unplugged. The view
+   * must flip that kind off in the snapshot so the room's participant state
+   * stops claiming a camera/microphone that is no longer capturing.
+   */
+  onDeviceLost?: (kind: CallDeviceKind) => void;
 };
 
 /**
@@ -299,13 +330,25 @@ export async function startRealCallSession(
   cameraEnabled: boolean,
   microphoneEnabled: boolean,
   events: CallSessionEvents,
+  options: { preferences?: CallDevicePreferences } = {},
 ): Promise<LiveCallSession> {
   const peerConnection = createMoviePartyPeerConnection();
   if (!peerConnection) {
     throw new CallSessionError("MP-CALL-010", "WebRTC is unavailable in this runtime");
   }
 
-  const media = await acquireRealCallMedia(mode, cameraEnabled, microphoneEnabled);
+  // A deviceId outlives its hardware: resolve the stored choice against the
+  // live inventory first so a vanished headset produces "using the default
+  // device", not a failed call.
+  let preferences: CallDevicePreferences = options.preferences ?? DEFAULT_CALL_DEVICE_PREFERENCES;
+  try {
+    const inventory = await enumerateCallDevices();
+    preferences = resolveCallDevicePreferences(preferences, inventory).preferences;
+  } catch {
+    // An inventory that cannot be read is not a reason to skip the call.
+  }
+
+  const media = await acquireRealCallMedia(mode, cameraEnabled, microphoneEnabled, preferences);
   const localStream = media.stream;
   const remoteStream = new MediaStream();
   let closed = false;
@@ -404,11 +447,15 @@ export async function startRealCallSession(
   // F29: remember the video sender so the camera toggle can swap tracks
   // without renegotiating — a same-kind `replaceTrack` needs no re-offer.
   let videoSender: RTCRtpSender | null = null;
+  // M8A: the microphone toggle needs the same handle for its release path.
+  let audioSender: RTCRtpSender | null = null;
   try {
     for (const track of localStream.getTracks()) {
       const sender = peerConnection.addTrack(track, localStream);
       if (track.kind === "video") {
         videoSender = sender;
+      } else if (track.kind === "audio") {
+        audioSender = sender;
       }
     }
   } catch (error) {
@@ -417,6 +464,34 @@ export async function startRealCallSession(
     closed = true;
     releaseAcquiredMedia();
     throw error;
+  }
+
+  /**
+   * Tracks this session stopped on purpose. A track that ends WITHOUT being in
+   * here was ended by the platform: the user revoked the camera/microphone
+   * permission, the device was unplugged, or another app took it. That is a
+   * device loss, not a mute, and the room must stop being told otherwise.
+   */
+  const releasedTracks = new WeakSet<MediaStreamTrack>();
+  const stopLocalTrack = (track: MediaStreamTrack) => {
+    releasedTracks.add(track);
+    track.stop();
+  };
+
+  const watchForDeviceLoss = (track: MediaStreamTrack) => {
+    // A real track is an EventTarget; a stripped-down implementation is not,
+    // and a missing listener must never be the reason a call fails to start.
+    // Called through the track (never detached) so `this` stays the track.
+    (track as Partial<EventTarget>).addEventListener?.("ended", () => {
+      if (closed || releasedTracks.has(track)) {
+        return;
+      }
+      localStream.removeTrack(track);
+      events.onDeviceLost?.(track.kind === "video" ? "camera" : "microphone");
+    });
+  };
+  for (const track of localStream.getTracks()) {
+    watchForDeviceLoss(track);
   }
 
   // The wire-driven re-offer path (distinct from the RENEGOTIATE poke in
@@ -586,7 +661,7 @@ export async function startRealCallSession(
           if (!devices?.getUserMedia) {
             return;
           }
-          const fresh = await devices.getUserMedia({ video: true });
+          const fresh = await devices.getUserMedia(buildVideoOnlyConstraints(preferences));
           const freshVideo = fresh.getVideoTracks();
           const track = freshVideo[0];
           // `track === undefined` covers a device that yielded no video; the
@@ -612,12 +687,79 @@ export async function startRealCallSession(
       case "release":
         // Off: release the device so the OS indicator goes out.
         for (const track of localStream.getVideoTracks()) {
-          track.stop();
+          stopLocalTrack(track);
           localStream.removeTrack(track);
         }
         if (videoSender) {
           try {
             await videoSender.replaceTrack(null);
+          } catch {
+            // A torn-down connection has nothing to detach from.
+          }
+        }
+        return;
+    }
+  };
+
+  /**
+   * Microphone half of the same privacy contract (M8A).
+   *
+   * Muting used to be a bare `track.enabled = false`, which silences the room
+   * but leaves the capture device open — the OS microphone indicator stays lit
+   * while the UI says "muted". A muted microphone must stop capturing: the
+   * track is stopped and detached from the sender (which keeps the m-line, so
+   * no renegotiation), and unmuting re-acquires the chosen device and swaps it
+   * back through the same sender.
+   */
+  const applyLocalMicrophoneToggle = async (enabled: boolean): Promise<void> => {
+    if (closed) {
+      return;
+    }
+    const liveTracks = localStream
+      .getAudioTracks()
+      .filter((track) => track.readyState === "live");
+
+    switch (microphoneToggleAction(liveTracks.length > 0, enabled)) {
+      case "enable-existing":
+        for (const track of liveTracks) {
+          track.enabled = true;
+        }
+        return;
+
+      case "acquire":
+        try {
+          const devices = typeof navigator === "undefined" ? undefined : navigator.mediaDevices;
+          if (!devices?.getUserMedia) {
+            return;
+          }
+          const fresh = await devices.getUserMedia(buildAudioOnlyConstraints(preferences));
+          const track = fresh.getAudioTracks()[0];
+          if (track === undefined || peerConnection.connectionState === "closed") {
+            for (const opened of fresh.getTracks()) {
+              opened.stop();
+            }
+            return;
+          }
+          localStream.addTrack(track);
+          watchForDeviceLoss(track);
+          if (audioSender) {
+            await audioSender.replaceTrack(track);
+          } else {
+            audioSender = peerConnection.addTrack(track, localStream);
+          }
+        } catch {
+          // Denied or unavailable — the microphone stays off, honestly.
+        }
+        return;
+
+      case "release":
+        for (const track of localStream.getAudioTracks()) {
+          stopLocalTrack(track);
+          localStream.removeTrack(track);
+        }
+        if (audioSender) {
+          try {
+            await audioSender.replaceTrack(null);
           } catch {
             // A torn-down connection has nothing to detach from.
           }
@@ -636,12 +778,83 @@ export async function startRealCallSession(
    * ordering — the last toggle issued is the one that wins.
    */
   let cameraToggleChain: Promise<void> = Promise.resolve();
+  // The microphone needs its own chain: a mute/unmute pair must not interleave
+  // two getUserMedia calls and leak a track.
+  let microphoneToggleChain: Promise<void> = Promise.resolve();
 
   const applyLocalCameraEnabled = (enabled: boolean): Promise<void> => {
     cameraToggleChain = cameraToggleChain
       .then(() => applyLocalCameraToggle(enabled))
       .catch(() => undefined);
     return cameraToggleChain;
+  };
+
+  const applyLocalMicrophoneEnabled = (enabled: boolean): Promise<void> => {
+    microphoneToggleChain = microphoneToggleChain
+      .then(() => applyLocalMicrophoneToggle(enabled))
+      .catch(() => undefined);
+    return microphoneToggleChain;
+  };
+
+  /**
+   * Swap the device behind a live call. `replaceTrack` keeps the negotiated
+   * m-lines intact, so choosing a different camera mid-movie never re-offers
+   * and never touches playback.
+   */
+  const applyDevicePreferences = async (next: CallDevicePreferences): Promise<void> => {
+    if (closed) {
+      return;
+    }
+    const previous = preferences;
+    preferences = next;
+    const devices = typeof navigator === "undefined" ? undefined : navigator.mediaDevices;
+    if (!devices?.getUserMedia) {
+      return;
+    }
+
+    const swap = async (
+      kind: CallDeviceKind,
+      sender: RTCRtpSender | null,
+      constraints: MediaStreamConstraints,
+      trackOf: (stream: MediaStream) => MediaStreamTrack | undefined,
+    ) => {
+      const hasLiveTrack = trackOf(localStream)?.readyState === "live";
+      if (!hasLiveTrack) {
+        // Nothing is capturing, so nothing needs swapping; the new device is
+        // used by the next acquire.
+        return;
+      }
+      try {
+        const fresh = await devices.getUserMedia(constraints);
+        const track = trackOf(fresh);
+        if (track === undefined || peerConnection.connectionState === "closed") {
+          for (const opened of fresh.getTracks()) {
+            opened.stop();
+          }
+          return;
+        }
+        for (const old of kind === "camera" ? localStream.getVideoTracks() : localStream.getAudioTracks()) {
+          stopLocalTrack(old);
+          localStream.removeTrack(old);
+        }
+        localStream.addTrack(track);
+        watchForDeviceLoss(track);
+        if (sender) {
+          await sender.replaceTrack(track);
+        }
+      } catch {
+        // The chosen device is gone: keep the working one and report it.
+        preferences = previous;
+        events.onDeviceLost?.(kind);
+      }
+    };
+
+    if (next.cameraId !== previous.cameraId) {
+      await swap("camera", videoSender, buildVideoOnlyConstraints(next), (stream) => stream.getVideoTracks()[0]);
+    }
+    if (next.microphoneId !== previous.microphoneId) {
+      await swap("microphone", audioSender, buildAudioOnlyConstraints(next), (stream) => stream.getAudioTracks()[0]);
+    }
   };
 
   const session: LiveCallSession = {
@@ -652,13 +865,14 @@ export async function startRealCallSession(
     peerConnection,
     usedRealMedia: media.usedRealMedia,
     mediaErrorCode: media.errorCode,
+    mediaDeviceFallback: media.deviceFallback,
+    applyDevicePreferences,
+    devicePreferences: () => preferences,
     applyRemoteSignal,
     setLocalTracksEnabled(cameraEnabled: boolean, microphoneEnabled: boolean) {
-      for (const track of localStream.getAudioTracks()) {
-        track.enabled = microphoneEnabled;
-      }
-      // F29: the camera half is async (it may have to release or re-acquire the
-      // device). Audio stays a synchronous enabled flip.
+      // Both halves are async (each may release or re-acquire its device).
+      // track.enabled alone is not enough: it leaves the capture device open.
+      void applyLocalMicrophoneEnabled(microphoneEnabled);
       void applyLocalCameraEnabled(cameraEnabled);
     },
     async applyCameraTier(camera: CameraTierState) {

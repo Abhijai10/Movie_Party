@@ -240,14 +240,48 @@ class FakeMediaTrack {
   enabled = true;
   readyState: "live" | "ended" = "live";
   stopped = false;
+  private readonly listeners = new Map<string, Array<() => void>>();
 
   constructor(kind: string) {
     this.kind = kind;
   }
 
+  addEventListener(type: string, listener: () => void): void {
+    const listeners = this.listeners.get(type) ?? [];
+    listeners.push(listener);
+    this.listeners.set(type, listeners);
+  }
+
+  private emitEnded(): void {
+    for (const listener of this.listeners.get("ended") ?? []) {
+      listener();
+    }
+  }
+
+  /** A real track fires `ended` on stop(), which is why the session tracks its own releases. */
   stop(): void {
     this.stopped = true;
     this.readyState = "ended";
+    this.emitEnded();
+  }
+
+  /** The platform ended the track: permission revoked, device unplugged. */
+  endExternally(): void {
+    this.readyState = "ended";
+    this.emitEnded();
+  }
+}
+
+class FakeSender {
+  track: FakeMediaTrack | null;
+
+  constructor(track: FakeMediaTrack | null) {
+    this.track = track;
+  }
+
+  replaceTrack(next: FakeMediaTrack | null): Promise<void> {
+    this.track = next;
+    return Promise.resolve();
   }
 }
 
@@ -273,6 +307,13 @@ class FakeMediaStream {
   addTrack(track: FakeMediaTrack): void {
     this.tracks.push(track);
   }
+
+  removeTrack(track: FakeMediaTrack): void {
+    const index = this.tracks.indexOf(track);
+    if (index !== -1) {
+      this.tracks.splice(index, 1);
+    }
+  }
 }
 
 class FakePeerConnection {
@@ -283,16 +324,19 @@ class FakePeerConnection {
   ontrack: unknown = null;
   onicecandidate: unknown = null;
   closed = false;
+  readonly senders: FakeSender[] = [];
 
   addEventListener(): void {}
   removeEventListener(): void {}
 
-  addTrack(track: FakeMediaTrack): { track: FakeMediaTrack } {
-    return { track };
+  addTrack(track: FakeMediaTrack): FakeSender {
+    const sender = new FakeSender(track);
+    this.senders.push(sender);
+    return sender;
   }
 
-  getSenders(): Array<{ track: FakeMediaTrack }> {
-    return [];
+  getSenders(): FakeSender[] {
+    return [...this.senders];
   }
 
   createOffer(): Promise<{ type: string; sdp: string }> {
@@ -310,16 +354,23 @@ class FakePeerConnection {
   }
 }
 
-/** Install the minimal browser surface `startRealCallSession` touches. */
-function stubCallEnvironment(acquired: FakeMediaStream): void {
+/** Install the minimal browser surface `startRealCallMedia` touches. */
+function stubCallEnvironment(acquired: FakeMediaStream, nextAcquired?: FakeMediaStream): void {
   vi.stubGlobal("MediaStream", FakeMediaStream);
   vi.stubGlobal("RTCPeerConnection", FakePeerConnection);
   vi.stubGlobal("window", {
     setTimeout: globalThis.setTimeout,
     clearTimeout: globalThis.clearTimeout,
   });
+  let calls = 0;
   vi.stubGlobal("navigator", {
-    mediaDevices: { getUserMedia: () => Promise.resolve(acquired) },
+    mediaDevices: {
+      getUserMedia: () => {
+        const stream = calls === 0 ? acquired : (nextAcquired ?? acquired);
+        calls += 1;
+        return Promise.resolve(stream);
+      },
+    },
   });
 }
 
@@ -373,5 +424,96 @@ describe("MP-03 — acquired media ownership is exception-safe", () => {
     session.close();
     expect(video.stopped).toBe(true);
     expect(audio.stopped).toBe(true);
+  });
+});
+
+// ── M8A: privacy toggles release hardware; device loss is reported ─────────
+//
+// `track.enabled = false` silences a track but keeps the capture device open:
+// the OS microphone/camera indicator stays lit while the room is told the
+// device is off. These tests pin the toggles as real capture controls (release
+// on off, re-acquire on on) and the ended-track path that reports a revoked
+// permission or unplugged device instead of pretending media still exists.
+
+describe("M8A — toggles release hardware and device loss is honest", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const start = async () =>
+    startRealCallSession("HOST", "VIDEO_VOICE", true, true, {
+      onSignal: () => Promise.resolve(),
+      onStatusChange: () => undefined,
+    });
+
+  it("muting stops the microphone track and detaches it from the sender", async () => {
+    const video = new FakeMediaTrack("video");
+    const audio = new FakeMediaTrack("audio");
+    stubCallEnvironment(new FakeMediaStream([video, audio]));
+    const session = await start();
+
+    session.setLocalTracksEnabled(true, false);
+    // Toggles are serialized; one microtask turn is not always enough when a
+    // chain is involved, so await the observable outcome.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(audio.stopped).toBe(true);
+    // The audio sender was captured at startup; after the detach its track is
+    // null, so identify it by position (video first, then audio).
+    const senders = session.peerConnection.getSenders();
+    expect(senders[1]?.track).toBe(null);
+    // The camera is untouched: a mic toggle must never release video.
+    expect(video.stopped).toBe(false);
+  });
+
+  it("disabling the camera stops the video track and detaches it from the sender", async () => {
+    const video = new FakeMediaTrack("video");
+    const audio = new FakeMediaTrack("audio");
+    stubCallEnvironment(new FakeMediaStream([video, audio]));
+    const session = await start();
+
+    session.setLocalTracksEnabled(false, true);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(video.stopped).toBe(true);
+    const senders = session.peerConnection.getSenders();
+    expect(senders[0]?.track).toBe(null);
+    expect(audio.stopped).toBe(false);
+  });
+
+  it("reports an externally ended track as device loss, not a mute", async () => {
+    const video = new FakeMediaTrack("video");
+    const audio = new FakeMediaTrack("audio");
+    stubCallEnvironment(new FakeMediaStream([video, audio]));
+    const lost: string[] = [];
+    const session = await startRealCallSession("HOST", "VIDEO_VOICE", true, true, {
+      onSignal: () => Promise.resolve(),
+      onStatusChange: () => undefined,
+      onDeviceLost: (kind) => lost.push(kind),
+    });
+
+    audio.endExternally();
+    expect(lost).toEqual(["microphone"]);
+    video.endExternally();
+    expect(lost).toEqual(["microphone", "camera"]);
+
+    session.close();
+  });
+
+  it("does not report device loss for a track this session stopped itself", async () => {
+    const video = new FakeMediaTrack("video");
+    const audio = new FakeMediaTrack("audio");
+    stubCallEnvironment(new FakeMediaStream([video, audio]));
+    const lost: string[] = [];
+    const session = await startRealCallSession("HOST", "VIDEO_VOICE", true, true, {
+      onSignal: () => Promise.resolve(),
+      onStatusChange: () => undefined,
+      onDeviceLost: (kind) => lost.push(kind),
+    });
+
+    session.close();
+    expect(lost).toEqual([]);
   });
 });

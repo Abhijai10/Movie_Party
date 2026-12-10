@@ -7,6 +7,14 @@ import {
   type LiveCallSession,
 } from "../call/callSession";
 import {
+  enumerateCallDevices,
+  readCallDevicePreferences,
+  resolveCallDevicePreferences,
+  writeCallDevicePreferences,
+  CALL_DEVICES_CHANGED_EVENT,
+  type CallDevicePreferences,
+} from "../call/mediaDevices";
+import {
   pausePlayback,
   attachNativeVideoSurface,
   detachNativeVideoSurface,
@@ -501,7 +509,27 @@ export function CinemaView({
             setPrivacyNotice("Call degraded. Movie playback remains prioritized.");
           }
         },
+        // M8A: a track that ends without a local toggle means the OS/browser
+        // revoked the permission or the device was unplugged. Flip that kind
+        // off in the snapshot so the room stops being told the camera or
+        // microphone is live, and say why — never silently claim media.
+        onDeviceLost: (kind) => {
+          if (cancelled) {
+            return;
+          }
+          if (kind === "camera") {
+            void setCameraEnabled(false);
+          } else {
+            void setMicrophoneEnabled(false);
+          }
+          setPrivacyNotice(
+            kind === "camera"
+              ? "Camera disconnected. The camera is off; movie playback is unaffected."
+              : "Microphone disconnected. The microphone is off; movie playback is unaffected.",
+          );
+        },
       },
+      { preferences: readCallDevicePreferences(window.localStorage) },
     )
       .then((session) => {
         if (cancelled) {
@@ -524,6 +552,11 @@ export function CinemaView({
               ? "Camera/microphone permission denied. Voice/video call is off; movie playback is unaffected."
               : `Call unavailable (${session.mediaErrorCode}). Movie playback remains prioritized.`,
           );
+        } else if (session.mediaDeviceFallback) {
+          // The stored device outlived its hardware: say which device is
+          // actually capturing instead of showing the vanished one as chosen.
+          writeCallDevicePreferences(window.localStorage, session.devicePreferences());
+          setPrivacyNotice("Your saved call device is not connected. Using the system default device.");
         }
       })
       .catch((error: unknown) => {
@@ -566,6 +599,53 @@ export function CinemaView({
     // callRetryNonce is F30's single scheduled retry.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [callMode, isHost, isPrivacyMode, peer != null, callRetryNonce]);
+
+  // Device changes (M8A): the picker writes the choice and fires a window
+  // event; the OS also reports plug/unplug as `devicechange`. Either way the
+  // live call swaps the device through the existing sender — no re-negotiation
+  // — and a device that vanished falls back to the system default with a
+  // notice, rather than a dead camera behind an enabled toggle.
+  useEffect(() => {
+    const applyPreferences = (next: CallDevicePreferences) => {
+      writeCallDevicePreferences(window.localStorage, next);
+      const session = callSessionRef.current;
+      if (session) {
+        void session.applyDevicePreferences(next);
+      }
+    };
+
+    const onSelectionChanged = (event: Event) => {
+      const detail = (event as CustomEvent<CallDevicePreferences | undefined>).detail;
+      if (detail) {
+        applyPreferences(detail);
+        return;
+      }
+      void reconcile();
+    };
+
+    const reconcile = async () => {
+      const stored = readCallDevicePreferences(window.localStorage);
+      const inventory = await enumerateCallDevices();
+      const resolved = resolveCallDevicePreferences(stored, inventory);
+      if (resolved.missing.length === 0) {
+        return;
+      }
+      applyPreferences(resolved.preferences);
+      setPrivacyNotice("Your saved call device is not connected. Using the system default device.");
+    };
+
+    const onDeviceChange = () => {
+      void reconcile();
+    };
+
+    const runtimeNavigator = navigator as { mediaDevices?: MediaDevices };
+    runtimeNavigator.mediaDevices?.addEventListener("devicechange", onDeviceChange);
+    window.addEventListener(CALL_DEVICES_CHANGED_EVENT, onSelectionChanged);
+    return () => {
+      runtimeNavigator.mediaDevices?.removeEventListener("devicechange", onDeviceChange);
+      window.removeEventListener(CALL_DEVICES_CHANGED_EVENT, onSelectionChanged);
+    };
+  }, [setPrivacyNotice]);
 
   // Signal cursor effect: applies peer-originated signals from the
   // snapshot to the live session. The cursor is snapshot-index-based —
@@ -1007,6 +1087,7 @@ export function CinemaView({
           localStream={callLocalStream}
           session={callTileSession}
           onSessionChange={onCallTileSessionChange}
+          callMode={callMode}
           reservedBottomPx={CINEMA_DOCK_RESERVED_BOTTOM_PX}
         />
         <ChatBubbles

@@ -4,6 +4,14 @@ import { motion } from "framer-motion";
 import { ArrowLeft, Download, RotateCcw } from "lucide-react";
 import { CinemaButton } from "../components/mp/CinemaButton";
 import { CompanionSettings } from "./CompanionSettings";
+import {
+  announceCallDevicePreferences,
+  enumerateCallDevices,
+  readCallDevicePreferences,
+  type CallDeviceInventory,
+  type CallDeviceKind,
+  type CallDevicePreferences,
+} from "../call/mediaDevices";
 import { SilkBackground } from "../components/mp/SilkBackground";
 import { StatusIndicator } from "../components/mp/StatusIndicator";
 import {
@@ -17,6 +25,7 @@ import {
   getTailscaleReadiness,
   openProviderBrowser,
   providerSessionErrorMessage,
+  setCallDucking,
   setDisplayName,
   type AppSnapshot,
   type ProviderCapability,
@@ -107,6 +116,41 @@ function formatBytes(bytes: number): string {
 
 export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps) {
   const [section, setSection] = useState<SettingsSection>("general");
+
+  // M8A: call device pickers. Choices are a local preference (two devices in a
+  // room have different hardware), announced so the live call swaps the device
+  // through its existing sender instead of needing a restart.
+  const [devices, setDevices] = useState<CallDeviceInventory | null>(null);
+  const [devicePreferences, setDevicePreferences] = useState<CallDevicePreferences>(() =>
+    readCallDevicePreferences(typeof window === "undefined" ? null : window.localStorage),
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    const load = () => {
+      void enumerateCallDevices().then((inventory) => {
+        if (!cancelled) {
+          setDevices(inventory);
+        }
+      });
+    };
+    load();
+    const runtimeNavigator = navigator as { mediaDevices?: MediaDevices };
+    runtimeNavigator.mediaDevices?.addEventListener("devicechange", load);
+    return () => {
+      cancelled = true;
+      runtimeNavigator.mediaDevices?.removeEventListener("devicechange", load);
+    };
+  }, []);
+
+  const chooseDevice = (kind: CallDeviceKind, deviceId: string) => {
+    const next: CallDevicePreferences =
+      kind === "camera"
+        ? { ...devicePreferences, cameraId: deviceId === "" ? null : deviceId }
+        : { ...devicePreferences, microphoneId: deviceId === "" ? null : deviceId };
+    setDevicePreferences(next);
+    announceCallDevicePreferences(next);
+  };
 
   // Display-name editing (General): the row is an inline text field that
   // saves on Enter / blur. Validation lives in the backend (1–40 chars); a
@@ -546,22 +590,84 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
 
           {section === "call" ? (
             <div data-testid="settings-call">
-              <Row label="Camera device" hint="System default camera">
-                {snapshot.call.camera.enabled
-                  ? `${String(snapshot.call.camera.width)}p`
-                  : "Disabled"}
+              <Row
+                label="Camera device"
+                hint="Video calls only; the device is released when the camera is off"
+              >
+                <select
+                  aria-label="Camera device"
+                  className="bg-white/[0.06] border border-white/10 rounded-lg px-2 py-1 text-sm text-white/80"
+                  value={devicePreferences.cameraId ?? ""}
+                  onChange={(event) => {
+                    chooseDevice("camera", event.target.value);
+                  }}
+                >
+                  <option value="">System default</option>
+                  {(devices?.cameras ?? []).map((device, index) => (
+                    <option key={device.deviceId} value={device.deviceId}>
+                      {device.label || `Camera ${String(index + 1)}`}
+                    </option>
+                  ))}
+                </select>
               </Row>
-              <Row label="Microphone device" hint="System default microphone">
-                {snapshot.call.microphone.enabled ? "Active" : "Muted"}
+              <Row
+                label="Microphone device"
+                hint="Released while muted, so the OS indicator matches the UI"
+              >
+                <select
+                  aria-label="Microphone device"
+                  className="bg-white/[0.06] border border-white/10 rounded-lg px-2 py-1 text-sm text-white/80"
+                  value={devicePreferences.microphoneId ?? ""}
+                  onChange={(event) => {
+                    chooseDevice("microphone", event.target.value);
+                  }}
+                >
+                  <option value="">System default</option>
+                  {(devices?.microphones ?? []).map((device, index) => (
+                    <option key={device.deviceId} value={device.deviceId}>
+                      {device.label || `Microphone ${String(index + 1)}`}
+                    </option>
+                  ))}
+                </select>
+              </Row>
+              {devices && !devices.available ? (
+                <Row label="Device list" hint="Media devices are unavailable in this runtime">
+                  Unavailable
+                </Row>
+              ) : null}
+              <Row
+                label="Duck movie while talking"
+                hint={
+                  snapshot.call.ducking?.supported === false
+                    ? "Not available for this playback source (it has its own mixer)"
+                    : "Lowers the movie volume while a conversation is audible"
+                }
+              >
+                <button
+                  type="button"
+                  aria-label="Duck movie while talking"
+                  aria-pressed={snapshot.call.ducking?.enabled ?? true}
+                  className="bg-white/[0.06] border border-white/10 rounded-lg px-3 py-1 text-sm text-white/80"
+                  onClick={() => {
+                    const wanted = !(snapshot.call.ducking?.enabled ?? true);
+                    void setCallDucking(wanted)
+                      .then((updated) => {
+                        onSnapshot?.(updated);
+                      })
+                      .catch(() => undefined);
+                  }}
+                >
+                  {snapshot.call.ducking?.enabled === false ? "Off" : "On"}
+                </button>
               </Row>
               <Row label="Mirror self preview" hint="PiP view mirrors you, not the movie">
                 On
               </Row>
               <Row
                 label="Noise suppression"
-                hint="Uses the browser's built-in track processing"
+                hint="Requested from the browser; a platform may ignore it"
               >
-                Automatic
+                Requested
               </Row>
             </div>
           ) : null}
