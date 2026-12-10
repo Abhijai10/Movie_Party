@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	  Least privilege for the Safari containing app:
+	  - app-sandbox: required for distribution; the app has no open-ended
+	    access to the machine.
+	  - network.client (outbound only): the bridge dials Movie Party's
+	    loopback listener. There is no network.server: the containing app
+	    never listens, so nothing on the network can dial it.
+	  No file access, no user-selected files, no Apple Events, no
+	  camera/microphone. The extension's own access is bounded by its
+	  manifest (activeTab + provider hosts), not by this file.
+	-->
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<key>com.apple.security.network.client</key>
+	<true/>
+</dict>
+</plist>

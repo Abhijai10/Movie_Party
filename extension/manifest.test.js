@@ -123,4 +123,30 @@ describe("extension manifest and privacy surface", () => {
     const app = JSON.parse(readFileSync(join(root, "..", "package.json"), "utf8"));
     expect(manifest.version).toBe(app.version);
   });
+
+  it("has a Safari bridge that speaks the same endpoint and frame format", () => {
+    // Safari relays native messages only to the containing app's handler, so
+    // this file *is* Safari's native host. It must read the document Movie
+    // Party publishes and frame bytes exactly as companion::decode_frame reads
+    // them; a drift between the two would break Safari silently.
+    const bridge = readFileSync(
+      join(root, "..", "safari", "SafariWebExtensionHandler.swift"),
+      "utf8",
+    );
+    expect(bridge).toContain("app.movieparty.desktop");
+    expect(bridge).toContain("companion-endpoint.json");
+    expect(bridge).toMatch(/protocolVersion == 2/);
+    expect(bridge).toContain("littleEndian");
+    expect(bridge).toContain("SFSafariExtensionHandler");
+    expect(bridge).not.toMatch(/cookies|password|history/i);
+
+    const entitlements = readFileSync(
+      join(root, "..", "safari", "MovieParty.entitlements"),
+      "utf8",
+    );
+    expect(entitlements).toContain("com.apple.security.app-sandbox");
+    expect(entitlements).toContain("com.apple.security.network.client");
+    // The containing app dials the loopback listener; it must never listen.
+    expect(entitlements).not.toContain("com.apple.security.network.server");
+  });
 });
