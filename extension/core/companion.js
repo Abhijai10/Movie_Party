@@ -21,9 +21,21 @@ import { decodeSecret, deriveToken } from "./auth.js";
 import { isProviderUrl } from "./permissions.js";
 import { observeTab } from "./discovery.js";
 
-export function createCompanion(api) {
+/** Which known browser this worker runs in, from the worker's own UA string.
+ * Chrome's UA also says "Safari", so the checks run most-specific first. */
+export function detectBrowser(userAgent = globalThis.navigator?.userAgent ?? "") {
+  if (/Edg\//.test(userAgent)) return "edge";
+  if (/Chrom(e|ium)\//.test(userAgent)) return "chrome";
+  if (/Safari\//.test(userAgent)) return "safari";
+  return "unknown";
+}
+
+export function createCompanion(api, options = {}) {
   let session = initialState();
   let secret = null;
+  // Reported once per handshake so Settings can name the browser. Nothing
+  // authorizes on it: the app treats it as display text.
+  const browser = typeof options.browser === "string" ? options.browser : "unknown";
 
   /**
    * The app sends the session key as unpadded base64url (`URL_SAFE_NO_PAD`).
@@ -168,7 +180,7 @@ export function createCompanion(api) {
         try {
           reply = await api.runtime.sendNativeMessage(
             HOST_NAME,
-            buildMessage({ kind: "handshake", sequence, code }),
+            buildMessage({ kind: "handshake", sequence, code, browser }),
           );
         } catch {
           session = reduce(session, { type: "HOST_UNREACHABLE" });

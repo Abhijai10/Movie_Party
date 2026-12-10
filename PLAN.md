@@ -43,9 +43,10 @@ playback capabilities beyond what the protocol already defines.
   JSON onto the same loopback listener over a well-known local port, so the
   trust model is identical: the bridge is untrusted plumbing; every frame is
   still code-authenticated (handshake) or HMAC-verified (all others).
-- Loopback: `app_runtime/companion.rs` keeps its dynamic port and additionally
-  binds a fixed well-known port on 127.0.0.1 while the companion is on; the
-  endpoint document records it. No secrets in the endpoint or in transit
+- Loopback: `app_runtime/companion.rs` keeps its dynamic port and the endpoint
+  document already publishes it (`companion-endpoint.json`, loopback, written
+  on start, removed on stop). The Safari bridge reads that file — no fixed
+  port, nothing new to guess or scan. No secrets in the endpoint or in transit
   beyond what the protocol already signs.
 - Coordinator: Safari reports arrive through the same loopback handler and
   provider reconciliation, so the unified playback coordinator remains the
@@ -81,8 +82,6 @@ Acceptance: vitest extension suite green; `node --check` on all worker files.
 ## Phase 2: Safari-capable companion backend
 
 Goal: Movie Party accepts Safari's bridge with the same security gates.
-- [ ] Well-known loopback port bound while the companion runs; recorded in
-      the endpoint document; bind failures reported, never fatal to Chrome.
 - [ ] Handshake records the client browser; status surfaces it.
 - [ ] SafariCompanion adapter readiness updated honestly in the registry.
 

@@ -308,7 +308,7 @@ impl AppRuntime {
         state.companion.secret = Some(secret_offered);
         state.companion.sequence = Some(request.sequence);
         state.companion.attempts = 0;
-        state.companion.browser = Some("browser".into());
+        state.companion.browser = Some(sanitized_browser(request.browser.as_deref()));
         // The key is returned here by design, not by accident: the extension is
         // the side that signs every later command, so it has to hold the key.
         // `chrome.storage.local` keeps it across service-worker restarts, and
@@ -405,7 +405,6 @@ impl AppRuntime {
             let title = existing.title.clone();
             let content_ready = state.provider_chooser.content_ready;
             state.companion.sequence = Some(request.sequence);
-            state.companion.browser = Some("browser".into());
             drop(state);
             let reply = serde_json::json!({
                 "kind": kind,
@@ -453,7 +452,6 @@ impl AppRuntime {
         {
             let mut state = self.lock();
             state.companion.sequence = Some(request.sequence);
-            state.companion.browser = Some("browser".into());
             state.provider_chooser.reconcile(vec![tab]);
         }
         let reply = serde_json::json!({
@@ -517,6 +515,26 @@ fn write_companion(stream: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
     stream.flush()
 }
 
+/// The browser name shown in Settings. Only the three browsers this build
+/// knows are echoed; anything else — including a client string an attacker
+/// made up to look privileged — becomes "unknown", and nothing authorizes on
+/// it. Kept short so a status row can never be pushed out of shape.
+fn sanitized_browser(report: Option<&str>) -> String {
+    const KNOWN: [(&str, &str); 3] = [
+        ("chrome", "Chrome"),
+        ("edge", "Edge"),
+        ("safari", "Safari"),
+    ];
+    match report.map(str::trim) {
+        Some(value) if value.len() <= 16 => KNOWN
+            .iter()
+            .find(|(name, _)| value.eq_ignore_ascii_case(name))
+            .map(|(_, label)| label.to_string())
+            .unwrap_or_else(|| "unknown".to_string()),
+        _ => "unknown".to_string(),
+    }
+}
+
 fn refuse(kind: &str, error: CompanionErrorCode) -> Vec<u8> {
     // Naming the capability is what lets the extension switch off one control
     // and keep the rest, instead of guessing from an error string.
@@ -551,12 +569,22 @@ mod tests {
     }
 
     fn paired(runtime: &AppRuntime, code: &str) -> ([u8; 32], u64) {
-        let hello = serde_json::json!({
+        paired_as(runtime, code, None)
+    }
+
+    /// Pair as a specific browser would, optionally naming it. The handshake is
+    /// the only frame that carries `browser`, so it is the only one that can
+    /// change what Settings displays.
+    fn paired_as(runtime: &AppRuntime, code: &str, browser: Option<&str>) -> ([u8; 32], u64) {
+        let mut hello = serde_json::json!({
             "kind": "handshake",
             "sequence": 1,
             "version": PROTOCOL_VERSION,
             "code": code,
         });
+        if let Some(name) = browser {
+            hello["browser"] = serde_json::Value::String(name.to_string());
+        }
         let reply = runtime.handle_companion_frame(&serde_json::to_vec(&hello).unwrap());
         let value: serde_json::Value = serde_json::from_slice(&reply).unwrap();
         assert_eq!(value["ok"], serde_json::Value::Bool(true), "{value}");
@@ -1192,6 +1220,70 @@ mod tests {
         let status = runtime.companion_status();
         assert!(status.listening, "the listener died");
         assert!(status.pairing_code.is_none(), "a burned code came back");
+        runtime.companion_stop();
+    }
+
+    /// The handshake may name its browser; Settings displays it. The name is
+    /// display text only — never an authorization input — so unknown values are
+    /// neutralized rather than echoed, and a lying client gains nothing.
+    #[test]
+    fn the_handshake_records_which_browser_paired_and_shows_it_sanitized() {
+        for (reported, shown) in [
+            ("safari", "Safari"),
+            ("EDGE", "Edge"),
+            ("chrome", "Chrome"),
+            ("opera", "unknown"),
+            ("', 42, '", "unknown"),
+        ] {
+            let (runtime, code) = companion_ready("netflix");
+            let (_secret, _sequence) = paired_as(&runtime, &code, Some(reported));
+            assert_eq!(
+                runtime.companion_status().browser.as_deref(),
+                Some(shown),
+                "browser {reported} must display as {shown}"
+            );
+            runtime.companion_stop();
+        }
+        // A handshake without a name stays "unknown" instead of a placeholder.
+        let (runtime, code) = companion_ready("netflix");
+        let (_secret, _sequence) = paired_as(&runtime, &code, None);
+        assert_eq!(runtime.companion_status().browser.as_deref(), Some("unknown"));
+        runtime.companion_stop();
+    }
+
+    /// A paired client may not restate its browser on ordinary frames: identity
+    /// is fixed at pairing, and a mid-session frame cannot relabel itself.
+    #[test]
+    fn ordinary_frames_cannot_change_the_reported_browser() {
+        let (runtime, code) = companion_ready("netflix");
+        let (secret, sequence) = paired_as(&runtime, &code, Some("chrome"));
+        assert_eq!(
+            command(
+                &runtime,
+                &secret,
+                sequence + 1,
+                "reportContent",
+                serde_json::json!({
+                    "url": "https://www.netflix.com/watch/80181170",
+                    "title": "A Real Series",
+                    "tabId": 12,
+                }),
+            )["ok"],
+            serde_json::Value::Bool(true)
+        );
+        let reply = command(
+            &runtime,
+            &secret,
+            sequence + 2,
+            "reportPlayback",
+            serde_json::json!({ "tabId": 12, "browser": "safari" }),
+        );
+        assert_eq!(reply["ok"], serde_json::Value::Bool(true), "{reply}");
+        assert_eq!(
+            runtime.companion_status().browser.as_deref(),
+            Some("Chrome"),
+            "a later frame must not relabel the browser"
+        );
         runtime.companion_stop();
     }
 }

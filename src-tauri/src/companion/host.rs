@@ -45,6 +45,11 @@ pub struct CompanionRequest {
     pub title: Option<String>,
     #[serde(default)]
     pub paused: Option<bool>,
+    /// Which browser the extension runs in, as the extension reports it
+    /// (`chrome`, `edge`, `safari`). Display only: authorization never reads it,
+    /// so a lying client gains nothing. Stored sanitized and bounded.
+    #[serde(default)]
+    pub browser: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -337,6 +342,7 @@ mod tests {
             duration_ms: None,
             title: None,
             paused: None,
+            browser: None,
         };
         message.token = token_for(secret, sequence, kind, &canonical_payload(&message));
         message
@@ -574,6 +580,7 @@ mod tests {
             duration_ms: None,
             title: None,
             paused: None,
+            browser: None,
         };
         assert_eq!(
             authorize_handshake(&hello(Some(&code), 1), &code, 256).unwrap(),

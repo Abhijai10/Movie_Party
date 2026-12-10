@@ -6,8 +6,8 @@
 // targeted here; `browser` is preferred where a polyfill or Safari injected it,
 // so the same callback-based calls keep working.
 
-import { createCompanion } from "./core/companion.js";
+import { createCompanion, detectBrowser } from "./core/companion.js";
 
 const api = globalThis.browser ?? globalThis.chrome;
 
-createCompanion(api).start();
+createCompanion(api, { browser: detectBrowser() }).start();

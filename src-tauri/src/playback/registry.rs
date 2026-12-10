@@ -115,8 +115,8 @@ pub fn descriptor(kind: AdapterKind) -> AdapterDescriptor {
         ),
         AdapterKind::GenericWeb => (AdapterAvailability::Available, "web <video> element"),
         AdapterKind::SafariCompanion => (
-            AdapterAvailability::Unavailable("no Safari companion ships yet"),
-            "Safari companion (future)",
+            AdapterAvailability::Scaffolding,
+            "Safari companion (packaged web extension)",
         ),
     };
     AdapterDescriptor {
@@ -301,10 +301,10 @@ mod tests {
             AdapterAvailability::Scaffolding
         );
         match descriptor(AdapterKind::SafariCompanion).availability {
-            AdapterAvailability::Unavailable(reason) => {
-                assert!(!reason.is_empty(), "an unavailable adapter must say why")
-            }
-            other => panic!("Safari must be Unavailable, got {other:?}"),
+            // M7A ships the Safari package and bridge; the pairing path is
+            // exercised by tests, not yet by a real two-device run.
+            AdapterAvailability::Scaffolding => {}
+            other => panic!("Safari must be Scaffolding, got {other:?}"),
         }
     }
 
