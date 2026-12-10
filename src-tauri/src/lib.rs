@@ -3,6 +3,7 @@ pub mod call;
 pub mod capture;
 pub mod chat;
 pub mod companion;
+pub mod continue_watching;
 pub mod encode;
 pub mod friends;
 pub mod identity;
@@ -23,7 +24,6 @@ pub mod storage;
 pub mod sync;
 pub mod tailscale_access;
 pub mod telemetry;
-pub mod continue_watching;
 pub mod watchlist;
 
 pub const APP_NAME: &str = "Movie Party";
