@@ -215,4 +215,18 @@ describe("companion service worker", () => {
     expect(reply.error).toBe("MalformedFrame");
     expect(typeof reply.guidance).toBe("string");
   });
+
+  it("binds to the browser namespace the host provides, not only chrome", async () => {
+    // Safari and polyfilled builds expose the same API as `browser`. The worker
+    // must take whichever exists, so a stub is set on `browser` and `chrome` is
+    // deliberately left undefined.
+    const { text } = urlCharSecret();
+    mock = chromeStub({ nativeReply: handshakeReply(text) });
+    vi.stubGlobal("browser", mock.chrome);
+    await import("./background.js");
+    const reply = await mock.ask({ type: "PAIR", code: "ABCD2345" });
+    expect(reply.ok).toBe(true);
+    expect(reply.phase).toBe("READY");
+    expect(mock.sent[0].host).toBe("desktop.movieparty.companion");
+  });
 });

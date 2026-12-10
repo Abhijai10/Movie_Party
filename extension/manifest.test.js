@@ -7,9 +7,15 @@ import { describe, expect, it } from "vitest";
 // under "/Volumes/T7 Shield/".
 const root = fileURLToPath(new URL(".", import.meta.url));
 const manifest = JSON.parse(readFileSync(join(root, "manifest.json"), "utf8"));
-const sources = readdirSync(root)
+const sources = [
+  ...readdirSync(root),
+  ...readdirSync(join(root, "core")).map((name) => `core/${name}`),
+]
   .filter((name) => name.endsWith(".js") && !name.endsWith(".test.js"))
-  .map((name) => ({ name, text: readFileSync(join(root, name), "utf8") }));
+  .map((name) => ({
+    name,
+    text: readFileSync(join(root, name), "utf8"),
+  }));
 
 /**
  * The privacy promises are only real if the shipped files cannot break them, so
