@@ -44,3 +44,28 @@ describe("friend invitation integrity", () => {
     expect(bridge).toContain('invoke<StoredFriend>("accept_friend_invitation"');
   });
 });
+
+/**
+ * The lobby's "invite a friend" list ranks friends by whether Movie Party can
+ * reach them right now. Passing `peers` — `null` included — switches off the
+ * card's own tailnet reading, so the host saw "presence unknown" for everyone
+ * and had no way to tell who was reachable before sending the room link.
+ */
+describe("lobby invite-a-friend presence", () => {
+  it("leaves the peer reading to the card so reachability is real", () => {
+    const lobby = code(readFileSync("src/views/LobbyView.tsx", "utf8"));
+    const tag = lobby.match(/<PartyInviteFriends[\s\S]*?\/>/)?.[0] ?? "";
+    expect(tag, "the lobby must render the invite-a-friend card").not.toBe("");
+    expect(tag).not.toContain("peers=");
+  });
+
+  it("still loads its own reading and keeps unknown when that read fails", () => {
+    const card = code(readFileSync("src/components/mp/PartyInviteFriends.tsx", "utf8"));
+    expect(card).toContain("peersProp !== undefined");
+    expect(card).toContain("tailnetPeers()");
+    // A failed read must not be written into the peer state: that would look like "offline".
+    const catchBlock = card.match(/\.catch\(\(\) => \{[\s\S]*?\}\)/)?.[0] ?? "";
+    expect(catchBlock).not.toBe("");
+    expect(catchBlock).not.toContain("setLoadedPeers");
+  });
+});

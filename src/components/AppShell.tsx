@@ -60,6 +60,11 @@ import {
 } from "../hooks/usePartyRevalidation";
 import { useUpcomingSchedules } from "../hooks/useUpcomingSchedules";
 import { parseMoviePartyInvite } from "../invites/deepLinks";
+import {
+  classifyInviteLink,
+  rememberPendingRoomInvite,
+  routeInviteTarget,
+} from "../invites/linkRouting";
 import { GuestScheduleAccept } from "./mp/GuestScheduleAccept";
 import { RetentionPrompt } from "./mp/RetentionPrompt";
 import { CinemaView } from "../views/CinemaView";
@@ -340,30 +345,29 @@ function AppShellContent({
       // A deep link is the user choosing a destination, so any in-flight
       // create/join attempt is abandoned (MP-05).
       abandonFlows();
-      // Friend invites open the Friends tab and are accepted there — the
-      // payload names the inviter so they land in the list directly.
-      if (rawInvite.trim().toLowerCase().startsWith("movieparty://friend/")) {
+      // One classifier for both link kinds (M4B): applying a friend link
+      // closes any room route, and applying a room link clears the friend
+      // route, so a late or out-of-order link cannot leave both half-open.
+      const route = routeInviteTarget(classifyInviteLink(rawInvite));
+
+      if (route.screen === "FRIENDS") {
         setDevScreen(null);
         setLocalScreen("FRIENDS");
-        setPendingFriendInvite(rawInvite.trim());
+        setPendingInvite(route.roomInvite);
+        setJoinError(route.error);
+        setJoinFailureCode(null);
+        setPendingFriendInvite(route.friendInvite);
         return;
       }
-      const parsed = parseMoviePartyInvite(rawInvite);
+
+      setPendingFriendInvite(route.friendInvite);
       setDevScreen(null);
       setLocalScreen(null);
       setCallTileSession(createCallTileSessionState());
-
-      if (!parsed.ok) {
-        setPendingInvite(rawInvite.trim());
-        setJoinError(parsed.message);
-        setJoinFailureCode(null);
-        runSnapshotCommand(showJoinParty, "Movie Party could not open the join screen.");
-        return;
-      }
-
-      setPendingInvite(parsed.invite);
-      setJoinError(null);
+      setPendingInvite(route.roomInvite);
+      setJoinError(route.error);
       setJoinFailureCode(null);
+      rememberPendingRoomInvite(route.remember);
       runSnapshotCommand(showJoinParty, "Movie Party could not open the join screen.");
     },
     [abandonFlows, runSnapshotCommand],
@@ -1070,6 +1074,10 @@ function AppShellContent({
           onPendingInviteConsumed={() => {
             setPendingFriendInvite(null);
           }}
+          readiness={tailscaleReadiness}
+          onRecheckNetwork={() => {
+            void refreshConnectivity();
+          }}
         />
         {debugHudEnabled ? <DebugHud snapshot={snapshot} /> : null}
       </>
@@ -1211,6 +1219,7 @@ function AppShellContent({
           error={commandError}
           callTileSession={callTileSession}
           onCallTileSessionChange={setCallTileSession}
+          friends={friends}
         />
         {pendingGuestSchedule != null ? (
           <GuestScheduleAccept

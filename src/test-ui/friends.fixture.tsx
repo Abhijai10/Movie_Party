@@ -65,6 +65,36 @@ const friends: StoredFriend[] = [
     lastLatencyMs: 18,
     connectionState: "MOVIE_PARTY_VERIFIED",
   },
+  {
+    peerKey: "sam.tailc930b7.ts.net.",
+    displayName: "Sam",
+    ip: "100.64.0.57",
+    addedAtMs: now - 9 * 24 * 60 * 60 * 1000,
+    lastVerifiedAtMs: now - 2 * 24 * 60 * 60 * 1000,
+    lastPath: "peerRelay",
+    lastLatencyMs: 74,
+    connectionState: "TAILSCALE_JOINED",
+  },
+  {
+    peerKey: "nadia.tailc930b7.ts.net.",
+    displayName: "Nadia",
+    ip: null,
+    addedAtMs: now - 30 * 60 * 1000,
+    lastVerifiedAtMs: null,
+    lastPath: null,
+    lastLatencyMs: null,
+    connectionState: "INVITED",
+  },
+  {
+    peerKey: "vik.tailc930b7.ts.net.",
+    displayName: "Vik",
+    ip: "100.64.0.88",
+    addedAtMs: now - 14 * 24 * 60 * 60 * 1000,
+    lastVerifiedAtMs: null,
+    lastPath: null,
+    lastLatencyMs: null,
+    connectionState: "TAILSCALE_JOINED",
+  },
 ];
 
 const pseudoQr = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 21 21" shape-rendering="crispEdges"><rect width="21" height="21" fill="#fff"/><path fill="#000" d="M1 1h7v7H1zM13 1h7v7h-7zM1 13h7v7H1zM4 4h1v1H4zM16 4h1v1h-1zM4 16h1v1H4zM9 9h1v1H9zM11 9h1v1h-1zM13 11h2v2h-2zM16 13h1v1h-1zM18 16h2v2h-2zM9 13h1v1H9zM11 16h1v1h-1zM14 18h1v1h-1z"/></svg>`;
@@ -82,6 +112,14 @@ function Fixture(): JSX.Element {
       onFriendsChanged={setFriendList}
       pendingInvite={null}
       onPendingInviteConsumed={() => {}}
+      readiness={{
+        state: "READY",
+        code: null,
+        ip: "100.64.0.10",
+        deviceName: "abhi-macbook",
+        message: "This device is on the private network.",
+      }}
+      onRecheckNetwork={() => {}}
     />
   );
 }
@@ -91,9 +129,25 @@ mockIPC((command, payload) => {
     case "refresh_friend_states":
       return friends;
     case "tailnet_peers":
-      return { candidates: [], saved: friends };
+      return {
+        candidates: [
+          {
+            peerKey: "priya.tailc930b7.ts.net.",
+            displayName: "Priya",
+            ip: "100.64.0.42",
+            online: true,
+            path: "direct",
+          },
+        ],
+        saved: friends,
+      };
     case "friendship_states":
-      return [["priya.tailc930b7.ts.net.", "ACCEPTED"]];
+      return [
+        ["priya.tailc930b7.ts.net.", "ACCEPTED"],
+        ["sam.tailc930b7.ts.net.", "ACCEPTED"],
+        ["nadia.tailc930b7.ts.net.", "ACCEPTED"],
+        ["vik.tailc930b7.ts.net.", "BLOCKED"],
+      ];
     case "outgoing_friend_invites":
       return [liveInvite, addressedOutgoing, olderOutgoing]
         .filter((invite) => !revoked.has(invite.nonce))
@@ -113,7 +167,7 @@ mockIPC((command, payload) => {
       return { ...liveInvite, nonce };
     }
     case "preview_friend_invite":
-      throw new Error("That invitation has expired. Ask for a fresh link.");
+      throw new Error("MP-FRIEND-004: that invitation has expired");
     case "revoke_friend_invite": {
       const args = payload as { nonce?: string } | undefined;
       if (args?.nonce != null) revoked.add(args.nonce);

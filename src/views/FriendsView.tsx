@@ -3,6 +3,8 @@ import { motion } from "framer-motion";
 import {
   ArrowLeft,
   Check,
+  ChevronRight,
+  ExternalLink,
   Link2Off,
   Loader2,
   Pencil,
@@ -12,6 +14,8 @@ import {
   Trash2,
   UserPlus,
   Users,
+  Wifi,
+  WifiOff,
   X,
 } from "lucide-react";
 import { CinemaButton } from "../components/mp/CinemaButton";
@@ -46,6 +50,7 @@ import {
   type IncomingInvite,
   type StoredFriend,
   type TailnetPeersView,
+  type TailscaleReadiness,
 } from "../backend/appRuntime";
 import {
   FRIENDSHIP_LABELS,
@@ -55,6 +60,10 @@ import {
   invitePrompt,
   removalWarning,
 } from "../invites/friendship";
+import { friendSections, networkSummaryCopy } from "../invites/friendSections";
+
+export const NETWORK_HELP_URL = "https://tailscale.com/download";
+export const NETWORK_SHARING_URL = "https://tailscale.com/kb/1084/sharing";
 
 /**
  * Friends — the trust surface, kept separate from reachability:
@@ -85,6 +94,10 @@ type FriendsViewProps = {
    */
   pendingInvite: string | null;
   onPendingInviteConsumed: () => void;
+  /** Live private-network reading. `null` means "checking", not "broken". */
+  readiness?: TailscaleReadiness | null;
+  /** Re-read the private network after the user acts outside the app. */
+  onRecheckNetwork?: () => void;
 };
 
 export function FriendsView({
@@ -94,7 +107,10 @@ export function FriendsView({
   onFriendsChanged,
   pendingInvite,
   onPendingInviteConsumed,
+  readiness = null,
+  onRecheckNetwork,
 }: FriendsViewProps) {
+  const [troubleshooting, setTroubleshooting] = useState(false);
   const [invite, setInvite] = useState<SentInvite | null>(null);
   const [inviteError, setInviteError] = useState<string | null>(null);
   /** Links we issued that nobody has accepted yet (state "created", not "delivered"). */
@@ -406,6 +422,13 @@ export function FriendsView({
     }
   };
 
+  const sections = friendSections(friends, peers, trust);
+  const network = networkSummaryCopy(readiness?.state ?? null);
+  const orderedEntries = sections.flatMap((section) => [
+    { kind: "header" as const, section },
+    ...section.friends.map((friend) => ({ kind: "friend" as const, friend })),
+  ]);
+
   return (
     <div className="relative w-full min-h-screen flex flex-col" data-testid="friends-screen">
       <div className="fixed inset-0 pointer-events-none">
@@ -447,7 +470,7 @@ export function FriendsView({
           <p className="mt-3 text-white/50 text-sm max-w-lg leading-relaxed">
             Share your link — your friend scans the QR or opens it on a device with Movie Party.
             Movie Party cannot see whether your messaging app delivered it: they appear here only
-            after they accept, under a name you can edit. No addresses, no tailnet jargon.
+            after they accept, under a name you can edit.
           </p>
 
           {notice != null ? (
@@ -691,10 +714,6 @@ export function FriendsView({
                   <p className="mt-3 text-base text-white/90">{invitePrompt(incoming)}</p>
                   <dl className="mt-3 grid gap-1.5 text-[12px] text-white/55">
                     <div className="flex flex-wrap gap-2">
-                      <dt className="tracking-[0.2em] uppercase text-white/40">Device</dt>
-                      <dd className="font-mono-mp break-all">{incoming.peerKey}</dd>
-                    </div>
-                    <div className="flex flex-wrap gap-2">
                       <dt className="tracking-[0.2em] uppercase text-white/40">Identity</dt>
                       <dd className="font-mono-mp">{incoming.fingerprint}</dd>
                     </div>
@@ -750,17 +769,153 @@ export function FriendsView({
                 </span>
               </div>
 
-              {friends.length === 0 ? (
-                <p
-                  className="mt-4 text-sm leading-relaxed text-white/45"
-                  data-testid="friends-empty"
-                >
-                  No friends yet. Share your link above — once they accept it on their own device,
-                  they'll appear here with a name you can edit.
+              <div
+                className="mt-4 rounded-xl border border-white/10 bg-white/[0.02] px-4 py-3.5"
+                data-testid="friends-network-card"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span
+                    className="flex items-center gap-2 text-sm text-white/80"
+                    data-testid="friends-network-label"
+                  >
+                    {network.tone === "ready" ? (
+                      <Wifi className="w-4 h-4 text-emerald-300/80" />
+                    ) : network.tone === "off" ? (
+                      <WifiOff className="w-4 h-4 text-amber-200/80" />
+                    ) : (
+                      <RefreshCw className="w-4 h-4 animate-spin text-white/50" />
+                    )}
+                    {network.label}
+                  </span>
+                  {onRecheckNetwork ? (
+                    <button
+                      type="button"
+                      onClick={onRecheckNetwork}
+                      className="text-[10px] tracking-widest uppercase text-white/55 hover:text-white transition"
+                      data-testid="friends-network-recheck"
+                    >
+                      Check again
+                    </button>
+                  ) : null}
+                </div>
+                <p className="mt-1 text-[11px] text-white/45" data-testid="friends-network-detail">
+                  {network.detail}
                 </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTroubleshooting((open) => !open);
+                  }}
+                  aria-expanded={troubleshooting}
+                  className="mt-2 flex items-center gap-1 text-[10px] tracking-widest uppercase text-white/45 hover:text-white/75 transition"
+                  data-testid="friends-network-troubleshoot"
+                >
+                  {troubleshooting ? "Hide network details" : "Troubleshooting"}
+                  <ChevronRight
+                    className={`w-3 h-3 transition-transform ${troubleshooting ? "rotate-90" : ""}`}
+                  />
+                </button>
+                {troubleshooting ? (
+                  <div
+                    className="mt-3 space-y-2 rounded-lg border border-white/10 bg-black/20 px-3.5 py-3 text-[11px] text-white/55"
+                    data-testid="friends-network-details"
+                  >
+                    <p>
+                      Status:{" "}
+                      <span className="font-mono-mp text-white/75">
+                        {readiness?.state ?? "reading"}
+                      </span>
+                    </p>
+                    <p>
+                      This device:{" "}
+                      <span className="font-mono-mp text-white/75">
+                        {readiness?.deviceName ?? "—"}
+                      </span>
+                    </p>
+                    <p>
+                      Address:{" "}
+                      <span className="font-mono-mp text-white/75">{readiness?.ip ?? "—"}</span>
+                    </p>
+                    {readiness?.message ? <p>{readiness.message}</p> : null}
+                    <div className="flex flex-wrap gap-3 pt-1">
+                      {onRecheckNetwork ? (
+                        <button
+                          type="button"
+                          onClick={onRecheckNetwork}
+                          className="underline underline-offset-2 hover:text-white"
+                          data-testid="friends-network-details-recheck"
+                        >
+                          Recheck now
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void openTailscaleSetup("OPEN_APP");
+                        }}
+                        className="underline underline-offset-2 hover:text-white"
+                        data-testid="friends-network-open-app"
+                      >
+                        Open network app
+                      </button>
+                      <a
+                        href={NETWORK_HELP_URL}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 underline underline-offset-2 hover:text-white"
+                        data-testid="friends-network-help-link"
+                      >
+                        Install on this device <ExternalLink className="w-3 h-3" />
+                      </a>
+                      <a
+                        href={NETWORK_SHARING_URL}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 underline underline-offset-2 hover:text-white"
+                        data-testid="friends-network-sharing-link"
+                      >
+                        Share this device <ExternalLink className="w-3 h-3" />
+                      </a>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+
+              {friends.length === 0 ? (
+                <div className="mt-4 space-y-2" data-testid="friends-empty">
+                  <p className="text-sm text-white/60">No friends yet. One link is all it takes:</p>
+                  <ol className="space-y-1.5 text-sm leading-relaxed text-white/45">
+                    <li>1. Your invitation link above is ready — copy it or show the QR.</li>
+                    <li>2. Send it to them in any chat app and ask them to open it.</li>
+                    <li>
+                      3. They review and approve it on their device. Movie Party sets up the
+                      private connection once, then they appear here.
+                    </li>
+                  </ol>
+                </div>
               ) : (
                 <ul className="mt-4 space-y-3 friends-scroll">
-                  {friends.map((friend) => {
+                  {orderedEntries.map((entry) => {
+                    if (entry.kind === "header") {
+                      return (
+                        <li
+                          key={`section-${entry.section.id}`}
+                          className="list-none pt-2"
+                          data-testid={`friends-section-${entry.section.id}`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] tracking-[0.22em] uppercase text-white/55">
+                              {entry.section.title}
+                            </span>
+                            <span className="text-[10px] tracking-widest uppercase text-white/35">
+                              {String(entry.section.friends.length)}
+                            </span>
+                          </div>
+                          <p className="mt-0.5 text-[11px] text-white/35">{entry.section.hint}</p>
+                        </li>
+                      );
+                    }
+                    const friend = entry.friend;
                     const status = friendStatusFor(friend, candidateOnlineFor(friend, peers));
                     const renaming = renamingKey === friend.peerKey;
                     const busy = busyKey === friend.peerKey;
