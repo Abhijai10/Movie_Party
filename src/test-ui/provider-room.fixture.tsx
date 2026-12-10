@@ -75,6 +75,7 @@ const initial: AppSnapshot = {
     url: "https://www.youtube.com/watch?v=abcdefghijk",
     state: "AUTH_REQUIRED · Sign in on the provider's Chrome page, then open the host's title",
     readiness: "LOGIN_REQUIRED",
+    manualSync: false,
   },
   providerContent: {
     selection: {
@@ -143,7 +144,12 @@ const initial: AppSnapshot = {
 };
 mockWindows("main");
 let fail = false;
-mockIPC((command) => {
+// §M5B: the IPC mock lives outside React, so the component publishes its current
+// snapshot here and the manual-sync answer carries the *current* fixture state
+// (role, provider), not the initial one — otherwise the click would silently
+// throw the view back to the guest/YouTube screen.
+const current = { snapshot: initial };
+mockIPC((command, payload) => {
   if (command === "retry_room_provider") {
     if (fail)
       throw new Error("Fixture: managed Chrome is unavailable. Retry after installing Chrome.");
@@ -164,12 +170,52 @@ mockIPC((command) => {
   if (command === "get_provider_capabilities") {
     return [];
   }
+  // §M5B: the manual-sync switch is a real command; answer it so the banner and
+  // its "resume" control can be exercised instead of throwing. The answer must
+  // carry the *current* fixture state (role, provider), not the initial one, or
+  // the click would silently throw the view back to the guest/YouTube screen.
+  if (command === "set_provider_manual_sync") {
+    const enabled = Boolean((payload as { enabled?: boolean } | undefined)?.enabled);
+    return { ...current.snapshot, provider: { ...current.snapshot.provider, manualSync: enabled } };
+  }
   throw new Error(`Unexpected fixture IPC: ${command}`);
 });
 function Fixture() {
   const [cinemaRecovery, setCinemaRecovery] = useState(false);
   const [snapshot, setSnapshot] = useState(initial);
+  current.snapshot = snapshot;
   const [call, setCall] = useState({ ...createCallTileSessionState(), isHidden: true });
+  // §M5B: host-only provider controls were unreachable in a real session because
+  // the snapshot emitted "Host" while the UI compares "HOST". This toggle renders
+  // that path, so the host view is exercised and not just the guest one.
+  const asHost = snapshot.room.role === "HOST";
+  const withRole = (role: "HOST" | "GUEST"): AppSnapshot => ({
+    ...snapshot,
+    room: { ...snapshot.room, role },
+  });
+  // The manual-sync switch only exists for the managed-browser providers, so the
+  // fixture can also swap YouTube for Netflix to reach that control.
+  const managed = snapshot.providerContent?.selection?.provider === "netflix";
+  const withProvider = (provider: "youtube" | "netflix"): AppSnapshot => {
+    const content = snapshot.providerContent;
+    if (!content?.selection) return snapshot;
+    const netflix = provider === "netflix";
+    return {
+      ...snapshot,
+      providerContent: {
+        ...content,
+        selection: {
+          ...content.selection,
+          provider,
+          content_id: netflix ? "80100172" : "abcdefghijk",
+          canonical_url: netflix
+            ? "https://www.netflix.com/watch/80100172"
+            : "https://www.youtube.com/watch?v=abcdefghijk",
+          title: netflix ? "Fixture title — isolated" : "Selected video — isolated fixture",
+        },
+      },
+    };
+  };
   return (
     <>
       <style>{`
@@ -241,6 +287,20 @@ function Fixture() {
           }}
         >
           Toggle cinema recovery
+        </button>
+        <button
+          onClick={() => {
+            setSnapshot(withRole(asHost ? "GUEST" : "HOST"));
+          }}
+        >
+          {asHost ? "View as guest" : "View as host"}
+        </button>
+        <button
+          onClick={() => {
+            setSnapshot(withProvider(managed ? "youtube" : "netflix"));
+          }}
+        >
+          {managed ? "Use YouTube content" : "Use Netflix content"}
         </button>
       </aside>
     </>

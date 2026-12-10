@@ -205,6 +205,8 @@ export type AppSnapshot = {
     url: string | null;
     state: string;
     readiness: ProviderReadiness;
+    /** M5B: labeled limited mode — position reported, provider never commanded. */
+    manualSync: boolean;
   };
   chat: Array<{
     id: string;
@@ -1102,6 +1104,11 @@ export async function listenToSnapshots(
 
 export async function retryRoomProvider(): Promise<AppSnapshot> {
   return invoke<AppSnapshot>("retry_room_provider");
+}
+
+/** M5B: the host's explicitly labeled limited mode. */
+export async function setProviderManualSync(enabled: boolean): Promise<AppSnapshot> {
+  return invoke<AppSnapshot>("set_provider_manual_sync", { enabled });
 }
 
 export async function focusProviderPlayback(): Promise<AppSnapshot> {

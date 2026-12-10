@@ -3,6 +3,7 @@ import {
   getProviderCapabilities,
   openProviderBrowser,
   retryRoomProvider,
+  setProviderManualSync,
   type AppSnapshot,
   type ProviderCapability,
 } from "../backend/appRuntime";
@@ -61,6 +62,57 @@ export function ProviderRoomStatus({
         Seek precision and synchronization depend on the provider. Provider playback is not yet
         verified across devices.
       </p>
+      {snapshot.provider.manualSync ? (
+        <div className="provider-manual-sync" role="status">
+          <p>
+            <strong>Manual sync (limited).</strong> Movie Party reports both positions but does not
+            control either player. Match the host by hand — pause and seek in Chrome when the room
+            does.
+          </p>
+          {snapshot.room.role === "HOST" && (
+            <CinemaButton
+              variant="neutral"
+              disabled={busy}
+              onClick={() => {
+                setBusy(true);
+                setError(null);
+                void setProviderManualSync(false)
+                  .then(onSnapshot)
+                  .catch((reason: unknown) => {
+                    setError(String(reason));
+                  })
+                  .finally(() => {
+                    setBusy(false);
+                  });
+              }}
+            >
+              Resume automatic sync
+            </CinemaButton>
+          )}
+        </div>
+      ) : (
+        snapshot.room.role === "HOST" &&
+        companionProvider && (
+          <CinemaButton
+            variant="neutral"
+            disabled={busy}
+            onClick={() => {
+              setBusy(true);
+              setError(null);
+              void setProviderManualSync(true)
+                .then(onSnapshot)
+                .catch((reason: unknown) => {
+                  setError(String(reason));
+                })
+                .finally(() => {
+                  setBusy(false);
+                });
+            }}
+          >
+            Switch to manual sync
+          </CinemaButton>
+        )
+      )}
       {content.gestureRequired && !snapshot.youtube?.enabled && <ProviderGestureControl />}
       <p>
         Use your own provider account in managed Chrome. Both players must match before playback.

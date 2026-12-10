@@ -76,6 +76,7 @@ const initial: AppSnapshot = {
     url: "https://www.youtube.com/watch?v=abcdefghijk",
     state: "AUTH_REQUIRED · Sign in on the provider's Chrome page, then open the host's title",
     readiness: "LOGIN_REQUIRED",
+    manualSync: false,
   },
   providerContent: {
     selection: {

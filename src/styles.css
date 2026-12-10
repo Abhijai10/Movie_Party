@@ -6036,6 +6036,15 @@ input[type="range"].mp-range::-webkit-slider-thumb {
   color: #f4f1fa;
   font-weight: 600;
 }
+.provider-manual-sync {
+  border: 1px solid rgba(244, 241, 250, 0.28);
+  border-radius: 12px;
+  padding: 10px 12px;
+  color: #f4f1fa;
+}
+.provider-manual-sync p {
+  margin: 0 0 8px;
+}
 @media (max-width: 1050px) {
   .provider-content-preview {
     grid-template-columns: 1fr;
