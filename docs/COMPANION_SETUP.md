@@ -11,16 +11,25 @@ built for the case where a provider works better in your normal profile.
 
 | | |
 |---|---|
-| **Can** | Recognise the provider tab you choose, report the title and the playback position of that tab |
-| **Cannot** | Play, pause or seek for you; move your tabs; read any tab you did not choose; read cookies, passwords, auth headers or history |
+| **Can** | Recognise the provider tab you choose, report the title, playback position, duration and buffer of that tab, and play, pause or seek that tab's player |
+| **Cannot** | Move your tabs, open a title for you, change playback speed, read any tab you did not choose, read cookies, passwords, auth headers or history |
 | **Default** | Off. Movie Party never starts the listener, installs a host, or loads an extension by itself |
 
-Playback control and navigation are switched off in the protocol itself, with the
-reason shown in Settings, because neither has ever been observed working on a real
-provider page. Nothing pretends to work.
+Opening a title in your browser stays switched off in the protocol itself, with the
+reason shown in Settings: choosing a tab and operating the player in it is one
+consent, and pointing your browser at an address is a different one.
 
-**The companion has not been verified against a real provider page or a second
-device.** If it fails, use managed Chrome — that path is the supported one.
+**Playback control is new in M7B.** It is applied to the tab's own `<video>` or
+`<audio>` element, so it works on any page whose player is a standard media
+element — YouTube and plain HTML5 pages included. A provider that plays inside a
+cross-origin frame (an embedded player) is a different document and is reported as
+`Unsupported` rather than pretended. A page that refuses the command says so:
+`Blocked` (the browser's autoplay policy wants one click in the tab first),
+`NoMedia`, `NotReady` or `Unsupported`. Movie Party never claims a pause it did not
+get an acknowledgement for.
+
+**Not verified against a real provider account or a second device.** See
+`docs/M7B_REPORT.md` for exactly what ran and what is blocked.
 
 ## Requirements
 
@@ -30,6 +39,40 @@ device.** If it fails, use managed Chrome — that path is the supported one.
 - Movie Party running, with a provider party in progress or about to start.
 - You are already signed in to the provider in that browser. Movie Party never
   handles, stores or automates provider credentials.
+
+## Private beta: what a tester installs
+
+There is no store listing and no signed installer, so a private-beta tester installs
+from a folder. Nothing here is signed on your behalf and nothing asks you to turn off
+a browser or OS protection.
+
+**Chrome / Edge (any supported OS)**
+
+1. `chrome://extensions` → Developer mode on → **Load unpacked** → pick the
+   `extension/` folder from the build you were given.
+2. Movie Party → Settings → Providers → Companion → **Enable** (registers the native
+   messaging host for that browser).
+3. Copy the extension's ID into the host registration prompt if Movie Party asks for
+   it; it is the ID shown on the extension's card.
+4. **Pair**: Movie Party shows a short code, type it in the popup.
+5. Open a provider title, click the extension, **Use this tab**.
+
+**Safari on macOS 16.4+**
+
+Requires Xcode on the tester's machine, because macOS only loads a Safari web
+extension from an app bundle. `scripts/make-safari-extension.sh` builds it; then open
+the app once, enable **Movie Party Companion** in Safari → Settings → Extensions,
+allow only the provider site you are testing with, and pair the same way.
+
+**What testers should expect**
+
+- The popup shows the tab's live clock and buffer; Movie Party's room follows it.
+- If Safari refuses an automatic play, the popup says so and one click in the tab
+  brings it back. Nothing is muted or forced.
+- Removing the extension, or turning its site access off, ends the session; open
+  tabs are not left being read.
+- Reporting what the room does against what the tab does — especially seek and
+  buffering on a slow connection — is the useful feedback in this phase.
 
 ## 1. Load the extension
 
@@ -133,10 +176,16 @@ Party for the session; it is not a secret the app can keep from the browser,
 because the browser is the side that signs. What the protocol has no way to ask for
 is anything else.
 
-The extension and the app must speak the same **protocol version** (currently 2).
+The extension and the app must speak the same **protocol version** (currently 3).
 If you update one, reload/reinstall the other; a mismatch is reported as
 `VersionMismatch` with words, not as silent failures. Updating also requires pairing
 again — the app drops the old session key when it starts with the new version.
+
+Version 3 adds the fields a live player needs — buffered-ahead, readiness, seeking,
+ended, fullscreen, picture-in-picture, how many players the page has, and the
+command acknowledgement — and signs all of them. A pause or a buffer figure rewritten
+in transit would move every guest's clock, so they are covered by the same MAC as
+the URL.
 
 ## 5. Use it
 
@@ -145,8 +194,29 @@ Open your provider title in a normal browser tab on a supported host
 `jiocinema.com`), then click the extension → **Use this tab**.
 
 Nothing is read until that click. A tab on any other site is refused before Movie
-Party sees its address, and the refusal is shown instead of a silent failure. If the
-tab navigates or closes, the session ends and says so.
+Party sees its address, and the refusal is shown instead of a silent failure.
+
+While the session is active, the extension reads that one tab once a second and
+reports its position, duration and buffer; that is what keeps the room in step. When
+Movie Party pauses, seeks or resumes the room, the command travels back on the next
+report, is applied to the tab's player, and is acknowledged — the app records a
+command as delivered only when the page says it applied it.
+
+What you will see in practice:
+
+- **The tab is in fullscreen or picture-in-picture** — the popup says so; the film
+  keeps reporting from either.
+- **Safari blocked an automatic play** — the popup says "press play in the tab once".
+  After that click the tab follows the room again; nothing is muted or forced.
+- **You reload the page or navigate within the provider** — the session re-identifies
+  the tab and keeps going. Navigating off the provider ends the session with
+  `TabChanged`.
+- **The extension's worker was suspended** (Safari does this within seconds) — it
+  wakes on its own alarm, checks the stored tab is still the page you allowed, and
+  resumes. If that tab has navigated away, it refuses to resume it.
+- **You close the tab** — the session ends; nothing keeps reading.
+
+If the tab navigates or closes, the session ends and says so.
 
 ## 6. Remove it
 
@@ -172,7 +242,7 @@ browser; `BLOCKED` names what has to exist before the row can be answered.
 | C1 | Load unpacked, host installed, pairing succeeds | PARTIAL — the worker itself is driven end-to-end with a chrome stub (`extension/background.test.js`: pairing with a base64url key, payload-bound token, sequence resume, refusal handling); a real unpacked extension + packaged app has never been run | — | — | — |
 | C2 | A provider tab is recognised and reported | AUTOMATED (`a_reported_provider_tab_becomes_a_real_selection`, `a_playback_report_updates_the_selected_tab_without_naming_a_url`) — not yet driven from a real extension page | — | — | — |
 | C3 | A non-provider tab is refused and nothing is sent | PASS, AUTOMATED (`off_allowlist_tabs_and_unsupported_providers_are_refused_nothing_stored`, `content_reports_are_limited_to_supported_provider_hosts`) | — | — | — |
-| C4 | Play/pause/seek stay switched off with their reason | PASS, AUTOMATED (`a_capability_the_user_never_granted_stays_switched_off`, `capabilities_that_were_never_observed_stay_switched_off`) | — | — | — |
+| C4 | Play/pause/seek are granted and applied to the tab | PASS, AUTOMATED (M7B: `a_queued_command_rides_out_with_the_next_report_and_settles_on_the_ack`, `a_refused_command_is_recorded_as_refused_and_a_stale_one_is_dropped`, `a_companion_route_reaches_its_sink`; extension `reports the page's real numbers and applies the command the app sends`) | — | — | — |
 | C5 | Extension absent → `ExtensionMissing` wording, not a hang | PARTIAL — the code and its guidance exist and are unit-tested; the in-app wording path (`companionState.test.ts`) has not been seen with the extension genuinely missing | — | — | — |
 | C6 | Permission prompt declined → `PermissionDenied` recovery | BLOCKED — needs a live browser permission prompt | — | — | — |
 | C7 | Tab closed or navigated → `TabChanged`, session ends cleanly | PASS, LIVE (macOS, 2026-10-26, real Chrome: `real_chrome_follows_active_tabs_and_detects_closed_targets`) | — | — | — |
@@ -180,7 +250,15 @@ browser; `BLOCKED` names what has to exist before the row can be answered.
 | C9 | Six bad pairing codes → locked out, new code required | PASS, AUTOMATED (`a_guessed_code_is_cut_off_rather_than_offered_forever`) | — | — | — |
 | C10 | Movie Party closed → ordinary browsing unaffected | BLOCKED — needs a real managed-Chrome session to close under | — | — | — |
 | C11 | Removal leaves no host manifest and no access | PARTIAL — manifest shape and per-browser registration are tested (`the_host_manifest_never_trusts_more_than_one_extension_id`, `the_host_is_registered_for_every_supported_browser_not_just_one`, `unlinking_stops_a_left_behind_extension_from_keep_reporting`); removal from the real profile directories was not inspected | — | — | — |
-| C12 | Selected content reaches the guest over the existing sync path | BLOCKED — needs two devices and a running party | — | — | — |
+| C12 | Selected content reaches the guest over the existing sync path | BLOCKED — needs two devices and a running party |
+| C13 | The injected probe and command on a real page | PASS, LIVE (Chromium, headless, 2026-12-10: `tests/ui/media-probe.html` 17/17 at 390, 768 and 1440 px against a recorded 2 s clip — real duration, seek, pause, buffer, clamp, `NoMedia` and `Unsupported`) |
+| C14 | Current tab resumes after the worker is suspended | PASS, AUTOMATED (`extension/background.test.js`: "keeps the sequence across a worker revival" now resumes the stored tab instead of dropping it) |
+| C15 | A stored tab that navigated away is refused on resume | PASS, AUTOMATED ("drops a stored tab that navigated somewhere else while the worker slept") |
+| C16 | Taking site access away ends the session | PASS, AUTOMATED ("ends the session when the user takes site access away") |
+| C17 | Autoplay refused → `Blocked` copy, never a claimed play | AUTOMATED half only: `ackFromOutcome` maps `NotAllowedError` to `Blocked` and the popup prints the "press play in the tab once" line; the real Safari block was not seen |
+| C18 | A page that refuses a seek says `Unsupported`/`NotReady` | PASS, LIVE (probe fixture: `setRate` → `Unsupported`, seek on a detached player → `NotReady`) |
+| C19 | Safari loads the extension from its containing app | BLOCKED — needs Xcode to build `safari/MoviePartyApp`; this machine has Command Line Tools only, no Xcode |
+| C20 | Two browsers, two devices, one film | BLOCKED — one machine, no second device, no provider account | — | — | — |
 
 ## Run log
 
@@ -191,3 +269,4 @@ browser; `BLOCKED` names what has to exist before the row can be answered.
 | 2026-10-28 | Protocol v2: payload-bound MAC, sequence persistence across worker restarts, `reportPlayback` without a URL, attempt counter saturation. `extension/background.test.js` drives the real service worker with a chrome stub; Rust companions tests re-sign what they send. | Green. A real unpacked extension in a real browser profile is still not part of any run (C1). |
 | — | Anything requiring the extension UI in a real browser profile | Not performed. C1, C6, C10, C12 stay blocked. |
 | 2026-12-10 | M7A: shared core extracted (`extension/core/`), Safari containing app + loopback bridge written (`safari/`), packaging script with a working `--dry-run`, handshake carries the browser name (sanitized, display-only), Settings/popup surface it. vitest 532, extension suite 41, Rust `--lib` companion tests 43 green. | Green. The Safari `.app` build itself needs Xcode, which is absent on this machine — the build step is documented, not executed; no real Safari pairing has been run. |
+| 2026-12-10 | M7B: command channel (protocol v3), injected probe/command (`extension/core/media.js`), one-second tick for the selected tab, worker-resume and permission-revocation teardown, Companion playback route in the coordinator. Rust `--lib` 875 passed / 0 failed / 5 ignored, extension 48 in 7 files, vitest 539 in 48 files. Browser: `tests/ui/media-probe.html` 17/17 at three widths. | Green for everything that can run here. Safari pairing (C19) and any two-device matrix (C20) stay blocked — no Xcode, one machine. See `docs/M7B_REPORT.md`. |
