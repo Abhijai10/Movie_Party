@@ -8676,6 +8676,14 @@ impl AppRuntime {
             tokio::spawn(async move {
                 let mut write_failures: u32 = 0;
                 let mut full_transfer_verified = false;
+                // Edge hashes are re-checked only for chunks that can change
+                // them; see `chunk_touches_source_edges`.
+                let mut edges_verified = false;
+                // One snapshot per 200 ms is enough for a progress bar, and it
+                // keeps the IPC + React render cost off the per-chunk path.
+                let mut last_progress_emit = Instant::now()
+                    .checked_sub(PROGRESS_EMIT_INTERVAL)
+                    .unwrap_or_else(Instant::now);
                 loop {
                     let Some(request) = demand_worker.pop_next() else {
                         demand_worker.notified().await;
@@ -8715,23 +8723,33 @@ impl AppRuntime {
                             match write_result {
                                 Ok(bytes_available) => {
                                     write_failures = 0;
-                                    // Bind what landed in the cache to the
+                                    // Binding what landed in the cache to the
                                     // manifest's content hashes: a host file
                                     // replaced mid-transfer must stop the
                                     // transfer instead of splicing into the
-                                    // guest's copy. Edge regions are checked
-                                    // under the cache lock at bounded cost;
-                                    // the whole-file hash runs once, after
-                                    // the guard is released.
-                                    let integrity = {
+                                    // guest's copy. Re-hashing both 4 MiB
+                                    // edges costs ~5.8 ms per chunk, so once
+                                    // they verify it runs only for the edge
+                                    // chunks themselves (the only writes that
+                                    // can change the verdict); the whole-file
+                                    // hash runs once, after the guard is
+                                    // released.
+                                    let touches_edges =
+                                        crate::media::transfer::chunk_touches_source_edges(
+                                            &manifest_worker,
+                                            u64::from(packet.chunk_index),
+                                        );
+                                    let integrity = if touches_edges || !edges_verified {
                                         let c = cache.lock().await;
                                         verify_source_transfer(&c, &manifest_worker)
+                                    } else {
+                                        Ok(crate::media::transfer::SourceIntegrity::Verified)
                                     };
                                     match integrity {
                                         Ok(
                                             crate::media::transfer::SourceIntegrity::Verified,
-                                        )
-                                        | Ok(
+                                        ) => edges_verified = true,
+                                        Ok(
                                             crate::media::transfer::SourceIntegrity::NotYetContiguous,
                                         ) => {}
                                         Err(error @ TransferError::SourceChanged) => {
@@ -8758,7 +8776,8 @@ impl AppRuntime {
                                         // not fatal.
                                         Err(_) => {}
                                     }
-                                    let cache_complete = cache.lock().await.complete();
+                                    let cache_complete =
+                                        bytes_available == manifest_worker.file_size;
                                     if cache_complete && !full_transfer_verified {
                                         match crate::media::transfer::verify_source_complete(
                                             &cache.lock().await.data_path(),
@@ -8805,7 +8824,13 @@ impl AppRuntime {
                                         // camera ladder re-evaluation
                                         // (movie-first, PRD §41).
                                         evaluate_camera_ladder_locked(&mut state);
-                                        inner.emit(snapshot_from_state(&state));
+                                        if cache_complete
+                                            || last_progress_emit.elapsed()
+                                                >= PROGRESS_EMIT_INTERVAL
+                                        {
+                                            last_progress_emit = Instant::now();
+                                            inner.emit(snapshot_from_state(&state));
+                                        }
                                     }
                                     chunk_wake_worker.notify();
                                     if preload
@@ -8968,6 +8993,12 @@ const HEARTBEAT_FAILURE_THRESHOLD: u8 = 5;
 /// PROTOCOL_SPEC §28 / MASTER_PRD §21: guest buffer-status reporting cadence
 /// while playing.
 const BUFFER_STATUS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Minimum spacing between per-chunk transfer snapshots. Each snapshot crosses
+/// the Tauri IPC boundary and re-renders the shell, so a 50 MB/s transfer with
+/// 1 MiB chunks would otherwise push ~50 renders a second; 200 ms keeps the
+/// progress bar smooth at 5 updates a second.
+const PROGRESS_EMIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Whether `failures` consecutive missed heartbeat acknowledgements should
 /// declare peer/session liveness failure. Pure so the threshold is testable

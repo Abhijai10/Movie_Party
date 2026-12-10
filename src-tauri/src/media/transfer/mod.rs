@@ -402,6 +402,20 @@ pub fn verify_source_transfer(
     })
 }
 
+/// True when writing `index` can change the result of
+/// [`verify_source_transfer`]: the chunk overlaps a leading or trailing
+/// fingerprint edge. Once both edges are verified, re-hashing them for every
+/// other chunk only re-reads bytes that cannot have changed.
+pub fn chunk_touches_source_edges(manifest: &MediaManifest, index: u64) -> bool {
+    if manifest.chunk_count == 0 {
+        return true;
+    }
+    let chunk_size = manifest.chunk_size.max(1);
+    let edge_chunks = FINGERPRINT_EDGE_BYTES.div_ceil(chunk_size);
+    let last = manifest.chunk_count - 1;
+    index < edge_chunks || last.saturating_sub(index) < edge_chunks
+}
+
 /// Hash the fully transferred file and compare with the manifest.
 ///
 /// Reads the data file directly instead of going through the cache so a large
@@ -740,5 +754,42 @@ mod tests {
             chunk_size: 4,
             chunk_count: 2,
         }
+    }
+
+    /// Only chunks overlapping a fingerprint edge can change the verdict, so
+    /// a transfer skips the 2 x 4 MiB re-hash for every interior chunk.
+    #[test]
+    fn only_edge_chunks_can_change_the_source_verdict() {
+        let manifest = MediaManifest {
+            media_id: "edges".to_string(),
+            filename: "movie.bin".to_string(),
+            file_size: 16 * 1024 * 1024,
+            container: None,
+            full_hash: "hash".to_string(),
+            quick_fingerprint: QuickFingerprint {
+                file_size: 16 * 1024 * 1024,
+                first_hash: "first".to_string(),
+                last_hash: "last".to_string(),
+            },
+            chunk_size: 1024 * 1024,
+            chunk_count: 16,
+        };
+        // Edge = 4 MiB = 4 chunks at each end of 16.
+        for index in 0..16u64 {
+            let expected = index < 4 || index >= 12;
+            assert_eq!(
+                super::chunk_touches_source_edges(&manifest, index),
+                expected,
+                "chunk {index}"
+            );
+        }
+        // A tiny file whose edges overlap: every chunk is an edge.
+        let tiny = MediaManifest {
+            file_size: 1024,
+            chunk_count: 1,
+            chunk_size: 1024,
+            ..manifest
+        };
+        assert!(super::chunk_touches_source_edges(&tiny, 0));
     }
 }
