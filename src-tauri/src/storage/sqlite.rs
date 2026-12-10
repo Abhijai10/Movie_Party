@@ -12,7 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::StorageError;
 
-const CURRENT_SCHEMA_VERSION: i32 = 8;
+const CURRENT_SCHEMA_VERSION: i32 = 9;
 
 /// Helper to lock a Mutex, converting PoisonError to StorageError.
 fn lock_mutex<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, StorageError> {
@@ -339,6 +339,7 @@ impl MoviePartyDb {
                 exec_sql(conn, MIGRATION_007_INDEX)
             }
             8 => exec_sql(conn, MIGRATION_008_WATCHLIST),
+            9 => exec_sql(conn, MIGRATION_009_CONTINUE_WATCHING),
             other => Err(StorageError::Sqlite(format!(
                 "MP-STORE-003 unknown migration version {other}"
             ))),
@@ -551,6 +552,84 @@ impl MoviePartyDb {
     pub fn clear_watchlist(&self) -> Result<(), StorageError> {
         let conn = lock_mutex(&self.conn)?;
         conn.execute("DELETE FROM watchlist_entries", [])
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(())
+    }
+
+    /// M9B: record (or refresh) an interrupted party for Continue watching.
+    pub fn upsert_continue_watching(
+        &self,
+        candidate: &crate::continue_watching::ContinueCandidate,
+    ) -> Result<(), StorageError> {
+        let payload =
+            serde_json::to_string(candidate).map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let conn = lock_mutex(&self.conn)?;
+        conn.execute(
+            "INSERT INTO continue_watching (session_id, payload, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(session_id) DO UPDATE SET
+                payload = excluded.payload,
+                updated_at_ms = excluded.updated_at_ms",
+            params![candidate.session_id, payload, candidate.updated_at_ms],
+        )
+        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Every recorded session, newest first. Corrupt rows are skipped.
+    pub fn list_continue_watching(
+        &self,
+    ) -> Result<Vec<crate::continue_watching::ContinueCandidate>, StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        let mut stmt = conn
+            .prepare("SELECT payload FROM continue_watching ORDER BY updated_at_ms DESC")
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let mut candidates = Vec::new();
+        for row in rows {
+            let payload = row.map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            if let Ok(candidate) =
+                serde_json::from_str::<crate::continue_watching::ContinueCandidate>(&payload)
+            {
+                candidates.push(candidate);
+            }
+        }
+        Ok(candidates)
+    }
+
+    /// Drop one recorded session (user dismissed it or resumed it).
+    pub fn delete_continue_watching(&self, session_id: &str) -> Result<bool, StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        let removed = conn
+            .execute(
+                "DELETE FROM continue_watching WHERE session_id = ?1",
+                params![session_id],
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(removed > 0)
+    }
+
+    /// Keep only the newest `keep` recorded sessions.
+    pub fn prune_continue_watching(&self, keep: usize) -> Result<usize, StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        let removed = conn
+            .execute(
+                "DELETE FROM continue_watching WHERE session_id NOT IN (
+                    SELECT session_id FROM continue_watching
+                    ORDER BY updated_at_ms DESC LIMIT ?1
+                 )",
+                params![keep as i64],
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(removed)
+    }
+
+    /// Delete every recorded session (history deletion).
+    pub fn clear_continue_watching(&self) -> Result<(), StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        conn.execute("DELETE FROM continue_watching", [])
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         Ok(())
     }
@@ -1871,6 +1950,21 @@ CREATE TABLE IF NOT EXISTS watchlist_entries (
 );
 CREATE INDEX IF NOT EXISTS idx_watchlist_order
     ON watchlist_entries (deleted, priority DESC, created_at_ms);
+";
+
+/// v9: interrupted parties for Continue watching.
+///
+/// The candidate travels as a JSON payload (it is read whole and re-validated
+/// on the way out); only the recency column is lifted out so the prune query
+/// can order without parsing every row.
+const MIGRATION_009_CONTINUE_WATCHING: &str = "
+CREATE TABLE IF NOT EXISTS continue_watching (
+    session_id      TEXT PRIMARY KEY,
+    payload         TEXT NOT NULL,
+    updated_at_ms   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_continue_watching_recent
+    ON continue_watching (updated_at_ms DESC);
 ";
 
 const MIGRATION_006_BACKFILL: &str = "

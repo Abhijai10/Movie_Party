@@ -1,4 +1,5 @@
 pub mod companion;
+pub mod continue_watching;
 pub mod friendship;
 pub mod onboarding;
 mod provider_chooser;
@@ -117,6 +118,9 @@ pub struct AppSnapshot {
     /// M9B: the shared watchlist (live entries, highest priority first).
     #[serde(default)]
     pub watchlist: Vec<crate::watchlist::WatchlistEntry>,
+    /// M9B: interrupted parties that can be resumed, newest first.
+    #[serde(default)]
+    pub continue_watching: Vec<crate::continue_watching::ResumeView>,
     pub ghost_mode: bool,
     pub privacy_mode: bool,
     pub last_recovery: Option<RuntimeRecoverySnapshot>,
@@ -168,6 +172,7 @@ impl Default for AppSnapshot {
             media: None,
             transfer: None,
             watchlist: Vec::new(),
+            continue_watching: Vec::new(),
             buffer: BufferSnapshot {
                 guest_buffer_ahead_ms: 0,
                 percent: 0,
@@ -668,6 +673,8 @@ struct AppRuntimeState {
     /// M9B: the shared watchlist as last read or merged, so the UI sees peer
     /// proposals the moment they arrive.
     watchlist: Vec<crate::watchlist::WatchlistEntry>,
+    /// M9B: interrupted parties, newest first, refreshed when written or read.
+    continue_watching: Vec<crate::continue_watching::ResumeView>,
     ghost_mode: bool,
     ghost_mode_before_privacy: bool,
     privacy_mode: bool,
@@ -1176,6 +1183,7 @@ impl AppRuntime {
                     chat: Vec::new(),
                     reactions: Vec::new(),
                     watchlist: Vec::new(),
+                    continue_watching: Vec::new(),
                     ghost_mode: false,
                     ghost_mode_before_privacy: false,
                     privacy_mode: false,
@@ -7764,6 +7772,9 @@ impl AppRuntime {
 
     pub fn leave_party(&self) -> AppSnapshot {
         let mut state = self.lock();
+        // M9B: an interrupted movie is recorded before teardown resets the
+        // position, so Home can offer to continue it.
+        self.capture_interrupted_session(&mut state);
         // M3B: the room's playback runtime dies with the room. Any late provider
         // answer is then stale (generation moved on) instead of driving a
         // replacement room.
@@ -9264,6 +9275,7 @@ fn snapshot_from_state(state: &AppRuntimeState) -> AppSnapshot {
         chat: state.chat.clone(),
         reactions: state.reactions.clone(),
         watchlist: state.watchlist.clone(),
+        continue_watching: state.continue_watching.clone(),
         ghost_mode: state.ghost_mode,
         privacy_mode: state.privacy_mode,
         last_recovery: state.last_recovery.clone(),

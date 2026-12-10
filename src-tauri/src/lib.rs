@@ -23,6 +23,7 @@ pub mod storage;
 pub mod sync;
 pub mod tailscale_access;
 pub mod telemetry;
+pub mod continue_watching;
 pub mod watchlist;
 
 pub const APP_NAME: &str = "Movie Party";
@@ -210,6 +211,10 @@ pub fn run() {
             invite_qr_svg,
             list_schedules,
             list_watchlist,
+            record_continue_watching,
+            refresh_continue_watching,
+            dismiss_continue_watching,
+            clear_continue_watching,
             add_watchlist_entry,
             set_watchlist_priority,
             move_watchlist_entry,
@@ -1637,6 +1642,36 @@ fn remove_watchlist_entry(
     entry_id: String,
 ) -> Result<Vec<crate::watchlist::WatchlistEntry>, String> {
     runtime.remove_watchlist_entry(&entry_id)
+}
+
+#[tauri::command]
+fn record_continue_watching(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    input: crate::continue_watching::RecordInput,
+) -> Result<Vec<crate::continue_watching::ResumeView>, String> {
+    runtime.record_continue_watching(input)
+}
+
+#[tauri::command]
+fn refresh_continue_watching(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> Result<Vec<crate::continue_watching::ResumeView>, String> {
+    runtime.refresh_continue_watching()
+}
+
+#[tauri::command]
+fn dismiss_continue_watching(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    session_id: String,
+) -> Result<Vec<crate::continue_watching::ResumeView>, String> {
+    runtime.dismiss_continue_watching(&session_id)
+}
+
+#[tauri::command]
+fn clear_continue_watching(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> Result<Vec<crate::continue_watching::ResumeView>, String> {
+    runtime.clear_continue_watching()
 }
 
 #[tauri::command]
