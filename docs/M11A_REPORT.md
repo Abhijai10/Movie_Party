@@ -1,0 +1,115 @@
+# M11A — Final Independent Adversarial Audit
+
+Date: 2026-12-11. Branch `integration/m0a-baseline` at `137dead` plus the three
+remediation commits below. Reviewer stance: independent; every claim below was
+re-derived from source or a command run in this session, not from milestone
+reports.
+
+## Verdict
+
+**Release recommendation: CONDITIONAL GO for the macOS build; NO GO for Windows
+and for any marketing claim of verified two-device or provider playback.**
+
+Everything that can be executed on one macOS machine is green, and three real
+defects found by this audit are fixed with regression tests. The acceptance
+criteria that require a second physical device, a Windows host, live provider
+accounts, or a multi-hour session are **blocked** — no simulated substitute is
+claimed for them.
+
+## Defects found and fixed
+
+| ID | Sev | Defect | Fix | Evidence |
+|---|---|---|---|---|
+| MP-056 | Medium | Release gate red: on the CI-pinned Rust 1.98.0, `cargo fmt --check` failed in `continue_watching` and `watchlist`, `clippy -D warnings` failed with `unnecessary_sort_by` and `manual_range_contains`. CI could not go green. | `cac3233` — formatting + equivalent lint fixes | `cargo +1.98.0 fmt --check` exit 0; `cargo +1.98.0 clippy --all-targets --all-features -- -D warnings` exit 0 |
+| MP-057 | Medium | Two-process evidence suite red: `m2_integration`/`m3_closure` asserted `"Guest"` after the snapshot boundary moved to `HOST`/`GUEST` (M5B). 15 of 28 m2 tests failed or timed out on a guest that was connected. | `c2cdc33` — expectations pinned to `GUEST` | m2 28/28, m3_closure 7/7 |
+| MP-049 | Medium | Reconnect TOCTOU: guard and handle store used separate locks; concurrent disconnects could start two workers, and the first finisher could clear the second's handle. | `aa3ef61` — one lock for guard+spawn+store; 16-thread barrier regression test asserting exactly one worker | lib suite 921/921, clippy clean |
+
+No Critical or High findings were confirmed. MP-055 (subtitle/audio-track track
+selection is partly host-only in the UI) remains an open Low feature gap.
+
+## Security review
+
+| Area | Status | Evidence |
+|---|---|---|
+| QUIC authorization | verified | Pre-auth event gate (`an_unauthenticated_peer_never_receives_room_events`), peer cap 1 with compile-time assert, cert fingerprint pinning in `network/quic.rs` |
+| Identity / forgery | verified | `authenticated_guest_cannot_forge_host_selection_or_another_identity_ack` (provider_selection_quic, 4/4) |
+| Invitations | verified | Signed friend invites with expiry and identity binding (`app_runtime/friendship.rs`); host-side room-invite expiry enforced (`network/quic.rs`); tampered fingerprint rejected |
+| Invite simplification vs Tailscale boundary | verified (by source) | Simplification is UI-only: friend acceptance records identity + connection state, it does not create tailnet shares. Network reachability still requires a user-driven Tailscale share (`app_runtime/tailscale_access.rs` builds a share plan; no ACL automation). `networkSummaryCopy` hides transport jargon without granting access. |
+| Companion authentication | verified | HMAC pairing, origin allowlist and replay rejection in `app_runtime/companion.rs`; 48 extension tests pass |
+| Browser permissions | verified | Manifest is provider-scoped (`extension/manifest.json`); no `<all_urls>` |
+| URL safety | verified | `providers/content.rs:81` — https only, no credentials, no custom port, 4096 cap, control/backslash rejection |
+| Local storage / privacy | verified | Ghost Mode + privacy transitions (`privacy/mod.rs`); chat bounds and retention; diagnostics HUD is numeric-only (no paths, credentials or invite secrets) |
+| Dependency security | partial | `dependency_audit` + `fixture_properties` suites pass; `cargo-audit` is advisory and was not run here (no network step executed) |
+| Release integrity | partial | Toolchain pinned 1.98.0, versions agree at 0.9.9 (`package.json`, `Cargo.toml`, `tauri.conf.json`); actions use major tags, not SHAs; unsigned/unnotarized bundles not produced here |
+
+## Functional review
+
+Statuses: verified = executed test/run named; partial = code + automated tests
+only, no physical/live run; blocked = prerequisite absent.
+
+| Workflow | Status | Evidence |
+|---|---|---|
+| First launch / returning startup | partial | onboarding + error-screen contract tests; app not launched GUI |
+| Tailscale setup and recovery | partial | unit/contract tests; no real tailnet |
+| Add Friend and acceptance | verified (automated) | friendship suite in lib 921/921, real signature crypto |
+| Persistent friendship | verified | sqlite persistence tests |
+| Create / join party | verified | m2 loopback over real QUIC |
+| Local transfer + real playback | verified (single machine) | m2 transfer tests; real libmpv play/pause/seek; real CALayer render; EOF detection |
+| Integrated YouTube playback | partial | bridge/unit tests + fixtures; no live session |
+| Subscription providers | blocked | needs accounts + Chrome profile |
+| Generic website sync | partial | selection/ack tests 4/4; no live site |
+| Companion Chrome/Edge | partial | 48 extension tests; no live browser session |
+| Safari companion | unsupported | declared unavailable in the registry (honest) |
+| Voice/video calls | partial | signaling tests; no media between two devices |
+| Chat and reactions | verified | lib suite + m2 host↔guest chat both directions |
+| Privacy / Ghost Mode | verified | unit tests |
+| Shared watchlist | verified | unit tests, corrupt-payload isolation |
+| Continue watching | verified | unit tests |
+| Scheduling and preload | verified (logic) | schedule/cancel/reminder tests; no timed real run |
+| Independent playback preferences | verified (logic) | per-participant volume/subtitle tests |
+| Fullscreen / window transitions | partial | window-state logic tests; no visual run |
+| Leave / end / second party | verified | m2/m3 closure |
+
+## Failure injection
+
+| Scenario | Status | Evidence |
+|---|---|---|
+| Malformed messages | verified | wire-format tests |
+| Unauthorized commands | verified | provider_selection_quic forgery tests |
+| Duplicate requests | verified | invite ledger + sequence reorder window |
+| Expired invitations | verified | invite expiry tests |
+| Interrupted downloads | verified | transfer resume tests |
+| Disk full | unverified | not exercised on a full volume |
+| Corrupt cache | verified | corrupt chunk hash / corrupt identity tests |
+| Provider navigation | partial | CDP tests; no live browser |
+| Browser crash | verified (logic) | CDP kill/fallback tests |
+| Player errors | verified | error mapping tests |
+| Permission denial | verified | capability denial tests |
+| Process termination | verified (logic) | process-tree kill tests |
+| Network switching | partial | reconnect tests; no real interface change |
+| Repeated create/join/leave | verified | m2/m3 loopback |
+| Extended session (multi-hour) | blocked | no second device; not run |
+
+## Unresolved external restrictions
+
+1. Two-device macOS/Windows matrix not executed: one macOS machine only. The
+   procedure is `docs/M2B_TWO_DEVICE_PROCEDURE.md`.
+2. Multi-hour authorized session not run; no measurable sync drift/resource
+   numbers beyond the simulator targets and the loopback suites.
+3. Subscription playback blocked by missing accounts; YouTube live blocked by
+   no browser session in this environment.
+4. Disk-full behaviour untested.
+5. `cargo-audit` is advisory in CI and was not run here.
+
+## Verification run log (this session)
+
+- Baseline before remediation: lib 920 passed / 0 failed; vitest 584; tsc clean;
+  `cargo fmt --check` red; clippy red; m2 13/28.
+- After: lib 921/921; vitest 584/584; eslint 0; tsc clean; fmt/clippy 0 on 1.98.0.
+- Integration: m2 28/28, m3_closure 7/7, and the six remaining flow binaries
+  (m3_integration, m3_m4_e2e, m4_closure, host_guest_wiring, fixture_properties,
+  dependency_audit) 49 passed / 0 failed combined; provider_selection_quic 4/4.
+- Real media: `real_playback_smoke_test` 1/1, `real_audio_test` 1/1,
+  `real_eof_detection_test` 3/3, `real_native_surface_e2e` 1/1,
+  `real_sw_render_test` 1/1 — all against the bundled libmpv runtime.
+- Extension: 48/48 under vitest.
