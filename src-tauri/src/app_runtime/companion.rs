@@ -163,7 +163,10 @@ impl AppRuntime {
 
     /// Hand the pending command to the next report, dropping it when stale or when
     /// it belongs to a tab other than the one reporting.
-    fn take_companion_command(&self, tab_id: u64) -> Option<crate::companion::host::CompanionCommand> {
+    fn take_companion_command(
+        &self,
+        tab_id: u64,
+    ) -> Option<crate::companion::host::CompanionCommand> {
         let mut state = self.lock();
         let pending = state.companion.pending_command.take()?;
         if pending.issued_at.elapsed() > COMMAND_TTL || pending.tab_id != tab_id {
@@ -210,8 +213,10 @@ impl AppRuntime {
             }
             None => {
                 state.companion.last_command_error = None;
-                state.companion.last_applied =
-                    state.companion.last_applied.max(applied.unwrap_or(pending.id));
+                state.companion.last_applied = state
+                    .companion
+                    .last_applied
+                    .max(applied.unwrap_or(pending.id));
                 CommandOutcome::Applied
             }
         };
@@ -693,7 +698,8 @@ impl AppRuntime {
                 body["command"] = value;
             }
         }
-        serde_json::to_vec(&body).unwrap_or_else(|_| refuse(kind, CompanionErrorCode::MalformedFrame))
+        serde_json::to_vec(&body)
+            .unwrap_or_else(|_| refuse(kind, CompanionErrorCode::MalformedFrame))
     }
 }
 
@@ -717,7 +723,6 @@ fn generic_identity(input: &str) -> Option<crate::providers::content::ContentIde
         episode_id: None,
     })
 }
-
 
 const HOST_FILE_NAME: &str = "desktop.movieparty.companion";
 
@@ -1343,12 +1348,7 @@ mod tests {
         // The coordinator decides a pause. The app cannot reach into the tab, so
         // it queues the command for the page's next report.
         runtime
-            .companion_queue_command(
-                crate::playback::contract::CommandId(9),
-                12,
-                "pause",
-                None,
-            )
+            .companion_queue_command(crate::playback::contract::CommandId(9), 12, "pause", None)
             .expect("queued");
         assert!(runtime.companion_command_pending());
 
@@ -1400,7 +1400,10 @@ mod tests {
             "the page's ack settles the canonical command"
         );
         // And the observation survives a bare ack report.
-        assert_eq!(runtime.companion_report().expect("report").position_ms, 95_000);
+        assert_eq!(
+            runtime.companion_report().expect("report").position_ms,
+            95_000
+        );
     }
 
     #[test]
@@ -1455,12 +1458,7 @@ mod tests {
         // A command for a tab the user has left must never fire on the tab they
         // are on now.
         runtime
-            .companion_queue_command(
-                crate::playback::contract::CommandId(12),
-                99,
-                "play",
-                None,
-            )
+            .companion_queue_command(crate::playback::contract::CommandId(12), 99, "play", None)
             .expect("queued");
         let reply = command(
             &runtime,

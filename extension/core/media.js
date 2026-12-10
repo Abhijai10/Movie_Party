@@ -5,22 +5,6 @@
 // the page and throws away this module. They may use page globals and their
 // arguments, nothing else — no imports, no closure over this file.
 
-/** The page's candidate players, best first. Small, visible, decodable. */
-const PICK_SOURCE = `
-  const candidates = [...document.querySelectorAll("video, audio")].filter((node) => {
-    // An <audio> element has no box at all, so it is a candidate on its own.
-    if (node.tagName === "AUDIO") return true;
-    const box = node.getBoundingClientRect();
-    if (box.width < 2 && box.height < 2) return false;
-    return true;
-  });
-  const score = (node) => {
-    const box = node.getBoundingClientRect();
-    return (Number.isFinite(node.duration) ? 1 : 0) * 1e9 + box.width * box.height + node.readyState;
-  };
-  candidates.sort((a, b) => score(b) - score(a));
-`;
-
 /**
  * Injected: describe the page and its players. Never throws; when there is no
  * player it says so, and the app shows "no player on this tab" rather than a

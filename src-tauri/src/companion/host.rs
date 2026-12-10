@@ -208,7 +208,11 @@ pub fn canonical_payload(request: &CompanionRequest) -> String {
         "seeking",
         request.seeking.map(|value| value.to_string()),
     );
-    push(&mut parts, "ended", request.ended.map(|value| value.to_string()));
+    push(
+        &mut parts,
+        "ended",
+        request.ended.map(|value| value.to_string()),
+    );
     push(
         &mut parts,
         "mediaCount",
@@ -229,11 +233,7 @@ pub fn canonical_payload(request: &CompanionRequest) -> String {
         "appliedCommand",
         request.applied_command.map(|value| value.to_string()),
     );
-    push(
-        &mut parts,
-        "commandError",
-        request.command_error.clone(),
-    );
+    push(&mut parts, "commandError", request.command_error.clone());
     parts.join("|")
 }
 

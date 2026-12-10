@@ -679,7 +679,9 @@ mod tests {
         });
         for command in [
             PlaybackCommand::Pause,
-            PlaybackCommand::Seek { position_ms: 42_000 },
+            PlaybackCommand::Seek {
+                position_ms: 42_000,
+            },
             PlaybackCommand::Play,
         ] {
             assert_eq!(
@@ -692,7 +694,9 @@ mod tests {
             seen.lock().unwrap().clone(),
             vec![
                 PlaybackCommand::Pause,
-                PlaybackCommand::Seek { position_ms: 42_000 },
+                PlaybackCommand::Seek {
+                    position_ms: 42_000
+                },
                 PlaybackCommand::Play
             ],
             "the coordinator must hand the page the command it decided on"
