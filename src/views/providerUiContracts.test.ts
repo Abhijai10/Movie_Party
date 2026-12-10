@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { genericCandidateLabel } from "../providers/genericMediaLabel";
 
 /**
  * The provider and YouTube surfaces must speak with one control voice.
@@ -22,6 +23,7 @@ const CONTROLS = [
   "src/youtube/YoutubePanel.tsx",
   "src/providers/ProviderRoomStatus.tsx",
   "src/providers/ProviderGestureControl.tsx",
+  "src/providers/GenericMediaChooser.tsx",
 ];
 
 describe("provider and YouTube control uniformity", () => {
@@ -119,5 +121,72 @@ describe("provider room status passes browser checks at every width", () => {
   it("keeps the fixture audit bar reachable at phone width", () => {
     const fixture = readFileSync("src/test-ui/provider-room.fixture.tsx", "utf8");
     expect(fixture).not.toMatch(/\.fixture-audit-bar\s*\{[^}]*display:\s*none/);
+  });
+});
+
+/**
+ * M6A: a GENERIC_LINK room has no provider content selection, so the provider
+ * status panel renders nothing there. Without a second surface the room's page
+ * playback was invisible: the host saw a blank lobby even when several media
+ * elements were fighting over the screen.
+ */
+describe("generic page playback surface (M6A)", () => {
+  it("mounts the chooser in the lobby next to the provider panel", () => {
+    const lobby = code(readFileSync("src/views/LobbyView.tsx", "utf8"));
+    expect(lobby).toContain("GenericMediaChooser");
+    expect(lobby).toMatch(/<GenericMediaChooser[\s\S]*?snapshot=\{snapshot\}/);
+  });
+
+  it("renders only for GENERIC_LINK rooms and never for provider rooms", () => {
+    const source = code(readFileSync("src/providers/GenericMediaChooser.tsx", "utf8"));
+    expect(source).toContain('snapshot.provider.mode !== "GENERIC_LINK"');
+  });
+
+  it("reaches discovery and selection through the backend wrappers", () => {
+    const source = code(readFileSync("src/providers/GenericMediaChooser.tsx", "utf8"));
+    expect(source).toContain("discoverGenericMedia");
+    expect(source).toContain("selectGenericMedia(candidate.token)");
+    const backend = code(readFileSync("src/backend/appRuntime.ts", "utf8"));
+    expect(backend).toContain('invokeSnapshot("discover_generic_media"');
+    expect(backend).toContain('invokeSnapshot("select_generic_media"');
+  });
+
+  it("explains every phase in words a host can act on", () => {
+    const source = code(readFileSync("src/providers/GenericMediaChooser.tsx", "utf8"));
+    expect(source).toContain("Looking for the player on this page");
+    expect(source).toContain("Start the movie on the page, then check again");
+    expect(source).toContain("Check the page again");
+    expect(source).toContain('role="alert"');
+  });
+
+  it("labels candidates from measurable facts, not page text", () => {
+    const base = {
+      kind: "video",
+      visible: true,
+      inViewport: true,
+      area: 921_600,
+      playing: false,
+      paused: true,
+      ended: false,
+      muted: false,
+      looped: false,
+      volume: 1,
+      readyState: 4,
+      durationFinite: true,
+      hasSource: true,
+    };
+    expect(genericCandidateLabel({ ...base, token: "mp:0:movie" })).toBe("Video #movie, paused");
+    expect(genericCandidateLabel({ ...base, token: "mp:0:main", area: 1_500_000 })).toBe(
+      "Video #main, large, paused",
+    );
+    expect(genericCandidateLabel({ ...base, token: "mp:1:ad", area: 4_096 })).toBe(
+      "Video #ad, small, paused",
+    );
+    expect(
+      genericCandidateLabel({ ...base, token: "mp:0:trailer", kind: "audio", area: 0 }),
+    ).toBe("Audio track #trailer, paused");
+    expect(
+      genericCandidateLabel({ ...base, token: "mp:0:full", area: 1_500_000, playing: true, paused: false }),
+    ).toBe("Video #full, large, playing");
   });
 });

@@ -65,6 +65,44 @@ export type ProviderSupportLevel = "SUPPORTED" | "PARTIAL" | "UNAVAILABLE";
 
 export type ProviderTitleResolution = "DIRECT_URL" | "PROVIDER_SEARCH";
 
+/** M6A: one media element as the generic page reported it (no URLs, facts only). */
+export type GenericMediaCandidate = {
+  token: string;
+  kind: string;
+  visible: boolean;
+  inViewport: boolean;
+  area: number;
+  playing: boolean;
+  paused: boolean;
+  ended: boolean;
+  muted: boolean;
+  looped: boolean;
+  volume: number;
+  readyState: number;
+  durationFinite: boolean;
+  hasSource: boolean;
+};
+
+export type GenericMediaCapabilities = {
+  playPause: boolean;
+  seekable: boolean;
+  setRate: boolean;
+  durationFinite: boolean;
+  buffered: boolean;
+};
+
+export type GenericMediaPhase = "SEARCHING" | "READY" | "AMBIGUOUS" | "EMPTY" | "UNAVAILABLE";
+
+/** M6A: what the runtime knows about a GENERIC_LINK room's page media. */
+export type GenericRoomMedia = {
+  phase: GenericMediaPhase;
+  message: string | null;
+  documents: number;
+  candidates: GenericMediaCandidate[];
+  selected: string | null;
+  capabilities: GenericMediaCapabilities | null;
+};
+
 export type TailscaleState =
   | "NOT_INSTALLED"
   | "DAEMON_UNAVAILABLE"
@@ -207,6 +245,8 @@ export type AppSnapshot = {
     readiness: ProviderReadiness;
     /** M5B: labeled limited mode — position reported, provider never commanded. */
     manualSync: boolean;
+    /** M6A: present only in GENERIC_LINK rooms. */
+    genericMedia?: GenericRoomMedia | null;
   };
   chat: Array<{
     id: string;
@@ -679,6 +719,16 @@ export async function navigateProviderTitle(
 
 export async function launchGenericLink(url: string): Promise<AppSnapshot> {
   return invokeSnapshot("launch_generic_link", { url });
+}
+
+/** M6A: ask the launched page which media elements it exposes. */
+export async function discoverGenericMedia(): Promise<AppSnapshot> {
+  return invokeSnapshot("discover_generic_media", {});
+}
+
+/** M6A: commit one discovered element as the room's player. */
+export async function selectGenericMedia(token: string): Promise<AppSnapshot> {
+  return invokeSnapshot("select_generic_media", { token });
 }
 
 export async function joinParty(inviteCode: string): Promise<AppSnapshot> {

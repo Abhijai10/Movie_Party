@@ -2,7 +2,11 @@
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
-import type { AppSnapshot } from "../backend/appRuntime";
+import type {
+  AppSnapshot,
+  GenericMediaCandidate,
+  GenericRoomMedia,
+} from "../backend/appRuntime";
 import { ProviderStatusOverlay } from "../overlays/ProviderStatusOverlay";
 import { LobbyView } from "../views/LobbyView";
 import { createCallTileSessionState } from "../overlays/callTileState";
@@ -11,12 +15,96 @@ import "../styles.css";
 // fixture's audit bar stays in the page flow below 1024px (not fixed over the
 // lobby controls), so a phone-width check can scroll to and reach its toggles;
 // URL params let the same states render at 390px.
+// §M6A: `?generic=1&phase=ambiguous` renders a GENERIC_LINK room, whose only
+// playback surface is the generic chooser (no provider content selection).
+const genericCandidate = (
+  token: string,
+  over: Partial<GenericMediaCandidate> = {},
+): GenericMediaCandidate => ({
+  token,
+  kind: "video",
+  visible: true,
+  inViewport: true,
+  area: 921_600,
+  playing: false,
+  paused: true,
+  ended: false,
+  muted: false,
+  looped: false,
+  volume: 1,
+  readyState: 4,
+  durationFinite: true,
+  hasSource: true,
+  ...over,
+});
+
+const genericMediaFor = (phase: string): GenericRoomMedia => {
+  switch (phase.toUpperCase()) {
+    case "READY":
+      return {
+        phase: "READY",
+        message: "This player does not allow playback-rate changes.",
+        documents: 1,
+        candidates: [genericCandidate("mp:0:movie")],
+        selected: "mp:0:movie",
+        capabilities: {
+          playPause: true,
+          seekable: true,
+          setRate: false,
+          durationFinite: true,
+          buffered: true,
+        },
+      };
+    case "EMPTY":
+      return {
+        phase: "EMPTY",
+        message: "This page does not report a playable video or audio element.",
+        documents: 1,
+        candidates: [],
+        selected: null,
+        capabilities: null,
+      };
+    case "UNAVAILABLE":
+      return {
+        phase: "UNAVAILABLE",
+        message: "The managed browser is not running for this link.",
+        documents: 0,
+        candidates: [],
+        selected: null,
+        capabilities: null,
+      };
+    case "SEARCHING":
+      return {
+        phase: "SEARCHING",
+        message: null,
+        documents: 0,
+        candidates: [],
+        selected: null,
+        capabilities: null,
+      };
+    default:
+      return {
+        phase: "AMBIGUOUS",
+        message: "Several players were found on this page. Choose the one showing the movie.",
+        documents: 2,
+        candidates: [
+          genericCandidate("mp:0:movie", { playing: true, paused: false }),
+          genericCandidate("mp:1:advert", { area: 65_536 }),
+          genericCandidate("mp:0:trailer", { kind: "audio", area: 0 }),
+        ],
+        selected: null,
+        capabilities: null,
+      };
+  }
+};
+
 function withQueryParams(snapshot: AppSnapshot): AppSnapshot {
   const params = new URLSearchParams(window.location.search);
   const role = params.get("role");
   const provider = params.get("provider");
   const manual = params.get("manual");
-  if (!role && !provider && !manual) return snapshot;
+  const generic = params.get("generic") === "1";
+  if (!role && !provider && !manual && !generic) return snapshot;
   const netflix = provider === "netflix";
   const selection = snapshot.providerContent?.selection;
   return {
@@ -27,6 +115,16 @@ function withQueryParams(snapshot: AppSnapshot): AppSnapshot {
     },
     provider: {
       ...snapshot.provider,
+      ...(generic
+        ? {
+            mode: "GENERIC_LINK",
+            providerId: null,
+            url: "https://example.com/watch",
+            state: "GENERIC_LINK · following this page's player",
+            readiness: "READY" as const,
+            genericMedia: genericMediaFor(params.get("phase") ?? "ambiguous"),
+          }
+        : {}),
       manualSync: manual === null ? snapshot.provider.manualSync : manual === "1",
       providerId: netflix ? "netflix" : snapshot.provider.providerId,
       url:
@@ -35,8 +133,9 @@ function withQueryParams(snapshot: AppSnapshot): AppSnapshot {
           : snapshot.provider.url,
       state: netflix ? "SYNCED · Provider playback confirmed" : snapshot.provider.state,
     },
-    providerContent:
-      netflix && selection && snapshot.providerContent
+    providerContent: generic
+      ? null
+      : netflix && selection && snapshot.providerContent
         ? {
             ...snapshot.providerContent,
             selection: {
@@ -214,6 +313,31 @@ mockIPC((command, payload) => {
   }
   if (command === "get_provider_capabilities") {
     return [];
+  }
+  // §M6A: discovery and selection answer with the *current* room state so the
+  // chooser's click is exercised end to end inside the fixture.
+  if (command === "discover_generic_media") {
+    return {
+      ...current.snapshot,
+      provider: {
+        ...current.snapshot.provider,
+        mode: "GENERIC_LINK",
+        genericMedia: genericMediaFor("ready"),
+      },
+    };
+  }
+  if (command === "select_generic_media") {
+    const token =
+      (payload as { token?: string } | undefined)?.token ?? "mp:0:movie";
+    const media = genericMediaFor("ready");
+    return {
+      ...current.snapshot,
+      provider: {
+        ...current.snapshot.provider,
+        mode: "GENERIC_LINK",
+        genericMedia: { ...media, selected: token },
+      },
+    };
   }
   // §M5B: the manual-sync switch is a real command; answer it so the banner and
   // its "resume" control can be exercised instead of throwing. The answer must
