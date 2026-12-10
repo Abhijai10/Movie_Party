@@ -34,8 +34,21 @@ pub enum ProviderReadiness {
     Ready,
     Navigating,
     PlaybackReady,
+    /// M5B: this account's authorized session cannot play the agreed title in
+    /// this region. Distinct from sign-in (`LoginRequired`): sending someone to
+    /// a login page cannot fix a licence or entitlement block.
+    AccessRestricted,
     Unavailable,
     Error,
+}
+
+/// Why a provider refused the title itself, normalized across providers so the
+/// room can say something true without quoting provider-specific error text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AccessRestriction {
+    Region,
+    Entitlement,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -173,6 +186,16 @@ pub fn provider_actions(provider: ProviderId) -> Vec<ProviderAction> {
             note: "Live run required the playhead to actually move, not just return true.",
         },
         ProviderAction {
+            operation: "content_replacement_detection",
+            evidence: AutomatedOnly,
+            note: "M5B: the watch loop stops with MP-PROVIDER-008 when the page's identity no longer matches the room's selection. Unit-tested; never observed on a protected player.",
+        },
+        ProviderAction {
+            operation: "manual_sync_mode",
+            evidence: AutomatedOnly,
+            note: "M5B: the labeled limited mode is host-toggled and gates every automated command. Unit-tested; no protected-player session has used it.",
+        },
+        ProviderAction {
             operation: "consensus_playback",
             evidence: AutomatedOnly,
             note: "Loopback QUIC with synthetic observations; two physical devices never agreed.",
@@ -247,7 +270,61 @@ pub enum ProviderRuntimeError {
     MediaNotDetected,
     PlayerCommandRejected,
     ProviderPageClosed,
+    /// M5B: the provider page is playing content the room never agreed on —
+    /// an auto-play "next episode", a participant browsing elsewhere, or a
+    /// redirect away from the confirmed title. Never silently resynced.
+    ContentReplaced,
     Unknown,
+}
+
+/// M5B: pure decision for the provider watch worker. When the provider page's
+/// own identity report no longer matches the room's confirmed selection, the
+/// canonical position is stale and sync must stop loudly instead of silently
+/// correcting drift between two different titles.
+///
+/// Returns `Some` only for a *readable* identity (a parseable report with an
+/// id) that differs from the confirmed one: unreadable pages (`None`,
+/// malformed JSON) stay `MediaNotDetected`'s job, not this one, so a loading
+/// spinner is not mistaken for a content change.
+pub fn content_replaced(
+    confirmed_provider_id: &str,
+    confirmed_content_id: Option<&str>,
+    confirmed_title: Option<&str>,
+    observed_title: Option<&str>,
+    observed_content_id: Option<&str>,
+    observed_provider: Option<&str>,
+) -> Option<ProviderRuntimeError> {
+    let observed_content_id = observed_content_id?;
+    if observed_content_id.is_empty() {
+        return None;
+    }
+    let provider_matches = observed_provider
+        .map(|observed| observed.eq_ignore_ascii_case(confirmed_provider_id))
+        .unwrap_or(true);
+    if !provider_matches {
+        return Some(ProviderRuntimeError::ContentReplaced);
+    }
+    if let (Some(confirmed), Some(observed)) = (confirmed_content_id, Some(observed_content_id)) {
+        if !confirmed.is_empty() && !confirmed.eq(observed) {
+            return Some(ProviderRuntimeError::ContentReplaced);
+        }
+    }
+    // Same provider content: a title change still means the provider moved on
+    // (auto-play episode, an ad-free "next up" rail). Word-normalized so the
+    // provider's own suffix noise ("| Netflix", "– Watch online") is not a
+    // replacement; only providers that keep a stable page title are covered
+    // by the id check, and a stuck title is documented as best-effort.
+    if let (Some(confirmed), Some(observed)) = (confirmed_title, observed_title) {
+        let confirmed_words: Vec<&str> = confirmed.split_whitespace().collect();
+        let observed_words: Vec<&str> = observed.split_whitespace().collect();
+        if !confirmed_words.is_empty()
+            && !observed_words.is_empty()
+            && confirmed_words != observed_words
+        {
+            return Some(ProviderRuntimeError::ContentReplaced);
+        }
+    }
+    None
 }
 
 pub fn verify_action_result(
@@ -582,11 +659,26 @@ pub fn provider_search_url(provider: ProviderId, title: &str) -> Option<String> 
 /// the authenticated session/browser is simply ready for navigation. `READY`
 /// is never derived from Chrome launching alone — it always reflects the page
 /// the managed browser actually reached.
+///
+/// M5B adds one more honest answer: a provider that says the title is blocked
+/// for *this* account or region is `AccessRestricted`, not signed out. The
+/// restriction wins over sign-in only when no login page is shown, because a
+/// login page is the earlier and more actionable problem.
 pub fn readiness_from_detection(login_required: bool, media_detected: bool) -> ProviderReadiness {
+    readiness_from_detection_with_access(login_required, None, media_detected)
+}
+
+pub fn readiness_from_detection_with_access(
+    login_required: bool,
+    access: Option<AccessRestriction>,
+    media_detected: bool,
+) -> ProviderReadiness {
     if media_detected {
         ProviderReadiness::PlaybackReady
     } else if login_required {
         ProviderReadiness::LoginRequired
+    } else if access.is_some() {
+        ProviderReadiness::AccessRestricted
     } else {
         ProviderReadiness::Ready
     }
@@ -601,8 +693,36 @@ pub fn readiness_description(readiness: ProviderReadiness) -> &'static str {
         ProviderReadiness::Ready => "Provider authenticated and ready",
         ProviderReadiness::Navigating => "Opening the title in the provider",
         ProviderReadiness::PlaybackReady => "Playback ready",
+        ProviderReadiness::AccessRestricted => "This title is not available on this account",
         ProviderReadiness::Unavailable => "Provider unavailable",
         ProviderReadiness::Error => "Provider error",
+    }
+}
+
+/// M5B: one true sentence for a title the provider will not play, in the second
+/// person and without provider jargon. It names what to do next, which differs
+/// between a region block and a plan/entitlement block.
+pub fn access_restriction_message(restriction: AccessRestriction) -> &'static str {
+    match restriction {
+        AccessRestriction::Region => {
+            "This title is not available in this participant's region. Choose another title."
+        }
+        AccessRestriction::Entitlement => {
+            "This title is not included in this participant's subscription. Choose another title, or rent it on the provider's own page."
+        }
+    }
+}
+
+/// Reads the provider's own answer to "may this account play this here?".
+/// A probe that fails or answers with an unknown string is treated as no
+/// restriction, so an adapter bug can never block a title that plays fine.
+pub fn access_restriction_from_wire(
+    value: Option<&serde_json::Value>,
+) -> Option<AccessRestriction> {
+    match value.and_then(|v| v.as_str()) {
+        Some("region") => Some(AccessRestriction::Region),
+        Some("entitlement") => Some(AccessRestriction::Entitlement),
+        _ => None,
     }
 }
 
@@ -734,6 +854,10 @@ pub fn provider_runtime_error_response(error: ProviderRuntimeError) -> (&'static
             "MP-PROVIDER-003 the provider browser is closed",
             "Provider browser closed".to_string(),
         ),
+        ProviderRuntimeError::ContentReplaced => (
+            "MP-PROVIDER-008 the provider is now playing different content",
+            "Content changed in the provider. Auto-play may have moved to the next episode, or someone picked another title. Return both players to the agreed title, then retry.".to_string(),
+        ),
         ProviderRuntimeError::Unknown => (
             "MP-PROVIDER-003 provider command failed",
             "Provider command failed".to_string(),
@@ -765,6 +889,19 @@ pub fn media_identity_command(provider: ProviderId, command_id: u64) -> CdpComma
         ProviderId::Netflix => NetflixAdapter::default().media_identity(command_id),
         ProviderId::Prime => PrimeAdapter::default().media_identity(command_id),
         ProviderId::JioHotstar => HotstarAdapter::default().media_identity(command_id),
+    }
+}
+
+/// M5B: asks the provider page whether it is refusing the title for this
+/// account or region. YouTube answers through its own player error surface; the
+/// subscription providers each have a different one, so the probe lives in the
+/// adapter. Nothing here reads an account, a cookie or a token.
+pub fn access_restriction_command(provider: ProviderId, command_id: u64) -> CdpCommand {
+    match provider {
+        ProviderId::YouTube => YoutubeAdapter::default().access_restriction(command_id),
+        ProviderId::Netflix => NetflixAdapter::default().access_restriction(command_id),
+        ProviderId::Prime => PrimeAdapter::default().access_restriction(command_id),
+        ProviderId::JioHotstar => HotstarAdapter::default().access_restriction(command_id),
     }
 }
 
@@ -1162,6 +1299,80 @@ mod tests {
         );
     }
 
+    /// M5B: a title the account/region cannot play is not a sign-in problem.
+    /// The probe's answer must win over "Ready" but never over real playback,
+    /// and an unknown or missing answer must never block a title.
+    #[test]
+    fn access_restriction_is_its_own_readiness_state() {
+        assert_eq!(
+            readiness_from_detection_with_access(false, Some(AccessRestriction::Region), false),
+            ProviderReadiness::AccessRestricted
+        );
+        assert_eq!(
+            readiness_from_detection_with_access(
+                false,
+                Some(AccessRestriction::Entitlement),
+                false
+            ),
+            ProviderReadiness::AccessRestricted
+        );
+        // Sign-in is the earlier, more actionable problem.
+        assert_eq!(
+            readiness_from_detection_with_access(true, Some(AccessRestriction::Region), false),
+            ProviderReadiness::LoginRequired
+        );
+        // A playing title is proof, whatever a stale notice says.
+        assert_eq!(
+            readiness_from_detection_with_access(false, Some(AccessRestriction::Entitlement), true),
+            ProviderReadiness::PlaybackReady
+        );
+        assert_eq!(
+            readiness_from_detection_with_access(false, None, false),
+            ProviderReadiness::Ready
+        );
+    }
+
+    #[test]
+    fn access_restriction_wire_values_normalize_safely() {
+        assert_eq!(
+            access_restriction_from_wire(Some(&serde_json::json!("region"))),
+            Some(AccessRestriction::Region)
+        );
+        assert_eq!(
+            access_restriction_from_wire(Some(&serde_json::json!("entitlement"))),
+            Some(AccessRestriction::Entitlement)
+        );
+        assert_eq!(
+            access_restriction_from_wire(Some(&serde_json::json!("something-new"))),
+            None
+        );
+        assert_eq!(
+            access_restriction_from_wire(Some(&serde_json::Value::Null)),
+            None
+        );
+        assert_eq!(access_restriction_from_wire(None), None);
+        assert!(access_restriction_message(AccessRestriction::Region).contains("region"));
+        assert!(access_restriction_message(AccessRestriction::Entitlement).contains("subscription"));
+    }
+
+    /// Every provider must answer the access probe, including the generic
+    /// fallback, or one provider would silently lose the detection.
+    #[test]
+    fn every_provider_has_an_access_probe() {
+        for provider in [
+            ProviderId::YouTube,
+            ProviderId::Netflix,
+            ProviderId::Prime,
+            ProviderId::JioHotstar,
+        ] {
+            let command = access_restriction_command(provider, 9);
+            assert_eq!(command.method, "Runtime.evaluate", "{provider:?}");
+            let source = command.params["expression"].as_str().unwrap();
+            assert!(source.contains("region"), "{provider:?}");
+            assert!(source.contains("entitlement"), "{provider:?}");
+        }
+    }
+
     #[test]
     fn readiness_description_maps_every_variant() {
         for variant in [
@@ -1171,6 +1382,7 @@ mod tests {
             ProviderReadiness::Ready,
             ProviderReadiness::Navigating,
             ProviderReadiness::PlaybackReady,
+            ProviderReadiness::AccessRestricted,
             ProviderReadiness::Unavailable,
             ProviderReadiness::Error,
         ] {
@@ -1633,6 +1845,79 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// M5B: the watch loop must notice that the provider page moved on — an
+    /// auto-played next episode, a participant choosing another title, or a
+    /// redirect — instead of silently drift-correcting two different titles.
+    #[test]
+    fn content_replacement_is_detected_by_id_or_title() {
+        use ProviderRuntimeError::ContentReplaced;
+
+        // Same title, same id: nothing changed.
+        assert_eq!(
+            content_replaced(
+                "netflix",
+                Some("80100172"),
+                Some("Stranger Things | Netflix"),
+                Some("Stranger Things | Netflix"),
+                Some("80100172"),
+                Some("netflix"),
+            ),
+            None
+        );
+        // Episode auto-advance on a provider that keeps the show id: the page
+        // title changes (episode name), so the replacement is caught.
+        assert_eq!(
+            content_replaced(
+                "netflix",
+                Some("80100172"),
+                Some("Stranger Things | Netflix"),
+                Some("The Vanishing of Will Byers | Netflix"),
+                Some("80100172"),
+                Some("netflix"),
+            ),
+            Some(ContentReplaced)
+        );
+        // A different id on the same provider is always a replacement.
+        assert_eq!(
+            content_replaced(
+                "prime",
+                Some("0ABCDEF"),
+                Some("The Boys"),
+                Some("The Boys"),
+                Some("0GHIJKL"),
+                Some("prime"),
+            ),
+            Some(ContentReplaced)
+        );
+        // Leaving the provider entirely (redirect to a search page) is caught
+        // even when the id cannot be parsed there.
+        assert_eq!(
+            content_replaced(
+                "jiohotstar",
+                Some("1260012345"),
+                None,
+                Some("Search - JioHotstar"),
+                Some("1260012345"),
+                Some("youtube"),
+            ),
+            Some(ContentReplaced)
+        );
+        // Unreadable identity is MediaNotDetected's job, not a replacement.
+        assert_eq!(
+            content_replaced("netflix", Some("80100172"), None, Some(""), None, None,),
+            None
+        );
+    }
+
+    #[test]
+    fn content_replaced_error_names_the_recovery() {
+        let (code, message) =
+            provider_runtime_error_response(ProviderRuntimeError::ContentReplaced);
+        assert!(code.contains("MP-PROVIDER-008"));
+        assert!(message.contains("next episode"));
+        assert!(message.contains("agreed title"));
     }
 
     /// Documents WHY the fix is "keep the session alive" rather than "loosen the

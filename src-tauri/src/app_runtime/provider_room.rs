@@ -60,6 +60,60 @@ impl AppRuntime {
         Ok(snapshot_from_state(&state))
     }
 
+    /// M5B: the explicitly labeled limited mode. Host-only: the host decides
+    /// the room stops commanding the provider player. Position keeps being
+    /// reported so both views can align by hand. The flag travels to guests in
+    /// the room descriptor (`manual_sync`), never inferred from silence.
+    pub fn set_provider_manual_sync(&self, enabled: bool) -> Result<AppSnapshot, String> {
+        let mut state = self.lock();
+        if !Self::is_host_role(&state) {
+            return Err("Only the host can change room sync mode.".into());
+        }
+        if state.provider.mode != "PROVIDER_SYNC"
+            || state
+                .provider_room
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .descriptor
+                .selection
+                .is_none()
+        {
+            return Err(
+                "Manual sync is only available in a provider room with confirmed content.".into(),
+            );
+        }
+        state.provider.manual_sync = enabled;
+        state.provider_drift = None;
+        let selection = {
+            let mut authority = state
+                .provider_room
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            authority.descriptor.manual_sync = enabled;
+            authority.descriptor.selection.clone()
+        };
+        // §M5B: the mode belongs to the room's authoritative state, so a guest
+        // that is already connected learns about the toggle right away instead
+        // of waiting for the next content change. Reusing the selection keeps
+        // one message shape and one guest apply path.
+        if let Some(selection) = selection {
+            Self::send_host_event(
+                &mut state,
+                QuicServerEvent::ProviderSelection {
+                    selection,
+                    manual_sync: enabled,
+                },
+            );
+        }
+        state.provider.state = if enabled {
+            "MANUAL SYNC · limited — your provider player is not controlled; match the host's position"
+                .into()
+        } else {
+            "PROVIDER SYNC · Movie Party controls play, pause and seek".into()
+        };
+        Ok(snapshot_from_state(&state))
+    }
+
     pub(super) fn receive_provider_descriptor(
         &self,
         descriptor: ProviderRoomDescriptor,
@@ -74,10 +128,12 @@ impl AppRuntime {
             .ok_or("No authenticated room")?
             .room_id
             .clone();
+        let manual_sync = descriptor.manual_sync;
         let changed = match state.guest_provider.apply(descriptor, &room) {
             Err(error) if error == "PROVIDER_SELECTION_STALE" => return Ok(false),
             result => result?,
         };
+        state.provider.manual_sync = manual_sync;
         let mut retired_player = None;
         if changed {
             if let Some(selection) = state.guest_provider.selection().cloned() {
@@ -218,7 +274,14 @@ impl AppRuntime {
             state.provider_chooser.selected = Some(tab.clone());
             state.provider_chooser.confirmed_key = Some(tab.selection_key.clone());
             state.provider_chooser.content_ready = true;
-            Self::send_host_event(&mut state, QuicServerEvent::ProviderSelection { selection });
+            let manual_sync = state.provider.manual_sync;
+            Self::send_host_event(
+                &mut state,
+                QuicServerEvent::ProviderSelection {
+                    selection,
+                    manual_sync,
+                },
+            );
         }
         if state.provider.state.starts_with("ERROR ·") {
             state.error = None;
@@ -1059,7 +1122,11 @@ mod tests {
         let mut forged = current.clone();
         forged.host_sequence += 1;
         forged.content_revision += 1;
-        let event = QuicServerEvent::ProviderSelection { selection: forged };
+        let event = QuicServerEvent::ProviderSelection {
+            selection: forged,
+            manual_sync: false,
+        };
+
         let envelope = EventEnvelope {
             v_major: 1,
             v_minor: 0,
@@ -1082,6 +1149,48 @@ mod tests {
         assert!(runtime.publish_provider_tab(tab("dQw4w9WgXcQ")).is_err());
         let host = AppRuntime::new();
         assert!(host.retry_room_provider().is_err());
+    }
+    /// M5B: limited (manual) mode belongs to the room, not to each device. The
+    /// guest used to read its own local flag while rebuilding the descriptor, so
+    /// a host toggle never reached it and both screens disagreed about who was
+    /// driving playback. The mode now travels with the selection event.
+    #[test]
+    fn guest_learns_the_hosts_manual_sync_mode_from_the_room_event() {
+        let runtime = guest();
+        let current = runtime.lock().guest_provider.selection().cloned().unwrap();
+        {
+            let mut state = runtime.lock();
+            state.invite = Some(crate::room::MoviePartyInvite {
+                v: 1,
+                protocol_major: crate::protocol::ENVELOPE_V_MAJOR,
+                protocol_minor: crate::protocol::ENVELOPE_V_MINOR,
+                room_id: current.room_id.clone(),
+                join_secret: "test-join-secret".into(),
+                host_device_id: "host-device".into(),
+                host_ip: "127.0.0.1".into(),
+                host_port: 1,
+                server_certificate_fingerprint: "fingerprint".into(),
+                expires_at_ms: i64::MAX,
+            });
+        }
+        assert!(!runtime.snapshot().provider.manual_sync);
+        for (seq, manual_sync) in [(10u64, true), (11, false), (12, true)] {
+            let event = QuicServerEvent::ProviderSelection {
+                selection: current.clone(),
+                manual_sync,
+            };
+            let envelope = EventEnvelope {
+                v_major: crate::protocol::ENVELOPE_V_MAJOR,
+                v_minor: crate::protocol::ENVELOPE_V_MINOR,
+                room_id: current.room_id.clone(),
+                seq,
+                sender: "host-device".into(),
+                sent_mono_us: 0,
+                event: event.clone(),
+            };
+            AppRuntime::apply_peer_event(&runtime.inner, &envelope, event);
+            assert_eq!(runtime.snapshot().provider.manual_sync, manual_sync);
+        }
     }
     #[test]
     fn stale_provider_playback_cannot_set_a_new_pending_operation() {

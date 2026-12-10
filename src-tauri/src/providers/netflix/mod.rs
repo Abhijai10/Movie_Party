@@ -31,6 +31,17 @@ impl NetflixAdapter {
         )
     }
 
+    /// M5B: a title the signed-in account cannot play here is not a sign-in
+    /// problem. Netflix states it either on the watch page's error body or on a
+    /// title page's availability notice, so both are read and normalized to a
+    /// stable vocabulary instead of a provider-specific error string.
+    pub fn access_restriction(&self, id: u64) -> CdpCommand {
+        runtime_command(
+            id,
+            "(() => { const read = (sel) => { const n = document.querySelector(sel); return n ? (n.innerText || n.textContent || '').toLowerCase() : ''; }; const text = (read('[data-uia=\"player-error-body\"]') + ' ' + read('.player-error-message') + ' ' + read('[data-uia=\"title-unavailable\"]') + ' ' + (document.body ? document.body.innerText.toLowerCase() : '')).slice(0, 4000); if (/not available in your (region|country|location)|unavailable in your (region|country)|isn.t available in your location/.test(text)) return 'region'; if (/this title is not available|not available to watch|is not included in your (plan|subscription)|your account does not have access/.test(text)) return 'entitlement'; return null; })()",
+        )
+    }
+
     pub fn play(&self, id: u64) -> CdpCommand {
         self.generic.play(id)
     }
@@ -84,5 +95,9 @@ mod tests {
         assert!(expression(&adapter.seek(6, 12.0)).contains("currentTime = 12"));
         assert!(expression(&adapter.get_position(7)).contains("currentTime"));
         assert!(expression(&adapter.get_buffer_state(8)).contains("buffered.end"));
+        let access_command = adapter.access_restriction(9);
+        let access = expression(&access_command);
+        assert!(access.contains("player-error-body"));
+        assert!(access.contains("not available in your"));
     }
 }

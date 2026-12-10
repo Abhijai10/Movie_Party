@@ -69,8 +69,29 @@ impl ManagedChromeSession {
                 .take(300)
                 .collect::<String>();
             let identity = parse_content(provider, url).ok();
+            let provider_kind = crate::providers::sync::provider_id_from_str(provider)
+                .ok_or(ManagedChromeError::InvalidProviderProfile)?;
+            // §M5B: a title blocked for this account/region is not "signed
+            // out". Ask the provider only once the tab is neither signed out nor
+            // playing, so an unplayable title fails with the true reason.
+            let access = if login_required {
+                None
+            } else {
+                let command = crate::providers::sync::access_restriction_command(
+                    provider_kind,
+                    page.next_command_id(),
+                );
+                page.execute(&command).ok().and_then(|value| {
+                    crate::providers::sync::access_restriction_from_wire(
+                        value.get("result").and_then(|r| r.get("value")),
+                    )
+                })
+            };
+            let access_message = access.map(crate::providers::sync::access_restriction_message);
             let issue = if login_required {
                 Some("Sign in on the provider's own Chrome page, then refresh.".into())
+            } else if let Some(message) = access_message {
+                Some(message.to_string())
             } else if identity.is_none() {
                 Some("Choose a title or video in this tab.".into())
             } else if title.is_empty()

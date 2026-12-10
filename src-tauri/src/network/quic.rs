@@ -410,6 +410,13 @@ pub enum ServerEvent {
     },
     ProviderSelection {
         selection: ProviderSelection,
+        /// §M5B: the host's limited (manually synchronized) mode, carried with
+        /// the selection so a guest's snapshot is honest about who is driving
+        /// playback. `serde(default)` keeps a selection from an older host
+        /// meaning "fully automatic", which is the safe direction: the guest
+        /// still reports position and never commands the provider player.
+        #[serde(default)]
+        manual_sync: bool,
     },
     PlayPrepare {
         operation_id: String,

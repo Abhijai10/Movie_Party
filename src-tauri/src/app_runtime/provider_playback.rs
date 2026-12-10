@@ -22,6 +22,11 @@ impl AppRuntime {
     ) -> Option<crate::sync::policy::SyncDecision> {
         use crate::sync::policy::{DriftController, SyncAction, SyncCapabilities, SyncPolicy};
 
+        // M5B: manual sync is the explicitly labeled limited mode. Position is
+        // still reported, but nothing is ever commanded into the provider.
+        if state.provider.manual_sync {
+            return None;
+        }
         let (drift_ms, _) = Self::drift_correction_for_player(state, position_ms)?;
         if drift_ms.unsigned_abs() > MAX_PLAUSIBLE_PROVIDER_DRIFT_MS {
             if let Some((_, controller)) = state.provider_drift.as_mut() {
@@ -96,6 +101,9 @@ impl AppRuntime {
         }
         let context = {
             let mut state = self.lock();
+            if state.provider.manual_sync {
+                return;
+            }
             if (!state.sync.strict_sync_paused && state.room_state != RoomState::Ended)
                 || Self::selected_provider(&state).is_none()
             {
@@ -994,6 +1002,58 @@ mod tests {
             seq
         );
     }
+    /// M5B: manual sync is the labeled limited mode. It must stop every
+    /// automated provider command while leaving the room's own position
+    /// reporting intact, and it must be host-only.
+    #[test]
+    fn manual_sync_never_commands_the_provider_player() {
+        let runtime = host();
+        acknowledge(&runtime, &begin(&runtime, Action::Play), Outcome::Applied);
+        runtime.settle_provider_playback();
+
+        let seq_before = runtime
+            .lock()
+            .provider_room
+            .lock()
+            .unwrap()
+            .playback_sequence;
+
+        let snapshot = runtime.set_provider_manual_sync(true).unwrap();
+        assert!(snapshot.provider.manual_sync);
+        assert!(snapshot.provider.state.contains("MANUAL SYNC"));
+
+        // Drift would normally emit a correction command; manual sync refuses.
+        let decision = {
+            let mut state = runtime.lock();
+            let position = state.sync.position_ms + 4_000;
+            AppRuntime::provider_drift_decision(&mut state, position, runtime.host_time_us())
+        };
+        assert!(decision.is_none());
+        assert_eq!(
+            runtime
+                .lock()
+                .provider_room
+                .lock()
+                .unwrap()
+                .playback_sequence,
+            seq_before
+        );
+
+        // Leaving the mode restores normal control.
+        let snapshot = runtime.set_provider_manual_sync(false).unwrap();
+        assert!(!snapshot.provider.manual_sync);
+    }
+
+    #[test]
+    fn manual_sync_is_host_only() {
+        let runtime = host();
+        {
+            let mut state = runtime.lock();
+            state.local_participant.role = "Guest".to_string();
+        }
+        assert!(runtime.set_provider_manual_sync(true).is_err());
+    }
+
     #[test]
     fn failed_seek_and_operation_timeout_pause_without_success() {
         for timeout in [false, true] {

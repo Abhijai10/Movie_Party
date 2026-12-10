@@ -2,7 +2,7 @@
 //! This wire model deliberately contains no account/session/browser secrets.
 use super::content::{parse_content, ContentIdentity};
 use serde::{Deserialize, Serialize};
-pub const SELECTION_VERSION: u16 = 2;
+pub const SELECTION_VERSION: u16 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -172,6 +172,11 @@ pub struct ProviderRoomDescriptor {
     pub version: u16,
     pub state_epoch: String,
     pub selection: Option<ProviderSelection>,
+    /// M5B: the host has switched the room to the explicitly labeled limited
+    /// mode — position is reported, but no automated provider control is sent.
+    /// Guests render the same label from this flag, never by guessing.
+    #[serde(default)]
+    pub manual_sync: bool,
 }
 impl ProviderRoomDescriptor {
     pub fn validate(&self, room: &str) -> Result<(), String> {
@@ -240,6 +245,7 @@ impl Default for ProviderRoomAuthority {
                 version: SELECTION_VERSION,
                 state_epoch: uuid::Uuid::now_v7().to_string(),
                 selection: None,
+                manual_sync: false,
             },
             guest_ack: None,
             acknowledged_at: None,

@@ -196,6 +196,7 @@ impl Default for AppSnapshot {
                 url: None,
                 state: "Idle".to_string(),
                 readiness: crate::providers::sync::ProviderReadiness::NotStarted,
+                manual_sync: false,
             },
             chat: vec![],
             reactions: vec![],
@@ -358,6 +359,11 @@ pub struct ProviderSnapshot {
     pub url: Option<String>,
     pub state: String,
     pub readiness: crate::providers::sync::ProviderReadiness,
+    /// M5B: the room is in the explicitly labeled limited mode — Movie Party
+    /// reports position but never commands the provider player. Defaulted so
+    /// older snapshots parsed by newer viewers stay valid.
+    #[serde(default)]
+    pub manual_sync: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -847,6 +853,20 @@ impl ProviderPollTarget {
             Self::Generic => crate::providers::sync::generic_buffer_command(command_id),
         }
     }
+
+    /// M5B: the provider page's own identity report, polled alongside the
+    /// position so a content replacement (auto-play next episode, navigation,
+    /// a redirect) is caught instead of silently drift-correcting two
+    /// different titles against each other.
+    fn identity_command(self, command_id: u64) -> Option<crate::providers::chrome::CdpCommand> {
+        match self {
+            Self::Provider(provider) => Some(crate::providers::sync::media_identity_command(
+                provider, command_id,
+            )),
+            // GENERIC_LINK rooms have no negotiated provider content identity.
+            Self::Generic => None,
+        }
+    }
 }
 
 ///
@@ -1070,6 +1090,7 @@ impl AppRuntime {
                         url: None,
                         state: "Idle".to_string(),
                         readiness: crate::providers::sync::ProviderReadiness::NotStarted,
+                        manual_sync: false,
                     },
                     chat: Vec::new(),
                     reactions: Vec::new(),
@@ -2016,6 +2037,10 @@ impl AppRuntime {
             crate::providers::sync::ProviderReadiness::Navigating => {
                 Err("MP-PROVIDER-004 wait for the title to open in the provider".to_string())
             }
+            crate::providers::sync::ProviderReadiness::AccessRestricted => Err(
+                "MP-PROVIDER-009 this title is not available on this participant's account or region"
+                    .to_string(),
+            ),
             crate::providers::sync::ProviderReadiness::Unavailable
             | crate::providers::sync::ProviderReadiness::Error => {
                 Err("MP-PROVIDER-004 provider is unavailable or in an error state".to_string())
@@ -2024,14 +2049,23 @@ impl AppRuntime {
     }
 
     /// Runs CDP commands against the current provider session to detect login
-    /// and media status. Returns (login_required, media_detected) or an error.
+    /// and media status. Returns (login_required, media_detected, access) where
+    /// `access` says the provider is refusing the title for this account or
+    /// region, or an error.
     pub fn detect_provider_session_status(
         &self,
         provider_id: &str,
-    ) -> Result<(bool, bool), String> {
+    ) -> Result<
+        (
+            bool,
+            bool,
+            Option<crate::providers::sync::AccessRestriction>,
+        ),
+        String,
+    > {
         use crate::providers::sync::{
-            detect_media_command, login_required_command, provider_accepts_url,
-            provider_id_from_str,
+            access_restriction_command, access_restriction_from_wire, detect_media_command,
+            login_required_command, provider_accepts_url, provider_id_from_str,
         };
 
         let provider = provider_id_from_str(provider_id)
@@ -2040,7 +2074,7 @@ impl AppRuntime {
         let mut state = self.lock();
         // The session borrow must end before `state.provider` can be written, so
         // every CDP result is collected inside this block.
-        let (login_required, media_detected, current_url) = {
+        let (login_required, media_detected, access, current_url) = {
             let session = state
                 .chrome_session
                 .as_mut()
@@ -2059,6 +2093,21 @@ impl AppRuntime {
                 .execute(&detect_media_command(provider, 2))
                 .map_err(|e| format!("MP-PROVIDER-003 CDP media detection failed: {e}"))?;
             let media_detected = detect_result["result"]["value"].as_bool().unwrap_or(false);
+
+            // §M5B: only ask why a title is refused once it is clear the page is
+            // not simply signed out or empty. A failing probe is "no answer",
+            // never a restriction, so an adapter problem cannot block playback.
+            let access = if login_required || media_detected {
+                None
+            } else {
+                page.execute(&access_restriction_command(provider, 4))
+                    .ok()
+                    .and_then(|value| {
+                        access_restriction_from_wire(
+                            value.get("result").and_then(|r| r.get("value")),
+                        )
+                    })
+            };
 
             // Which page is the user ACTUALLY on? The launch URL is the
             // provider's HOME page, so without this the room advertises
@@ -2079,7 +2128,7 @@ impl AppRuntime {
                 .ok()
                 .and_then(|value| value["result"]["value"].as_str().map(str::to_owned));
 
-            (login_required, media_detected, current_url)
+            (login_required, media_detected, access, current_url)
         };
 
         // Only adopt it when it is a real provider CONTENT url. For YouTube that
@@ -2091,7 +2140,7 @@ impl AppRuntime {
             }
         }
 
-        Ok((login_required, media_detected))
+        Ok((login_required, media_detected, access))
     }
 
     /// Returns true when the current provider session matches the requested
@@ -2872,6 +2921,7 @@ impl AppRuntime {
             url: None,
             state: "Idle".to_string(),
             readiness: crate::providers::sync::ProviderReadiness::NotStarted,
+            manual_sync: false,
         };
         state.chat.clear();
         state.reactions.clear();
@@ -3353,6 +3403,7 @@ impl AppRuntime {
                 url: None,
                 state: "Idle".to_string(),
                 readiness: crate::providers::sync::ProviderReadiness::NotStarted,
+                manual_sync: false,
             };
             state.chat.clear();
             state.reactions.clear();
@@ -4352,7 +4403,11 @@ impl AppRuntime {
                 event
             }
         };
-        if let QuicServerEvent::ProviderSelection { selection } = &event {
+        if let QuicServerEvent::ProviderSelection {
+            selection,
+            manual_sync,
+        } = &event
+        {
             let permitted = {
                 let state = inner.lock();
                 !Self::is_host_role(&state)
@@ -4375,6 +4430,7 @@ impl AppRuntime {
                     version: selection.version,
                     state_epoch: selection.state_epoch.clone(),
                     selection: Some(selection.clone()),
+                    manual_sync: *manual_sync,
                 };
                 if let Err(error) = runtime.receive_provider_descriptor(descriptor) {
                     runtime.provider_selection_error(error);
@@ -5959,6 +6015,10 @@ impl AppRuntime {
                             let buffer_cmd = poll_target.buffer_command(command_id + 1);
                             let position = page.execute(&position_cmd);
                             let buffer = page.execute(&buffer_cmd);
+                            let identity = poll_target
+                                .identity_command(command_id + 2)
+                                .and_then(|cmd| page.execute(&cmd).ok())
+                                .map(|value| value["result"]["value"].clone());
                             match (position, buffer) {
                                 (Ok(p), Ok(b)) => {
                                     let seconds = p["result"]["value"].as_f64().or_else(|| {
@@ -5968,7 +6028,7 @@ impl AppRuntime {
                                         b["result"]["value"].as_f64().or_else(|| {
                                             b["result"]["value"].as_i64().map(|v| v as f64)
                                         });
-                                    Ok((seconds, buffered_end))
+                                    Ok((seconds, buffered_end, identity))
                                 }
                                 (Err(e), _) | (_, Err(e)) => Err(e),
                             }
@@ -5996,7 +6056,49 @@ impl AppRuntime {
                 drop(stale);
 
                 match poll_result {
-                    Ok((Some(position_seconds), Some(buffered_end_seconds))) => {
+                    Ok((Some(position_seconds), Some(buffered_end_seconds), identity)) => {
+                        // M5B: the page's own identity report is checked
+                        // against the room's confirmed selection before the
+                        // position is trusted. An auto-played next episode or
+                        // any navigation away stops sync loudly (MP-PROVIDER-
+                        // 008) instead of drift-correcting different titles.
+                        if let Some(reported) = identity {
+                            let confirmed = {
+                                let state = runtime.lock();
+                                let selection = state
+                                    .provider_room
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .descriptor
+                                    .selection
+                                    .clone()
+                                    .or_else(|| state.guest_provider.selection().cloned());
+                                selection.map(|s| {
+                                    (s.provider.clone(), s.content_id.clone(), s.title.clone())
+                                })
+                            };
+                            if let Some((provider, content_id, title)) = confirmed {
+                                if matches!(
+                                    crate::providers::sync::content_replaced(
+                                        &provider,
+                                        Some(&content_id),
+                                        Some(&title),
+                                        reported["title"].as_str(),
+                                        reported["content_id"].as_str(),
+                                        reported["provider"].as_str(),
+                                    ),
+                                    Some(
+                                        crate::providers::sync::ProviderRuntimeError::ContentReplaced
+                                    )
+                                ) {
+                                    Self::record_provider_command_failure(
+                                        &runtime.inner,
+                                        crate::providers::sync::ProviderRuntimeError::ContentReplaced,
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
                         let ahead_seconds = (buffered_end_seconds - position_seconds).max(0.0);
                         let recovery =
                             crate::providers::sync::recovery_action(Some(ahead_seconds), true);
@@ -6049,14 +6151,14 @@ impl AppRuntime {
                         };
                         runtime.inner.emit(snapshot);
                     }
-                    Ok((Some(_), None)) | Ok((None, Some(_))) => {
+                    Ok((Some(_), None, _)) | Ok((None, Some(_), _)) => {
                         // Partial media state: treat as no readable player.
                         Self::record_provider_command_failure(
                             &runtime.inner,
                             crate::providers::sync::ProviderRuntimeError::MediaNotDetected,
                         );
                     }
-                    Ok((None, None)) => {
+                    Ok((None, None, _)) => {
                         // No media element on the page: honest failure.
                         Self::record_provider_command_failure(
                             &runtime.inner,
@@ -6123,6 +6225,11 @@ impl AppRuntime {
     }
 
     fn dispatch_provider_commit(&self, commit_kind: &str, target_ms: u64) {
+        // M5B: manual sync never commands the provider player. The host still
+        // drives the room's own position; each viewer works their provider.
+        if self.lock().provider.manual_sync {
+            return;
+        }
         if Self::selected_provider(&self.lock()).is_some() {
             self.dispatch_youtube_commit(commit_kind, target_ms);
             return;
@@ -7246,6 +7353,7 @@ impl AppRuntime {
             url: None,
             state: "Idle".to_string(),
             readiness: crate::providers::sync::ProviderReadiness::NotStarted,
+            manual_sync: false,
         };
         state.chat.clear();
         state.reactions.clear();
@@ -8494,6 +8602,14 @@ fn snapshot_from_state(state: &AppRuntimeState) -> AppSnapshot {
     if let Some(peer) = &state.peer_participant {
         participants.push(peer.clone());
     }
+    // §M5B: roles cross the Tauri boundary in the same uppercase form as
+    // `room.state`, because the TypeScript layer gates every host-only control
+    // on `role === "HOST"` and the call session on `"GUEST"`. The internal
+    // "Host"/"Guest" spelling never reached those comparisons, so host-only
+    // provider controls could not render in a real session.
+    for participant in &mut participants {
+        participant.role = participant.role.to_ascii_uppercase();
+    }
 
     AppSnapshot {
         screen: state.screen.clone(),
@@ -8512,7 +8628,7 @@ fn snapshot_from_state(state: &AppRuntimeState) -> AppSnapshot {
                         .as_ref()
                         .and_then(|i| crate::room::encode_invite(i).ok())
                 }),
-            role: state.local_participant.role.clone(),
+            role: state.local_participant.role.to_ascii_uppercase(),
             state: format!("{:?}", state.room_state).to_ascii_uppercase(),
             host_only_controls: !state.shared_controls,
             shared_controls: state.shared_controls,
@@ -10708,7 +10824,7 @@ mod tests {
         let peer = snapshot
             .participants
             .iter()
-            .find(|p| p.role == "Guest")
+            .find(|p| p.role == "GUEST")
             .expect("guest participant");
         assert!(
             peer.media_ready,
@@ -10755,7 +10871,7 @@ mod tests {
         let peer = snapshot
             .participants
             .iter()
-            .find(|p| p.role == "Guest")
+            .find(|p| p.role == "GUEST")
             .expect("guest participant");
         assert!(
             peer.media_ready,
@@ -12039,13 +12155,13 @@ fn local_device_toggles_never_mutate_peer_snapshot() {
     let peer_before = before
         .participants
         .iter()
-        .find(|p| p.role == "Guest")
+        .find(|p| p.role == "GUEST")
         .expect("peer present")
         .clone();
     let local_before = before
         .participants
         .iter()
-        .find(|p| p.role == "Host")
+        .find(|p| p.role == "HOST")
         .expect("local host present")
         .clone();
 
@@ -12059,13 +12175,13 @@ fn local_device_toggles_never_mutate_peer_snapshot() {
     let peer_after = after
         .participants
         .iter()
-        .find(|p| p.role == "Guest")
+        .find(|p| p.role == "GUEST")
         .expect("peer present")
         .clone();
     let local_after = after
         .participants
         .iter()
-        .find(|p| p.role == "Host")
+        .find(|p| p.role == "HOST")
         .expect("local host present")
         .clone();
 
@@ -14048,5 +14164,36 @@ mod m3b_playback_integration_tests {
         let state = runtime.lock();
         assert_eq!(state.playback.route(), None);
         assert_eq!(state.playback.pending_len(), 0);
+    }
+
+    /// M5B: the snapshot is the only place the UI learns a role. The TypeScript
+    /// layer gates every host-only control on `"HOST"` and the call session on
+    /// `"GUEST"`, while the runtime keeps "Host"/"Guest" internally — the
+    /// boundary must translate, or the host never sees its own controls.
+    #[test]
+    fn snapshot_uppercases_roles_for_the_ui_boundary() {
+        let runtime = AppRuntime::new_without_emitter();
+        let host = super::snapshot_from_state(&runtime.lock());
+        assert_eq!(host.room.role, "HOST");
+        assert_eq!(host.participants[0].role, "HOST");
+
+        {
+            let mut state = runtime.lock();
+            state.local_participant.role = "Guest".into();
+            state.peer_participant = Some(super::ParticipantSnapshot {
+                id: "host-device".into(),
+                display_name: "Host".into(),
+                role: "Host".into(),
+                connected: true,
+                media_ready: false,
+                camera_enabled: false,
+                microphone_enabled: false,
+                buffer_ahead_ms: 0,
+            });
+        }
+        let guest = super::snapshot_from_state(&runtime.lock());
+        assert_eq!(guest.room.role, "GUEST");
+        assert_eq!(guest.participants[0].role, "GUEST");
+        assert_eq!(guest.participants[1].role, "HOST");
     }
 }

@@ -284,9 +284,34 @@ async fn authenticated_guest_cannot_forge_host_selection_or_another_identity_ack
     // variant. A host event masquerading as a guest request is malformed.
     let forged = serde_json::to_value(ServerEvent::ProviderSelection {
         selection: selection.clone(),
+        manual_sync: false,
     })
     .unwrap();
     assert!(serde_json::from_value::<ClientRequest>(forged).is_err());
+
+    // §M5B: `manual_sync` rides along with the selection. A host that predates
+    // it omits the field entirely, which must decode as "fully automatic" — the
+    // safe direction — rather than failing the whole selection.
+    let mut legacy = serde_json::to_value(ServerEvent::ProviderSelection {
+        selection: selection.clone(),
+        manual_sync: true,
+    })
+    .unwrap();
+    legacy
+        .get_mut("payload")
+        .and_then(|payload| payload.as_object_mut())
+        .unwrap()
+        .remove("manual_sync");
+    match serde_json::from_value::<ServerEvent>(legacy).unwrap() {
+        ServerEvent::ProviderSelection {
+            selection: decoded,
+            manual_sync,
+        } => {
+            assert!(!manual_sync);
+            assert_eq!(decoded, selection);
+        }
+        other => panic!("expected a provider selection, got {other:?}"),
+    }
     let wrong = movie_party_lib::providers::selection::SelectionAck::for_selection(
         &selection,
         1,

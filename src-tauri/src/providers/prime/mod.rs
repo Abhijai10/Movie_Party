@@ -31,6 +31,18 @@ impl PrimeAdapter {
         )
     }
 
+    /// M5B: Prime reports an unplayable title through its web-player error
+    /// surface ("... currently unavailable", "... not available in your
+    /// country"). Distinguishing a region/licence block from a missing
+    /// entitlement keeps the room's copy honest and avoids sending the user
+    /// back to a sign-in page that cannot fix it.
+    pub fn access_restriction(&self, id: u64) -> CdpCommand {
+        runtime_command(
+            id,
+            "(() => { const read = (sel) => { const n = document.querySelector(sel); return n ? (n.innerText || n.textContent || '').toLowerCase() : ''; }; const text = (read('[data-testid=\"error-message\"]') + ' ' + read('.atvwebplayersdk-error-message') + ' ' + read('.av-error-message') + ' ' + (document.body ? document.body.innerText.toLowerCase() : '')).slice(0, 4000); if (/not available in your (country|region|location)|unavailable in your (country|region)|isn.t available in your location/.test(text)) return 'region'; if (/this video is currently unavailable|this title is not available|not available to watch|not included with your (prime|subscription|membership)|rent or buy/.test(text)) return 'entitlement'; return null; })()",
+        )
+    }
+
     pub fn play(&self, id: u64) -> CdpCommand {
         self.generic.play(id)
     }
@@ -84,5 +96,9 @@ mod tests {
         assert!(expression(&adapter.seek(6, 12.0)).contains("currentTime = 12"));
         assert!(expression(&adapter.get_position(7)).contains("currentTime"));
         assert!(expression(&adapter.get_buffer_state(8)).contains("buffered.end"));
+        let access_command = adapter.access_restriction(9);
+        let access = expression(&access_command);
+        assert!(access.contains("atvwebplayersdk-error-message"));
+        assert!(access.contains("not available in your"));
     }
 }

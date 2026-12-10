@@ -151,6 +151,7 @@ pub fn run() {
             continue_without_guest,
             run_provider_shared_diagnostic,
             list_provider_diagnostics,
+            set_provider_manual_sync,
             pause_playback,
             resume_playback,
             seek_relative,
@@ -830,10 +831,13 @@ fn open_provider_browser(
     // Reuse the existing session when the browser is already running for this
     // provider; never spawn a duplicate browser process for the same session.
     if runtime.session_matches_provider(&provider_id) {
-        let (login_required, media_detected) =
+        let (login_required, media_detected, access) =
             runtime.detect_provider_session_status(&provider_id)?;
-        let readiness =
-            crate::providers::sync::readiness_from_detection(login_required, media_detected);
+        let readiness = crate::providers::sync::readiness_from_detection_with_access(
+            login_required,
+            access,
+            media_detected,
+        );
         return Ok(runtime.update_provider_readiness(readiness));
     }
 
@@ -852,9 +856,13 @@ fn check_provider_status(
         return Ok(runtime
             .update_provider_readiness(crate::providers::sync::ProviderReadiness::NotStarted));
     }
-    let (login_required, media_detected) = runtime.detect_provider_session_status(&provider_id)?;
-    let readiness =
-        crate::providers::sync::readiness_from_detection(login_required, media_detected);
+    let (login_required, media_detected, access) =
+        runtime.detect_provider_session_status(&provider_id)?;
+    let readiness = crate::providers::sync::readiness_from_detection_with_access(
+        login_required,
+        access,
+        media_detected,
+    );
     Ok(runtime.update_provider_readiness(readiness))
 }
 
@@ -1275,6 +1283,14 @@ fn retry_room_provider(
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
 ) -> Result<app_runtime::AppSnapshot, String> {
     runtime.retry_room_provider()
+}
+
+#[tauri::command]
+fn set_provider_manual_sync(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    enabled: bool,
+) -> Result<app_runtime::AppSnapshot, String> {
+    runtime.set_provider_manual_sync(enabled)
 }
 
 #[tauri::command]

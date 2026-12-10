@@ -27,6 +27,18 @@ impl YoutubeAdapter {
         )
     }
 
+    /// M5B: YouTube's own player surface states why a video will not play.
+    /// "Not made available in your country" is a region block; the remaining
+    /// messages mean the video cannot be watched here at all (private,
+    /// removed, members-only), which the room treats as an entitlement block
+    /// because nothing about signing in again changes it.
+    pub fn access_restriction(&self, id: u64) -> CdpCommand {
+        runtime_command(
+            id,
+            "(() => { const read = (sel) => { const n = document.querySelector(sel); return n ? (n.innerText || n.textContent || '').toLowerCase() : ''; }; const text = (read('.ytp-error') + ' ' + read('.ytp-error-content-wrap') + ' ' + read('#error-screen') + ' ' + read('#player-error-message')).slice(0, 4000); if (/not made (this video )?available in your country|not available in your (country|region)|video is not available in your country/.test(text)) return 'region'; if (/this video is (currently )?unavailable|video unavailable|private video|no longer available|members-only|join this channel/.test(text)) return 'entitlement'; return null; })()",
+        )
+    }
+
     pub fn play(&self, id: u64) -> CdpCommand {
         self.generic.play(id)
     }
