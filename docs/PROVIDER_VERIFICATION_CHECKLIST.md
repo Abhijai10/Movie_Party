@@ -68,6 +68,10 @@ what you actually saw. A blank row is an honest answer; a guessed one is not.
 | S14 | Site redesign breaks a selector | Detected as an issue on the tab, not a silent "no tabs" | **BLOCKED** — no signed-in Netflix/Prime Video/JioHotstar account on this machine; needs the user's own authorized session |
 | S15 | Managed Chrome relaunched with the persistent profile | Still signed in; ownership lease recovers | **BLOCKED** — no signed-in Netflix/Prime Video/JioHotstar account on this machine; needs the user's own authorized session |
 | S16 | Window closed from the taskbar, not in-app | Process tree reaped, app reports recovery instead of a stuck state | **BLOCKED** — no signed-in Netflix/Prime Video/JioHotstar account on this machine; needs the user's own authorized session |
+| S17 | **Content replacement mid-party** (M5B): let the provider auto-play the next episode, or navigate the tab to another title | Room stops with `MP-PROVIDER-008` ("Content changed in the provider…"), never drift-corrects two different titles; recovery is to return both tabs to the agreed title and retry | **BLOCKED** — needs a real signed-in session; unit-tested only (`content_replacement_is_detected_by_id_or_title`) |
+| S18 | **Manual sync (limited) mode** (M5B): host clicks "Switch to manual sync", then plays/pauses/seeks in each player by hand | Banner "Manual sync (limited)" shows on both devices; Movie Party sends no play/pause/seek commands; "Resume automatic sync" restores control | **BLOCKED** — needs a real signed-in session; unit-tested only (`manual_sync_never_commands_the_provider_player`, `guest_learns_the_hosts_manual_sync_mode_from_the_room_event`) |
+| S19 | **Title not available to this account/region** (M5B): the guest's own authorized session cannot play the agreed title | `AccessRestricted` readiness with the honest copy from `access_restriction_message`; Ready is refused with `MP-PROVIDER-009`; no sign-in prompt, no drift correction | **BLOCKED** — needs a real signed-in session; unit-tested only (`access_restriction_is_its_own_readiness_state`, `every_provider_has_an_access_probe`) |
+| S20 | **Own authorized session per participant** (M5B): both devices are signed in to different accounts | Each device plays from its own app-owned Chrome profile; no cookie, token, session or account crosses the wire | **AUTOMATED-ONLY** — structurally enforced (`ProviderSelection` carries no secrets, `deny_unknown_fields`) and pinned by the profile tests; live two-account run still blocked |
 
 ### 2. YouTube Provider Sync (managed Chrome path)
 
@@ -96,6 +100,8 @@ Same rows as above, plus:
 | 2026-10-26 | `real_youtube_provider_sync_uses_chrome_cdp` (visible Chrome, managed profile) | PASS — see Y1. An adaptive player wait replaced the fixed 8 s sleep after a false failure. |
 | 2026-10-26 | `MOVIE_PARTY_ALLOW_VISIBLE_CHROME=1 cargo test --lib providers::chrome -- --include-ignored` | 39 passed / 1 failed on the first attempt (the fixed-sleep false negative above), 40/40 on re-run. Covers real CDP launch, tab following, profile persistence, and launch-timeout tree reaping. |
 | 2026-10-26 | Netflix / Prime Video / JioHotstar rows | Not run — no authorized provider session exists on this machine. Every S row is blocked, not passed. |
+| 2026-12-10 | M5B rows S17–S18 (content replacement, manual sync mode) | Not run — still no authorized provider session. Both behaviours are unit-tested only; they are recorded as `AUTOMATED-ONLY`, never as live evidence. |
+| 2026-12-10 | M5B rows S19–S20 (access restriction, per-participant sessions) | Not run — still no authorized provider session. `cargo test --lib -- providers::` passed 122/0; recorded as `AUTOMATED-ONLY`. |
 | 2026-10-26 | In-app IFrame player (P1–P4) | Not re-run today; see `YOUTUBE_PLAYER_BATCH5_REPORT.md` for the automated coverage and the live runs recorded there. P5 still needs two devices; P6 still needs Windows. |
 
 ## What must never be recorded as a pass
@@ -107,6 +113,9 @@ Same rows as above, plus:
   document.
 - Any DRM-key extraction, ad skipping, or login automation — out of scope by
   product rule and by provider terms.
+- Any capture or retransmission of protected provider video. Each participant
+  always plays from their own authorized session; Movie Party only aligns the
+  playheads.
 - A `PlaybackReady` derived from Chrome launching, a tab existing, or a page
   finishing loading. Ready requires a real media observation.
 - Treating "the fixture rendered" as "the provider worked".

@@ -263,3 +263,72 @@ recovered route clears its failure). Deterministic policy simulation in
 `(drift, position)` to `record_drift_observation`/`apply_drift_correction`, and
 inline the two hooks back into `AppShell.tsx`. No wire, schema or protocol
 change; the snapshot only gains a nullable `playback.limitation`.
+
+## M5B — delivered (2026-12-10): authorized subscription sync
+
+**The session is per participant, always.** Netflix, Prime Video and JioHotstar
+are driven through the same `RoomPlayback` contract as everything else, and the
+thing being synchronized is a *plan*, never a *stream*: each device plays from
+its own app-owned Chrome profile with its own sign-in, and only
+`ProviderSelection` (provider, content id, canonical URL, title, public player
+evidence) crosses the wire. That struct has no field for a cookie, token,
+account or browser state, and `deny_unknown_fields` makes an added one a hard
+error rather than a silent leak. There is no capture, no retransmission and no
+DRM handling anywhere in the provider path; `ProviderShared` stays `false` with
+its reason, so the capture experiment cannot be reached by accident.
+
+**Affirmation of authority.** The Rust coordinator remains the only sync brain.
+The host decides; guests report. `manual_sync` is the host's explicit way to
+stop commanding the provider player without tearing the room down, and it is
+part of the room's authoritative state, not a local preference:
+
+* the mode travels with the `ProviderSelection` server event
+  (`manual_sync`, `serde(default)`), so a guest that joins or reconnects learns
+  it from the host, and an older host means "fully automatic", the safe
+  direction;
+* toggling it re-broadcasts the current selection, so an already-connected
+  guest updates immediately instead of at the next content change;
+* the guest never reads the flag from its own state to decide anything about the
+  host. (Before this, the receive path rebuilt the descriptor with the guest's
+  own local flag, so a host toggle never arrived.)
+
+**Content identity, not position identity.** `providers/sync.rs` compares the
+provider's content id and title; a mismatch surfaces as
+`ProviderRuntimeError::ContentReplaced` / `MP-PROVIDER-008` and stops the room
+instead of drift-correcting two different titles. A YouTube player whose
+timeline differs but whose 11-character id matches is an advertisement or a
+moving live window, not another film.
+
+**Refusal is a state, not an error string.** A title the participant's own
+account or region cannot play is `ProviderReadiness::AccessRestricted`
+(`MP-PROVIDER-009`), produced by a per-adapter probe that reads the provider's
+own error surface and normalizes it to `region` / `entitlement` / no answer.
+Sign-in outranks a restriction (it is more actionable), real playback outranks
+both, and an unknown or failed probe is never a restriction — an adapter bug
+cannot block a title that plays fine.
+
+**Roles at the boundary.** `snapshot_from_state` uppercases every role. The
+TypeScript layer gates host-only controls on `"HOST"` and the call session on
+`"GUEST"`; the runtime keeps `"Host"`/`"Guest"` internally, and until M5B the
+translation was missing, so every host-only provider control (including the
+manual-sync switch) was unreachable in a real session while the source-contract
+fixtures, which hard-coded `"HOST"`, kept the suite green.
+
+**Compatibility.** No `SELECTION_VERSION` bump: the new field is
+`serde(default)` on an event whose payload already tolerates unknown keys, so a
+mixed-version pair degrades to "host controls, guest reports" instead of
+refusing to sync. The selection payload itself is unchanged.
+
+**Verification.** `providers::` 122 passed / 0 failed, including
+`access_restriction_is_its_own_readiness_state`,
+`every_provider_has_an_access_probe`,
+`guest_learns_the_hosts_manual_sync_mode_from_the_room_event`,
+`snapshot_uppercases_roles_for_the_ui_boundary`, and
+`content_replacement_is_detected_by_id_or_title`. The full library suite and the
+frontend suite are the gate. Live two-account Netflix/Prime/Hotstar runs remain
+`BLOCKED` and are recorded as such in `PROVIDER_VERIFICATION_CHECKLIST.md`.
+
+**Rollback.** Drop `manual_sync` from the server event and the re-broadcast in
+`set_provider_manual_sync`; revert `access_restriction` probes and the
+`AccessRestricted` variant; restore `role.clone()` in the snapshot. Each is
+independent and none touches the database or the wire version.
