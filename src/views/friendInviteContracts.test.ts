@@ -46,6 +46,33 @@ describe("friend invitation integrity", () => {
 });
 
 /**
+ * The acceptance a person actually performs. The harness answered every command
+ * with the generic fallback, so `accept_friend_invitation` resolved to `null`,
+ * the screen read `friend.displayName` off it and the review card vanished into
+ * "That decision didn't go through." even though nothing had failed.
+ */
+describe("friends fixture acceptance", () => {
+  it("answers the accept command with the friend it saved, not the fallback", () => {
+    const fixture = code(readFileSync("src/test-ui/friends.fixture.tsx", "utf8"));
+    const handler =
+      fixture.match(
+        /case "accept_friend_invitation":([\s\S]*?)case "decline_friend_invitation"/,
+      )?.[1] ?? "";
+    expect(handler, "the harness must answer acceptance, not fall through to null").not.toBe("");
+    expect(handler).toContain('displayName: "Rohan"');
+    expect(handler).toContain('peerKey: "rohan.tailc930b7.ts.net."');
+    // The answered invitation leaves the waiting queue, so the card cannot be
+    // accepted twice.
+    expect(handler).toContain("settled.add");
+  });
+
+  it("names the new friend from the record the acceptance returned", () => {
+    const view = code(readFileSync("src/views/FriendsView.tsx", "utf8"));
+    expect(view).toContain("${friend.displayName} is now a friend on this device.");
+  });
+});
+
+/**
  * The lobby's "invite a friend" list ranks friends by whether Movie Party can
  * reach them right now. Passing `peers` — `null` included — switches off the
  * card's own tailnet reading, so the host saw "presence unknown" for everyone
