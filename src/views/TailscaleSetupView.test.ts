@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { contentFor } from "./TailscaleSetupView";
+import { contentFor, helpLinksFor } from "./TailscaleSetupView";
 import { refreshLabelFor } from "../backend/tailscaleOnboarding";
 
 const SETUP_STATES = [
@@ -157,5 +157,23 @@ describe("TailscaleSetupView state content", () => {
     const notInstalled = contentFor("NOT_INSTALLED");
     const combined = `${notInstalled.description} ${notInstalled.primaryLabel}`.toLowerCase();
     expect(combined).toContain("movie partner");
+  });
+
+  it("offers official help links, and always at least one", () => {
+    for (const state of SETUP_STATES) {
+      const links = helpLinksFor(state);
+      expect(links.length).toBeGreaterThan(0);
+      for (const link of links) {
+        expect(link.href.startsWith("https://tailscale.com/")).toBe(true);
+        expect(link.label.length).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  it("points a fresh install at the download page and a signed-out device at sign-in", () => {
+    expect(helpLinksFor("NOT_INSTALLED").some((link) => link.href === "https://tailscale.com/download")).toBe(
+      true,
+    );
+    expect(helpLinksFor("NEEDS_LOGIN").some((link) => link.href.includes("setup"))).toBe(true);
   });
 });

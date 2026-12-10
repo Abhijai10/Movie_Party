@@ -109,6 +109,37 @@ export function contentFor(state: TailscaleState): StateContent {
   }
 }
 
+export type HelpLink = { label: string; href: string };
+
+/** Official documentation only — no third-party tutorials. */
+export function helpLinksFor(state: TailscaleState): HelpLink[] {
+  switch (state) {
+    case "NOT_INSTALLED":
+      return [
+        { label: "Download for this device", href: "https://tailscale.com/download" },
+        { label: "Install guide", href: "https://tailscale.com/kb/1017/install" },
+        { label: "Invite your movie partner", href: "https://tailscale.com/kb/1084/sharing" },
+      ];
+    case "NEEDS_LOGIN":
+      return [
+        { label: "Sign-in and setup guide", href: "https://tailscale.com/kb/1013/setup" },
+        { label: "Invite your movie partner", href: "https://tailscale.com/kb/1084/sharing" },
+      ];
+    case "DAEMON_UNAVAILABLE":
+    case "STOPPED":
+    case "NO_USABLE_ADDRESS":
+      return [
+        { label: "Troubleshooting guide", href: "https://tailscale.com/kb/1023/troubleshooting" },
+        { label: "Download for this device", href: "https://tailscale.com/download" },
+      ];
+    default:
+      return [
+        { label: "Tailscale documentation", href: "https://tailscale.com/kb" },
+        { label: "Invite your movie partner", href: "https://tailscale.com/kb/1084/sharing" },
+      ];
+  }
+}
+
 export function TailscaleSetupView({
   readiness,
   isRefreshing,
@@ -119,6 +150,7 @@ export function TailscaleSetupView({
   const content = contentFor(readiness.state);
   const StateIcon = content.icon;
   const refreshLabel = refreshLabelFor(readiness.state);
+  const helpLinks = helpLinksFor(readiness.state);
 
   return (
     <div className="relative min-h-screen w-full overflow-hidden bg-[#05050B] text-white">
@@ -175,7 +207,30 @@ export function TailscaleSetupView({
             </p>
           )}
 
-          <p className="mt-8 text-xs leading-relaxed text-white/40">
+          <div
+            className="mt-7 flex flex-wrap items-center justify-center gap-x-5 gap-y-2"
+            data-testid="tailscale-help-links"
+          >
+            {helpLinks.map((link) => (
+              <a
+                key={link.href}
+                href={link.href}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 text-xs text-white/50 underline underline-offset-2 transition hover:text-white"
+              >
+                {link.label} <ExternalLink className="h-3 w-3" />
+              </a>
+            ))}
+          </div>
+
+          <p className="mt-6 max-w-xl text-xs leading-relaxed text-white/40">
+            Setup is one-time. Once this device has a private address, Movie Party remembers it and
+            future invitations skip this screen. If your partner's device still doesn't appear,
+            have them open Movie Party on their device and finish the same steps there.
+          </p>
+
+          <p className="mt-4 text-xs leading-relaxed text-white/40">
             Movie Party never asks for your Tailscale account or password.
           </p>
         </section>
