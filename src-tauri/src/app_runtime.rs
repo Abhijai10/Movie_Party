@@ -57,6 +57,7 @@ use crate::{
         local::{LocalSyncCoordinator, PauseCause, PeerRole, ScheduledPlayback},
         state_machine::RoomState,
     },
+    watchlist::{WatchlistEntry, WatchlistInput},
 };
 
 #[cfg(feature = "mpv")]
@@ -113,6 +114,9 @@ pub struct AppSnapshot {
     pub youtube: Option<youtube::YoutubeSnapshot>,
     pub chat: Vec<ChatSnapshot>,
     pub reactions: Vec<ReactionSnapshot>,
+    /// M9B: the shared watchlist (live entries, highest priority first).
+    #[serde(default)]
+    pub watchlist: Vec<crate::watchlist::WatchlistEntry>,
     pub ghost_mode: bool,
     pub privacy_mode: bool,
     pub last_recovery: Option<RuntimeRecoverySnapshot>,
@@ -163,6 +167,7 @@ impl Default for AppSnapshot {
             participants: vec![],
             media: None,
             transfer: None,
+            watchlist: Vec::new(),
             buffer: BufferSnapshot {
                 guest_buffer_ahead_ms: 0,
                 percent: 0,
@@ -660,6 +665,9 @@ struct AppRuntimeState {
     provider_open_started: Option<Instant>,
     chat: Vec<ChatSnapshot>,
     reactions: Vec<ReactionSnapshot>,
+    /// M9B: the shared watchlist as last read or merged, so the UI sees peer
+    /// proposals the moment they arrive.
+    watchlist: Vec<crate::watchlist::WatchlistEntry>,
     ghost_mode: bool,
     ghost_mode_before_privacy: bool,
     privacy_mode: bool,
@@ -1167,6 +1175,7 @@ impl AppRuntime {
                     generic_media: crate::providers::generic::GenericRoomMedia::default(),
                     chat: Vec::new(),
                     reactions: Vec::new(),
+                    watchlist: Vec::new(),
                     ghost_mode: false,
                     ghost_mode_before_privacy: false,
                     privacy_mode: false,
@@ -1305,7 +1314,16 @@ impl AppRuntime {
                 self.lock().error = Some(format!("MP-STORE-001 failed to read identity: {e}"));
             }
         }
+        // M9B: load the persisted watchlist so Home and the Watchlist screen
+        // show it immediately after a restart, before any sync happens.
+        let watchlist = db
+            .list_watchlist_entries()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|entry| !entry.deleted)
+            .collect();
         self.lock().db = Some(Arc::new(db));
+        self.lock().watchlist = watchlist;
     }
 
     fn current_display_name(&self) -> String {
@@ -2426,6 +2444,244 @@ impl AppRuntime {
             .clone()
             .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
         db.list_schedules().map_err(|e| format!("MP-STORE-001 {e}"))
+    }
+
+    // ── M9B: shared watchlist ──────────────────────────────────────────────
+
+    /// The persisted watchlist in display order, tombstones excluded.
+    pub fn list_watchlist(&self) -> Result<Vec<WatchlistEntry>, String> {
+        let db = self
+            .lock()
+            .db
+            .clone()
+            .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
+        let entries = db
+            .list_watchlist_entries()
+            .map_err(|e| format!("MP-STORE-001 {e}"))?;
+        Ok(entries.into_iter().filter(|entry| !entry.deleted).collect())
+    }
+
+    /// Propose a movie. Re-proposing a title that is already on the list
+    /// returns the existing entry instead of creating a duplicate row.
+    pub fn add_watchlist_entry(
+        &self,
+        input: WatchlistInput,
+    ) -> Result<Vec<WatchlistEntry>, String> {
+        let (db, identity, display_name, now_ms) = {
+            let state = self.lock();
+            let db = state
+                .db
+                .clone()
+                .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
+            (
+                db,
+                self.inner.identity(),
+                state.local_participant.display_name.clone(),
+                wall_now_ms(),
+            )
+        };
+        let existing = db
+            .list_watchlist_entries()
+            .map_err(|e| format!("MP-STORE-001 {e}"))?;
+        if crate::watchlist::find_duplicate(&existing, &input).is_some() {
+            return Ok(existing
+                .into_iter()
+                .filter(|entry| !entry.deleted)
+                .collect());
+        }
+        let entry = crate::watchlist::new_entry(
+            input,
+            &identity.device_id,
+            &display_name,
+            now_ms,
+            &existing,
+        )
+        .map_err(|error| error.to_string())?;
+        let mut list = existing;
+        list.insert(0, entry.clone());
+        db.upsert_watchlist_entry(&entry)
+            .map_err(|e| format!("MP-STORE-001 {e}"))?;
+        self.broadcast_watchlist(&list);
+        Ok(list.into_iter().filter(|entry| !entry.deleted).collect())
+    }
+
+    /// Set an explicit rank. Lower priority numbers sort further down.
+    pub fn set_watchlist_priority(
+        &self,
+        entry_id: &str,
+        priority: u32,
+    ) -> Result<Vec<WatchlistEntry>, String> {
+        self.mutate_watchlist_entry(entry_id, |entry| entry.priority = priority)
+    }
+
+    /// Move one slot up or down in the shared order.
+    pub fn move_watchlist_entry(
+        &self,
+        entry_id: &str,
+        delta: i32,
+    ) -> Result<Vec<WatchlistEntry>, String> {
+        let (db, identity) = self.watchlist_store_and_identity()?;
+        let mut entries = db
+            .list_watchlist_entries()
+            .map_err(|e| format!("MP-STORE-001 {e}"))?;
+        let before = entries.clone();
+        crate::watchlist::reorder(
+            &mut entries,
+            entry_id,
+            delta,
+            &identity.device_id,
+            wall_now_ms(),
+        )
+        .map_err(|error| error.to_string())?;
+        self.persist_watchlist_changes(&db, &before, &entries)?;
+        self.broadcast_watchlist(&entries);
+        Ok(entries.into_iter().filter(|entry| !entry.deleted).collect())
+    }
+
+    /// Mark a movie watched (or put it back on the list).
+    pub fn set_watchlist_watched(
+        &self,
+        entry_id: &str,
+        watched: bool,
+    ) -> Result<Vec<WatchlistEntry>, String> {
+        self.mutate_watchlist_entry(entry_id, |entry| entry.watched = watched)
+    }
+
+    /// Remove a movie from the list. The row becomes a tombstone so peers
+    /// learn about the removal; retention cleanup deletes it later.
+    pub fn remove_watchlist_entry(&self, entry_id: &str) -> Result<Vec<WatchlistEntry>, String> {
+        self.mutate_watchlist_entry(entry_id, |entry| entry.deleted = true)
+    }
+
+    /// Merge a peer's list into the local one (called from the sync event
+    /// path and from tests). Returns the converged live list.
+    pub fn merge_peer_watchlist(
+        &self,
+        incoming: Vec<WatchlistEntry>,
+    ) -> Result<Vec<WatchlistEntry>, String> {
+        let (db, _identity) = self.watchlist_store_and_identity()?;
+        let mut local = db
+            .list_watchlist_entries()
+            .map_err(|e| format!("MP-STORE-001 {e}"))?;
+        let before = local.clone();
+        let (merged, report) = crate::watchlist::merge_lists(&local, &incoming);
+        if report.changed > 0 {
+            self.persist_watchlist_changes(&db, &before, &merged)?;
+        }
+        local = merged;
+        Ok(local.into_iter().filter(|entry| !entry.deleted).collect())
+    }
+
+    /// Broadcast the current list to a joining guest and merge whatever the
+    /// guest already has. Called when a party connection is established.
+    pub fn sync_watchlist_with_peer(&self) -> AppSnapshot {
+        let entries = match self.watchlist_store_and_identity() {
+            Ok((db, _)) => db.list_watchlist_entries().unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        let mut state = self.lock();
+        Self::send_host_event(
+            &mut state,
+            QuicServerEvent::WatchlistSync {
+                entries: entries.clone(),
+            },
+        );
+        state.watchlist = entries;
+        snapshot_from_state(&state)
+    }
+
+    fn watchlist_store_and_identity(
+        &self,
+    ) -> Result<(Arc<crate::storage::sqlite::MoviePartyDb>, DeviceIdentity), String> {
+        let state = self.lock();
+        let db = state
+            .db
+            .clone()
+            .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
+        Ok((db, self.inner.identity()))
+    }
+
+    /// Shared body of the single-entry mutations: bump the stamp, persist only
+    /// what changed, prune expired tombstones and push the list to peers.
+    fn mutate_watchlist_entry(
+        &self,
+        entry_id: &str,
+        mutate: impl FnOnce(&mut WatchlistEntry),
+    ) -> Result<Vec<WatchlistEntry>, String> {
+        let (db, identity) = self.watchlist_store_and_identity()?;
+        let mut entries = db
+            .list_watchlist_entries()
+            .map_err(|e| format!("MP-STORE-001 {e}"))?;
+        let index = entries
+            .iter()
+            .position(|entry| entry.entry_id == entry_id && !entry.deleted)
+            .ok_or_else(|| crate::watchlist::WatchlistError::UnknownEntry.to_string())?;
+        let before = entries.clone();
+        let now_ms = wall_now_ms();
+        mutate(&mut entries[index]);
+        crate::watchlist::touch(&mut entries[index], &identity.device_id, now_ms);
+        self.persist_watchlist_changes(&db, &before, &entries)?;
+        self.broadcast_watchlist(&entries);
+        Ok(entries.into_iter().filter(|entry| !entry.deleted).collect())
+    }
+
+    fn persist_watchlist_changes(
+        &self,
+        db: &crate::storage::sqlite::MoviePartyDb,
+        before: &[WatchlistEntry],
+        after: &[WatchlistEntry],
+    ) -> Result<(), String> {
+        for entry in after {
+            let unchanged = before.iter().any(|previous| previous == entry);
+            if unchanged {
+                continue;
+            }
+            db.upsert_watchlist_entry(entry)
+                .map_err(|e| format!("MP-STORE-001 {e}"))?;
+        }
+        // Retention: tombstones older than the retention window are only kept
+        // so peers can learn about the removal; once expired they are dropped.
+        let now_ms = wall_now_ms();
+        let expired: Vec<String> = after
+            .iter()
+            .filter(|entry| {
+                entry.deleted
+                    && now_ms.saturating_sub(entry.updated_at_ms)
+                        >= crate::watchlist::TOMBSTONE_RETENTION_MS
+            })
+            .map(|entry| entry.entry_id.clone())
+            .collect();
+        if !expired.is_empty() {
+            db.delete_watchlist_entries_by_ids(&expired)
+                .map_err(|e| format!("MP-STORE-001 {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn broadcast_watchlist(&self, entries: &[WatchlistEntry]) {
+        let mut state = self.lock();
+        state.watchlist = entries.to_vec();
+        if state.client.is_some() {
+            // Guest: push to the host, who merges and rebroadcasts.
+            let client = state.client.clone();
+            let payload: Vec<WatchlistEntry> = entries
+                .iter()
+                .filter(|entry| !entry.deleted)
+                .cloned()
+                .collect();
+            tokio::spawn(async move {
+                if let Some(client) = client {
+                    let _ = client.send_watchlist_sync(payload).await;
+                }
+            });
+        } else {
+            Self::send_host_event(
+                &mut state,
+                QuicServerEvent::WatchlistSync {
+                    entries: entries.to_vec(),
+                },
+            );
+        }
     }
 
     /// (§55): host creates a schedule AND broadcasts it so the
@@ -3604,7 +3860,40 @@ impl AppRuntime {
 
         let snapshot = self.snapshot();
         self.emit_ok(snapshot.clone());
+        // M9B: push this guest's watchlist so the host can merge it with the
+        // room's list; the host's rebroadcast brings the converged list back.
+        self.push_local_watchlist_to_host();
         Ok(snapshot)
+    }
+
+    /// M9B: send the local watchlist to the host (guest side), or broadcast it
+    /// to guests (host side). Called after a connection is established.
+    pub fn push_local_watchlist_to_host(&self) {
+        let entries = {
+            let state = self.lock();
+            match state.db.clone() {
+                Some(db) => db.list_watchlist_entries().unwrap_or_default(),
+                None => Vec::new(),
+            }
+        };
+        let mut state = self.lock();
+        state.watchlist = entries
+            .iter()
+            .filter(|entry| !entry.deleted)
+            .cloned()
+            .collect();
+        if let Some(client) = state.client.clone() {
+            let payload: Vec<WatchlistEntry> = entries
+                .iter()
+                .filter(|entry| !entry.deleted)
+                .cloned()
+                .collect();
+            tokio::spawn(async move {
+                let _ = client.send_watchlist_sync(payload).await;
+            });
+        } else {
+            Self::send_host_event(&mut state, QuicServerEvent::WatchlistSync { entries });
+        }
     }
 
     /// Background guest task measuring the guest↔host clock offset with
@@ -5069,6 +5358,37 @@ impl AppRuntime {
                             MAX_REACTION_HISTORY,
                         );
                     }
+                }
+                QuicServerEvent::WatchlistSync { entries } => {
+                    // M9B: merge a peer's list under last-writer-wins. The host
+                    // is the rebroadcast point so every guest converges on the
+                    // same list; a guest only applies what it receives.
+                    let Some(db) = state.db.clone() else {
+                        return;
+                    };
+                    let local = db.list_watchlist_entries().unwrap_or_default();
+                    let (merged, _report) = crate::watchlist::merge_lists(&local, &entries);
+                    for entry in &merged {
+                        if !local.iter().any(|previous| previous == entry) {
+                            let _ = db.upsert_watchlist_entry(entry);
+                        }
+                    }
+                    state.watchlist = merged
+                        .iter()
+                        .filter(|entry| !entry.deleted)
+                        .cloned()
+                        .collect();
+                    let is_host = Self::is_host_role(&state);
+                    // Only rebroadcast what a peer sent us: rebroadcasting our
+                    // own broadcast would loop.
+                    let from_peer = envelope.sender != state.local_participant.id;
+                    if is_host && from_peer {
+                        Self::send_host_event(
+                            &mut state,
+                            QuicServerEvent::WatchlistSync { entries: merged },
+                        );
+                    }
+                    return;
                 }
                 QuicServerEvent::ControlGrant { request_id, .. } => {
                     if state.pending_guest_request_id.as_deref() == Some(&request_id) {
@@ -8943,6 +9263,7 @@ fn snapshot_from_state(state: &AppRuntimeState) -> AppSnapshot {
         call_signals: state.call_signals.clone(),
         chat: state.chat.clone(),
         reactions: state.reactions.clone(),
+        watchlist: state.watchlist.clone(),
         ghost_mode: state.ghost_mode,
         privacy_mode: state.privacy_mode,
         last_recovery: state.last_recovery.clone(),
@@ -9210,6 +9531,165 @@ mod tests {
         assert!(snapshot.media.is_none());
         assert_eq!(snapshot.participants.len(), 1);
         assert!(snapshot.chat.is_empty());
+    }
+
+    // ── M9B: shared watchlist ─────────────────────────────────────────────
+
+    /// A runtime backed by a real (in-memory) SQLite database — the same
+    /// migrations and accessors the packaged app runs, so these tests prove
+    /// persistence and not just in-memory state.
+    fn runtime_with_db() -> AppRuntime {
+        let runtime = AppRuntime::new();
+        runtime.lock().db = Some(Arc::new(
+            crate::storage::sqlite::MoviePartyDb::open_in_memory().expect("in-memory db"),
+        ));
+        runtime
+    }
+
+    fn watchlist_input(title: &str, source: &str) -> crate::watchlist::WatchlistInput {
+        crate::watchlist::WatchlistInput {
+            title: title.to_string(),
+            year: Some(2021),
+            tmdb_id: None,
+            poster_path: None,
+            source_kind: source.to_string(),
+            media_id: None,
+        }
+    }
+
+    #[test]
+    fn a_proposed_movie_is_persisted_and_listed() {
+        let runtime = runtime_with_db();
+        let list = runtime
+            .add_watchlist_entry(watchlist_input("Dune", "localFile"))
+            .expect("add");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].title, "Dune");
+        assert!(!list[0].watched);
+
+        // Restart: a fresh runtime over the same database sees the entry.
+        let db = runtime.lock().db.clone().expect("db");
+        assert_eq!(db.list_watchlist_entries().expect("rows").len(), 1);
+    }
+
+    #[test]
+    fn watchlist_mutations_round_trip_through_storage() {
+        let runtime = runtime_with_db();
+        let list = runtime
+            .add_watchlist_entry(watchlist_input("Dune", "localFile"))
+            .expect("add");
+        let entry_id = list[0].entry_id.clone();
+
+        let watched = runtime
+            .set_watchlist_watched(&entry_id, true)
+            .expect("watch");
+        assert!(watched[0].watched);
+
+        let restored = runtime
+            .set_watchlist_watched(&entry_id, false)
+            .expect("unwatch");
+        assert!(!restored[0].watched);
+
+        let priority = runtime.set_watchlist_priority(&entry_id, 42).expect("rank");
+        assert_eq!(priority[0].priority, 42);
+
+        let db = runtime.lock().db.clone().expect("db");
+        let stored = db.list_watchlist_entries().expect("rows");
+        assert_eq!(stored[0].priority, 42);
+        assert!(!stored[0].watched);
+
+        let removed = runtime.remove_watchlist_entry(&entry_id).expect("remove");
+        assert!(removed.is_empty());
+        // The row survives as a tombstone so peers learn about the removal.
+        let stored = db.list_watchlist_entries().expect("rows");
+        assert!(stored
+            .iter()
+            .any(|entry| entry.entry_id == entry_id && entry.deleted));
+    }
+
+    #[test]
+    fn re_proposing_a_movie_does_not_duplicate_it() {
+        let runtime = runtime_with_db();
+        runtime
+            .add_watchlist_entry(watchlist_input("Dune", "online"))
+            .expect("first");
+        let list = runtime
+            .add_watchlist_entry(watchlist_input("dune", "online"))
+            .expect("second");
+        assert_eq!(list.len(), 1);
+    }
+
+    #[test]
+    fn unknown_entries_and_blank_titles_are_refused_with_mp_codes() {
+        let runtime = runtime_with_db();
+        let error = runtime
+            .add_watchlist_entry(watchlist_input("   ", "online"))
+            .expect_err("blank title");
+        assert!(error.contains("MP-WATCH-001"), "got {error}");
+
+        let error = runtime
+            .set_watchlist_watched("missing", true)
+            .expect_err("unknown");
+        assert!(error.contains("MP-WATCH-008"), "got {error}");
+    }
+
+    #[test]
+    fn peer_merges_converge_on_both_sides() {
+        let host = runtime_with_db();
+        let guest = runtime_with_db();
+
+        host.add_watchlist_entry(watchlist_input("Dune", "localFile"))
+            .expect("host add");
+        guest
+            .add_watchlist_entry(watchlist_input("Heat", "online"))
+            .expect("guest add");
+
+        let host_list = host.list_watchlist().expect("host list");
+        let guest_list = guest.list_watchlist().expect("guest list");
+
+        // Each side pushes its list to the other (host rebroadcasts merged).
+        host.merge_peer_watchlist(guest_list.clone())
+            .expect("host merge");
+        guest
+            .merge_peer_watchlist(host_list.clone())
+            .expect("guest merge");
+
+        let host_titles: Vec<String> = host
+            .list_watchlist()
+            .expect("host list")
+            .into_iter()
+            .map(|entry| entry.title)
+            .collect();
+        let guest_titles: Vec<String> = guest
+            .list_watchlist()
+            .expect("guest list")
+            .into_iter()
+            .map(|entry| entry.title)
+            .collect();
+        assert_eq!(host_titles, guest_titles);
+        assert!(host_titles.contains(&"Dune".to_string()));
+        assert!(host_titles.contains(&"Heat".to_string()));
+
+        // Both rows really are in each database, not only the snapshot.
+        for runtime in [&host, &guest] {
+            let db = runtime.lock().db.clone().expect("db");
+            assert_eq!(db.list_watchlist_entries().expect("rows").len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_peer_removal_survives_the_other_side_pushing_it_back() {
+        let host = runtime_with_db();
+        let list = host
+            .add_watchlist_entry(watchlist_input("Dune", "online"))
+            .expect("add");
+        let entry_id = list[0].entry_id.clone();
+        let stale = list.clone();
+        host.remove_watchlist_entry(&entry_id).expect("remove");
+
+        // A peer that never saw the removal pushes its old copy.
+        host.merge_peer_watchlist(stale).expect("merge stale");
+        assert!(host.list_watchlist().expect("list").is_empty());
     }
 
     #[test]

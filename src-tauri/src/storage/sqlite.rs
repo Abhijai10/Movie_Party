@@ -12,7 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::StorageError;
 
-const CURRENT_SCHEMA_VERSION: i32 = 7;
+const CURRENT_SCHEMA_VERSION: i32 = 8;
 
 /// Helper to lock a Mutex, converting PoisonError to StorageError.
 fn lock_mutex<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, StorageError> {
@@ -338,6 +338,7 @@ impl MoviePartyDb {
                 }
                 exec_sql(conn, MIGRATION_007_INDEX)
             }
+            8 => exec_sql(conn, MIGRATION_008_WATCHLIST),
             other => Err(StorageError::Sqlite(format!(
                 "MP-STORE-003 unknown migration version {other}"
             ))),
@@ -462,6 +463,96 @@ impl MoviePartyDb {
             schedules.push(row.map_err(|e| StorageError::Sqlite(e.to_string()))?);
         }
         Ok(schedules)
+    }
+
+    /// Persist one watchlist entry, replacing the stored row wholesale.
+    ///
+    /// Merging happens before this call; the database stores the winning row
+    /// only. The caller owns the clock, so the payload keeps the peer's stamps.
+    pub fn upsert_watchlist_entry(
+        &self,
+        entry: &crate::watchlist::WatchlistEntry,
+    ) -> Result<(), StorageError> {
+        let payload =
+            serde_json::to_string(entry).map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let conn = lock_mutex(&self.conn)?;
+        conn.execute(
+            "INSERT INTO watchlist_entries
+                (entry_id, payload, priority, watched, deleted, updated_at_ms, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(entry_id) DO UPDATE SET
+                payload = excluded.payload,
+                priority = excluded.priority,
+                watched = excluded.watched,
+                deleted = excluded.deleted,
+                updated_at_ms = excluded.updated_at_ms,
+                created_at_ms = excluded.created_at_ms",
+            params![
+                entry.entry_id,
+                payload,
+                entry.priority as i64,
+                i64::from(entry.watched),
+                i64::from(entry.deleted),
+                entry.updated_at_ms,
+                entry.created_at_ms,
+            ],
+        )
+        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Read the whole watchlist in display order (priority, then age).
+    ///
+    /// A row whose payload no longer parses is skipped rather than failing the
+    /// list: one corrupt row must not hide the rest of the list.
+    pub fn list_watchlist_entries(
+        &self,
+    ) -> Result<Vec<crate::watchlist::WatchlistEntry>, StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT payload FROM watchlist_entries
+                 ORDER BY deleted ASC, priority DESC, created_at_ms ASC, entry_id ASC",
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let mut entries = Vec::new();
+        for row in rows {
+            let payload = row.map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            if let Ok(entry) = serde_json::from_str::<crate::watchlist::WatchlistEntry>(&payload) {
+                entries.push(entry);
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Remove rows permanently (retention cleanup, not a user deletion — user
+    /// deletions are tombstones so peers learn about them).
+    pub fn delete_watchlist_entries_by_ids(
+        &self,
+        entry_ids: &[String],
+    ) -> Result<usize, StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        let mut removed = 0;
+        for entry_id in entry_ids {
+            removed += conn
+                .execute(
+                    "DELETE FROM watchlist_entries WHERE entry_id = ?1",
+                    params![entry_id],
+                )
+                .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        }
+        Ok(removed)
+    }
+
+    /// Delete every stored watchlist row, including tombstones.
+    pub fn clear_watchlist(&self) -> Result<(), StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        conn.execute("DELETE FROM watchlist_entries", [])
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(())
     }
 
     /// Upsert a Provider Shared capture diagnostic. The row is
@@ -1762,6 +1853,26 @@ const MIGRATION_007_ADD_COLUMN: &str =
 const MIGRATION_007_INDEX: &str = "CREATE INDEX IF NOT EXISTS idx_friend_invites_recipient \
     ON friend_invites (recipient_peer_key, direction, outcome);";
 
+/// v8: the shared watchlist.
+///
+/// One row per proposed movie. The full entry travels as a JSON payload
+/// because the watchlist merges whole rows (last-writer-wins), so the columns
+/// the merge actually filters or orders by are also lifted out and indexed:
+/// tombstones, priority and proposal time.
+const MIGRATION_008_WATCHLIST: &str = "
+CREATE TABLE IF NOT EXISTS watchlist_entries (
+    entry_id        TEXT PRIMARY KEY,
+    payload         TEXT NOT NULL,
+    priority        INTEGER NOT NULL,
+    watched         INTEGER NOT NULL CHECK (watched IN (0, 1)),
+    deleted         INTEGER NOT NULL CHECK (deleted IN (0, 1)),
+    updated_at_ms   INTEGER NOT NULL,
+    created_at_ms   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_watchlist_order
+    ON watchlist_entries (deleted, priority DESC, created_at_ms);
+";
+
 const MIGRATION_006_BACKFILL: &str = "
 UPDATE friends SET trust_state = 'ACCEPTED',
     state_changed_at_ms = COALESCE(state_changed_at_ms, added_at_ms)
@@ -1794,6 +1905,120 @@ mod tests {
         let db = MoviePartyDb::open_in_memory().expect("open");
         let version = db.schema_version().expect("version");
         assert_eq!(version, CURRENT_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn watchlist_round_trips_in_display_order() {
+        let db = MoviePartyDb::open_in_memory().expect("open");
+        let mut low = crate::watchlist::WatchlistEntry {
+            entry_id: "low".to_string(),
+            title: "Alien".to_string(),
+            year: Some(1979),
+            tmdb_id: None,
+            poster_path: None,
+            source_kind: "localFile".to_string(),
+            media_id: None,
+            priority: 1,
+            watched: false,
+            added_by_device_id: "device-a".to_string(),
+            added_by_name: "Ada".to_string(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            updated_by_device_id: "device-a".to_string(),
+            deleted: false,
+        };
+        let mut high = low.clone();
+        high.entry_id = "high".to_string();
+        high.title = "Heat".to_string();
+        high.priority = 9;
+        low.priority = 1;
+
+        db.upsert_watchlist_entry(&low).expect("insert low");
+        db.upsert_watchlist_entry(&high).expect("insert high");
+
+        let listed = db.list_watchlist_entries().expect("list");
+        let ids: Vec<&str> = listed.iter().map(|entry| entry.entry_id.as_str()).collect();
+        assert_eq!(ids, vec!["high", "low"], "priority order was not preserved");
+
+        // A re-upsert replaces the row in place (no duplicate).
+        high.watched = true;
+        high.updated_at_ms = 5_000;
+        db.upsert_watchlist_entry(&high).expect("update");
+        let listed = db.list_watchlist_entries().expect("list");
+        assert_eq!(listed.len(), 2);
+        assert!(listed[0].watched);
+    }
+
+    #[test]
+    fn watchlist_tombstones_are_listed_until_cleanup_deletes_them() {
+        let db = MoviePartyDb::open_in_memory().expect("open");
+        let mut entry = crate::watchlist::WatchlistEntry {
+            entry_id: "a".to_string(),
+            title: "Dune".to_string(),
+            year: None,
+            tmdb_id: None,
+            poster_path: None,
+            source_kind: "online".to_string(),
+            media_id: None,
+            priority: 1,
+            watched: false,
+            added_by_device_id: "device-a".to_string(),
+            added_by_name: "Ada".to_string(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            updated_by_device_id: "device-a".to_string(),
+            deleted: false,
+        };
+        db.upsert_watchlist_entry(&entry).expect("insert");
+        entry.deleted = true;
+        entry.updated_at_ms = 2_000;
+        db.upsert_watchlist_entry(&entry).expect("tombstone");
+
+        // Still present (needed to teach peers about the removal)...
+        assert_eq!(db.list_watchlist_entries().expect("list").len(), 1);
+        // ...and physically removed by cleanup.
+        let removed = db
+            .delete_watchlist_entries_by_ids(&["a".to_string()])
+            .expect("cleanup");
+        assert_eq!(removed, 1);
+        assert!(db.list_watchlist_entries().expect("list").is_empty());
+
+        db.upsert_watchlist_entry(&entry).expect("insert again");
+        db.clear_watchlist().expect("clear");
+        assert!(db.list_watchlist_entries().expect("list").is_empty());
+    }
+
+    #[test]
+    fn a_corrupt_watchlist_payload_does_not_hide_the_other_rows() {
+        let db = MoviePartyDb::open_in_memory().expect("open");
+        let entry = crate::watchlist::WatchlistEntry {
+            entry_id: "good".to_string(),
+            title: "Dune".to_string(),
+            year: None,
+            tmdb_id: None,
+            poster_path: None,
+            source_kind: "online".to_string(),
+            media_id: None,
+            priority: 1,
+            watched: false,
+            added_by_device_id: "device-a".to_string(),
+            added_by_name: "Ada".to_string(),
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+            updated_by_device_id: "device-a".to_string(),
+            deleted: false,
+        };
+        db.upsert_watchlist_entry(&entry).expect("insert");
+        db.execute_sql_for_test(
+            "INSERT INTO watchlist_entries
+                (entry_id, payload, priority, watched, deleted, updated_at_ms, created_at_ms)
+             VALUES ('broken', 'not json', 0, 0, 0, 1, 1)",
+        )
+        .expect("corrupt row");
+
+        let listed = db.list_watchlist_entries().expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].entry_id, "good");
     }
 
     #[test]

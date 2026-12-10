@@ -152,6 +152,9 @@ pub enum MessageType {
     // Social
     ChatMessage = 180,
     Reaction = 181,
+    /// M9B: shared watchlist (both directions; the host rebroadcasts the
+    /// converged list).
+    WatchlistSync = 240,
 
     // Scheduling
     ScheduleCreate = 200,
@@ -245,6 +248,7 @@ impl MessageType {
             225 => Some(Self::ProviderSelectionGet),
             226 => Some(Self::ProviderSelectionAck),
             227 => Some(Self::ProviderPlayback),
+            240 => Some(Self::WatchlistSync),
             250 => Some(Self::Error),
             _ => None,
         }

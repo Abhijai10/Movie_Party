@@ -265,6 +265,14 @@ pub enum ClientRequest {
         body: String,
         created_host_time_us: u64,
     },
+    /// M9B: the sender's shared watchlist (live entries; tombstones travel in
+    /// the host broadcast). The host merges under last-writer-wins and
+    /// rebroadcasts the converged list.
+    WatchlistSync {
+        seq: u64,
+        sender: String,
+        entries: Vec<crate::watchlist::WatchlistEntry>,
+    },
     Reaction {
         seq: u64,
         sender: String,
@@ -356,6 +364,11 @@ pub enum ServerResponse {
     },
     ChatAccepted {
         message_id: String,
+    },
+    /// M9B: the host took the watchlist sync (it merges and rebroadcasts the
+    /// converged list as a `ServerEvent::WatchlistSync`).
+    WatchlistAck {
+        accepted: bool,
     },
     /// MP-14: the host refused a chat message that failed validation. The
     /// message is NOT relayed to the room.
@@ -472,6 +485,11 @@ pub enum ServerEvent {
         sender: String,
         body: String,
         created_host_time_us: u64,
+    },
+    /// M9B: the host's converged watchlist, broadcast after every merge so
+    /// each peer holds the same list without a central store.
+    WatchlistSync {
+        entries: Vec<crate::watchlist::WatchlistEntry>,
     },
     Reaction {
         reaction_id: String,
@@ -1321,6 +1339,19 @@ impl QuicClient {
             message_id: message_id.to_string(),
             body,
             created_host_time_us,
+        })
+        .await
+    }
+
+    /// M9B: push this device's watchlist to the host for merging.
+    pub async fn send_watchlist_sync(
+        &self,
+        entries: Vec<crate::watchlist::WatchlistEntry>,
+    ) -> Result<ServerResponse, QuicError> {
+        self.send_control(ClientRequest::WatchlistSync {
+            seq: self.next_seq(),
+            sender: self.identity.device_id.clone(),
+            entries,
         })
         .await
     }
@@ -2317,6 +2348,27 @@ async fn handle_request(
                     );
                     ServerResponse::ChatAccepted { message_id }
                 }
+            }
+            Err(code) => ServerResponse::AuthReject { code },
+        },
+        ClientRequest::WatchlistSync {
+            seq,
+            sender,
+            entries,
+        } => match validate_authenticated_sequence(&session, &sender, seq) {
+            Ok(()) => {
+                // M9B: relay the guest's list to the room; the host's event
+                // loop merges it under last-writer-wins and rebroadcasts the
+                // converged list. Oversized or malformed entries are dropped
+                // by the merge validator on the host side, not here.
+                broadcast_guest_event(
+                    &event_tx,
+                    seq,
+                    &sender,
+                    &credentials.room_id,
+                    ServerEvent::WatchlistSync { entries },
+                );
+                ServerResponse::WatchlistAck { accepted: true }
             }
             Err(code) => ServerResponse::AuthReject { code },
         },

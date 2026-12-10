@@ -23,6 +23,7 @@ pub mod storage;
 pub mod sync;
 pub mod tailscale_access;
 pub mod telemetry;
+pub mod watchlist;
 
 pub const APP_NAME: &str = "Movie Party";
 pub const PROTOCOL_MAJOR: u16 = 1;
@@ -208,6 +209,12 @@ pub fn run() {
             guest_accept_schedule,
             invite_qr_svg,
             list_schedules,
+            list_watchlist,
+            add_watchlist_entry,
+            set_watchlist_priority,
+            move_watchlist_entry,
+            set_watchlist_watched,
+            remove_watchlist_entry,
             update_schedule_media,
             update_schedule_preload,
             delete_schedule,
@@ -1580,6 +1587,56 @@ fn list_schedules(
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
 ) -> Result<Vec<crate::storage::sqlite::StoredSchedule>, String> {
     runtime.list_schedules()
+}
+
+#[tauri::command]
+fn list_watchlist(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> Result<Vec<crate::watchlist::WatchlistEntry>, String> {
+    runtime.list_watchlist()
+}
+
+#[tauri::command]
+fn add_watchlist_entry(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    input: crate::watchlist::WatchlistInput,
+) -> Result<Vec<crate::watchlist::WatchlistEntry>, String> {
+    runtime.add_watchlist_entry(input)
+}
+
+#[tauri::command]
+fn set_watchlist_priority(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    entry_id: String,
+    priority: u32,
+) -> Result<Vec<crate::watchlist::WatchlistEntry>, String> {
+    runtime.set_watchlist_priority(&entry_id, priority)
+}
+
+#[tauri::command]
+fn move_watchlist_entry(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    entry_id: String,
+    delta: i32,
+) -> Result<Vec<crate::watchlist::WatchlistEntry>, String> {
+    runtime.move_watchlist_entry(&entry_id, delta)
+}
+
+#[tauri::command]
+fn set_watchlist_watched(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    entry_id: String,
+    watched: bool,
+) -> Result<Vec<crate::watchlist::WatchlistEntry>, String> {
+    runtime.set_watchlist_watched(&entry_id, watched)
+}
+
+#[tauri::command]
+fn remove_watchlist_entry(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    entry_id: String,
+) -> Result<Vec<crate::watchlist::WatchlistEntry>, String> {
+    runtime.remove_watchlist_entry(&entry_id)
 }
 
 #[tauri::command]
