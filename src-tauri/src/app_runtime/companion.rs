@@ -520,11 +520,7 @@ fn write_companion(stream: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
 /// made up to look privileged — becomes "unknown", and nothing authorizes on
 /// it. Kept short so a status row can never be pushed out of shape.
 fn sanitized_browser(report: Option<&str>) -> String {
-    const KNOWN: [(&str, &str); 3] = [
-        ("chrome", "Chrome"),
-        ("edge", "Edge"),
-        ("safari", "Safari"),
-    ];
+    const KNOWN: [(&str, &str); 3] = [("chrome", "Chrome"), ("edge", "Edge"), ("safari", "Safari")];
     match report.map(str::trim) {
         Some(value) if value.len() <= 16 => KNOWN
             .iter()
@@ -1247,7 +1243,10 @@ mod tests {
         // A handshake without a name stays "unknown" instead of a placeholder.
         let (runtime, code) = companion_ready("netflix");
         let (_secret, _sequence) = paired_as(&runtime, &code, None);
-        assert_eq!(runtime.companion_status().browser.as_deref(), Some("unknown"));
+        assert_eq!(
+            runtime.companion_status().browser.as_deref(),
+            Some("unknown")
+        );
         runtime.companion_stop();
     }
 

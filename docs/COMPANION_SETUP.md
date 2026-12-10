@@ -25,6 +25,8 @@ device.** If it fails, use managed Chrome — that path is the supported one.
 ## Requirements
 
 - Google Chrome or Microsoft Edge, current stable, on **Windows 11 x64** or **macOS**.
+  **Safari** on macOS 16.4+ (Ventura or later) with the packaged Movie Party app —
+  see the Safari section below; it needs no host manifest.
 - Movie Party running, with a provider party in progress or about to start.
 - You are already signed in to the provider in that browser. Movie Party never
   handles, stores or automates provider credentials.
@@ -76,7 +78,48 @@ own path. Only your own registry hive (`HKCU`) is touched.
 
 Movie Party shows an 8-character pairing code under Settings → Providers →
 Companion. Open the extension's popup, paste or type that code, and choose
-**Pair with Movie Party**.
+**Pair with Movie Party**. Pairing works the same in Chrome, Edge and Safari;
+Settings shows which browser is paired.
+
+## Safari on macOS
+
+Safari loads web extensions only from a packaged containing app, and it does not
+run Chrome-style native-messaging hosts: `browser.runtime.sendNativeMessage` is
+relayed to the containing app's `SafariWebExtensionHandler` instead. Movie Party
+therefore ships a small bridge that replays the same signed frames onto the same
+loopback listener Chrome uses, discovering the port from the endpoint document
+Movie Party publishes while the companion is switched on. The bridge holds no
+keys and decides nothing — the extension still signs every message and the app
+still verifies every frame exactly as it does for Chrome.
+
+Build and install (macOS with Xcode installed):
+
+```sh
+scripts/make-safari-extension.sh
+```
+
+This runs `xcrun safari-web-extension-converter` on `extension/`, swaps in the
+Movie Party bridge (`safari/SafariWebExtensionHandler.swift`) and builds the
+app with `xcodebuild`. Then:
+
+1. Open the built **Movie Party** app once.
+2. Safari → Settings → Extensions → **Movie Party Companion** → Enable.
+3. Allow the provider sites you want (per-site, not blanket).
+4. In Movie Party: Settings → Providers → Companion → pair with the code.
+
+**Signing and entitlements.** For local development and private beta, the app
+builds unsigned or with an ad-hoc signature; Safari accepts it after one manual
+enable because it is launched by you. Distribution outside your machine needs a
+paid Apple Developer account: sign the containing app with a Developer ID
+certificate (`codesign --options runtime`) and notarise it; the App Store path
+instead signs with an Apple Development/Distribution profile. The entitlements
+shipped in `safari/MovieParty.entitlements` are deliberately minimal —
+`com.apple.security.app-sandbox` plus outbound-only networking
+(`com.apple.security.network.client`); there is no `network.server`, no file
+access, no user-selected files, no Apple Events. Do not add entitlements to
+work around a problem; widen the *feature* and its test instead. Nothing in
+this workflow disables Gatekeeper, SIP, or any browser or OS security control.
+
 
 The code is short-lived and stops working after five attempts; **New pairing code**
 issues another. On success Movie Party returns a session key over the loopback
@@ -147,3 +190,4 @@ browser; `BLOCKED` names what has to exist before the row can be answered.
 | 2026-10-26 | Companion unit + loopback integration suites (`companion::*`, `app_runtime::companion::*`) | All green; the loopback handshake test opens a real TCP listener and refuses off-origin/off-allowlist frames. |
 | 2026-10-28 | Protocol v2: payload-bound MAC, sequence persistence across worker restarts, `reportPlayback` without a URL, attempt counter saturation. `extension/background.test.js` drives the real service worker with a chrome stub; Rust companions tests re-sign what they send. | Green. A real unpacked extension in a real browser profile is still not part of any run (C1). |
 | — | Anything requiring the extension UI in a real browser profile | Not performed. C1, C6, C10, C12 stay blocked. |
+| 2026-12-10 | M7A: shared core extracted (`extension/core/`), Safari containing app + loopback bridge written (`safari/`), packaging script with a working `--dry-run`, handshake carries the browser name (sanitized, display-only), Settings/popup surface it. vitest 532, extension suite 41, Rust `--lib` companion tests 43 green. | Green. The Safari `.app` build itself needs Xcode, which is absent on this machine — the build step is documented, not executed; no real Safari pairing has been run. |

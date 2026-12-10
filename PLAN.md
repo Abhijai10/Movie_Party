@@ -70,30 +70,30 @@ playback capabilities beyond what the protocol already defines.
 ## Phase 1: Shared extension core (Chrome/Edge unchanged behaviour)
 
 Goal: one core, two browsers, no behaviour change.
-- [ ] Extract `extension/core/*` (protocol, auth, pairing, session, discovery,
+- [x] Extract `extension/core/*` (protocol, auth, pairing, session, discovery,
       commands, reporting, tab selection, permissions, errors) with an
       injected platform API; `background.js` wires it to `chrome`/`browser`.
-- [ ] Existing extension tests updated to the new module paths, assertions
+- [x] Existing extension tests updated to the new module paths, assertions
       unchanged; new tests cover namespace selection and platform injection.
-- [ ] Manifest unchanged (MV3, least privilege).
+- [x] Manifest unchanged (MV3, least privilege).
 
 Acceptance: vitest extension suite green; `node --check` on all worker files.
 
 ## Phase 2: Safari-capable companion backend
 
 Goal: Movie Party accepts Safari's bridge with the same security gates.
-- [ ] Handshake records the client browser; status surfaces it.
-- [ ] SafariCompanion adapter readiness updated honestly in the registry.
+- [x] Handshake records the client browser; status surfaces it.
+- [x] SafariCompanion adapter readiness updated honestly in the registry.
 
 Acceptance: `cargo test --lib` companion tests green, incl. new regression.
 
 ## Phase 3: Safari containing app and native bridge
 
 Goal: a buildable Safari package from this repository.
-- [ ] `safari/` — `SafariWebExtensionHandler` Swift bridge (frame in, loopback
+- [x] `safari/` — `SafariWebExtensionHandler` Swift bridge (frame in, loopback
       round-trip, reply), containing app entry point, entitlements (App
       Sandbox + outbound-only local networking), Info.plist.
-- [ ] `scripts/make-safari-extension.sh` — converts `extension/` with
+- [x] `scripts/make-safari-extension.sh` — converts `extension/` with
       `xcrun safari-web-extension-converter`, injects the Swift bridge; fails
       loudly when Xcode is missing.
 
@@ -103,9 +103,9 @@ build documented as requiring Xcode (not verifiable on this machine).
 ## Phase 4: UI, distribution and docs
 
 Goal: a user can follow the flow without reading code.
-- [ ] Popup exposes the worker's report-now capability; Settings companion
+- [x] Popup exposes the worker's report-now capability; Settings companion
       section names the browser and shows Safari's enable-permission step.
-- [ ] `docs/COMPANION_SETUP.md` — Chrome/Edge/Safari install, signing and
+- [x] `docs/COMPANION_SETUP.md` — Chrome/Edge/Safari install, signing and
       entitlement requirements, no-cost private-beta workflow, privacy notes.
 
 Acceptance: browser checks at 390/1280 on the settings fixture; docs reviewed
