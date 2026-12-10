@@ -37,6 +37,13 @@ fn make_tampered_invite(invite_url: &str) -> String {
     format!("{}{}", prefix, tampered_descriptor)
 }
 
+/// Roles cross the Tauri boundary in canonical upper case (`HOST`/`GUEST`), and
+/// the UI keys its host controls off that exact spelling. Compare without case
+/// so this wiring test pins the peer chain, not a display-casing detail.
+fn is_role(role: &str, expected: &str) -> bool {
+    role.eq_ignore_ascii_case(expected)
+}
+
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_host_guest_wiring() {
@@ -78,7 +85,7 @@ async fn test_host_guest_wiring() {
         let snapshots = host_sink.snapshots.lock().unwrap();
         if let Some(s) = snapshots.last() {
             if s.network.connected && s.room.state == "LOBBY" {
-                if let Some(peer) = s.participants.iter().find(|p| p.role == "Guest") {
+                if let Some(peer) = s.participants.iter().find(|p| is_role(&p.role, "Guest")) {
                     host_peer_id = Some(peer.id.clone());
                     break;
                 }
@@ -100,7 +107,7 @@ async fn test_host_guest_wiring() {
     let guest_self = guest_snapshot
         .participants
         .iter()
-        .find(|p| p.role == "Guest")
+        .find(|p| is_role(&p.role, "Guest"))
         .expect("guest must see self");
     assert_eq!(host_peer_id, guest_self.id); // Host and guest agree on guest device ID
 
@@ -108,7 +115,7 @@ async fn test_host_guest_wiring() {
     let guest_peer = guest_snapshot
         .participants
         .iter()
-        .find(|p| p.role == "Host")
+        .find(|p| is_role(&p.role, "Host"))
         .expect("guest must see host peer");
     assert_ne!(guest_peer.id, "<host>");
     assert_ne!(guest_peer.id, "<Guest>");
@@ -117,7 +124,7 @@ async fn test_host_guest_wiring() {
     let host_self = host_snapshot
         .participants
         .iter()
-        .find(|p| p.role == "Host")
+        .find(|p| is_role(&p.role, "Host"))
         .expect("host must see self");
     assert_eq!(guest_peer.id, host_self.id); // Guest and host agree on host device ID
     assert_eq!(guest_peer.display_name, host_self.display_name); // Display names match
