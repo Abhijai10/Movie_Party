@@ -6,6 +6,8 @@ import { MovieTicket } from "../components/mp/MovieTicket";
 import { SilkBackground } from "../components/mp/SilkBackground";
 import { StatusIndicator } from "../components/mp/StatusIndicator";
 import { previewInviteRoomCode } from "../invites/deepLinks";
+import { rememberPendingRoomInvite, recallPendingRoomInvite } from "../invites/linkRouting";
+import { inviteExpiryCopy, previewRoomInvite } from "../invites/roomPreview";
 
 type JoinPartyViewProps = {
   isJoining: boolean;
@@ -22,7 +24,7 @@ export function JoinPartyView({
   onBack,
   onJoin,
 }: JoinPartyViewProps) {
-  const [code, setCode] = useState("");
+  const [code, setCode] = useState(() => initialInvite || (recallPendingRoomInvite() ?? ""));
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
@@ -52,18 +54,35 @@ export function JoinPartyView({
     }
   };
 
-  const join = () => {
-    if (!code.trim()) return;
-    void onJoin(code.trim());
+  const trimmed = code.trim();
+  const preview = trimmed ? previewRoomInvite(trimmed) : null;
+
+  const join = async () => {
+    if (!trimmed || preview == null || !preview.ok) return;
+    const joined = await onJoin(trimmed);
+    if (joined) rememberPendingRoomInvite(null);
   };
 
-  const displayCode = previewInviteRoomCode(code);
+  useEffect(() => {
+    // Remember only a link that parsed: a restart should land on a preview,
+    // never on a known-bad string.
+    if (preview?.ok) {
+      rememberPendingRoomInvite(trimmed);
+    }
+  }, [preview?.ok, trimmed]);
+
+  const displayCode = (() => {
+    const roomCode = previewInviteRoomCode(code);
+    // The ticket is decorative; a 22-character room code overflows it, and the
+    // full value is in the field and preview card.
+    return roomCode.length > 10 ? `${roomCode.slice(0, 10)}…` : roomCode;
+  })();
 
   return (
-    <div className="relative w-screen h-screen overflow-hidden">
+    <div className="relative min-h-screen w-full overflow-x-hidden">
       <SilkBackground variant="warm" />
 
-      <header className="relative z-10 flex items-center justify-between px-12 pt-8">
+      <header className="relative z-10 flex items-center justify-between px-6 md:px-12 pt-6 md:pt-8">
         <button
           type="button"
           onClick={onBack}
@@ -77,12 +96,12 @@ export function JoinPartyView({
         </span>
       </header>
 
-      <main className="relative z-10 max-w-[1300px] mx-auto px-12 mt-6 grid grid-cols-12 gap-12 items-center h-[calc(100vh-120px)]">
+      <main className="relative z-10 max-w-[1300px] mx-auto px-6 md:px-12 mt-4 md:mt-6 pb-10 grid grid-cols-12 gap-8 lg:gap-12 items-start lg:items-center min-h-[calc(100vh-120px)]">
         <motion.section
           initial={{ opacity: 0, x: -30 }}
           animate={{ opacity: 1, x: 0 }}
           transition={{ duration: 1, ease: [0.22, 1, 0.36, 1] }}
-          className="col-span-12 lg:col-span-6 flex items-center justify-center"
+          className="hidden lg:col-span-6 lg:flex items-center justify-center"
         >
           <MovieTicket code={displayCode} />
         </motion.section>
@@ -96,13 +115,13 @@ export function JoinPartyView({
           <span className="text-[11px] tracking-[0.32em] uppercase text-white/50">
             ● You've been invited
           </span>
-          <h1 className="font-serif-display text-white text-[64px] leading-[0.94] tracking-tight mt-5">
+          <h1 className="font-serif-display text-white text-[42px] md:text-[64px] leading-[0.94] tracking-tight mt-5">
             Your friend
             <br />
             <span className="italic">invited you.</span>
           </h1>
           <p className="mt-6 text-white/55 text-base leading-relaxed max-w-md">
-            Enter the private cinema when the room is ready for you. Two seats, one screen,
+            Review the room below, then enter the private cinema. Two seats, one screen,
             perfectly synchronized.
           </p>
 
@@ -147,11 +166,64 @@ export function JoinPartyView({
               </button>
             </div>
 
+            <p className="mt-2 text-[11px] text-white/35" data-testid="join-paste-hint">
+              If the link didn't open Movie Party by itself, paste it here. Chat apps don't always
+              make custom links clickable.
+            </p>
+
+            {preview?.ok ? (
+              <div
+                className="mt-4 rounded-xl border border-white/10 bg-white/[0.03] px-4 py-3.5"
+                data-testid="join-preview"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] tracking-[0.24em] uppercase text-white/50">
+                    Room preview
+                  </span>
+                  <span className="font-mono-mp text-sm text-white/80" data-testid="join-preview-room">
+                    {preview.roomCode}
+                  </span>
+                </div>
+                <dl className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-[11px] text-white/45">
+                  <dt>Invitation</dt>
+                  <dd className="text-white/70" data-testid="join-preview-expiry">
+                    {inviteExpiryCopy(preview.expiresInMs)}
+                  </dd>
+                  <dt>Room version</dt>
+                  <dd className="font-mono-mp text-white/70">
+                    {String(preview.protocolMajor)}.{String(preview.protocolMinor)}
+                  </dd>
+                  <dt>Host</dt>
+                  <dd className="font-mono-mp text-white/70" data-testid="join-preview-host">
+                    {preview.hostAddress ?? "Hidden until you join"}
+                  </dd>
+                </dl>
+                <p className="mt-2 text-[11px] leading-relaxed text-white/35">
+                  Joining opens a private connection to the host. Movie Party verifies the room
+                  again before you enter; this preview is not a shortcut past that check.
+                </p>
+              </div>
+            ) : null}
+
+            {preview != null && !preview.ok ? (
+              <div
+                className="mt-4 rounded-xl border border-amber-300/25 bg-amber-400/[0.06] px-4 py-3 text-[12px] text-amber-100/90"
+                role="alert"
+                data-testid="join-preview-error"
+              >
+                {preview.message}
+              </div>
+            ) : null}
+
             <div className="mt-4">
               <StatusIndicator
                 state="waiting"
                 label={
-                  isJoining ? "Opening a secure path to the room..." : "Waiting for your invite"
+                  isJoining
+                    ? "Opening a secure path to the room..."
+                    : preview?.ok
+                      ? "Invitation ready to open"
+                      : "Waiting for your invite"
                 }
               />
             </div>
@@ -168,12 +240,14 @@ export function JoinPartyView({
 
             <div className="mt-8">
               <CinemaButton
-                onClick={join}
+                onClick={() => {
+                  void join();
+                }}
                 icon={ArrowRight}
-                disabled={!code.trim() || isJoining}
+                disabled={!trimmed || preview == null || !preview.ok || isJoining}
                 data-testid="join-cinema-btn"
               >
-                Join Cinema
+                {preview?.ok ? `Join ${preview.roomCode}` : "Join Cinema"}
               </CinemaButton>
             </div>
           </div>
