@@ -12,7 +12,9 @@
 
 pub mod adapter;
 pub mod advanced;
+pub mod commands;
 pub mod contract;
+pub mod measure;
 pub mod pip;
 pub mod registry;
 pub mod runtime;
