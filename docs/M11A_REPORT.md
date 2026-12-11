@@ -1,6 +1,6 @@
 # M11A — Final Independent Adversarial Audit
 
-Date: 2026-12-11. Branch `integration/m0a-baseline` at `137dead` plus the three
+Date: 2026-12-11. Branch `integration/m0a-baseline` at `137dead` plus the four
 remediation commits below. Reviewer stance: independent; every claim below was
 re-derived from source or a command run in this session, not from milestone
 reports.
@@ -53,6 +53,7 @@ blocked item named rather than implied.
 | MP-056 | Medium | Release gate red: on the CI-pinned Rust 1.98.0, `cargo fmt --check` failed in `continue_watching` and `watchlist`, `clippy -D warnings` failed with `unnecessary_sort_by` and `manual_range_contains`. CI could not go green. | `cac3233` — formatting + equivalent lint fixes | `cargo +1.98.0 fmt --check` exit 0; `cargo +1.98.0 clippy --all-targets --all-features -- -D warnings` exit 0 |
 | MP-057 | Medium | Two-process evidence suite red: `m2_integration`/`m3_closure` asserted `"Guest"` after the snapshot boundary moved to `HOST`/`GUEST` (M5B). 15 of 28 m2 tests failed or timed out on a guest that was connected. | `c2cdc33` — expectations pinned to `GUEST` | m2 28/28, m3_closure 7/7 |
 | MP-049 | Medium | Reconnect TOCTOU: guard and handle store used separate locks; concurrent disconnects could start two workers, and the first finisher could clear the second's handle. | `aa3ef61` — one lock for guard+spawn+store; 16-thread barrier regression test asserting exactly one worker | lib suite 921/921, clippy clean |
+| MP-059 | Medium | The loopback IFrame-API asset server was the real defect behind a flaky test. Its listener is non-blocking and macOS gives accepted sockets the listener's `O_NONBLOCK`, so `serve()` hit `WouldBlock` on its first read whenever the request had not already arrived, closed the connection and served nothing. `loopback_assets_require_capability_path_and_exact_host_and_shutdown` therefore failed intermittently (and the audit's own 921/921 claim was not reproducible), and in the app the IFrame wrapper could load blank. | accepted sockets are cleared back to blocking before the request read; deterministic regression test `a_request_that_arrives_late_is_still_served` (client waits 150 ms, then sends) | new test fails with `response was ""` with the fix removed, passes with it; capability test 20/20 runs green with the fix |
 
 No Critical or High findings were confirmed. MP-055 (subtitle/audio-track track
 selection is partly host-only in the UI) remains an open Low feature gap.
@@ -143,3 +144,28 @@ only, no physical/live run; blocked = prerequisite absent.
   `real_eof_detection_test` 3/3, `real_native_surface_e2e` 1/1,
   `real_sw_render_test` 1/1 — all against the bundled libmpv runtime.
 - Extension: 48/48 under vitest.
+
+## Verification log — final tree (after MP-059)
+
+Re-derived on the committed tree, so the numbers below supersede the ones above
+where they differ:
+
+- `cargo test --lib --offline -- --test-threads=1` — 922 passed / 0 failed /
+  5 ignored (the extra test is MP-059's regression test).
+- Flow binaries `m2_integration`, `m3_closure`, `m3_integration`, `m3_m4_e2e`,
+  `m4_closure`, `host_guest_wiring`, `fixture_properties`,
+  `provider_selection_quic` — 85 passed / 0 failed across the eight.
+- `npx vitest run` — 584 passed / 0 failed; `npx vitest run extension` — 48/48.
+- `npx tsc --noEmit` exit 0; `npx eslint . --max-warnings=0` exit 0.
+- `cargo +1.98.0 fmt --all -- --check` exit 0;
+  `cargo +1.98.0 clippy --all-targets --all-features --offline -- -D warnings`
+  exit 0.
+- UI fixtures rendered in a real browser at 390/768/1440: `home.html` and
+  `create.html` show 0 horizontal overflow, 0 clipped text, 0 overlaps and 0
+  low-contrast samples. One advisory only: several uppercase labels are 11px on
+  the phone (design token, not a new regression). The home fixture's TMDB
+  requests fail here because this machine is offline from that host; the view
+  falls back to its static shelf.
+- Correction: the "lib 921/921" line above did not hold up on re-run. The embed
+  capability test failed intermittently until MP-059 was fixed; the flake was a
+  product defect, not a test problem.
