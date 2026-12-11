@@ -146,7 +146,7 @@ mod tests {
         assert!(TcpStream::connect(address).is_err());
     }
     #[test]
-    fn a_request_that_arrives_late_is_still_served() {
+    fn a_request_that_arrives_late() {
         let server = EmbedServer::start().unwrap();
         let url = url::Url::parse(&server.page).unwrap();
         let host = server.origin.trim_start_matches("http://");
