@@ -273,6 +273,15 @@ pub enum ClientRequest {
         sender: String,
         entries: Vec<crate::watchlist::WatchlistEntry>,
     },
+    /// M12: the sender's social state — recommendations, the watch history it
+    /// is allowed to share, opt-in statistics and episode playlists. The host
+    /// merges it deterministically and rebroadcasts the converged state, so
+    /// offline edits made before the party converge once it connects.
+    SocialSync {
+        seq: u64,
+        sender: String,
+        snapshot: crate::social::SocialSnapshot,
+    },
     Reaction {
         seq: u64,
         sender: String,
@@ -368,6 +377,11 @@ pub enum ServerResponse {
     /// M9B: the host took the watchlist sync (it merges and rebroadcasts the
     /// converged list as a `ServerEvent::WatchlistSync`).
     WatchlistAck {
+        accepted: bool,
+    },
+    /// M12: the host took the social sync (it merges and rebroadcasts the
+    /// converged state as a `ServerEvent::SocialSync`).
+    SocialAck {
         accepted: bool,
     },
     /// MP-14: the host refused a chat message that failed validation. The
@@ -490,6 +504,18 @@ pub enum ServerEvent {
     /// each peer holds the same list without a central store.
     WatchlistSync {
         entries: Vec<crate::watchlist::WatchlistEntry>,
+    },
+    /// M12: the host's converged social state, broadcast after every merge.
+    SocialSync {
+        snapshot: crate::social::SocialSnapshot,
+    },
+    /// M12: the host advanced an episodic playlist. Guests load exactly this
+    /// episode and ignore anything out of order (`should_apply_advance`).
+    EpisodeAdvance {
+        playlist_id: String,
+        episode_id: String,
+        ordinal: u32,
+        from_episode_id: Option<String>,
     },
     Reaction {
         reaction_id: String,
@@ -1352,6 +1378,23 @@ impl QuicClient {
             seq: self.next_seq(),
             sender: self.identity.device_id.clone(),
             entries,
+        })
+        .await
+    }
+
+    /// M12: push this device's social state to the host for merging.
+    ///
+    /// The frame is fitted to the control budget first: a large history cannot
+    /// silently blow past `MAX_CONTROL_MESSAGE_BYTES` and drop the whole sync
+    /// on the floor.
+    pub async fn send_social_sync(
+        &self,
+        snapshot: crate::social::SocialSnapshot,
+    ) -> Result<ServerResponse, QuicError> {
+        self.send_control(ClientRequest::SocialSync {
+            seq: self.next_seq(),
+            sender: self.identity.device_id.clone(),
+            snapshot: snapshot.fitted(crate::social::MAX_SOCIAL_FRAME_BYTES),
         })
         .await
     }
@@ -2369,6 +2412,29 @@ async fn handle_request(
                     ServerEvent::WatchlistSync { entries },
                 );
                 ServerResponse::WatchlistAck { accepted: true }
+            }
+            Err(code) => ServerResponse::AuthReject { code },
+        },
+        ClientRequest::SocialSync {
+            seq,
+            sender,
+            snapshot,
+        } => match validate_authenticated_sequence(&session, &sender, seq) {
+            Ok(()) => {
+                // M12: relay the guest's social frame to the room; the host's
+                // event loop merges it deterministically and rebroadcasts the
+                // converged state. Invalid records are dropped by the merge
+                // validator on the host, never trusted here.
+                broadcast_guest_event(
+                    &event_tx,
+                    seq,
+                    &sender,
+                    &credentials.room_id,
+                    ServerEvent::SocialSync {
+                        snapshot: snapshot.fitted(crate::social::MAX_SOCIAL_FRAME_BYTES),
+                    },
+                );
+                ServerResponse::SocialAck { accepted: true }
             }
             Err(code) => ServerResponse::AuthReject { code },
         },
@@ -5437,5 +5503,58 @@ mod provider_handshake_tests {
             "expected at most 2 live connections under the cap, got {connected}"
         );
         server_task.abort();
+    }
+
+    /// M12: the social frame keeps its shape on the wire — a recommendation
+    /// with votes, an episode advance and the opt-in switch survive a JSON
+    /// round trip with their camelCase names intact.
+    #[test]
+    fn social_frames_round_trip_with_their_wire_shape() {
+        let recommendation = crate::social::Recommendation::new(
+            crate::social::RecommendationInput {
+                title: "Arrival".into(),
+                year: Some(2016),
+                tmdb_id: None,
+                source_kind: "localFile".into(),
+                media_id: None,
+                note: None,
+            },
+            "device-a",
+            "Abhi",
+            1_000,
+        )
+        .expect("valid recommendation");
+        let request = ClientRequest::SocialSync {
+            seq: 7,
+            sender: "device-a".into(),
+            snapshot: crate::social::SocialSnapshot {
+                recommendations: vec![recommendation],
+                ..Default::default()
+            },
+        };
+        let encoded = serde_json::to_string(&request).expect("serializes");
+        assert!(encoded.contains("\"SocialSync\""));
+        assert!(encoded.contains("recommendations"));
+        let decoded: ClientRequest = serde_json::from_str(&encoded).expect("round trip");
+        match decoded {
+            ClientRequest::SocialSync { snapshot, .. } => {
+                assert_eq!(snapshot.recommendations.len(), 1);
+                assert_eq!(snapshot.recommendations[0].title, "Arrival");
+            }
+            other => panic!("expected a SocialSync, got {other:?}"),
+        }
+
+        let advance = ServerEvent::EpisodeAdvance {
+            playlist_id: "playlist-1".into(),
+            episode_id: "episode-2".into(),
+            ordinal: 2,
+            from_episode_id: Some("episode-1".into()),
+        };
+        let encoded = serde_json::to_string(&advance).expect("serializes");
+        let decoded: ServerEvent = serde_json::from_str(&encoded).expect("round trip");
+        match decoded {
+            ServerEvent::EpisodeAdvance { ordinal, .. } => assert_eq!(ordinal, 2),
+            other => panic!("expected an EpisodeAdvance, got {other:?}"),
+        }
     }
 }

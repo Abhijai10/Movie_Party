@@ -5,6 +5,7 @@ pub mod onboarding;
 mod provider_chooser;
 mod provider_playback;
 mod provider_room;
+pub mod social;
 pub mod tailscale_access;
 pub mod youtube;
 use std::{
@@ -673,6 +674,18 @@ struct AppRuntimeState {
     /// M9B: the shared watchlist as last read or merged, so the UI sees peer
     /// proposals the moment they arrive.
     watchlist: Vec<crate::watchlist::WatchlistEntry>,
+    /// M12: shared recommendations (live, ranked) as last read or merged.
+    recommendations: Vec<crate::social::Recommendation>,
+    /// M12: this device's watch history, newest first.
+    watch_history: Vec<crate::social::WatchHistoryEntry>,
+    /// M12: viewing totals — this device's and the peers' on opt-in.
+    viewing_stats: Vec<crate::social::ViewingStats>,
+    /// M12: episodic playlists, newest first.
+    episode_playlists: Vec<crate::social::EpisodePlaylist>,
+    /// M12: the host-authoritative episode cursor for the live party.
+    current_episode: Option<crate::app_runtime::social::EpisodeCursor>,
+    /// M12: what this device is allowed to share with peers.
+    share_policy: crate::social::SharePolicy,
     /// M9B: interrupted parties, newest first, refreshed when written or read.
     continue_watching: Vec<crate::continue_watching::ResumeView>,
     ghost_mode: bool,
@@ -1104,6 +1117,12 @@ impl AppRuntime {
                     invite: None,
                     host_session: None,
                     client: None,
+                    recommendations: Vec::new(),
+                    watch_history: Vec::new(),
+                    viewing_stats: Vec::new(),
+                    episode_playlists: Vec::new(),
+                    current_episode: None,
+                    share_policy: crate::social::SharePolicy::default(),
                     room_state: RoomState::Created,
                     sync_coordinator: Arc::new(Mutex::new(LocalSyncCoordinator::new())),
                     local_participant: ParticipantSnapshot {
@@ -3899,6 +3918,9 @@ impl AppRuntime {
         // M9B: push this guest's watchlist so the host can merge it with the
         // room's list; the host's rebroadcast brings the converged list back.
         self.push_local_watchlist_to_host();
+        // M12: same handshake for recommendations, shared history, opt-in
+        // statistics and playlists — the merge converges edits made offline.
+        self.push_local_social_to_host();
         Ok(snapshot)
     }
 
@@ -5428,6 +5450,121 @@ impl AppRuntime {
                             &mut state,
                             QuicServerEvent::WatchlistSync { entries: merged },
                         );
+                    }
+                    return;
+                }
+                QuicServerEvent::SocialSync { snapshot } => {
+                    // M12: merge a peer's social state deterministically, then
+                    // (on the host) rebroadcast the converged state so every
+                    // participant holds the same recommendations, history,
+                    // opt-in totals and playlists.
+                    let Some(db) = state.db.clone() else {
+                        return;
+                    };
+                    let mut report = crate::social::MergeReport::default();
+
+                    let mut recs = db.list_recommendations().unwrap_or_default();
+                    report.absorb(crate::social::recommend::merge_into(
+                        &mut recs,
+                        &snapshot.recommendations,
+                    ));
+                    if !snapshot.recommendations.is_empty() {
+                        let _ = db.replace_recommendations(&recs);
+                    }
+
+                    let mut history = db.list_watch_history_with_tombstones().unwrap_or_default();
+                    report.absorb(crate::social::history::merge_into(
+                        &mut history,
+                        &snapshot.history,
+                    ));
+                    if !snapshot.history.is_empty() {
+                        let _ = db.replace_watch_history(&history);
+                    }
+
+                    let mut stats = db.list_viewing_stats().unwrap_or_default();
+                    report.absorb(crate::social::stats::merge_into(
+                        &mut stats,
+                        &snapshot.stats,
+                    ));
+                    if !snapshot.stats.is_empty() {
+                        let _ = db.replace_viewing_stats(&stats);
+                    }
+
+                    let mut playlists = db
+                        .list_episode_playlists_with_tombstones()
+                        .unwrap_or_default();
+                    report.absorb(crate::social::episodes::merge_into(
+                        &mut playlists,
+                        &snapshot.playlists,
+                    ));
+                    if !snapshot.playlists.is_empty() {
+                        let _ = db.replace_episode_playlists(&playlists);
+                    }
+
+                    // Mirror the converged state for the UI and the next frame.
+                    let mut live_recs: Vec<_> = recs
+                        .iter()
+                        .filter(|entry| !entry.deleted)
+                        .cloned()
+                        .collect();
+                    crate::social::recommend::sort_for_display(&mut live_recs);
+                    state.recommendations = live_recs;
+                    state.watch_history = history
+                        .iter()
+                        .filter(|entry| !entry.deleted)
+                        .cloned()
+                        .collect();
+                    state.viewing_stats = stats;
+                    state.episode_playlists =
+                        playlists.iter().filter(|p| !p.deleted).cloned().collect();
+
+                    let is_host = Self::is_host_role(&state);
+                    let from_peer = envelope.sender != state.local_participant.id;
+                    if is_host && from_peer {
+                        let outgoing = crate::social::SocialSnapshot::prepare_for_sharing(
+                            &recs,
+                            &history,
+                            &state.viewing_stats,
+                            &playlists,
+                            state.share_policy,
+                        )
+                        .fitted(crate::social::MAX_SOCIAL_FRAME_BYTES);
+                        Self::send_host_event(
+                            &mut state,
+                            QuicServerEvent::SocialSync { snapshot: outgoing },
+                        );
+                    }
+                    return;
+                }
+                QuicServerEvent::EpisodeAdvance {
+                    playlist_id,
+                    episode_id,
+                    ordinal,
+                    ..
+                } => {
+                    // M12: the host names the episode; a guest applies exactly
+                    // that one. An out-of-order ordinal or an episode this
+                    // device has not merged yet is ignored — following our own
+                    // guess is how participants end up on different episodes.
+                    let current_ordinal = state
+                        .current_episode
+                        .as_ref()
+                        .filter(|cursor| cursor.playlist_id == playlist_id)
+                        .map(|cursor| cursor.ordinal);
+                    let known = state
+                        .episode_playlists
+                        .iter()
+                        .find(|playlist| playlist.playlist_id == playlist_id)
+                        .and_then(|playlist| playlist.episode(&episode_id))
+                        .is_some();
+                    if known
+                        && crate::social::episodes::should_apply_advance(current_ordinal, ordinal)
+                    {
+                        state.current_episode = Some(crate::app_runtime::social::EpisodeCursor {
+                            playlist_id: playlist_id.clone(),
+                            episode_id: episode_id.clone(),
+                            ordinal,
+                        });
                     }
                     return;
                 }

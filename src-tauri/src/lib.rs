@@ -20,6 +20,7 @@ pub mod resilience;
 pub mod room;
 pub mod scheduling;
 pub mod secure;
+pub mod social;
 pub mod storage;
 pub mod sync;
 pub mod tailscale_access;
@@ -220,6 +221,19 @@ pub fn run() {
             move_watchlist_entry,
             set_watchlist_watched,
             remove_watchlist_entry,
+            get_social_view,
+            add_recommendation,
+            vote_recommendation,
+            remove_recommendation,
+            record_watch_history,
+            clear_watch_history,
+            set_social_share_policy,
+            create_episode_playlist,
+            add_playlist_episode,
+            remove_playlist_episode,
+            delete_episode_playlist,
+            advance_episode,
+            push_local_social_to_host,
             update_schedule_media,
             update_schedule_preload,
             delete_schedule,
@@ -1648,6 +1662,174 @@ fn remove_watchlist_entry(
     entry_id: String,
 ) -> Result<Vec<crate::watchlist::WatchlistEntry>, String> {
     runtime.remove_watchlist_entry(&entry_id)
+}
+
+#[tauri::command]
+fn get_social_view(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> app_runtime::social::SocialView {
+    runtime.get_social_view()
+}
+
+#[tauri::command]
+fn add_recommendation(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    input: crate::social::RecommendationInput,
+) -> Result<app_runtime::social::SocialView, String> {
+    runtime.add_recommendation(input)
+}
+
+#[tauri::command]
+fn vote_recommendation(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    recommendation_id: String,
+    value: i8,
+) -> Result<app_runtime::social::SocialView, String> {
+    runtime.vote_recommendation(&recommendation_id, value)
+}
+
+#[tauri::command]
+fn remove_recommendation(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    recommendation_id: String,
+) -> Result<app_runtime::social::SocialView, String> {
+    runtime.remove_recommendation(&recommendation_id)
+}
+
+#[tauri::command]
+fn record_watch_history(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    input: crate::social::WatchHistoryInput,
+) -> Result<app_runtime::social::SocialView, String> {
+    runtime.record_watch_history(input)
+}
+
+#[tauri::command]
+fn clear_watch_history(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> Result<app_runtime::social::SocialView, String> {
+    runtime.clear_watch_history()
+}
+
+#[tauri::command]
+fn set_social_share_policy(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    policy: crate::social::SharePolicy,
+) -> Result<app_runtime::social::SocialView, String> {
+    runtime.set_social_share_policy(policy)
+}
+
+#[tauri::command]
+fn create_episode_playlist(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    title: String,
+    episodes: Vec<crate::social::episodes::EpisodeInput>,
+) -> Result<app_runtime::social::SocialView, String> {
+    runtime.create_episode_playlist(&title, episodes)
+}
+
+#[tauri::command]
+fn add_playlist_episode(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    playlist_id: String,
+    input: crate::social::episodes::EpisodeInput,
+) -> Result<app_runtime::social::SocialView, String> {
+    runtime.add_playlist_episode(&playlist_id, input)
+}
+
+#[tauri::command]
+fn remove_playlist_episode(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    playlist_id: String,
+    episode_id: String,
+) -> Result<app_runtime::social::SocialView, String> {
+    runtime.remove_playlist_episode(&playlist_id, &episode_id)
+}
+
+#[tauri::command]
+fn delete_episode_playlist(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    playlist_id: String,
+) -> Result<app_runtime::social::SocialView, String> {
+    runtime.delete_episode_playlist(&playlist_id)
+}
+
+/// M12: the wire shape of an episode transition.
+///
+/// The Rust enum stays typed (it is matched in the runtime); this flat view is
+/// what the UI reads, with the user-facing sentence attached so the copy lives
+/// next to the rule that produced it.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EpisodeTransitionView {
+    kind: &'static str,
+    playlist_id: Option<String>,
+    episode_id: Option<String>,
+    ordinal: Option<u32>,
+    from_episode_id: Option<String>,
+    hold: Option<&'static str>,
+    message: String,
+}
+
+impl EpisodeTransitionView {
+    fn from_transition(transition: crate::social::episodes::EpisodeTransition) -> Self {
+        use crate::social::episodes::{EpisodeTransition, TransitionHold};
+        match transition {
+            EpisodeTransition::Advance {
+                playlist_id,
+                episode_id,
+                ordinal,
+                from_episode_id,
+            } => Self {
+                kind: "advance",
+                playlist_id: Some(playlist_id),
+                episode_id: Some(episode_id),
+                ordinal: Some(ordinal),
+                from_episode_id,
+                hold: None,
+                message: "Loading the next episode for everyone.".to_string(),
+            },
+            EpisodeTransition::Hold(reason) => Self {
+                kind: "hold",
+                playlist_id: None,
+                episode_id: None,
+                ordinal: None,
+                from_episode_id: None,
+                hold: Some(match reason {
+                    TransitionHold::NotEveryoneReady => "notEveryoneReady",
+                    TransitionHold::PartyInactive => "partyInactive",
+                    TransitionHold::CurrentEpisodeUnknown => "currentEpisodeUnknown",
+                    TransitionHold::NoFurtherEpisodes => "noFurtherEpisodes",
+                }),
+                message: reason.message().to_string(),
+            },
+            EpisodeTransition::Complete { playlist_id } => Self {
+                kind: "complete",
+                playlist_id: Some(playlist_id),
+                episode_id: None,
+                ordinal: None,
+                from_episode_id: None,
+                hold: None,
+                message: "That was the last episode.".to_string(),
+            },
+        }
+    }
+}
+
+#[tauri::command]
+fn advance_episode(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    playlist_id: String,
+    current_episode_id: Option<String>,
+) -> Result<EpisodeTransitionView, String> {
+    runtime
+        .advance_episode(&playlist_id, current_episode_id.as_deref())
+        .map(EpisodeTransitionView::from_transition)
+}
+
+#[tauri::command]
+fn push_local_social_to_host(runtime: tauri::State<'_, app_runtime::AppRuntime>) {
+    runtime.push_local_social_to_host();
 }
 
 #[tauri::command]
