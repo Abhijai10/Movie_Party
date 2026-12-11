@@ -11,8 +11,11 @@
 // AVFoundation ships with macOS — the only platform these tests run on. This
 // keeps regeneration a single command with no external tooling.
 //
-// The output is a 320x240, 15 fps, H.264 (avc1) MP4 of a moving colour field
-// with a bright sweeping bar. Two properties matter to the tests:
+// The output is a 320x240, 30 fps, H.264 (avc1) MP4 of a moving colour field
+// with a bright sweeping bar. 30 fps is not a preference: the committed fixture
+// is 30 fps / 90 frames, and `tests/fixture_properties.rs` pins both the file and
+// this script's rate together, so regenerating reproduces the artifact the
+// render tests decode instead of silently halving its frame rate (MP-009).
 //
 //   1. Every frame is bright and non-uniform, so a "the render buffer contains
 //      non-zero pixel data" assertion is meaningful. A black or static fixture
@@ -40,7 +43,7 @@ import Foundation
 
 let width = 320
 let height = 240
-let fps: Int32 = 15
+let fps: Int32 = 30
 
 let args = CommandLine.arguments
 let outPath = args.count > 1 ? args[1] : "movie_party_test_320x240.mp4"

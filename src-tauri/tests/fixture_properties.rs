@@ -185,3 +185,38 @@ fn audio_fixture_has_an_audio_track_and_the_same_video_properties() {
         "the audio fixture should match the video-only fixture's duration; got {duration:.3} s"
     );
 }
+
+/// MP-009: the generator must reproduce the fixture of record.
+///
+/// The script's header once claimed it reproduced the committed file while
+/// writing 15 fps against a 30 fps artifact. Pinning the declared rate against
+/// the committed sample count makes that drift a test failure rather than a
+/// silent change to what every render test decodes.
+#[test]
+fn the_generator_declares_the_frame_rate_of_the_committed_fixture() {
+    let buf = read("movie_party_test_320x240.mp4");
+    let frames = video_sample_count(&buf);
+    let duration = duration_seconds(&buf);
+    let committed_fps = f64::from(frames) / duration;
+
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../scripts/make-test-media-macos.swift");
+    let source = std::fs::read_to_string(&script).unwrap_or_else(|e| {
+        panic!("PREREQUISITE MISSING: the generator is unreadable at {script:?}: {e}")
+    });
+    let declared = source
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("let fps: Int32 = "))
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .unwrap_or_else(|| {
+            panic!("the generator must declare `let fps: Int32 = N`: {script:?} has no such line")
+        });
+
+    assert!(
+        (declared - committed_fps).abs() < 0.001,
+        "the generator writes {declared} fps but the committed fixture is \
+         {committed_fps} fps ({frames} frames over {duration:.3} s). Running the generator \
+         would change a test input — align the script's `fps` with the fixture, or change \
+         the fixture deliberately and update both."
+    );
+}
