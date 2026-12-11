@@ -17,7 +17,7 @@ export default tseslint.config(
   ...tseslint.configs.strictTypeChecked,
   {
     ...tseslint.configs.disableTypeChecked,
-    files: ["src/youtube/bridge.js", "extension/**/*.js"],
+    files: ["src/youtube/bridge.js", "extension/**/*.js", "scripts/**/*.mjs"],
     languageOptions: {
       globals: {
         chrome: "readonly",
@@ -26,6 +26,7 @@ export default tseslint.config(
         document: "readonly",
         atob: "readonly",
         btoa: "readonly",
+        process: "readonly",
         TextEncoder: "readonly",
         URL: "readonly",
         window: "readonly",

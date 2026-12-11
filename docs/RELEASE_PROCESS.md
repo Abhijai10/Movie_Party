@@ -27,10 +27,25 @@ Runs on:
 **It is gated on the version check.** The `version-consistency` job (a reusable workflow,
 `.github/workflows/version-consistency.yml`, also called by `ci.yml`) asserts that `package.json`,
 `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` and `Cargo.lock` all declare the same version, and
-`publish-tauri` declares `needs: [resolve-matrix, version-consistency]`. **A mismatch fails the job and
-the publish never starts.** This matters because `ci.yml` is `workflow_dispatch`-only: before the check
-was moved onto this path, nothing ran on a tag push at all, so a tag whose declarations disagreed would
-have published a mislabelled release with every gate green.
+`publish-tauri` declares `needs: [resolve-matrix, version-consistency, release-gates]`. **A mismatch
+fails the job and the publish never starts.** This matters because `ci.yml` is `workflow_dispatch`-only:
+before the check was moved onto this path, nothing ran on a tag push at all, so a tag whose declarations
+disagreed would have published a mislabelled release with every gate green.
+
+**`release-gates`** (`.github/workflows/release-gates.yml`, reusable) is a second, later addition: the
+version check proves the declarations agree, not that the code works. It runs `pnpm lint`, `pnpm test`,
+`pnpm build` and, on macOS, `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D
+warnings` and `cargo test --lib`. `release.yml`, `build.yml` and `rc-build.yml` all call it, so every
+path that can attach an installer to a release is gated by the same commands CI runs.
+
+### The signed manifest job
+
+After both installers have been published, `release-integrity` downloads the release's assets, writes
+`release-manifest.json` (platform, size, SHA-256 per installer), signs it with the Ed25519 release key
+and uploads the manifest, its signature and a `SHA256SUMS` file. It **fails** when
+`RELEASE_SIGNING_KEY` or `docs/release-public-key.pem` is missing, because an unsigned manifest proves
+nothing. Key generation, rotation and the user-side verification steps are in
+`docs/RELEASE_INTEGRITY.md`.
 
 ### `build.yml` — the Windows installer, which also publishes
 
@@ -43,7 +58,7 @@ Two consequences worth knowing before you dispatch it:
 
 * it **adds an asset to an existing release**, so running it against an old tag changes that release's
   asset list. Nothing prevents it, and nothing warns you;
-* it **does not run the test suite** and is not gated on the version check — it builds and uploads.
+* it now depends on `release-gates` (lint, unit tests, build, Rust gate) before it builds or uploads.
 
 So: treat dispatching either workflow against a `v*` tag as a publishing action, not a build.
 

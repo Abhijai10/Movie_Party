@@ -13,8 +13,15 @@ permissions:
   contents: write
 
 jobs:
+  # This workflow can publish (it attaches to a tag's release), so it carries the
+  # same gates a release does. Before this, dispatching it against a tag shipped
+  # an installer no test had seen.
+  release-gates:
+    uses: ./.github/workflows/release-gates.yml
+
   windows:
     name: Windows x64 installer
+    needs: release-gates
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4

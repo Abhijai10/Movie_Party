@@ -43,7 +43,7 @@ on:
         type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   # ADV-03: the version gate must run HERE, on the only path that publishes.
@@ -57,10 +57,13 @@ jobs:
   version-consistency:
     uses: ./.github/workflows/version-consistency.yml
 
-  # Resolve which matrix legs to build. Dispatch can target a single OS
-  # (e.g. rebuild just macOS after a staging fix without paying for the
-  # Windows build again); tag pushes always build everything. Computed
-  # here because `matrix` is not available in a job-level `if`.
+  # A tag push is the only path that publishes and `ci.yml` is
+  # workflow_dispatch-only, so the checks that guard a release run here too:
+  # lint, unit tests, production build and the Rust fmt/clippy/lib gate, in the
+  # reusable workflow `rc-build.yml` also calls.
+  release-gates:
+    uses: ./.github/workflows/release-gates.yml
+
   resolve-matrix:
     runs-on: ubuntu-latest
     outputs:
@@ -101,11 +104,13 @@ jobs:
 
   publish-tauri:
     name: Release ${{ matrix.os }}
-    needs: [resolve-matrix, version-consistency]
+    needs: [resolve-matrix, version-consistency, release-gates]
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.resolve-matrix.outputs.legs) }}
+    permissions:
+      contents: write
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -315,3 +320,100 @@ jobs:
           # here, so the pre-release flag cannot drift between the two legs.
           prerelease: ${{ needs.resolve-matrix.outputs.prerelease }}
           args: ${{ matrix.args }}
+
+  # Signed release metadata. Movie Party ships no automatic updater, so an
+  # update is a manual download and the only thing that can tell a user the file
+  # is the one this repository built is signed metadata: one manifest listing
+  # every published file with its SHA-256 and size, signed with the release key
+  # (Ed25519, `scripts/release/manifest.mjs`). This is NOT notarization or
+  # Authenticode — it proves provenance, not platform trust.
+  #
+  # No key, no release: an unsigned manifest proves nothing, so a missing secret
+  # fails here instead of quietly shipping a checksum file anyone could rewrite.
+  release-integrity:
+    name: Signed release manifest
+    needs: [resolve-matrix, publish-tauri]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+
+      - name: Download the published artifacts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          mkdir -p dist/release
+          gh release download "$TAG" --dir dist/release \
+            --pattern '*.dmg' --pattern '*.exe' --pattern '*.msi' --clobber
+          count="$(find dist/release -maxdepth 1 -type f | wc -l | tr -d ' ')"
+          if [ "$count" = "0" ]; then
+            echo "::error title=No artifacts::the release '$TAG' has no installer attached, so there is nothing to sign."
+            exit 1
+          fi
+          ls -la dist/release
+
+      - name: Sign and verify the manifest
+        shell: bash
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          if [ -z "${RELEASE_SIGNING_KEY:-}" ]; then
+            echo "::error title=Unsigned release::RELEASE_SIGNING_KEY is not set, so this release would carry no verifiable metadata. Add the Ed25519 private key (PEM) to the repository secrets — see docs/RELEASE_INTEGRITY.md — or publish deliberately without it."
+            exit 1
+          fi
+          if [ ! -f docs/release-public-key.pem ]; then
+            echo "::error title=No release public key::docs/release-public-key.pem is missing, so nobody can verify the signature this job writes. Commit it (docs/RELEASE_INTEGRITY.md)."
+            exit 1
+          fi
+
+          key="$(mktemp)"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key"
+          chmod 600 "$key"
+
+          artifacts=()
+          for file in dist/release/*.dmg; do
+            [ -e "$file" ] && artifacts+=(--artifact "macos-aarch64:$file")
+          done
+          for file in dist/release/*.exe; do
+            [ -e "$file" ] && artifacts+=(--artifact "windows-x64:$file")
+          done
+          if [ "${#artifacts[@]}" = "0" ]; then
+            echo "::error title=Unrecognised artifacts::no .dmg or .exe found to describe; refusing to publish an empty manifest."
+            exit 1
+          fi
+
+          node scripts/release/manifest.mjs create \
+            --version "${TAG#v}" \
+            --channel "${{ needs.resolve-matrix.outputs.prerelease == 'true' && 'beta' || 'stable' }}" \
+            --notes-url "https://github.com/${{ github.repository }}/releases/tag/$TAG" \
+            "${artifacts[@]}" \
+            --out dist/release \
+            --key "$key"
+
+          # Independent checksums beside the signature: a user without Node can
+          # still compare a download against this file by hand.
+          ( cd dist/release && sha256sum *.dmg *.exe > SHA256SUMS 2>/dev/null || sha256sum *.dmg > SHA256SUMS )
+
+          node scripts/release/manifest.mjs verify \
+            --manifest dist/release/release-manifest.json \
+            --signature dist/release/release-manifest.sig \
+            --public-key docs/release-public-key.pem \
+            --assets dist/release
+
+          gh release upload "$TAG" \
+            dist/release/release-manifest.json \
+            dist/release/release-manifest.sig \
+            dist/release/SHA256SUMS \
+            --clobber

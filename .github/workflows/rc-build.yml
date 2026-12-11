@@ -52,9 +52,15 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Building RC test artifacts for version $VERSION"
 
+  # RC installers are what physical validation runs against, so they carry the
+  # same gates a release does: a candidate built from red code wastes a tester's
+  # session and can hide the regression it contains.
+  release-gates:
+    uses: ./.github/workflows/release-gates.yml
+
   windows:
     name: Windows x64 RC installer
-    needs: version
+    needs: [version, release-gates]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -170,7 +176,7 @@ jobs:
 
   macos:
     name: macOS arm64 RC DMG
-    needs: version
+    needs: [version, release-gates]
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
