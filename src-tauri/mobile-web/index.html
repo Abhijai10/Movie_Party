@@ -71,15 +71,15 @@
         </div>
 
         <div class="transport" id="transport">
-          <button class="transport__button" id="seek-back" type="button" aria-label="Back 15 seconds">
+          <button class="transport__button" id="seek-back" type="button" data-action="seek-back" aria-label="Back 15 seconds">
             <span aria-hidden="true">−15</span>
           </button>
-          <button class="transport__play" id="toggle" type="button" aria-label="Pause">
+          <button class="transport__play" id="toggle" type="button" data-action="play" aria-label="Pause">
             <svg viewBox="0 0 24 24" aria-hidden="true" width="26" height="26">
               <path d="M8 5h3v14H8zM13 5h3v14h-3z" fill="currentColor" />
             </svg>
           </button>
-          <button class="transport__button" id="seek-forward" type="button" aria-label="Forward 15 seconds">
+          <button class="transport__button" id="seek-forward" type="button" data-action="seek-forward" aria-label="Forward 15 seconds">
             <span aria-hidden="true">+15</span>
           </button>
         </div>

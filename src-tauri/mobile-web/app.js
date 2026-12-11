@@ -328,6 +328,7 @@
     if (play) {
       play.disabled = !control;
       play.setAttribute("aria-label", playing ? "Pause" : "Play");
+      play.setAttribute("data-action", playing ? "pause" : "play");
       play.innerHTML = playing
         ? '<svg viewBox="0 0 24 24" aria-hidden="true" width="26" height="26"><path d="M8 5h3v14H8zM13 5h3v14h-3z" fill="currentColor"/></svg>'
         : '<svg viewBox="0 0 24 24" aria-hidden="true" width="26" height="26"><path d="M8 5l11 7-11 7z" fill="currentColor"/></svg>';

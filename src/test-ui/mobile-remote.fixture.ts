@@ -96,9 +96,11 @@ async function main() {
     if (typeof input === "string") return input;
     return input instanceof URL ? input.href : input.url;
   };
-  const readBody = (init?: RequestInit): { action?: string; deltaMs?: number } => {
+  const readBody = (init?: RequestInit): { action?: string; deltaMs?: number; text?: string } => {
     const raw = init?.body;
-    return typeof raw === "string" ? (JSON.parse(raw) as { action?: string; deltaMs?: number }) : {};
+    return typeof raw === "string"
+      ? (JSON.parse(raw) as { action?: string; deltaMs?: number; text?: string })
+      : {};
   };
 
   globalThis.fetch = (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -110,6 +112,17 @@ async function main() {
       if (body.action === "play") room.playback.state = "playing";
       if (body.action === "seek") {
         room.playback.positionMs = Math.max(0, room.playback.positionMs + (body.deltaMs ?? 0));
+      }
+      // The desktop answers a command with the new room state, so a reaction
+      // shows on this phone the moment it lands, exactly as it does live. The
+      // phone is the host's own device here, the common case.
+      if (body.action === "react" && body.text) {
+        const id = "r" + String(room.reactions.length + 1);
+        room.reactions = [...room.reactions, { id, sender: "Ann", reaction: body.text }];
+      }
+      if (body.action === "chat" && body.text) {
+        const id = "c" + String(room.chat.length + 1);
+        room.chat = [...room.chat, { id, sender: "Ann", body: body.text }];
       }
       return respond({ state: room, device: room.device });
     }
@@ -123,7 +136,10 @@ async function main() {
     JSON.stringify({ token: "fixture-token", deviceId: "d1", deviceName: "Living room phone" }),
   );
   window.MOVIE_PARTY_REMOTE_FIXTURE = true;
-  await loadScript("/src-tauri/mobile-web/app.js");
+  // The dev server does not watch src-tauri/, so it can keep serving the
+  // transform it cached before the page was edited. A unique query string makes
+  // every fixture load read the file as it is on disk.
+  await loadScript("/src-tauri/mobile-web/app.js?fixture=" + String(Date.now()));
   const api = window.MoviePartyRemote;
   if (!api) throw new Error("phone remote fixture: app.js did not register");
   api.boot();
