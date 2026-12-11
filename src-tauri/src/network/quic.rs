@@ -307,6 +307,11 @@ pub enum ClientRequest {
         sender: String,
         signal_type: String,
         data: String,
+        /// M13: where this signal should go. Absent means "the room's host" —
+        /// which is what every two-person call did implicitly, so an older
+        /// client's signal is still routed correctly by a group host.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_device_id: Option<String>,
     },
     /// M3: Guest requests the media manifest for Local Perfect transfer.
     ManifestRequest {
@@ -554,6 +559,15 @@ pub enum ServerEvent {
     CallSignal {
         signal_type: String,
         data: String,
+        /// M13: the member this signal is meant for, when the room is a group.
+        /// `None` means "the room's one peer", which is what a two-person party
+        /// always used — so V1 behaviour is a missing field, not a special case.
+        /// The host relays signals to every seated guest and each guest applies
+        /// only those addressed to it (or unaddressed ones, in a two-person
+        /// party), which is what lets a mesh exist without the host becoming a
+        /// mixer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_device_id: Option<String>,
     },
     /// (PROTOCOL_SPEC §55): host broadcasts a created schedule.
     /// Scheduling uses wall-clock UTC (PROTOCOL_SPEC §55; wall clock is legal
@@ -1142,17 +1156,6 @@ impl AuthenticatedPeers {
         })
     }
 
-    /// M13: whether `device_id` has a free seat available. A reconnecting
-    /// member always does (it reuses its own), so this answers "could a new
-    /// member join right now".
-    fn has_free_seat(&self) -> bool {
-        let seats = match self.seats.lock() {
-            Ok(seats) => seats,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        seats.len() < self.capacity
-    }
-
     fn is_removed(&self, device_id: &str) -> bool {
         match self.removed.lock() {
             Ok(removed) => removed.contains(device_id),
@@ -1191,7 +1194,11 @@ impl AuthenticatedPeers {
 
     #[cfg(test)]
     fn is_free(&self) -> bool {
-        self.has_free_seat()
+        let seats = match self.seats.lock() {
+            Ok(seats) => seats,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        seats.len() < self.capacity
     }
 }
 
@@ -1642,12 +1649,14 @@ impl QuicClient {
         &self,
         signal_type: String,
         data: String,
+        to_device_id: Option<String>,
     ) -> Result<ServerResponse, QuicError> {
         self.send_control(ClientRequest::CallSignal {
             seq: self.next_seq(),
             sender: self.identity.device_id.clone(),
             signal_type,
             data,
+            to_device_id,
         })
         .await
     }
@@ -2775,14 +2784,25 @@ async fn handle_request(
             sender,
             signal_type,
             data,
+            to_device_id,
         } => match validate_authenticated_sequence(&session, &sender, seq) {
             Ok(()) => {
+                // M13: a guest that did not name a target is addressing the
+                // host, which is what a two-person call always meant. An
+                // unaddressed relay would broadcast a guest's answer into every
+                // other guest in a group.
+                let to_device_id =
+                    to_device_id.or_else(|| Some(authorization.host_device_id.clone()));
                 broadcast_guest_event(
                     &event_tx,
                     seq,
                     &sender,
                     &credentials.room_id,
-                    ServerEvent::CallSignal { signal_type, data },
+                    ServerEvent::CallSignal {
+                        signal_type,
+                        data,
+                        to_device_id,
+                    },
                 );
                 ServerResponse::ReadyAck { ready: true }
             }
@@ -4787,6 +4807,7 @@ mod tests {
             event: ServerEvent::CallSignal {
                 signal_type: "OFFER".to_string(),
                 data: "{\"type\":\"offer\",\"sdp\":\"v=0\\r\\n\"}".to_string(),
+                to_device_id: None,
             },
         };
 
@@ -4825,6 +4846,7 @@ mod tests {
             sender: "device".to_string(),
             signal_type: "ICE".to_string(),
             data: big,
+            to_device_id: None,
         };
         let frame = serde_json::to_vec(&request).expect("json");
         let handle = tokio::spawn(async move {
@@ -5105,9 +5127,8 @@ mod tests {
         assert_eq!(peers.seated(), vec!["device-a", "device-b", "device-c"]);
 
         drop(b);
-        assert_eq!(
+        assert!(
             peers.claim("device-d").is_some(),
-            true,
             "a freed seat must be claimable by the next guest"
         );
 

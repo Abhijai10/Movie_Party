@@ -5795,7 +5795,21 @@ impl AppRuntime {
                 QuicServerEvent::SyncError { code, message, .. } => {
                     state.error = Some(format!("{code}: {message}"));
                 }
-                QuicServerEvent::CallSignal { signal_type, data } => {
+                QuicServerEvent::CallSignal {
+                    signal_type,
+                    data,
+                    to_device_id,
+                } => {
+                    // M13: in a group the host relays every pair's signalling.
+                    // A guest applies only what is addressed to it (or, in a
+                    // two-person party, the unaddressed signal, which is the V1
+                    // shape).
+                    if to_device_id
+                        .as_deref()
+                        .is_some_and(|target| target != state.local_participant.id)
+                    {
+                        return;
+                    }
                     // M5: Forward received call signal to the frontend
                     match Self::call_signal_type_from_wire(&signal_type) {
                         Some(parsed_type) => {
@@ -8695,19 +8709,34 @@ impl AppRuntime {
             snapshot_from_state(&state)
         };
 
-        // M5: Send call signal over QUIC to the peer
+        // M5: Send call signal over QUIC to the peer. M13: the host addresses a
+        // specific guest when the party has more than one, so one pair's SDP
+        // cannot be applied by a third member.
         if Self::is_host_role(&self.lock()) {
+            let target = {
+                let state = self.lock();
+                if state.peers.len() == 1 {
+                    None
+                } else {
+                    state
+                        .peers
+                        .iter()
+                        .find(|peer| peer.connected)
+                        .map(|peer| peer.id.clone())
+                }
+            };
             Self::send_host_event(
                 &mut self.lock(),
                 QuicServerEvent::CallSignal {
                     signal_type: signal_type_str,
                     data,
+                    to_device_id: target,
                 },
             );
         } else if let Some(client) = self.lock().client.clone() {
             let st = signal_type_str;
             tokio::spawn(async move {
-                let _ = client.send_call_signal(st, data).await;
+                let _ = client.send_call_signal(st, data, None).await;
             });
         }
 
@@ -10987,6 +11016,7 @@ mod tests {
             event: crate::network::quic::ServerEvent::CallSignal {
                 signal_type: "OFFER".to_string(),
                 data: r#"{"type":"offer","sdp":"v=0\r\n"}"#.to_string(),
+                to_device_id: None,
             },
         };
 
@@ -11022,6 +11052,7 @@ mod tests {
             event: crate::network::quic::ServerEvent::CallSignal {
                 signal_type: "OFFER".to_string(),
                 data: r#"{"type":"offer","sdp":"v=0\r\n"}"#.to_string(),
+                to_device_id: None,
             },
         };
 
@@ -15775,7 +15806,10 @@ mod m13_group_runtime {
         let error = runtime
             .remove_party_member("device-a".into())
             .expect_err("guests have no removal authority");
-        assert!(error.contains("host"), "the refusal explains who can: {error}");
+        assert!(
+            error.contains("host"),
+            "the refusal explains who can: {error}"
+        );
     }
 
     #[test]
@@ -15803,9 +15837,10 @@ mod m13_group_runtime {
         );
     }
 
-    #[test]
-    fn a_guest_shows_a_specific_end_when_the_host_closes_the_party() {
-        let runtime = host_runtime();
+    /// A guest that has joined a party hosted by "host-device", so peer
+    /// envelopes can be applied the way the connection would deliver them.
+    fn guest_runtime() -> AppRuntime {
+        let runtime = AppRuntime::new();
         {
             let mut state = runtime.lock();
             state.local_participant.role = "Guest".into();
@@ -15822,6 +15857,31 @@ mod m13_group_runtime {
                     .to_string(),
                 expires_at_ms: i64::MAX,
             });
+        }
+        runtime
+    }
+
+    fn guest_envelope(
+        sender: &str,
+        seq: u64,
+        event: crate::network::quic::ServerEvent,
+    ) -> crate::network::quic::EventEnvelope {
+        crate::network::quic::EventEnvelope {
+            v_major: crate::protocol::ENVELOPE_V_MAJOR,
+            v_minor: crate::protocol::ENVELOPE_V_MINOR,
+            room_id: "room".into(),
+            seq,
+            sender: sender.into(),
+            sent_mono_us: 1,
+            event,
+        }
+    }
+
+    #[test]
+    fn a_guest_shows_a_specific_end_when_the_host_closes_the_party() {
+        let runtime = guest_runtime();
+        {
+            let mut state = runtime.lock();
             state.peers.upsert(ParticipantSnapshot {
                 id: "host-device".into(),
                 display_name: "Host".into(),
@@ -15834,18 +15894,14 @@ mod m13_group_runtime {
             });
         }
 
-        let envelope = crate::network::quic::EventEnvelope {
-            v_major: crate::protocol::ENVELOPE_V_MAJOR,
-            v_minor: crate::protocol::ENVELOPE_V_MINOR,
-            room_id: "room".into(),
-            seq: 9,
-            sender: "host-device".into(),
-            sent_mono_us: 1,
-            event: crate::network::quic::ServerEvent::RoomClosed {
+        let envelope = guest_envelope(
+            "host-device",
+            9,
+            crate::network::quic::ServerEvent::RoomClosed {
                 reason: "The host ended the party.".into(),
                 host_display_name: "Host".into(),
             },
-        };
+        );
         AppRuntime::apply_peer_event(&runtime.inner, &envelope, envelope.event.clone());
 
         let snapshot = runtime.snapshot();
@@ -15860,42 +15916,108 @@ mod m13_group_runtime {
 
     #[test]
     fn a_room_closed_from_a_non_host_sender_is_ignored() {
-        let runtime = host_runtime();
-        {
-            let mut state = runtime.lock();
-            state.local_participant.role = "Guest".into();
-            state.invite = Some(MoviePartyInvite {
-                v: 1,
-                protocol_major: 1,
-                protocol_minor: 0,
-                room_id: "AAAAAAAAAAAAAAAAAAAAAA".to_string(),
-                join_secret: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
-                host_device_id: "host-device".to_string(),
-                host_ip: "127.0.0.1".to_string(),
-                host_port: 1,
-                server_certificate_fingerprint: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-                    .to_string(),
-                expires_at_ms: i64::MAX,
-            });
-        }
-        let envelope = crate::network::quic::EventEnvelope {
-            v_major: crate::protocol::ENVELOPE_V_MAJOR,
-            v_minor: crate::protocol::ENVELOPE_V_MINOR,
-            room_id: "room".into(),
-            seq: 3,
-            sender: "some-other-device".into(),
-            sent_mono_us: 1,
-            event: crate::network::quic::ServerEvent::RoomClosed {
+        let runtime = guest_runtime();
+        let envelope = guest_envelope(
+            "some-other-device",
+            3,
+            crate::network::quic::ServerEvent::RoomClosed {
                 reason: "not really".into(),
                 host_display_name: "Impostor".into(),
             },
-        };
+        );
         AppRuntime::apply_peer_event(&runtime.inner, &envelope, envelope.event.clone());
 
         assert_ne!(
             runtime.snapshot().screen,
             "PARTY_ENDED",
             "only the host may end the party"
+        );
+    }
+
+    // ── group call signalling ───────────────────────────────────────────
+
+    fn offer_signal() -> crate::network::quic::ServerEvent {
+        crate::network::quic::ServerEvent::CallSignal {
+            signal_type: "OFFER".into(),
+            data: r#"{"type":"offer","sdp":"v=0\r\n"}"#.into(),
+            to_device_id: None,
+        }
+    }
+
+    fn ice_signal() -> crate::network::quic::ServerEvent {
+        crate::network::quic::ServerEvent::CallSignal {
+            signal_type: "ICE".into(),
+            data: r#"{"candidate":"candidate:1 1 udp ice-candidate 2130706431 192.168.1.4 5000 typ host"}"#.into(),
+            to_device_id: None,
+        }
+    }
+
+    fn with_target(
+        event: crate::network::quic::ServerEvent,
+        target: &str,
+    ) -> crate::network::quic::ServerEvent {
+        match event {
+            crate::network::quic::ServerEvent::CallSignal {
+                signal_type, data, ..
+            } => crate::network::quic::ServerEvent::CallSignal {
+                signal_type,
+                data,
+                to_device_id: Some(target.into()),
+            },
+            other => other,
+        }
+    }
+
+    #[test]
+    fn a_call_signal_addressed_to_another_member_is_ignored() {
+        let runtime = guest_runtime();
+        let envelope = guest_envelope("host-device", 9, with_target(offer_signal(), "device-b"));
+        AppRuntime::apply_peer_event(&runtime.inner, &envelope, envelope.event.clone());
+
+        let snapshot = runtime.snapshot();
+        assert!(
+            snapshot.call_signals.is_empty(),
+            "another pair's signalling must not be applied here"
+        );
+        assert_eq!(
+            snapshot.call.status,
+            crate::call::CallRuntimeStatus::Unavailable,
+            "the call state must not move toward connecting"
+        );
+        assert!(
+            snapshot.error.is_none(),
+            "dropping another pair's signal is normal, not an error: {:?}",
+            snapshot.error
+        );
+    }
+
+    #[test]
+    fn a_call_signal_addressed_to_this_member_or_unaddressed_is_applied() {
+        let runtime = guest_runtime();
+        let local_id = runtime.lock().local_participant.id.clone();
+
+        let addressed = guest_envelope("host-device", 9, with_target(offer_signal(), &local_id));
+        AppRuntime::apply_peer_event(&runtime.inner, &addressed, addressed.event.clone());
+        assert_eq!(
+            runtime.snapshot().call_signals.len(),
+            1,
+            "a signal addressed to this member is applied"
+        );
+
+        // The signalling ledger accepts ICE while the negotiated OFFER is
+        // still pending (a second OFFER would be MP-CALL-002), and an ICE
+        // signal keeps the call in Connecting — the V1 two-person shape.
+        let unaddressed = guest_envelope("host-device", 10, ice_signal());
+        AppRuntime::apply_peer_event(&runtime.inner, &unaddressed, unaddressed.event.clone());
+        let snapshot = runtime.snapshot();
+        assert_eq!(
+            snapshot.call_signals.len(),
+            2,
+            "an unaddressed signal keeps the V1 two-person shape"
+        );
+        assert_eq!(
+            snapshot.call.status,
+            crate::call::CallRuntimeStatus::Connecting
         );
     }
 }
