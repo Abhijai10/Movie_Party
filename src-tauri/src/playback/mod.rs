@@ -11,10 +11,13 @@
 //!   it has no clock, no drift model and no authority over timing.
 
 pub mod adapter;
+pub mod advanced;
 pub mod contract;
+pub mod pip;
 pub mod registry;
 pub mod runtime;
 pub mod session;
+pub mod subtitles;
 pub mod view;
 
 pub use adapter::{
