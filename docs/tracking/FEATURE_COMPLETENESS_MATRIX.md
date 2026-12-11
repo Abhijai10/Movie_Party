@@ -13,6 +13,8 @@ this machine. PRD phase references in brackets.
 | Local media identification | 4 | IMPLEMENTED BUT NOT PHYSICALLY VERIFIED | automated suites |
 | SQLite local storage + migrations | 0 | IMPLEMENTED AND VERIFIED | bundled rusqlite; migration tests |
 | Cinema UI (theatre view, overlays) | 11 | IMPLEMENTED BUT NOT PHYSICALLY VERIFIED | vitest component tests only |
+| Audio/subtitle track selection (embedded tracks) | 3 | IMPLEMENTED AND VERIFIED (single machine, real runtime) | M16: `LocalPlayer::tracks` + `playback_tracks`/`select_playback_track`; `real_native_surface_e2e::bundled_libmpv_reports_and_switches_real_tracks_through_production_player` reads and switches a real track through libmpv; MP-055. Two-device independence not exercised |
+| Subtitle style reaches the picture | 3, 11 | IMPLEMENTED AND VERIFIED (single machine, real runtime) | M16 fix of MP-067: `set_playback_subtitle_style` now applies properties to the live player; same e2e asserts `sub-scale` accepted and an unknown property refused |
 
 ## Networking & synchronization
 
@@ -60,6 +62,13 @@ this machine. PRD phase references in brackets.
 | Resilience/chaos suites | 28 | IMPLEMENTED AND VERIFIED (loopback) | chaos tests §103 |
 | 10 Mbps certification | 29 | NOT IMPLEMENTED | MP-023 |
 | Cross-platform regression pass | 30 | PARTIALLY IMPLEMENTED | CI green; no physical Windows/macOS pair run |
+
+## Licensing & attribution
+
+| Feature | PRD phase | Status | Evidence |
+|---|---|---|---|
+| TMDB attribution in the UI | — | IMPLEMENTED AND VERIFIED (source contract) | M17: home wall + watchlist search carry the required sentence; three source-contract tests in `watchlistContracts.test.ts` (MP-066) |
+| Third-party notice bundle | — | NOT IMPLEMENTED | MP-064 |
 
 ## Post-V1 backlog (must not interfere with V1)
 

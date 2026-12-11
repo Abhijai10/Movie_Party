@@ -44,6 +44,26 @@ real synchronization, real browser compatibility or two-device communication.
 | **M10** | Personal beta & release | 31, 32 | BLOCKED | Blocked on: two-device validation, provider accounts, Apple Developer ID ($99/yr) for signing/notarization, updater decision. Release gates now block on version consistency (ADV-03 fix). |
 | **M11** | Post-V1 backlog | 22, 26, 27, §112 | NOT IMPLEMENTED | Hardware encoding, automatic quality control, vBrowser R&D, V2 possibilities. Must not interfere with V1 completion (§111 out-of-scope list governs). |
 
+## Closure cycle (M16–M22)
+
+The M0–M11 ladder above is the original plan. After M15 the owner defined a
+targeted closure cycle for items that were left partially implemented,
+superficially wired or unverified; it is not a rewrite and not an expansion.
+
+| ID | Scope | Status | Evidence |
+|---|---|---|---|
+| **M16** | Playback track enumeration/selection and subtitle style applied to the live player (MP-055, MP-067) | IMPLEMENTED AND VERIFIED (single machine, real runtime) | `src-tauri/src/media/player/tracks.rs`; `real_native_surface_e2e::bundled_libmpv_reports_and_switches_real_tracks_through_production_player` drives the production player against the bundled `libmpv.dylib`; cinema TrackMenu + contract tests. Two-device independence with different subtitle languages per side outstanding |
+| **M17** | In-app TMDB attribution (MP-066) and the non-portable `file:///` link (MP-006) | DONE | source-contract tests in `watchlistContracts.test.ts`; attribution copy on home wall and watchlist |
+| **M18** | Test-media generator must reproduce the committed fixture (MP-009) | DONE | `fixture_properties::the_generator_declares_the_frame_rate_of_the_committed_fixture` (red at 15 fps, green at 30) |
+| **M19** | Full repository gates on the final tree | DONE for this batch — results in `BATCH15_REPORT.md` | fmt, clippy, serialized `cargo test`, vitest, tsc, eslint, `npm run build` |
+| **M20** | Tracker refresh, batch report, coherent commits, push | DONE for this batch | commits on `integration/m0a-baseline` |
+| **M21/M22** | Remaining closure scope (owner-defined, not started) | NOT STARTED | — |
+
+Items that remain owner decisions or physical gaps are not closed by this
+cycle: MP-011 (telemetry control), MP-013 (Provider Shared sign-off), MP-020 /
+MP-021 / MP-022 (two devices, provider accounts, human onboarding), MP-014
+(notarization).
+
 ## Current position and the critical path
 
 The single largest open risk is that **the core promise — two people watching
