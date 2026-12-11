@@ -96,6 +96,20 @@ impl AdvancedPlayback {
         &self.subtitles
     }
 
+    /// M16: the live track list is the authority on whether a subtitle is on
+    /// screen. The app no longer assumes `false`; it reports what libmpv has
+    /// selected, with the format that decides how much of the style applies.
+    pub fn note_subtitle_tracks(
+        &mut self,
+        active: bool,
+        format: Option<crate::playback::subtitles::SubtitleFormat>,
+        language: Option<String>,
+    ) {
+        self.subtitles.active = active;
+        self.subtitles.format = format;
+        self.subtitles.language = language;
+    }
+
     pub fn pip(&self) -> &PipState {
         &self.pip
     }

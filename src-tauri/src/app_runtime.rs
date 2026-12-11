@@ -8062,6 +8062,60 @@ impl AppRuntime {
         snapshot_from_state(&state)
     }
 
+    /// M16: whether a live player exists to receive presentation properties.
+    /// Without one, a style is only a stored preference until playback starts.
+    pub fn has_live_player(&self) -> bool {
+        self.lock().player.is_some()
+    }
+
+    /// M16: what the loaded movie offers, as libmpv reports it. Read from the
+    /// live handle so the picker can never offer a track the player does not
+    /// have, and so `subtitlesActive` comes from the real selection.
+    pub fn playback_tracks(&self) -> Result<crate::media::player::PlayerTracks, String> {
+        let player = self.lock().player.clone();
+        let Some(player) = player else {
+            return Err("The local player is not running yet.".to_string());
+        };
+        let mut guard = player
+            .lock()
+            .map_err(|_| "The local player is unavailable.".to_string())?;
+        guard.tracks().map_err(|error| error.to_string())
+    }
+
+    /// M16: choose an audio or subtitle track on this device only. Track choice
+    /// is never synchronised: it does not enter the room's playback commits.
+    pub fn select_playback_track(
+        &self,
+        kind: crate::media::player::TrackKind,
+        id: Option<i64>,
+    ) -> Result<crate::media::player::PlayerTracks, String> {
+        let tracks = self.playback_tracks()?;
+        if !tracks.allows(kind, id) {
+            return Err(format!(
+                "MP-MEDIA-010 track {id:?} is not in the current track list"
+            ));
+        }
+        self.apply_player_properties(&crate::media::player::tracks::selection_properties(kind, id))?;
+        // Re-read rather than assume: libmpv is the authority on what is
+        // selected, and a refused selection must not be reported as applied.
+        self.playback_tracks()
+    }
+
+    /// M16: push presentation properties (subtitle style) onto the live player
+    /// so the picture changes, not just the stored preference.
+    pub fn apply_player_properties(&self, properties: &[(String, String)]) -> Result<(), String> {
+        let player = self.lock().player.clone();
+        let Some(player) = player else {
+            return Err("The local player is not running yet.".to_string());
+        };
+        let mut guard = player
+            .lock()
+            .map_err(|_| "The local player is unavailable.".to_string())?;
+        guard
+            .set_properties(properties)
+            .map_err(|error| error.to_string())
+    }
+
     pub fn pause_playback(&self) -> AppSnapshot {
         if Self::is_host_role(&self.lock()) {
             return self.host_pause();

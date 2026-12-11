@@ -134,6 +134,8 @@ pub fn run() {
             playback::commands::set_playback_quality_mode,
             playback::commands::set_playback_quality_tier,
             playback::commands::set_playback_subtitle_style,
+            playback::commands::playback_tracks,
+            playback::commands::select_playback_track,
             playback::commands::set_playback_picture_in_picture,
             playback::commands::grant_playback_share,
             playback::commands::revoke_playback_share,

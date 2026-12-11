@@ -18,7 +18,9 @@ use std::ptr;
 
 use super::{
     is_streaming_media_source, presentation, LocalPlayer, PlayerError, PlayerSnapshot, PlayerState,
+    PlayerTracks,
 };
+use super::tracks::{assemble_tracks, RawTrack};
 
 type MpvHandle = *mut c_void;
 type MpvEvent = *const c_void;
@@ -31,6 +33,13 @@ struct MpvFns {
     mpv_command: unsafe extern "C" fn(MpvHandle, *const *const c_char) -> c_int,
     mpv_get_property: unsafe extern "C" fn(MpvHandle, *const c_char, u64, *mut c_void) -> c_int,
     mpv_set_property: unsafe extern "C" fn(MpvHandle, *const c_char, u64, *const c_void) -> c_int,
+    /// String-valued property write. libmpv's own C string helpers, used for
+    /// subtitle presentation and `aid`/`sid` selection (M16).
+    mpv_set_property_string: unsafe extern "C" fn(MpvHandle, *const c_char, *const c_char) -> c_int,
+    /// Borrowed string read; the returned buffer must be released with
+    /// [`MpvFns::mpv_free`].
+    mpv_get_property_string: unsafe extern "C" fn(MpvHandle, *const c_char) -> *mut c_char,
+    mpv_free: unsafe extern "C" fn(*mut c_void),
     mpv_set_option_string: unsafe extern "C" fn(MpvHandle, *const c_char, *const c_char) -> c_int,
     mpv_wait_event: unsafe extern "C" fn(MpvHandle, f64) -> MpvEvent,
     mpv_error_string: unsafe extern "C" fn(c_int) -> *const c_char,
@@ -102,6 +111,74 @@ unsafe fn mpv_get_flag(mpv: MpvHandle, fns: &MpvFns, name: &str) -> Option<bool>
     } else {
         None
     }
+}
+
+/// Read a string-valued property. libmpv owns the buffer it returns, so it is
+/// released with `mpv_free` before this function returns.
+unsafe fn mpv_get_string(mpv: MpvHandle, fns: &MpvFns, name: &str) -> Option<String> {
+    let c_name = CString::new(name).ok()?;
+    let value = (fns.mpv_get_property_string)(mpv, c_name.as_ptr());
+    if value.is_null() {
+        return None;
+    }
+    let text = CStr::from_ptr(value).to_string_lossy().into_owned();
+    (fns.mpv_free)(value as *mut c_void);
+    Some(text)
+}
+
+/// Write one string property and report libmpv's own error text on refusal.
+unsafe fn mpv_set_string(
+    mpv: MpvHandle,
+    fns: &MpvFns,
+    name: &str,
+    value: &str,
+) -> Result<(), String> {
+    let c_name = CString::new(name).map_err(|e| format!("property name {name}: {e}"))?;
+    let c_value = CString::new(value).map_err(|e| format!("property {name} value: {e}"))?;
+    let result = (fns.mpv_set_property_string)(mpv, c_name.as_ptr(), c_value.as_ptr());
+    if result == MPV_ERROR_SUCCESS {
+        return Ok(());
+    }
+    let reason = (fns.mpv_error_string)(result);
+    let message = if reason.is_null() {
+        format!("libmpv refused {name}={value}")
+    } else {
+        CStr::from_ptr(reason).to_string_lossy().into_owned()
+    };
+    Err(format!("{name}={value}: {message}"))
+}
+
+/// Read libmpv's `track-list` into the app's track snapshot.
+///
+/// libmpv exposes the list only through indices and scalar properties, so the
+/// rows are read one property at a time and handed to the pure assembler.
+unsafe fn read_tracks(mpv: MpvHandle, fns: &MpvFns) -> PlayerTracks {
+    let count = mpv_get_int64(mpv, fns, "track-list/count").unwrap_or(0).max(0);
+    // Which track is actually playing is `current-tracks/*/id`, not the
+    // `selected` flag on the list row: the row flag stays false until libmpv
+    // activates the file, and `aid=auto` resolves only then.
+    let current_audio = mpv_get_int64(mpv, fns, "current-tracks/audio/id");
+    let current_sub = mpv_get_int64(mpv, fns, "current-tracks/sub/id");
+    let mut raw = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        let prefix = format!("track-list/{index}");
+        let id = mpv_get_int64(mpv, fns, &format!("{prefix}/id"));
+        let kind = mpv_get_string(mpv, fns, &format!("{prefix}/type"));
+        let selected = match (kind.as_deref(), id) {
+            (Some("audio"), Some(id)) => current_audio == Some(id),
+            (Some("sub"), Some(id)) => current_sub == Some(id),
+            _ => false,
+        };
+        raw.push(RawTrack {
+            id,
+            kind,
+            language: mpv_get_string(mpv, fns, &format!("{prefix}/lang")),
+            title: mpv_get_string(mpv, fns, &format!("{prefix}/title")),
+            codec: mpv_get_string(mpv, fns, &format!("{prefix}/codec")),
+            selected,
+        });
+    }
+    assemble_tracks(&raw)
 }
 
 /// The mpv options this player sets at initialisation, as `(name, value)`.
@@ -246,6 +323,29 @@ impl MpvPlayer {
                 )
                 .map_err(|e| PlayerError::InitFailed {
                     reason: format!("mpv_set_option_string symbol: {e}"),
+                })?
+            },
+            mpv_set_property_string: unsafe {
+                *lib.get::<unsafe extern "C" fn(MpvHandle, *const c_char, *const c_char) -> c_int>(
+                    b"mpv_set_property_string\0",
+                )
+                .map_err(|e| PlayerError::InitFailed {
+                    reason: format!("mpv_set_property_string symbol: {e}"),
+                })?
+            },
+            mpv_get_property_string: unsafe {
+                *lib.get::<unsafe extern "C" fn(MpvHandle, *const c_char) -> *mut c_char>(
+                    b"mpv_get_property_string\0",
+                )
+                .map_err(|e| PlayerError::InitFailed {
+                    reason: format!("mpv_get_property_string symbol: {e}"),
+                })?
+            },
+            mpv_free: unsafe {
+                *lib.get::<unsafe extern "C" fn(*mut c_void)>(b"mpv_free\0").map_err(|e| {
+                    PlayerError::InitFailed {
+                        reason: format!("mpv_free symbol: {e}"),
+                    }
                 })?
             },
             mpv_wait_event: unsafe {
@@ -866,6 +966,32 @@ impl LocalPlayer for MpvPlayer {
         let surface = self.surface_handle.unwrap_or(0);
         let data = self.render_buf.clone();
         Some((surface, data, w, h, stride))
+    }
+
+    fn tracks(&mut self) -> Result<PlayerTracks, PlayerError> {
+        if self.unavailable {
+            return Err(PlayerError::LibMpvUnavailable);
+        }
+        let (Some(handle), Some(fns)) = (self.handle, self.fns) else {
+            return Err(PlayerError::NotReady);
+        };
+        Ok(unsafe { read_tracks(handle, &fns) })
+    }
+
+    fn set_properties(&mut self, properties: &[(String, String)]) -> Result<(), PlayerError> {
+        if self.unavailable {
+            return Err(PlayerError::LibMpvUnavailable);
+        }
+        let (Some(handle), Some(fns)) = (self.handle, self.fns) else {
+            return Err(PlayerError::NotReady);
+        };
+        // Apply in order and stop at the first refusal: a partially styled
+        // subtitle is better reported as a failure than silently kept.
+        for (name, value) in properties {
+            unsafe { mpv_set_string(handle, &fns, name, value) }
+                .map_err(|message| PlayerError::PlaybackError { message })?;
+        }
+        Ok(())
     }
 }
 

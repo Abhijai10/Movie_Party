@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -190,5 +191,59 @@ describe("AUD-16 — the sync indicator never claims to be syncing an ended room
     expect(syncIndicatorFor("PLAYING")).toBe("IN_SYNC");
     expect(syncIndicatorFor("BUFFERING")).toBe("SYNCING");
     expect(syncIndicatorFor("RECONNECTING")).toBe("SYNCING");
+  });
+});
+
+/**
+ * M16 — the track picker is wired, and the subtitle zone follows the real
+ * selection.
+ *
+ * CinemaView has no DOM harness (the app runs inside Tauri), so the wiring is
+ * pinned by reading the source. Before M16 the view passed a hardcoded
+ * `subtitlesActive={false}` and offered no way to pick a track at all, while the
+ * backend exposed only a style preference.
+ */
+
+function cinemaSource(file: string): string {
+  return readFileSync(file, "utf8")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/^\s*\/\/.*$/gm, "");
+}
+
+const CINEMA = cinemaSource("src/views/CinemaView.tsx");
+const TRACK_MENU = cinemaSource("src/components/mp/TrackMenu.tsx");
+
+describe("M16 — CinemaView track selection wiring", () => {
+  it("renders the track menu for a local movie and not for a YouTube embed", () => {
+    expect(CINEMA).toContain('import { TrackMenu } from "../components/mp/TrackMenu"');
+    expect(CINEMA).toMatch(/\{!youtube \? \(\s*<TrackMenu/);
+  });
+
+  it("derives subtitlesActive from the live track list, never a constant", () => {
+    expect(CINEMA).toContain("subtitlesActive={localTracks?.selectedSubtitle != null}");
+  });
+
+  it("negative control: the hardcoded false this replaced is gone", () => {
+    const oldExpression = (text: string) => text.includes("subtitlesActive={false}");
+    expect(oldExpression(CINEMA)).toBe(false);
+    expect(oldExpression("        subtitlesActive={false}\n")).toBe(true);
+  });
+
+  it("re-applies the stored subtitle style once the picture starts", () => {
+    expect(CINEMA).toContain("setPlaybackSubtitleStyle(subtitleStyle, \"nativeLibmpv\")");
+    expect(CINEMA).toContain('snapshot.player.state !== "PLAYING"');
+  });
+
+  it("the menu reads and writes tracks through the two IPC commands", () => {
+    expect(TRACK_MENU).toContain("getPlaybackTracks()");
+    expect(TRACK_MENU).toContain("selectPlaybackTrack(kind, id)");
+    expect(TRACK_MENU).toContain("onTracksChange?.(tracks)");
+  });
+
+  it("the menu offers every state the player can be in", () => {
+    expect(TRACK_MENU).toContain('data-testid="track-menu-loading"');
+    expect(TRACK_MENU).toContain('data-testid="track-menu-error"');
+    expect(TRACK_MENU).toContain("Try again");
+    expect(TRACK_MENU).toContain('data-testid="track-menu-empty"');
   });
 });

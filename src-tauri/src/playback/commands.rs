@@ -16,7 +16,7 @@ use crate::playback::advanced::{AdvancedCommand, AdvancedOutcome, AdvancedPlayba
 use crate::playback::contract::AdapterKind;
 use crate::playback::measure::{self, Timing};
 use crate::playback::pip::{self, PipState, PipSupport};
-use crate::playback::subtitles::{SubtitlePresentation, SubtitleStyle};
+use crate::playback::subtitles::{SubtitleFormat, SubtitlePresentation, SubtitleStyle};
 
 /// The height the UI reports for the media it is about to play. Until a room
 /// says otherwise the panel assumes a plain 1080p source.
@@ -216,6 +216,28 @@ impl PlaybackAdvancedState {
         Self::snapshot_of(&surfaces)
     }
 
+    /// M16: record what libmpv actually has selected, so the snapshot's
+    /// `subtitles.active` is a fact rather than an assumption.
+    pub fn note_subtitle_selection(
+        &self,
+        tracks: &crate::media::player::PlayerTracks,
+    ) -> PlaybackAdvancedSnapshot {
+        let mut surfaces = self.lock();
+        let selected = tracks
+            .selected_subtitle
+            .and_then(|id| tracks.subtitles.iter().find(|track| track.id == id).cloned());
+        let format = selected
+            .as_ref()
+            .and_then(|track| track.codec.as_deref())
+            .map(crate::playback::subtitles::SubtitleFormat::from_codec);
+        surfaces.playback.note_subtitle_tracks(
+            selected.is_some(),
+            format,
+            selected.as_ref().and_then(|track| track.language.clone()),
+        );
+        Self::snapshot_of(&surfaces)
+    }
+
     /// Enter or leave picture-in-picture for the playing surface.
     pub fn set_picture_in_picture(
         &self,
@@ -354,13 +376,67 @@ pub fn set_playback_quality_tier(
     state.set_quality_tier(tier, adapter)
 }
 
+/// M16: store the subtitle style *and* apply it to the live player.
+///
+/// Until M16 the style was written into a snapshot while libmpv kept rendering
+/// with its own defaults, so the settings form appeared to work and the picture
+/// never changed. The properties now go through the player handle that owns the
+/// surface, and a refusal is reported to the caller instead of being swallowed.
 #[tauri::command]
 pub fn set_playback_subtitle_style(
     state: tauri::State<'_, PlaybackAdvancedState>,
+    runtime: tauri::State<'_, crate::app_runtime::AppRuntime>,
     style: SubtitleStyle,
     adapter: AdapterKind,
-) -> PlaybackAdvancedSnapshot {
-    state.set_subtitle_style(style, adapter)
+) -> Result<PlaybackAdvancedSnapshot, String> {
+    let snapshot = state.set_subtitle_style(style, adapter);
+    if adapter != AdapterKind::NativeLibmpv {
+        // Web players own their subtitle rendering; there is no host property.
+        return Ok(snapshot);
+    }
+    if !runtime.has_live_player() {
+        // Nothing is loaded yet. The caller keeps the preference and applies it
+        // when the picture starts (CinemaView does this on entry).
+        return Ok(snapshot);
+    }
+    let tracks = runtime.playback_tracks().unwrap_or_default();
+    let properties = snapshot.subtitles.style.mpv_properties(subtitle_format(&tracks));
+    runtime.apply_player_properties(&properties)?;
+    Ok(state.note_subtitle_selection(&tracks))
+}
+
+/// The format of the subtitle libmpv currently has selected, which decides how
+/// much of the style may be overridden.
+fn subtitle_format(tracks: &crate::media::player::PlayerTracks) -> SubtitleFormat {
+    tracks
+        .selected_subtitle
+        .and_then(|id| tracks.subtitles.iter().find(|track| track.id == id))
+        .and_then(|track| track.codec.as_deref())
+        .map(SubtitleFormat::from_codec)
+        .unwrap_or(SubtitleFormat::Plain)
+}
+
+/// M16: the audio and subtitle tracks the loaded movie carries, as libmpv
+/// reports them.
+#[tauri::command]
+pub fn playback_tracks(
+    runtime: tauri::State<'_, crate::app_runtime::AppRuntime>,
+) -> Result<crate::media::player::PlayerTracks, String> {
+    runtime.playback_tracks()
+}
+
+/// M16: choose a track on this device. Pass no id to turn the kind off.
+#[tauri::command]
+pub fn select_playback_track(
+    state: tauri::State<'_, PlaybackAdvancedState>,
+    runtime: tauri::State<'_, crate::app_runtime::AppRuntime>,
+    kind: crate::media::player::TrackKind,
+    id: Option<i64>,
+) -> Result<crate::media::player::PlayerTracks, String> {
+    let tracks = runtime.select_playback_track(kind, id)?;
+    // The chat bubble zone follows the real selection, not a guess.
+    state.note_subtitle_selection(&tracks);
+    Ok(tracks)
 }
 
 #[tauri::command]

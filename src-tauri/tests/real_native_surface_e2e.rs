@@ -215,3 +215,107 @@ fn bundled_libmpv_renders_onto_real_calayer_through_production_player() {
     player.close();
     eprintln!("PASS: production MpvPlayer renders onto real CALayer end-to-end");
 }
+
+/// M16 regression: track enumeration and selection must reach the real bundled
+/// libmpv, not just a snapshot.
+///
+/// Before M16 `LocalPlayer` had no track surface at all, `CinemaView` passed a
+/// hardcoded `subtitlesActive={false}`, and the subtitle style command wrote a
+/// preference that libmpv never received. This drives the production
+/// `MpvPlayer` against the committed fixture and asserts the side effect from
+/// libmpv itself: the track list it reports, and the selection it holds after
+/// `aid` is written.
+#[test]
+fn bundled_libmpv_reports_and_switches_real_tracks_through_production_player() {
+    let (bundled, _base_fixture, audio_fixture) = common::require_runtime_fixture_and_audio();
+    // The base fixture is video-only; the audio fixture is the one that can
+    // prove track enumeration and selection.
+    let test_video = audio_fixture;
+
+    std::env::set_var(
+        "MOVIE_PARTY_LIBMPV_PATH",
+        bundled.to_str().expect("bundled path"),
+    );
+
+    let layer = RealLayer::new();
+    let mut player = MpvPlayer::new();
+    player.open(&test_video).expect("open");
+    player
+        .attach_native_surface(layer.layer as usize)
+        .expect("attach_native_surface");
+
+    // libmpv parses the container asynchronously; give it a bounded window.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut tracks = player.tracks().expect("tracks");
+    while tracks.audio.is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        tracks = player.tracks().expect("tracks");
+    }
+
+    // A track is only *selected* once playback runs: `aid=auto` resolves when
+    // the file is activated, so start playback before asserting the choice.
+    player.play().expect("play");
+    let start_deadline = Instant::now() + Duration::from_secs(3);
+    while player.snapshot().position_ms == 0 && Instant::now() < start_deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        player.snapshot().position_ms > 0,
+        "playback must start within 3s"
+    );
+    tracks = player.tracks().expect("tracks");
+
+    assert_eq!(
+        tracks.audio.len(),
+        1,
+        "the committed fixture carries exactly one audio track (got {tracks:?})"
+    );
+    let audio_id = tracks.audio[0].id;
+    assert_eq!(
+        tracks.audio[0].codec.as_deref(),
+        Some("aac"),
+        "the codec libmpv reports is what the picker labels the track with"
+    );
+    // Whether the audio track is *selected on load* depends on audio output
+    // initialising, which a sandboxed test cannot promise. The selection round
+    // trip below is the assertion that must hold everywhere.
+    assert!(
+        !tracks.subtitles_active(),
+        "a file with no subtitle track must report subtitles inactive"
+    );
+    eprintln!("PASS: libmpv reported audio track {audio_id}");
+
+    // Writing `aid=no` must change libmpv's own answer, not a stored field.
+    player
+        .set_properties(&[("aid".to_string(), "no".to_string())])
+        .expect("deselect audio");
+    assert_eq!(
+        player.tracks().expect("tracks").selected_audio,
+        None,
+        "aid=no must clear the selection inside libmpv"
+    );
+
+    player
+        .set_properties(&[("aid".to_string(), audio_id.to_string())])
+        .expect("reselect audio");
+    assert_eq!(
+        player.tracks().expect("tracks").selected_audio,
+        Some(audio_id),
+        "aid=<id> must select that track again"
+    );
+    eprintln!("PASS: aid selection round-trips through libmpv");
+
+    // A subtitle style write is only meaningful if libmpv accepts it; the same
+    // call refuses a name libmpv does not know, which proves the write is live.
+    player
+        .set_properties(&[("sub-scale".to_string(), "1.40".to_string())])
+        .expect("libmpv must accept sub-scale");
+    let refused = player.set_properties(&[("not-a-mpv-property".to_string(), "1".to_string())]);
+    assert!(
+        refused.is_err(),
+        "libmpv must refuse an unknown property instead of silently accepting it"
+    );
+
+    player.close();
+    eprintln!("PASS: production MpvPlayer enumerates and switches real libmpv tracks");
+}

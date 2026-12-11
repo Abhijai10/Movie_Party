@@ -66,6 +66,9 @@ pub fn failure_from_player_error(error: &PlayerError) -> PlaybackFailure {
         PlayerError::NativeSurfaceUnavailable { .. } => {
             (super::contract::FAILURE_NATIVE_SURFACE, false)
         }
+        // M16: a backend that cannot enumerate tracks or take presentation
+        // properties will not start doing so on retry.
+        PlayerError::PresentationUnsupported => (super::contract::FAILURE_PLAYBACK, false),
     };
     PlaybackFailure {
         code: code.to_string(),

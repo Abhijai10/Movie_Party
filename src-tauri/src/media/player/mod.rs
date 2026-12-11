@@ -2,6 +2,9 @@ use std::path::{Path, PathBuf};
 
 pub mod native_surface;
 pub mod presentation;
+pub mod tracks;
+
+pub use tracks::{PlayerTrack, PlayerTracks, TrackKind};
 
 pub const LOCAL_PLAYER_BACKEND: &str = "libmpv";
 
@@ -70,6 +73,8 @@ pub enum PlayerError {
     LoadFailed { reason: String },
     #[error("MP-MEDIA-008 native video surface is unavailable: {reason}")]
     NativeSurfaceUnavailable { reason: String },
+    #[error("MP-MEDIA-009 this player backend cannot enumerate tracks or apply presentation properties")]
+    PresentationUnsupported,
 }
 
 /// Player abstraction layer. The sync coordinator communicates ONLY through
@@ -98,6 +103,18 @@ pub trait LocalPlayer {
 
     /// Return a snapshot of the current player state.
     fn snapshot(&self) -> PlayerSnapshot;
+
+    /// Enumerate the audio and subtitle tracks the loaded media carries, with
+    /// libmpv's current selection. Default: the backend cannot enumerate.
+    fn tracks(&mut self) -> Result<PlayerTracks, PlayerError> {
+        Err(PlayerError::PresentationUnsupported)
+    }
+
+    /// Apply presentation properties to the live player (subtitle style, and
+    /// `aid`/`sid` selection). Default: the backend accepts none of them.
+    fn set_properties(&mut self, _properties: &[(String, String)]) -> Result<(), PlayerError> {
+        Err(PlayerError::PresentationUnsupported)
+    }
 
     /// Return the duration of the loaded media in milliseconds, if known.
     fn duration(&self) -> Option<u64>;

@@ -1,5 +1,5 @@
 import { YoutubeSlot, YoutubePanel } from "../youtube/YoutubePanel";
-import { useCallback, useEffect, useMemo, useState, type SyntheticEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type SyntheticEvent } from "react";
 import { runLocalPeerConnectionLoopback } from "../call/webrtc";
 import {
   nextPendingSignals,
@@ -43,7 +43,10 @@ import {
   continueWithoutGuest,
   createLocalParty,
   pickMediaFile,
+  setPlaybackSubtitleStyle,
+  type PlaybackTracks,
 } from "../backend/appRuntime";
+import { loadPersonalization } from "../playback/personalization";
 import { ErrorScreenView, extractMpCode } from "./ErrorScreenView";
 import {
   isMovieEnded,
@@ -56,10 +59,10 @@ import { ChatCompose, ChatHistoryCard } from "../components/mp/ChatOverlay";
 import { emptyBubbleQueue, enqueueChatBubble, type ChatBubbleQueue } from "../chat/bubbleQueue";
 import { ChatBubbles } from "../overlays/ChatBubbles";
 import { CinemaControls } from "../components/mp/CinemaControls";
+import { TrackMenu } from "../components/mp/TrackMenu";
 import { SilkBackground } from "../components/mp/SilkBackground";
 import { StatusIndicator } from "../components/mp/StatusIndicator";
 import type { MouseEvent } from "react";
-import { useRef } from "react";
 import { useReducedMotion } from "../hooks/useReducedMotion";
 import {
   canToggleChat,
@@ -153,6 +156,12 @@ export function CinemaView({
   // movie surface stays clean (Movie-first, PRD §1).
   const [reactionTrayOpen, setReactionTrayOpen] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
+  // M16: the live track list from libmpv. `selectedSubtitle` is what decides
+  // whether chat bubbles step aside for a subtitle, replacing a hardcoded false.
+  const [localTracks, setLocalTracks] = useState<PlaybackTracks | null>(null);
+  // M16: the subtitle style is a stored preference, and libmpv only exists once
+  // the picture starts. Apply it exactly once per session when playback begins.
+  const subtitleStyleApplied = useRef(false);
   const [privacyNotice, setPrivacyNotice] = useState("");
   const [hasUnreadChat, setHasUnreadChat] = useState(false);
   // ADR-0003 / §35: lower-third ephemeral bubble queue.
@@ -907,6 +916,20 @@ export function CinemaView({
     setReconnectDismissed((current) => reconnectLatchAfter(snapshot.sync.roomState, current));
   }, [snapshot.sync.roomState]);
 
+  // M16: the saved subtitle style only reaches the picture once libmpv is
+  // running the movie. Apply it on the first PLAYING of the session; the
+  // settings panel applies later changes directly while playback is live.
+  useEffect(() => {
+    if (subtitleStyleApplied.current || snapshot.player.state !== "PLAYING") {
+      return;
+    }
+    subtitleStyleApplied.current = true;
+    const { subtitleStyle } = loadPersonalization();
+    void setPlaybackSubtitleStyle(subtitleStyle, "nativeLibmpv").catch((error: unknown) => {
+      console.error("set_playback_subtitle_style failed", error);
+    });
+  }, [snapshot.player.state]);
+
   const youtube = snapshot.providerContent?.selection?.provider === "youtube";
   const controls = (
     <CinemaControls
@@ -1100,9 +1123,10 @@ export function CinemaView({
         <ChatBubbles
           queue={bubbleQueue}
           movieHeightPx={movieHeightPx}
-          // §28: subtitle presence is not on the authoritative snapshot
-          // yet; false keeps the lower-third default until it is.
-          subtitlesActive={false}
+          // M16: a subtitle is on screen when libmpv has one selected. The
+          // bubble zone steps aside for the real selection instead of a
+          // hardcoded `false`.
+          subtitlesActive={localTracks?.selectedSubtitle != null}
           onQueueChange={setBubbleQueue}
         />
         {isComposing ? (
@@ -1232,6 +1256,12 @@ export function CinemaView({
           <ReactionTray warning={reactionWarning} onSendReaction={sendReaction} />
         ) : null}
         {!youtube && controls}
+        {!youtube ? (
+          <TrackMenu
+            visible={controlsVisible}
+            onTracksChange={setLocalTracks}
+          />
+        ) : null}
       </section>
       {youtube && <footer className="youtube-controls">{controls}</footer>}
     </main>

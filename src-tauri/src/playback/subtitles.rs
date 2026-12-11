@@ -32,6 +32,21 @@ pub enum SubtitleFormat {
 }
 
 impl SubtitleFormat {
+    /// Map libmpv's codec name for the selected track onto the styling rule.
+    ///
+    /// libmpv reports `subrip`, `ass`, `hdmv_pgs_subtitle` and friends; anything
+    /// unrecognised is treated as plain text, which is the only case where
+    /// overriding colour and weight cannot damage authored styling.
+    pub fn from_codec(codec: &str) -> Self {
+        match codec.trim().to_ascii_lowercase().as_str() {
+            "ass" | "ssa" => SubtitleFormat::Ass,
+            "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle" | "xsub" | "dvb_teletext" => {
+                SubtitleFormat::Bitmap
+            }
+            _ => SubtitleFormat::Plain,
+        }
+    }
+
     /// Whether colour, outline and weight may be overridden.
     pub fn allows_full_style(self) -> bool {
         matches!(self, SubtitleFormat::Plain)

@@ -2265,6 +2265,36 @@ export async function setPlaybackSubtitleStyle(
   return invoke<PlaybackAdvancedSnapshot>("set_playback_subtitle_style", { style, adapter });
 }
 
+/** M16: one audio or subtitle track libmpv reports for the loaded movie. */
+export type PlaybackTrack = {
+  id: number;
+  kind: "audio" | "subtitle";
+  language: string | null;
+  title: string | null;
+  codec: string | null;
+};
+
+/** M16: the track list plus the selections libmpv actually holds. */
+export type PlaybackTracks = {
+  audio: PlaybackTrack[];
+  subtitles: PlaybackTrack[];
+  selectedAudio: number | null;
+  selectedSubtitle: number | null;
+};
+
+/** M16: read the tracks of the movie the local player has loaded. */
+export async function getPlaybackTracks(): Promise<PlaybackTracks> {
+  return invoke<PlaybackTracks>("playback_tracks");
+}
+
+/** M16: choose a track on this device only; `id: null` turns the kind off. */
+export async function selectPlaybackTrack(
+  kind: PlaybackTrack["kind"],
+  id: number | null,
+): Promise<PlaybackTracks> {
+  return invoke<PlaybackTracks>("select_playback_track", { kind, id });
+}
+
 /** M15: enter or leave picture-in-picture for the playing surface. */
 export async function setPlaybackPictureInPicture(
   enabled: boolean,
