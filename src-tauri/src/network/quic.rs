@@ -53,30 +53,37 @@ const MAX_BOUND_IDENTITIES: usize = 4_096;
 /// 24 hours and friend invites 7 days, so spent nonces older than that cannot
 /// possibly be replayed and are the only ones eviction may forget.
 const MAX_INVITE_LIFETIME_MS: i64 = 8 * 24 * 60 * 60 * 1_000;
-/// MP-18: Movie Party is a two-person app — one host, one guest. The host
-/// accepts exactly one authenticated peer at a time; a second, *different*
-/// peer is refused with `SERVER_FULL` at the authorization boundary.
-const MAX_AUTHENTICATED_PEERS: usize = 1;
-/// `AuthenticatedPeers` models the slot as a single `Option`, so raising the
-/// cap means changing that representation — not just this number. Enforced at
-/// compile time rather than trusted.
+/// M13: the hard transport ceiling for a group party — one host plus up to
+/// `MAX_GUESTS` authenticated guests. This is the number the *build* enforces;
+/// it is not the number the UI advertises. A host's effective capacity is
+/// lower when its uplink cannot carry that many streams (ADR-0008 §2).
+pub const MAX_GUESTS: usize = 5;
+/// The two-person party (host + 1 guest) stays the default and first-class
+/// mode, so a room that has not opted into a larger party admits exactly one
+/// guest — V1 behaviour, unchanged.
+pub const DEFAULT_MAX_GUESTS: usize = 1;
 /// MP-19: a connection that has not completed application authentication by
 /// this deadline is closed, so a tailnet peer cannot hold a pre-auth connection
 /// (and its per-connection task) open indefinitely.
 const AUTH_DEADLINE: Duration = Duration::from_secs(10);
 /// MP-19: upper bound on simultaneously live connections the accept loop will
-/// spawn tasks for. A two-person room needs a couple at most (an active guest
-/// plus a stale one waiting out the idle timeout); beyond that, new incoming
-/// connections are refused instead of growing the task set without bound.
-const MAX_CONCURRENT_CONNECTIONS: usize = 8;
+/// spawn tasks for. M13 sizes it from the seat ceiling: every authenticated
+/// guest needs a connection, and a reconnecting or stale connection can briefly
+/// coexist with its replacement, so headroom is kept above the seat count.
+/// Beyond it, new incoming connections are refused instead of growing the task
+/// set without bound.
+const MAX_CONCURRENT_CONNECTIONS: usize = MAX_GUESTS + 8;
 /// Application close code sent when the auth deadline expires. Arbitrary
 /// protocol-private value; the reason bytes are what a client surfaces.
 const AUTH_DEADLINE_CLOSE_CODE: u32 = 0x4D50;
-
-const _: () = assert!(
-    MAX_AUTHENTICATED_PEERS == 1,
-    "AuthenticatedPeers stores exactly one slot; change the representation before raising the cap"
-);
+/// M13: close code sent to a guest the host removed from the party. The guest
+/// surfaces the reason bytes ("removed_from_party") and must not silently
+/// reconnect — the seat is also refused on the authorization boundary.
+const MEMBER_REMOVED_CLOSE_CODE: u32 = 0x4D51;
+/// M13: how many live connection handles the host keeps for removal. Bounded
+/// well above the seat count so reconnects (which replace a handle) cannot grow
+/// the map without limit across a long party.
+const MAX_TRACKED_CONNECTIONS: usize = 64;
 
 /// Wraps a [`ServerEvent`] with metadata identifying the originating peer and
 /// the monotonic time at which the event was scheduled by the sender.
@@ -712,8 +719,12 @@ pub struct QuicServer {
     /// shared-pipeline harnesses bind a server without going through the
     /// invite flow.
     invite_expires_at_ms: Option<i64>,
-    /// MP-18: the single authenticated-peer slot.
+    /// MP-18: the bounded authenticated-seat registry.
     peers: AuthenticatedPeers,
+    /// M13: guests this room admits (1 = the two-person default).
+    max_guests: usize,
+    /// M13: live connection per seated guest, for host-initiated removal.
+    live: Arc<Mutex<std::collections::BTreeMap<String, Connection>>>,
     /// MP-19: how many connections currently hold a spawned task.
     live_connections: Arc<AtomicUsize>,
     max_connections: usize,
@@ -744,6 +755,8 @@ impl QuicServer {
             shared_controls: None,
             invite_expires_at_ms: None,
             peers: AuthenticatedPeers::default(),
+            max_guests: DEFAULT_MAX_GUESTS,
+            live: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             live_connections: Arc::new(AtomicUsize::new(0)),
             max_connections: MAX_CONCURRENT_CONNECTIONS,
             auth_deadline: AUTH_DEADLINE,
@@ -793,6 +806,64 @@ impl QuicServer {
         self
     }
 
+    /// M13: how many guests this room admits. Clamped to the transport ceiling
+    /// (`MAX_GUESTS`), and defaulting to the two-person party. The UI's
+    /// advertised capacity is derived from this plus the host's uplink budget;
+    /// it is never larger than what the build can seat.
+    pub fn with_max_guests(mut self, guests: usize) -> Self {
+        self.max_guests = guests.clamp(1, MAX_GUESTS);
+        self.peers = AuthenticatedPeers::new(self.max_guests);
+        self
+    }
+
+    /// M13: the transport ceiling in force for this room.
+    pub fn max_guests(&self) -> usize {
+        self.max_guests
+    }
+
+    /// M13: remove a member from the party. The seat is freed and the device id
+    /// is refused for the life of the room, and the member's live connection is
+    /// closed with `MEMBER_REMOVED_CLOSE_CODE` so the removal takes effect
+    /// immediately rather than at the next heartbeat timeout.
+    ///
+    /// Returns whether the member was seated (removing a stranger is a no-op
+    /// and reports `false`, so the caller can tell the host "no such member").
+    pub fn remove_member(&self, device_id: &str) -> bool {
+        let was_seated = {
+            let seats = match self.peers.seats.lock() {
+                Ok(seats) => seats,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            seats.contains_key(device_id)
+        };
+
+        self.peers.remove(device_id);
+
+        let connection = {
+            let mut live = match self.live.lock() {
+                Ok(live) => live,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            live.remove(device_id)
+        };
+        if let Some(connection) = connection {
+            connection.close(
+                MEMBER_REMOVED_CLOSE_CODE.into(),
+                b"removed_from_party".as_slice(),
+            );
+        }
+
+        was_seated
+    }
+
+    /// The device ids currently seated, in stable order.
+    pub fn seated_members(&self) -> Vec<String> {
+        match self.peers.seats.lock() {
+            Ok(seats) => seats.keys().cloned().collect(),
+            Err(poisoned) => poisoned.into_inner().keys().cloned().collect(),
+        }
+    }
+
     /// MP-16: enforce the host's own invite expiry at the authorization
     /// boundary.
     ///
@@ -840,6 +911,7 @@ impl QuicServer {
                 host_device_id: self.host_device_id.clone(),
                 invite_expires_at_ms: self.invite_expires_at_ms,
                 peers: self.peers.clone(),
+                live: self.live.clone(),
                 provider_room: self.provider_room.clone(),
             };
             let event_callback = self.event_callback.clone();
@@ -947,22 +1019,37 @@ impl AuthReplayGuard {
     }
 }
 
-/// MP-18: the single authenticated-peer slot, claimed race-safely.
+/// M13: the authenticated-seat registry — one seat per guest, bounded by the
+/// room's capacity, claimed race-safely.
 ///
-/// The claim is a compare-and-swap loop rather than a check-then-act, so two
-/// connections that both pass the pre-check cannot both end up holding it.
-/// `device_id` is part of the slot because a re-authentication from the same
-/// peer is a *transport replacement*, not a second peer: the guest's
+/// The claim runs under one lock rather than as check-then-act, so two
+/// connections that both pass the pre-check cannot both end up holding the same
+/// seat. `device_id` keys the seat because a re-authentication from the same
+/// peer is a *transport replacement*, not a second member: the guest's
 /// documented reconnect path opens a fresh connection and the host must accept
-/// it. A different device id is refused.
-#[derive(Debug, Clone, Default)]
+/// it, evicting the stale one. A different device id claims a different seat,
+/// and is refused with `SERVER_FULL` only when every seat is taken.
+#[derive(Debug, Clone)]
 struct AuthenticatedPeers {
-    slot: Arc<Mutex<Option<(String, u64)>>>,
+    /// `device_id -> generation` for every seated guest.
+    seats: Arc<Mutex<std::collections::BTreeMap<String, u64>>>,
     next_generation: Arc<AtomicU64>,
+    /// How many guests this room admits (1 for the two-person default).
+    capacity: usize,
+    /// Guests the host removed. A removal is final for the life of the room:
+    /// re-authentication is refused, so a removed guest cannot rejoin by
+    /// reconnecting.
+    removed: Arc<Mutex<std::collections::BTreeSet<String>>>,
 }
 
-/// Releases the MP-18 slot on drop, and only if the slot is still the one this
-/// guard claimed — so a replaced connection's stale guard cannot evict its
+impl Default for AuthenticatedPeers {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_GUESTS)
+    }
+}
+
+/// Releases the seat on drop, and only if the seat is still the one this guard
+/// claimed — so a replaced connection's stale guard cannot evict its
 /// replacement.
 #[derive(Debug)]
 struct AuthenticatedPeerGuard {
@@ -972,21 +1059,34 @@ struct AuthenticatedPeerGuard {
 }
 
 impl AuthenticatedPeers {
+    fn new(capacity: usize) -> Self {
+        Self {
+            seats: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+            next_generation: Arc::new(AtomicU64::new(0)),
+            capacity: capacity.clamp(1, MAX_GUESTS),
+            removed: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
+        }
+    }
+
     fn claim(&self, device_id: &str) -> Option<AuthenticatedPeerGuard> {
-        let mut slot = match self.slot.lock() {
-            Ok(slot) => slot,
+        if self.is_removed(device_id) {
+            return None;
+        }
+
+        let mut seats = match self.seats.lock() {
+            Ok(seats) => seats,
             Err(poisoned) => poisoned.into_inner(),
         };
 
-        if let Some((holder, _)) = slot.as_ref() {
-            if holder != device_id {
-                return None;
-            }
+        // A reconnecting member replaces its own seat; a new member needs a free
+        // one. Both decisions happen under this single lock.
+        if !seats.contains_key(device_id) && seats.len() >= self.capacity {
+            return None;
         }
 
         let generation = self.next_generation.fetch_add(1, Ordering::SeqCst);
-        *slot = Some((device_id.to_owned(), generation));
-        drop(slot);
+        seats.insert(device_id.to_owned(), generation);
+        drop(seats);
 
         Some(AuthenticatedPeerGuard {
             device_id: device_id.to_owned(),
@@ -995,24 +1095,83 @@ impl AuthenticatedPeers {
         })
     }
 
+    /// M13: whether `device_id` has a free seat available. A reconnecting
+    /// member always does (it reuses its own), so this answers "could a new
+    /// member join right now".
+    fn has_free_seat(&self) -> bool {
+        let seats = match self.seats.lock() {
+            Ok(seats) => seats,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        seats.len() < self.capacity
+    }
+
+    fn is_removed(&self, device_id: &str) -> bool {
+        match self.removed.lock() {
+            Ok(removed) => removed.contains(device_id),
+            Err(poisoned) => poisoned.into_inner().contains(device_id),
+        }
+    }
+
+    /// M13: seat `device_id` and forget it permanently for this room. Used when
+    /// the host removes a member; the live connection is closed separately by
+    /// `QuicServer::remove_member`.
+    fn remove(&self, device_id: &str) {
+        let mut seats = match self.seats.lock() {
+            Ok(seats) => seats,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        seats.remove(device_id);
+        drop(seats);
+
+        let mut removed = match self.removed.lock() {
+            Ok(removed) => removed,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        removed.insert(device_id.to_owned());
+    }
+
+    /// The device ids currently seated, in stable (device id) order. This is the
+    /// transport's own view of membership, used by the host runtime to
+    /// reconcile its roster and by tests.
+    #[cfg(test)]
+    fn seated(&self) -> Vec<String> {
+        match self.seats.lock() {
+            Ok(seats) => seats.keys().cloned().collect(),
+            Err(poisoned) => poisoned.into_inner().keys().cloned().collect(),
+        }
+    }
+
     #[cfg(test)]
     fn is_free(&self) -> bool {
-        match self.slot.lock() {
-            Ok(slot) => slot.is_none(),
-            Err(poisoned) => poisoned.into_inner().is_none(),
-        }
+        self.has_free_seat()
+    }
+}
+
+impl AuthenticatedPeerGuard {
+    /// Whether this guard still owns its seat — i.e. no newer connection for the
+    /// same device has replaced it and the host has not removed it. Used to keep
+    /// a replaced connection from acting as the member.
+    fn is_current(&self) -> bool {
+        let seats = match self.peers.seats.lock() {
+            Ok(seats) => seats,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        seats.get(&self.device_id) == Some(&self.generation)
     }
 }
 
 impl Drop for AuthenticatedPeerGuard {
     fn drop(&mut self) {
-        let mut slot = match self.peers.slot.lock() {
-            Ok(slot) => slot,
+        let mut seats = match self.peers.seats.lock() {
+            Ok(seats) => seats,
             Err(poisoned) => poisoned.into_inner(),
         };
 
-        if slot.as_ref() == Some(&(self.device_id.clone(), self.generation)) {
-            *slot = None;
+        // Only the guard that still owns the seat releases it. A removal
+        // already deleted the entry, so this is a no-op afterwards.
+        if seats.get(&self.device_id) == Some(&self.generation) {
+            seats.remove(&self.device_id);
         }
     }
 }
@@ -1030,8 +1189,11 @@ struct HostAuthorization {
     /// created this value itself, so it cannot be forged by a joiner — which
     /// is what makes host-side enforcement meaningful.
     invite_expires_at_ms: Option<i64>,
-    /// MP-18: the single authenticated-peer slot.
+    /// M13: the bounded authenticated-seat registry.
     peers: AuthenticatedPeers,
+    /// M13: the live connection of each seated guest, so the host can close the
+    /// connection of a member it removes instead of waiting for them to leave.
+    live: Arc<Mutex<std::collections::BTreeMap<String, Connection>>>,
 }
 
 impl HostAuthorization {
@@ -1041,10 +1203,26 @@ impl HostAuthorization {
             host_device_id: host_device_id.to_owned(),
             invite_expires_at_ms: None,
             peers: AuthenticatedPeers::default(),
+            live: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             provider_room: std::sync::Arc::new(std::sync::Mutex::new(
                 crate::providers::selection::ProviderRoomAuthority::default(),
             )),
         }
+    }
+
+    /// M13: remember the connection that holds `device_id`'s seat, replacing any
+    /// stale handle. Bounded so a long party with many joiners cannot grow the
+    /// map without limit: closed handles are pruned once it passes
+    /// `MAX_TRACKED_CONNECTIONS`.
+    fn track_connection(&self, device_id: &str, connection: &Connection) {
+        let mut live = match self.live.lock() {
+            Ok(live) => live,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if live.len() >= MAX_TRACKED_CONNECTIONS {
+            live.retain(|_, connection| connection.close_reason().is_none());
+        }
+        live.insert(device_id.to_owned(), connection.clone());
     }
 }
 
@@ -1883,6 +2061,8 @@ async fn handle_connection(
         let coordinator = coordinator.clone();
         let event_tx = event_tx.clone();
         let shared_controls = shared_controls.clone();
+        // The accept loop still needs the connection after this task takes one.
+        let task_connection = connection.clone();
         tokio::spawn(async move {
             let _ = handle_request(
                 stream,
@@ -1896,6 +2076,7 @@ async fn handle_connection(
                 coordinator,
                 event_tx,
                 shared_controls,
+                task_connection,
             )
             .await;
         });
@@ -2004,6 +2185,7 @@ async fn handle_request(
     >,
     event_tx: Option<std::sync::Arc<broadcast::Sender<EventEnvelope>>>,
     shared_controls: Option<std::sync::Arc<AtomicBool>>,
+    connection: Connection,
 ) -> Result<(), QuicError> {
     let request = read_request(&mut recv).await?;
     let response = match request {
@@ -2031,6 +2213,11 @@ async fn handle_request(
                             session.authenticated_device_id = Some(authenticated_device_id.clone());
                             session.authenticated_display_name = Some(guest_display_name.clone());
                             drop(session);
+                            // M13: keep the live handle so the host can remove
+                            // this member immediately instead of waiting for a
+                            // heartbeat timeout.
+                            authorization
+                                .track_connection(&authenticated_device_id, &connection);
                             {
                                 let mut room = authorization
                                     .provider_room
@@ -2679,15 +2866,10 @@ fn validate_provider_sequence(
 ) -> Result<(), String> {
     validate_authenticated_sequence(session, sender, seq)?;
     let state = lock_session(session);
-    let current = state.authenticated_peer.as_ref().is_some_and(|guard| {
-        guard
-            .peers
-            .slot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            == Some(&(guard.device_id.clone(), guard.generation))
-    });
+    let current = state
+        .authenticated_peer
+        .as_ref()
+        .is_some_and(AuthenticatedPeerGuard::is_current);
     if current {
         Ok(())
     } else {
@@ -4654,6 +4836,9 @@ mod tests {
                 host_device_id: TEST_DEVICE_ID.to_string(),
                 invite_expires_at_ms: expires_at_ms,
                 peers: super::AuthenticatedPeers::default(),
+                live: std::sync::Arc::new(std::sync::Mutex::new(
+                    std::collections::BTreeMap::new(),
+                )),
                 provider_room: std::sync::Arc::new(std::sync::Mutex::new(
                     crate::providers::selection::ProviderRoomAuthority::default(),
                 )),
@@ -4855,6 +5040,181 @@ mod tests {
 
         drop(first);
         replacement.wait_idle().await;
+        server_task.abort();
+    }
+
+    // ── M13: bounded group seats ─────────────────────────────────────────
+
+    #[test]
+    fn m13_the_seat_registry_admits_its_capacity_and_refuses_the_next() {
+        let peers = super::AuthenticatedPeers::new(3);
+
+        let a = peers.claim("device-a").expect("seat 1");
+        let b = peers.claim("device-b").expect("seat 2");
+        let c = peers.claim("device-c").expect("seat 3");
+        assert!(!peers.is_free(), "three seats of three are taken");
+
+        assert!(
+            peers.claim("device-d").is_none(),
+            "a fourth guest must not be seated in a three-seat room"
+        );
+        assert_eq!(peers.seated(), vec!["device-a", "device-b", "device-c"]);
+
+        drop(b);
+        assert_eq!(
+            peers.claim("device-d").is_some(),
+            true,
+            "a freed seat must be claimable by the next guest"
+        );
+
+        drop((a, c));
+        assert!(peers.is_free());
+    }
+
+    #[test]
+    fn m13_the_seat_registry_is_clamped_to_the_transport_ceiling() {
+        let peers = super::AuthenticatedPeers::new(super::MAX_GUESTS + 10);
+        let guards: Vec<_> = (0..super::MAX_GUESTS)
+            .map(|index| {
+                peers
+                    .claim(&format!("device-{index}"))
+                    .expect("every seat up to the ceiling")
+            })
+            .collect();
+        assert!(
+            peers.claim("device-over").is_none(),
+            "the registry must never seat more than MAX_GUESTS"
+        );
+        drop(guards);
+
+        // A zero or lower capacity would silently create an unusable room.
+        let minimum = super::AuthenticatedPeers::new(0);
+        assert!(
+            minimum.claim("device-a").is_some(),
+            "capacity is clamped to at least one seat"
+        );
+    }
+
+    #[test]
+    fn m13_concurrent_claims_never_exceed_the_capacity() {
+        let peers = super::AuthenticatedPeers::new(3);
+        // Two barriers: every thread races on the claim, then every thread holds
+        // its guard until the others have claimed too. Dropping a guard inside
+        // the thread would free the seat immediately and prove nothing.
+        let claim_barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let hold_barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+
+        for index in 0..8 {
+            let peers = peers.clone();
+            let claim_barrier = claim_barrier.clone();
+            let hold_barrier = hold_barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                claim_barrier.wait();
+                let guard = peers.claim(&format!("device-{index}"));
+                hold_barrier.wait();
+                guard
+            }));
+        }
+
+        let guards: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("thread"))
+            .collect();
+        let seated = guards.iter().filter(|guard| guard.is_some()).count();
+
+        assert_eq!(
+            seated, 3,
+            "exactly the capacity must be seated, never more under a claim race"
+        );
+        assert_eq!(peers.seated().len(), 3);
+        drop(guards);
+    }
+
+    #[test]
+    fn m13_a_removed_member_loses_the_seat_and_cannot_rejoin() {
+        let peers = super::AuthenticatedPeers::new(2);
+        let a = peers.claim("device-a").expect("seat");
+        let b = peers.claim("device-b").expect("seat");
+
+        peers.remove("device-a");
+        drop(a);
+        assert!(
+            peers.seated().contains(&"device-b".to_string()),
+            "removing one member must not disturb the others"
+        );
+        assert_eq!(
+            peers.seated(),
+            vec!["device-b"],
+            "the removed member must lose its seat"
+        );
+        assert!(
+            peers.claim("device-a").is_none(),
+            "a removed member must not be able to rejoin the room by reconnecting"
+        );
+        assert!(
+            peers.claim("device-c").is_some(),
+            "the freed seat must be available to a guest who was not removed"
+        );
+        drop(b);
+    }
+
+    #[tokio::test]
+    async fn m13_a_group_room_seats_every_guest_up_to_capacity() {
+        let credentials = RoomCredentials::new_for_tests();
+        let server = bind_test_server(&credentials).with_max_guests(3);
+        assert_eq!(server.max_guests(), 3);
+        let addr = server.local_addr().expect("addr");
+        let fingerprint = server.certificate_fingerprint();
+        let server_task = tokio::spawn(server.run(None));
+
+        let mut guests = Vec::new();
+        for (index, seed) in [
+            "0198c3d0-7c55-7f82-9af2-36c9946b2901",
+            "0198c3d0-7c55-7f82-9af2-36c9946b2902",
+            "0198c3d0-7c55-7f82-9af2-36c9946b2903",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let identity = DeviceIdentity::from_seed_for_tests(*seed, [index as u8 + 30; 32]);
+            let (client, accept) = QuicClient::connect(
+                addr,
+                fingerprint.clone(),
+                credentials.clone(),
+                identity,
+                format!("Guest {index}"),
+            )
+            .await
+            .expect("every guest within capacity must be admitted");
+            assert_eq!(accept.room_role, "guest");
+            guests.push(client);
+        }
+
+        // All seated guests keep working at the same time: this is the property
+        // the single-slot design could not provide.
+        for guest in &guests {
+            guest.heartbeat().await.expect("heartbeat");
+        }
+
+        let over_identity =
+            DeviceIdentity::from_seed_for_tests("0198c3d0-7c55-7f82-9af2-36c9946b2904", [44; 32]);
+        match QuicClient::connect(
+            addr,
+            fingerprint,
+            credentials,
+            over_identity,
+            "Guest over".to_string(),
+        )
+        .await
+        {
+            Err(QuicError::Auth(code)) => assert_eq!(code, "SERVER_FULL"),
+            other => panic!("expected SERVER_FULL past capacity, got {other:?}"),
+        }
+
+        for guest in guests {
+            guest.wait_idle().await;
+        }
         server_task.abort();
     }
 
