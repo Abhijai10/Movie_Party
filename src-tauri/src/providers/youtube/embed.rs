@@ -60,6 +60,10 @@ impl Drop for EmbedServer {
     }
 }
 fn serve(mut stream: TcpStream, host: &str, prefix: &str) {
+    // macOS gives accepted sockets the listener's non-blocking flag. Left set,
+    // the first read can return WouldBlock before the request lands, dropping
+    // the connection and leaving the wrapper without its assets.
+    let _ = stream.set_nonblocking(false);
     // A real browser can take a moment to send its first bytes on a loaded
     // machine; a half-second window closed the socket mid-request.
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -140,5 +144,17 @@ mod tests {
         let address = host.to_owned();
         drop(server);
         assert!(TcpStream::connect(address).is_err());
+    }
+    #[test]
+    fn a_request_that_arrives_late_is_still_served() {
+        let server = EmbedServer::start().unwrap();
+        let url = url::Url::parse(&server.page).unwrap();
+        let host = server.origin.trim_start_matches("http://");
+        let mut s = TcpStream::connect(host).unwrap();
+        thread::sleep(Duration::from_millis(150));
+        let _ = write!(s, "GET {} HTTP/1.1\r\nHost: {host}\r\n\r\n", url.path());
+        let mut data = String::new();
+        let _ = s.read_to_string(&mut data);
+        assert!(data.starts_with("HTTP/1.1 200"), "response was {data:?}");
     }
 }
