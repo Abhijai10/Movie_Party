@@ -44,6 +44,22 @@ real synchronization, real browser compatibility or two-device communication.
 | **M10** | Personal beta & release | 31, 32 | BLOCKED | Blocked on: two-device validation, provider accounts, Apple Developer ID ($99/yr) for signing/notarization, updater decision. Release gates now block on version consistency (ADV-03 fix). |
 | **M11** | Post-V1 backlog | 22, 26, 27, §112 | NOT IMPLEMENTED | Hardware encoding, automatic quality control, vBrowser R&D, V2 possibilities. Must not interfere with V1 completion (§111 out-of-scope list governs). |
 
+## Post-V1 batches (M12–M15) and their actual state
+
+No report was ever written under the names M12, M13 or M14, and the
+letter-suffixed batches (M6B, M8B, M9B) left no document at all. Their claimed
+outcomes are reconciled at capability level in `REQUIREMENTS_LEDGER.md` §2
+rather than trusted from memory.
+
+| Claimed ID | Work as executed | Where it lives | Actual state |
+|---|---|---|---|
+| M12 | Friends, watchlist and social screens (§23) | `friends/`, `watchlist/`, `social/` | IMPLEMENTED, AUTOMATED-ONLY |
+| M13 | Calls; the final continuation closed signalling tests | `call/`, `src/call/` | PARTIALLY IMPLEMENTED — no real two-person call, group UI, measurement and reporting absent (R-040, R-130) |
+| M14 | Companion bridge, mobile companion, Safari source | `companion*`, `mobile/`, `safari/` | PARTIALLY IMPLEMENTED — host binary now has a real entry-point test; no browser session, no phone run, Safari never built |
+| M15 | Advanced media: quality policy, PiP, sharing, measurement, transcode | `media/quality.rs`, `playback/pip.rs`, `media/sharing.rs`, `media/transcode.rs` | PARTIALLY IMPLEMENTED — quality is policy-only (no consumer of the gate report), transcode has no production executor (MP-071) |
+| M6B | Subscription adapters (Netflix/Prime/Hotstar) | `providers/{netflix,prime,hotstar}` | PARTIALLY IMPLEMENTED / BLOCKED — never loaded a real provider page (MP-021) |
+| M8B / M9B | Resilience and cross-platform follow-ups | `resilience/`, Windows CI | AUTOMATED-ONLY — no 10 Mbps certification, no human Windows pass |
+
 ## Closure cycle (M16–M22)
 
 The M0–M11 ladder above is the original plan. After M15 the owner defined a

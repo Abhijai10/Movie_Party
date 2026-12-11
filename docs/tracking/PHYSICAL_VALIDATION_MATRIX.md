@@ -26,7 +26,7 @@ reproducible procedure for each. It consolidates
 | PV-E Entitlement & region failures | S11–S14 | "Not in your catalogue"/region errors are distinct and actionable; neither side silently desyncs | MP-021 |
 | PV-F Session expiry & recovery | S15–S16, O41–O44 | Provider session expiry recovers or reports honestly; retry/backoff visible but not storming | MP-004 |
 | PV-G Friend invitations end-to-end | O45–O48 | Invite create → accept → both sides appear; expired/used invites rejected with `MP-FRIEND-*` codes | MP-020 |
-| PV-H Safari & alternate browsers | negative test | Confirm managed-Chrome-only claim: extension refuses/never registers elsewhere | COMPATIBILITY_MATRIX |
+| PV-H Safari & alternate browsers | Safari build + negative test elsewhere | Safari: the app's own extension builds and loads, and one session is driven (or the build failure is recorded). Elsewhere: extension refuses/never registers. | COMPATIBILITY_MATRIX, MP-022 |
 | PV-I College-network certification | PRD §29 | Full session at 10 Mbps certified link; preload/AQC behaviour logged | MP-023 |
 | PV-J Release integrity | PRD Phase 32 | Signed + notarized macOS app passes Gatekeeper; updater decision executed | MP-014, MP-046 |
 

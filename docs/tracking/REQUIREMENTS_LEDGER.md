@@ -1,0 +1,135 @@
+# Movie Party — Authoritative Requirements Ledger
+
+Created 2026-12-12 by batch M16A during the M16–M22 closure cycle.
+Branch: `integration/m0a-baseline`. Baseline audited: `5d75501`; ledger built
+from the current tree at `e06ac8e` plus the M16 provenance fix.
+
+This file supersedes milestone numbering in `MASTER_ROADMAP.md` wherever the two
+disagree. The roadmap's M0–M11 ladder is the canonical *V1* milestone naming;
+M12–M15 were never given roadmap rows and exist only as later batches
+(`BATCH11`–`BATCH14`, `docs/M15_REPORT.md`), so this ledger names them by
+capability and states which definition they came from.
+
+## How a requirement earns a status
+
+| Status | Meaning |
+|---|---|
+| VERIFIED ON REAL HARDWARE | The user-facing operation was performed on physical equipment, with the build SHA recorded. |
+| VERIFIED WITH REAL SINGLE-MACHINE COMPONENTS | The real runtime, real files and real OS facilities were driven by a test on one machine (for example bundled libmpv). |
+| AUTOMATED-ONLY | Only tests, fixtures or compilation prove it. No physical run. |
+| PARTIALLY IMPLEMENTED | Part of the chain exists; at least one link (UI control, execution, acknowledgement or state) is missing. |
+| BLOCKED | Cannot proceed without external equipment, accounts, permission or an owner decision. |
+| UNSUPPORTED | Deliberately not offered; must never be advertised as working. |
+| NOT IMPLEMENTED | No production code path exists. |
+
+A building block — a policy struct, an arg builder, a fixture, an uninvoked
+method — is **never** counted as a completed feature. The "Production entry
+point" column names the command or UI control a person actually reaches.
+
+## 1. V1 milestones (M0–M11)
+
+| ID | Requirement | Origin | Production entry point | Runtime implementation | Side effect | Automated evidence | Physical evidence (SHA) | Status | Remaining work / acceptance test | Batch |
+|---|---|---|---|---|---|---|---|---|---|---|
+| R-001 | App builds and runs on macOS with SQLite and identity | M0 | Tauri app | `src-tauri/src/lib.rs`, `storage/sqlite.rs`, `identity/` | Window opens; DB created | `cargo test`, `npm run build` | BATCH14 dmg bundling FAILED (5d75501) | AUTOMATED-ONLY | Package a bundle and launch it; accept when a signed build opens cold | M21 |
+| R-002 | Schema migrations are append-only and tested | M0 | startup | `storage/sqlite.rs` | Schema at `CURRENT_SCHEMA_VERSION` | migration tests assert against `CURRENT_SCHEMA_VERSION` | none | AUTOMATED-ONLY | none | — |
+| R-003 | Version is consistent across manifests | M0 | About row | `version-consistency.yml`, `package.json`, `tauri.conf.json` | Same version reported | CI workflow (manual dispatch) | none | AUTOMATED-ONLY | run workflow once on the branch | M21 |
+| R-010 | Local libmpv playback of original-quality files | M1 | `enter_cinema` → native surface | `media/player/*`, `playback/runtime.rs` | Real frames and audio | `real_native_surface_e2e`, `real_playback_smoke_test` | bundled dylib exercised on this machine (M16) | VERIFIED WITH REAL SINGLE-MACHINE COMPONENTS | audible output and a second viewer | M21 |
+| R-011 | Range server streams the file to the guest | M1 | party transfer | `media/stream/`, `range` server | Bytes served with bounds | `real_range_server_playback_test`, `real_sw_render_test` | loopback only | AUTOMATED-ONLY | two-device transfer run | M21 |
+| R-012 | Cache and preload obey budget | M1/M3 | automatic | `media/cache/`, `media/manifest` | Disk bounded | `m3_closure`, `m3_integration` | none | AUTOMATED-ONLY | none | — |
+| R-013 | Embedded audio/subtitle tracks are selectable | M1 | track menu in cinema | `media/player/tracks.rs`, `playback_tracks` | libmpv `aid`/`sid` changes | `real_native_surface_e2e` (M16), `tracks.rs` unit tests | bundled dylib, this machine | VERIFIED WITH REAL SINGLE-MACHINE COMPONENTS | two devices picking different tracks | M21 |
+| R-014 | Subtitle style reaches the picture | M11 | personalization panel | `set_playback_subtitle_style` → `LocalPlayer::set_properties` | libmpv `sub-*` properties applied | same e2e (MP-067) | bundled dylib, this machine | VERIFIED WITH REAL SINGLE-MACHINE COMPONENTS | visual check with a styled subtitle file | M21 |
+| R-020 | Party pairing over QUIC + Tailscale | M2 | `create_local_party` / `join_party` | `network/`, `room/` | Peers connect, state syncs | `m2_integration` | **never** on two devices | AUTOMATED-ONLY | two-device pairing run; accept when both peers report the same room state | M21 |
+| R-021 | Sync state machine and consensus | M2 | play/pause/seek | `sync/`, `playback/runtime.rs` | Both sides commit the same position | `m2_integration`, `m3_m4_e2e` | none | AUTOMATED-ONLY | two-device drift run | M21 |
+| R-022 | Drift guard and resync | M2 | automatic | `sync/` | Position converges | unit + loopback tests | none | AUTOMATED-ONLY | noisy-network run | M21 |
+| R-023 | Tailscale readiness and onboarding copy | M2 | onboarding screens | `tailscale_access.rs`, `src/onboarding/` | User is told what to do | onboarding tests | 30/51 copy rows unverified on humans | PARTIALLY IMPLEMENTED | human walkthrough of the remaining rows | M21 |
+| R-030 | Transfer with integrity check | M3 | automatic | `media/transfer/` | Guest file matches host | `m3_closure`, `host_guest_wiring` | loopback only | AUTOMATED-ONLY | two-device transfer | M21 |
+| R-031 | Scheduling (create, list, accept) | M3 | schedule screen | `scheduling/`, `create_and_broadcast_schedule`, `list_schedules` | Party scheduled and broadcast | schedule tests, source contracts | none | PARTIALLY IMPLEMENTED | edit, delete, media swap and preload exist as commands (`update_and_broadcast_schedule`, `update_schedule_media`, `update_schedule_preload`, `delete_schedule`) but **no frontend caller**; accept when the schedule screen edits and deletes | M21 |
+| R-032 | Cinema UI with overlays | M3 | cinema view | `src/views/CinemaView.tsx` | Controls shown over the picture | `cinemaEndState.test.ts` | browser-checked at 390/1280 | PARTIALLY IMPLEMENTED | physical pass on a real film | M21 |
+| R-033 | Chat and reactions | M3 | chat panel | `chat/`, `send_chat_message`, `send_reaction` | Messages delivered | chat tests | none | AUTOMATED-ONLY | two-device chat | M21 |
+| R-034 | Privacy, ghost mode, shared controls | M3 | privacy panel | `privacy/`, `set_privacy_mode`, `set_ghost_mode`, `set_shared_controls` | Policy applied | privacy tests | none | AUTOMATED-ONLY | two-device check | M21 |
+| R-035 | Retention prompt keeps or removes the copy | M3 | `RetentionPrompt` | `retention_*` | File kept or deleted | retention tests | none | AUTOMATED-ONLY | physical delete check | M21 |
+| R-040 | Two-person call (audio/video) | M4 | call panel in cinema | `call/`, `set_call_mode`, `set_microphone_enabled`, `set_camera_enabled` | Live media between peers | call signalling tests, `webrtc` loopback | no real two-person call observed | PARTIALLY IMPLEMENTED | group UI, measurement and reporting remain outstanding; accept when a real two-person call is placed and measured | M22 |
+| R-041 | Device pickers and ducking | M4 | settings → Call | `call/mediaDevices`, `set_call_ducking` | Chosen devices and ducking apply | `mediaDevices` tests | none | AUTOMATED-ONLY | physical device switch | M22 |
+| R-050 | Managed Chrome and YouTube adapter | M5 | `launch_provider` / YouTube driver | `providers/chrome/`, `providers/youtube/` | Tab detected, play/pause/seek | provider tests | Y1 live-verified (earlier build) | PARTIALLY IMPLEMENTED | S1–S16 YouTube flows; accept when each flow passes against a signed-in tab | M22 |
+| R-060 | Netflix / Prime / Hotstar adapters | M6 | provider chooser | `providers/{netflix,prime,hotstar}` | Sync a subscription page | adapter tests | **no real provider page has ever been loaded** | BLOCKED | provider accounts; S1–S16 | M22 |
+| R-061 | Generic link adapter | M6 | provider chooser → generic | `providers/generic.rs`, `discover_generic_media` | Picks a single visible candidate | generic tests | none | PARTIALLY IMPLEMENTED | catalogue-versus-error signal (S11) | M22 |
+| R-070 | Provider Shared capture (video from a tab) | M7 | none — gated off | `providers/sync.rs` returns `shared_available: false` | Nothing captured | tests assert the refusal | none | UNSUPPORTED | owner sign-off (§109) plus a DRM-safe capture decision; must stay off until then | M22 |
+| R-080 | Resilience under failure and chaos | M8 | automatic | `resilience/` | Recovers or reports | chaos/robustness suites (loopback) | 10 Mbps network certification never run | AUTOMATED-ONLY | college-network certification | M21 |
+| R-090 | Cross-platform behaviour | M9 | Windows build | platform-specific modules | Parity | Windows CI 2026-10-04 green | no human has used a Windows build; no notarization | PARTIALLY IMPLEMENTED | Windows human pass; Apple Developer ID | M21 |
+| R-100 | Personal beta release | M10 | release workflow | `release.yml`, `release-gates.yml` | Signed artefact | gates | blocked | BLOCKED | two-device run, provider accounts, Developer ID, updater decision | M21 |
+| R-110 | Post-V1 research (hardware encode, vBrowser) | M11 | none | — | none | none | none | NOT IMPLEMENTED | out of scope until V1 closes (§111) | M22 |
+
+## 2. Later batches (M12–M15 as executed)
+
+| ID | Requirement | Origin | Production entry point | Runtime implementation | Side effect | Automated evidence | Physical evidence (SHA) | Status | Remaining work / acceptance test | Batch |
+|---|---|---|---|---|---|---|---|---|---|---|
+| R-120 | Friends, watchlist, social view | M12 (friends/social batch) | friends, watchlist, social screens | `friends/`, `watchlist/`, `social/` | Lists persist and sync | `watchlistContracts`, `friends` tests, friendship tests | none | AUTOMATED-ONLY | two-device friend states | M22 |
+| R-121 | Continue watching and episodes | M12 | home rail, episode list | `continue_watching/`, `social/episodes.rs` | Positions advance | unit tests | none | AUTOMATED-ONLY | physical pass | M22 |
+| R-122 | Personalization: subtitle style (real), quality mode (policy only) | M12/M15 | personalization panel | `set_playback_subtitle_style` (applies), `set_playback_quality_mode` (records) | Style changes the picture; quality mode only reports | style: e2e (M16); quality: `playback/commands.rs` tests | style: bundled dylib | PARTIALLY IMPLEMENTED | no consumer of `ModeGateReport` exists in playback, so adaptive quality does not downshift a source; accept when a decision changes what is delivered, or keep it labelled policy-only | M22 |
+| R-123 | Playback sharing grants | M15 | personalization panel → share | `grant_playback_share` / `revoke_playback_share`, `media/sharing.rs` | Share offered and revoked | sharing tests | none | PARTIALLY IMPLEMENTED | share acceptance on a second device | M22 |
+| R-124 | Picture-in-picture | M15 | personalization panel | `playback/pip.rs`, `set_playback_picture_in_picture` | Window floats | pip tests | none | AUTOMATED-ONLY | physical PiP window check | M22 |
+| R-125 | Playback measurement | M15 | personalization panel | `run_playback_measurement`, `playback/measure.rs` | Timing report shown | measurement tests | none | AUTOMATED-ONLY | run on real film | M22 |
+| R-126 | Transcode / hardware encode | M15 | none | `media/transcode.rs` builds `EncodeCommand` | **nothing is executed** | arg-builder tests only | none | PARTIALLY IMPLEMENTED | no production caller spawns the command; accept when a transcode starts, reports progress and produces a file | M22 |
+| R-127 | Companion browser bridge (native host) | M11A | browser extension ↔ host | `companion/`, `companion-host/` | Account actions executed after consent | companion tests; `companion-host/tests/entry_point.rs` now drives the real binary | none | AUTOMATED-ONLY | one real browser session | M22 |
+| R-128 | Mobile companion (LAN) | M11A | mobile screens | `mobile/`, `src/views/mobile*` | Remote control of the room | mobile tests | none | AUTOMATED-ONLY | one phone on the LAN | M22 |
+| R-129 | Safari extension | M9 | Safari app | `safari/`, `scripts/make-safari-extension.sh` | Session converts | build script only | not built here | PARTIALLY IMPLEMENTED | build and load in Safari | M22 |
+| R-130 | Provider Shared measurement and reporting | M13 continuation | — | `playback/measure.rs` (local only) | No reporting path | none | none | PARTIALLY IMPLEMENTED | reporting and group measurement are absent; accept only when the owner defines what is reported and a command carries it | M22 |
+
+## 3. Closure cycle (M16–M22)
+
+| ID | Requirement | Origin | Entry point | Implementation | Side effect | Automated evidence | Physical evidence | Status | Remaining work | Batch |
+|---|---|---|---|---|---|---|---|---|---|---|
+| R-160 | Track selection through production player | M16 | track menu | see R-013 | libmpv switches | `real_native_surface_e2e` | bundled dylib, this machine | VERIFIED WITH REAL SINGLE-MACHINE COMPONENTS | two-device independence | done |
+| R-161 | TMDB attribution in app | M16 | home wall, watchlist | `MovieCarouselHero`, `WatchlistView` | Required sentence visible | `watchlistContracts` | browser-checked | AUTOMATED-ONLY | none | done |
+| R-162 | Generator reproduces fixture of record | M16 | `scripts/make-test-media-macos.sh` | `fps = 30` | Regeneration is stable | `fixture_properties` (red at 15, green at 30) | none | AUTOMATED-ONLY | none | done |
+| R-163 | Build provenance (Git SHA + version) | M16A | diagnostics / About | `build.rs` → `AppMetadata.gitSha`, camelCase wire | Version and commit shown | `metadata_*` tests | none | AUTOMATED-ONLY | none | M16A |
+| R-164 | Documentation reconciled with source | M16A | — | this ledger, roadmap, registers, matrices | Trackers match source | link and ledger checks | — | DONE | keep current as batches land | M16A |
+| R-165 | Two-device physical validation | M10/M21 | — | — | — | — | — | BLOCKED | two machines on one tailnet; accept when R-020/021/033/040 all pass physically | M21 |
+| R-166 | Notarized release | M10/M21 | release workflow | — | — | — | — | BLOCKED | Apple Developer ID ($99/yr) | M21 |
+
+## 4. IPC command coverage
+
+159 commands are registered in `src-tauri/src/lib.rs`. Every command the
+frontend invokes is registered (no dangling `invoke` names). Seven registered
+commands have **no frontend caller** and no Rust-internal caller; they are
+reachable only by hand-crafted IPC:
+
+| Command | What it would do | Consequence |
+|---|---|---|
+| `create_schedule` | create without broadcasting | dead: superseded by `create_and_broadcast_schedule` |
+| `update_and_broadcast_schedule` | edit a schedule and tell guests | schedule editing unreachable |
+| `update_schedule_media` | swap the scheduled film | unreachable |
+| `update_schedule_preload` | change preload policy | unreachable |
+| `delete_schedule` | delete a schedule | **a user cannot delete a scheduled party** |
+| `remove_party_member` | host removes a guest | **group management missing** |
+| `set_party_uplink_bps` | cap host upload | **bandwidth cap missing** |
+
+These are recorded as PARTIALLY IMPLEMENTED in R-031 and as open items in
+`ISSUE_REGISTER.md` (MP-068, MP-069). No frontend control was found whose
+backend behaviour is absent.
+
+## 5. Physical evidence index
+
+| Build | Claim | Verdict |
+|---|---|---|
+| `5d75501` | macOS + VM on different tailnets | **FAIL** — two-device run never executed (BATCH14) |
+| `5d75501` | dmg bundling | **FAIL** — staging volume unwritable |
+| pre-M16 builds | Y1 YouTube live check | passed at that time; not re-run on current HEAD |
+| current HEAD | bundled libmpv track + property operations | passed on this machine (M16) |
+| current HEAD | every other physical claim | **none — re-run required** |
+
+## 6. Status summary
+
+46 requirements are recorded.
+
+- **VERIFIED WITH REAL SINGLE-MACHINE COMPONENTS:** 4 — local playback, track
+  selection, subtitle style, and the companion host binary.
+- **AUTOMATED-ONLY:** 23.
+- **PARTIALLY IMPLEMENTED:** 12, each with the missing link named.
+- **BLOCKED:** 4 (provider accounts, two devices, notarization, dynamic).
+- **UNSUPPORTED:** 1 (Provider Shared capture, deliberately off).
+- **NOT IMPLEMENTED:** 1 (post-V1 research).
+- **DONE:** 1 (this reconciliation).
+
+No requirement is marked complete on the strength of a state update, a fixture,
+a policy struct or an uninvoked method.

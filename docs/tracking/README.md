@@ -4,6 +4,7 @@ Created by batch M0A (2026-12-09). Start here for "where are we".
 
 | Document | Question it answers |
 |---|---|
+| [REQUIREMENTS_LEDGER.md](REQUIREMENTS_LEDGER.md) | The authoritative requirement-by-requirement record: entry point, implementation, side effect, tests, physical evidence, status and the M16–M22 batch that owns what is left. |
 | [MASTER_ROADMAP.md](MASTER_ROADMAP.md) | What is the milestone ladder (M0–M11), where are we, what is next, why this baseline? |
 | [ISSUE_REGISTER.md](ISSUE_REGISTER.md) | Every known bug/security finding/product decision, with stable ids (MP-###), severity, evidence and acceptance tests. |
 | [FEATURE_COMPLETENESS_MATRIX.md](FEATURE_COMPLETENESS_MATRIX.md) | Which features are implemented — and at what evidence level. |

@@ -12,7 +12,7 @@ working, on a named OS and date, with the failure half also handled.
 | Chrome (user's own profile) | NOT SUPPORTED by design | Managed profiles isolate provider state; sharing a profile would couple sync to the user's logins. |
 | Edge / Brave / Chromium forks | NOT IMPLEMENTED | MV3 extension would likely work, native-messaging host registration is Chrome-specific today. |
 | Firefox | NOT IMPLEMENTED | Different extension model. |
-| **Safari** | **NOT SUPPORTED for V1 (decision)** | Safari cannot be driven by the extension/native-messaging path; PRD notes Prime Video/JioHotstar officially support Safari *for their own sites*, which is irrelevant to our control path. Managed Chrome only. |
+| **Safari** | **PARTIALLY IMPLEMENTED — never built or loaded** | `safari/` and `scripts/make-safari-extension.sh` exist, but no Safari build has been produced or driven in a session. The owner decision is to support Safari and existing authorized sessions, so this is a target, not a claim: do not advertise Safari control until PV-H records a real build and load. Other browsers stay refused. |
 
 ## Providers
 

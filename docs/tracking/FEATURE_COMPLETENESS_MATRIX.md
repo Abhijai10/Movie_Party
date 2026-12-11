@@ -12,6 +12,8 @@ this machine. PRD phase references in brackets.
 | Hardware/native-surface render | 3 | IMPLEMENTED AND VERIFIED (macOS) | `real_native_surface_e2e`, `real_sw_render_test` |
 | Local media identification | 4 | IMPLEMENTED BUT NOT PHYSICALLY VERIFIED | automated suites |
 | SQLite local storage + migrations | 0 | IMPLEMENTED AND VERIFIED | bundled rusqlite; migration tests |
+| Diagnostics metadata (version, protocol) | 0 | IMPLEMENTED AND VERIFIED (wire) | M16A: `AppMetadata` serialises camelCase; `metadata_serialises_the_camel_case_keys_the_frontend_reads`; Settings shows a Build row |
+| Build provenance (Git SHA) | 0 | IMPLEMENTED AND VERIFIED (build script) | `build.rs` embeds `MOVIE_PARTY_GIT_SHA`; rendered in Settings → Diagnostics |
 | Cinema UI (theatre view, overlays) | 11 | IMPLEMENTED BUT NOT PHYSICALLY VERIFIED | vitest component tests only |
 | Audio/subtitle track selection (embedded tracks) | 3 | IMPLEMENTED AND VERIFIED (single machine, real runtime) | M16: `LocalPlayer::tracks` + `playback_tracks`/`select_playback_track`; `real_native_surface_e2e::bundled_libmpv_reports_and_switches_real_tracks_through_production_player` reads and switches a real track through libmpv; MP-055. Two-device independence not exercised |
 | Subtitle style reaches the picture | 3, 11 | IMPLEMENTED AND VERIFIED (single machine, real runtime) | M16 fix of MP-067: `set_playback_subtitle_style` now applies properties to the live player; same e2e asserts `sub-scale` accepted and an unknown property refused |
