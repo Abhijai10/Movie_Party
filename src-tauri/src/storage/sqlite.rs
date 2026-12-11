@@ -2342,8 +2342,11 @@ mod tests {
             assert_eq!(has_table, 0, "the fixture must look like v10");
         }
 
-        let db = MoviePartyDb::open(&db_path).expect("migrate to v11");
-        assert_eq!(db.schema_version().expect("version"), 11);
+        let db = MoviePartyDb::open(&db_path).expect("migrate to the current schema");
+        assert_eq!(
+            db.schema_version().expect("version"),
+            CURRENT_SCHEMA_VERSION
+        );
         assert!(db.list_mobile_devices().expect("listed").is_empty());
         db.upsert_mobile_device(&paired_phone("dev-b", "token-b", 1))
             .expect("pairing works after the upgrade");
@@ -2401,8 +2404,12 @@ mod tests {
             assert_eq!(has_table, 0, "the fixture must look like v9");
         }
 
-        let db = MoviePartyDb::open(&db_path).expect("migrate to v10");
-        assert_eq!(db.schema_version().expect("version"), 10);
+        let db = MoviePartyDb::open(&db_path).expect("migrate to the current schema");
+        assert_eq!(
+            db.schema_version().expect("version"),
+            CURRENT_SCHEMA_VERSION,
+            "a v9 database must be brought all the way up, not left at v10"
+        );
         // The tables are usable immediately and the old rows are gone with the
         // dropped table, so nothing half-migrated is offered to the UI.
         db.save_social_share_policy(crate::social::SharePolicy {
