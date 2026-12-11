@@ -5542,6 +5542,35 @@ impl AppRuntime {
                     state.room_state = room_state;
                     sync_room_snapshot(&mut state);
                 }
+                QuicServerEvent::RoomClosed {
+                    reason,
+                    host_display_name,
+                } => {
+                    // M13: the host ended the party deliberately. Only a guest
+                    // applies this, and only from the host it joined — the host
+                    // receives its own broadcast echo and must ignore it. The
+                    // handler already holds the state lock, so this reads it
+                    // rather than taking it again (a nested lock deadlocks).
+                    let from_host = !Self::is_host_role(&state)
+                        && state
+                            .invite
+                            .as_ref()
+                            .is_some_and(|i| i.host_device_id == envelope.sender);
+                    if !from_host {
+                        return;
+                    }
+                    state.screen = "PARTY_ENDED".to_string();
+                    state.room_state = RoomState::Ended;
+                    state.network.connected = false;
+                    state.network.path = "Party ended by the host".to_string();
+                    state.peers.mark_all_disconnected();
+                    state.error = Some(format!("{host_display_name} ended the party. {reason}"));
+                    sync_room_snapshot(&mut state);
+                    let snapshot = snapshot_from_state(&state);
+                    drop(state);
+                    inner.emit(snapshot);
+                    return;
+                }
                 QuicServerEvent::ChatMessage {
                     message_id,
                     sender: msg_sender,
@@ -8129,8 +8158,33 @@ impl AppRuntime {
         // answer is then stale (generation moved on) instead of driving a
         // replacement room.
         state.playback.detach();
+        // M13: a host ending the party tells the guests on purpose. The event is
+        // broadcast before teardown, and the server is aborted after a short
+        // grace period so the forwarders can flush it to every connection —
+        // otherwise a guest discovers the end through a heartbeat timeout.
+        let mut closed_by_host = false;
+        if Self::is_host_role(&state) && !state.peers.is_empty() {
+            let reason = "The host ended the party.".to_string();
+            let host_display_name = state.local_participant.display_name.clone();
+            Self::send_host_event(
+                &mut state,
+                QuicServerEvent::RoomClosed {
+                    reason,
+                    host_display_name,
+                },
+            );
+            closed_by_host = true;
+        }
         if let Some(host) = state.host_session.take() {
-            host.server_handle.abort();
+            if closed_by_host {
+                let handle = host.server_handle;
+                spawn_on_runtime(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    handle.abort();
+                });
+            } else {
+                host.server_handle.abort();
+            }
         }
         if let Some(task) = state.peer_event_task.take() {
             task.abort();
@@ -15530,6 +15584,7 @@ mod m3b_playback_integration_tests {
 #[cfg(test)]
 mod m13_group_runtime {
     use super::*;
+    use crate::room::MoviePartyInvite;
 
     fn host_runtime() -> AppRuntime {
         let runtime = AppRuntime::new();
@@ -15745,6 +15800,102 @@ mod m13_group_runtime {
         assert!(
             error.contains("no party"),
             "the error names the real condition: {error}"
+        );
+    }
+
+    #[test]
+    fn a_guest_shows_a_specific_end_when_the_host_closes_the_party() {
+        let runtime = host_runtime();
+        {
+            let mut state = runtime.lock();
+            state.local_participant.role = "Guest".into();
+            state.invite = Some(MoviePartyInvite {
+                v: 1,
+                protocol_major: 1,
+                protocol_minor: 0,
+                room_id: "AAAAAAAAAAAAAAAAAAAAAA".to_string(),
+                join_secret: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+                host_device_id: "host-device".to_string(),
+                host_ip: "127.0.0.1".to_string(),
+                host_port: 1,
+                server_certificate_fingerprint: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                    .to_string(),
+                expires_at_ms: i64::MAX,
+            });
+            state.peers.upsert(ParticipantSnapshot {
+                id: "host-device".into(),
+                display_name: "Host".into(),
+                role: "Host".into(),
+                connected: true,
+                media_ready: false,
+                camera_enabled: true,
+                microphone_enabled: false,
+                buffer_ahead_ms: 0,
+            });
+        }
+
+        let envelope = crate::network::quic::EventEnvelope {
+            v_major: crate::protocol::ENVELOPE_V_MAJOR,
+            v_minor: crate::protocol::ENVELOPE_V_MINOR,
+            room_id: "room".into(),
+            seq: 9,
+            sender: "host-device".into(),
+            sent_mono_us: 1,
+            event: crate::network::quic::ServerEvent::RoomClosed {
+                reason: "The host ended the party.".into(),
+                host_display_name: "Host".into(),
+            },
+        };
+        AppRuntime::apply_peer_event(&runtime.inner, &envelope, envelope.event.clone());
+
+        let snapshot = runtime.snapshot();
+        assert_eq!(snapshot.screen, "PARTY_ENDED");
+        assert_eq!(snapshot.room.state, "ENDED");
+        let error = snapshot.error.expect("the guest is told why");
+        assert!(
+            error.contains("Host ended the party"),
+            "the message names who ended it: {error}"
+        );
+    }
+
+    #[test]
+    fn a_room_closed_from_a_non_host_sender_is_ignored() {
+        let runtime = host_runtime();
+        {
+            let mut state = runtime.lock();
+            state.local_participant.role = "Guest".into();
+            state.invite = Some(MoviePartyInvite {
+                v: 1,
+                protocol_major: 1,
+                protocol_minor: 0,
+                room_id: "AAAAAAAAAAAAAAAAAAAAAA".to_string(),
+                join_secret: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+                host_device_id: "host-device".to_string(),
+                host_ip: "127.0.0.1".to_string(),
+                host_port: 1,
+                server_certificate_fingerprint: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                    .to_string(),
+                expires_at_ms: i64::MAX,
+            });
+        }
+        let envelope = crate::network::quic::EventEnvelope {
+            v_major: crate::protocol::ENVELOPE_V_MAJOR,
+            v_minor: crate::protocol::ENVELOPE_V_MINOR,
+            room_id: "room".into(),
+            seq: 3,
+            sender: "some-other-device".into(),
+            sent_mono_us: 1,
+            event: crate::network::quic::ServerEvent::RoomClosed {
+                reason: "not really".into(),
+                host_display_name: "Impostor".into(),
+            },
+        };
+        AppRuntime::apply_peer_event(&runtime.inner, &envelope, envelope.event.clone());
+
+        assert_ne!(
+            runtime.snapshot().screen,
+            "PARTY_ENDED",
+            "only the host may end the party"
         );
     }
 }

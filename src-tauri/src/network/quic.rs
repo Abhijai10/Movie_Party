@@ -495,6 +495,15 @@ pub enum ServerEvent {
         state: String,
         position_ms: u64,
     },
+    /// M13: the host ended the party on purpose. Sent to every seated guest
+    /// before the host tears the room down, so a guest sees "the host ended the
+    /// party" immediately instead of discovering it through a heartbeat
+    /// timeout. An older client that cannot parse this variant simply never
+    /// receives it and behaves as before (heartbeat loss).
+    RoomClosed {
+        reason: String,
+        host_display_name: String,
+    },
     CoordinatorStateUpdate {
         host_ready: bool,
         guest_ready: bool,

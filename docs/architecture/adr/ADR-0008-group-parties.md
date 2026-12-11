@@ -165,6 +165,25 @@ with the host relaying SDP only.
 - Rejected: mesh media (B, correctness and weakest-link cost) and hosted relay
   (C, mandatory infrastructure).
 
+## Amended (M13 delivery, 2026-12-11): host handover deferred
+
+Decision 7 promised host handover. Delivery found that the pieces handover
+needs are the ones that do not exist yet in this codebase: the host's media
+chunk serving is bound to the outgoing host's process (the chunk stream is
+served from its own file handle, `fetch_local_media_chunk`), and the sync
+coordinator's clock calibration state is host-local. A handover that moved only
+the roster would leave the new host unable to serve the film and the group's
+timeline unanchored — worse than no handover, because it fails *after* the
+host has already left.
+
+Handover is therefore **deferred, not silently dropped**: M13 delivers
+controlled host termination (the `RoomClosed` event every guest receives with
+the host's name) and host member removal, and the UI says plainly that ending
+the party ends it for everyone. A future milestone can add handover by first
+making media serving transferable (chunk serving from a re-openable manifest)
+and the coordinator's clock state migratable; that work is a prerequisite and
+is recorded here so it is not rediscovered.
+
 ## Failure modes
 
 | Failure | Behaviour |
