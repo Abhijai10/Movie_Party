@@ -12,7 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::StorageError;
 
-const CURRENT_SCHEMA_VERSION: i32 = 10;
+const CURRENT_SCHEMA_VERSION: i32 = 11;
 
 /// Helper to lock a Mutex, converting PoisonError to StorageError.
 fn lock_mutex<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, StorageError> {
@@ -341,6 +341,7 @@ impl MoviePartyDb {
             8 => exec_sql(conn, MIGRATION_008_WATCHLIST),
             9 => exec_sql(conn, MIGRATION_009_CONTINUE_WATCHING),
             10 => exec_sql(conn, MIGRATION_010_SOCIAL),
+            11 => exec_sql(conn, MIGRATION_011_MOBILE_DEVICES),
             other => Err(StorageError::Sqlite(format!(
                 "MP-STORE-003 unknown migration version {other}"
             ))),
@@ -528,6 +529,124 @@ impl MoviePartyDb {
             }
         }
         Ok(entries)
+    }
+
+    // ── Mobile companion devices (M14) ─────────────────────────────────────
+
+    /// Store a paired phone. Pairing is the only writer: the row carries the
+    /// token digest, so it is written or replaced as a whole. The pairing time
+    /// is kept on conflict; the device's own clock never moves it.
+    pub fn upsert_mobile_device(
+        &self,
+        device: &crate::mobile::PairedDevice,
+    ) -> Result<(), StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        conn.execute(
+            "INSERT INTO mobile_devices
+                (device_id, name, platform, token_hash, capabilities, created_at_ms, last_seen_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(device_id) DO UPDATE SET
+                name = excluded.name,
+                platform = excluded.platform,
+                token_hash = excluded.token_hash,
+                capabilities = excluded.capabilities,
+                last_seen_at_ms = excluded.last_seen_at_ms",
+            params![
+                device.device_id,
+                device.name,
+                device.platform,
+                device.token_hash,
+                device.capabilities as i64,
+                device.created_at_ms,
+                device.last_seen_at_ms,
+            ],
+        )
+        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn list_mobile_devices(&self) -> Result<Vec<crate::mobile::PairedDevice>, StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT device_id, name, platform, token_hash, capabilities,
+                        created_at_ms, last_seen_at_ms
+                 FROM mobile_devices
+                 ORDER BY created_at_ms ASC, device_id ASC",
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let rows = stmt
+            .query_map([], mobile_device_from_row)
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))
+    }
+
+    /// The credential check: the caller hashes the presented token and asks for
+    /// the device that owns that digest. A revoked device simply has no row.
+    pub fn mobile_device_by_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<crate::mobile::PairedDevice>, StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        conn.query_row(
+            "SELECT device_id, name, platform, token_hash, capabilities,
+                    created_at_ms, last_seen_at_ms
+             FROM mobile_devices WHERE token_hash = ?1",
+            params![token_hash],
+            mobile_device_from_row,
+        )
+        .optional()
+        .map_err(|e| StorageError::Sqlite(e.to_string()))
+    }
+
+    /// Narrow or widen what one device may do. Unknown bits are the caller's
+    /// job to drop; this stores the mask it is given.
+    pub fn set_mobile_device_capabilities(
+        &self,
+        device_id: &str,
+        capabilities: u8,
+    ) -> Result<bool, StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        let changed = conn
+            .execute(
+                "UPDATE mobile_devices SET capabilities = ?2 WHERE device_id = ?1",
+                params![device_id, capabilities as i64],
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(changed > 0)
+    }
+
+    pub fn touch_mobile_device(&self, device_id: &str, now_ms: i64) -> Result<(), StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        conn.execute(
+            "UPDATE mobile_devices SET last_seen_at_ms = ?2 WHERE device_id = ?1",
+            params![device_id, now_ms],
+        )
+        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Revocation is a delete, not a tombstone: nothing has to be replicated to
+    /// a peer, and a deleted row cannot authenticate.
+    pub fn delete_mobile_device(&self, device_id: &str) -> Result<bool, StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        let removed = conn
+            .execute(
+                "DELETE FROM mobile_devices WHERE device_id = ?1",
+                params![device_id],
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(removed > 0)
+    }
+
+    pub fn purge_mobile_devices_before(&self, cutoff_ms: i64) -> Result<usize, StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        conn.execute(
+            "DELETE FROM mobile_devices WHERE last_seen_at_ms < ?1",
+            params![cutoff_ms],
+        )
+        .map_err(|e| StorageError::Sqlite(e.to_string()))
     }
 
     /// Remove rows permanently (retention cleanup, not a user deletion — user
@@ -2042,6 +2161,22 @@ CREATE INDEX IF NOT EXISTS idx_social_search_terms_prefix
     ON social_search_terms (term, kind);
 ";
 
+/// M14: the phones the desktop has paired for remote control. The token is
+/// stored only as a SHA-256 digest, so the database itself grants nothing.
+const MIGRATION_011_MOBILE_DEVICES: &str = "
+CREATE TABLE IF NOT EXISTS mobile_devices (
+    device_id        TEXT PRIMARY KEY,
+    name             TEXT NOT NULL,
+    platform         TEXT NOT NULL,
+    token_hash       TEXT NOT NULL UNIQUE,
+    capabilities     INTEGER NOT NULL,
+    created_at_ms    INTEGER NOT NULL,
+    last_seen_at_ms  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mobile_devices_seen
+    ON mobile_devices (last_seen_at_ms);
+";
+
 const MIGRATION_006_BACKFILL: &str = "
 UPDATE friends SET trust_state = 'ACCEPTED',
     state_changed_at_ms = COALESCE(state_changed_at_ms, added_at_ms)
@@ -2060,6 +2195,21 @@ UPDATE friends SET trust_state = 'INVITED',
 /// database this build cannot understand pass the `SchemaTooNew` guard in
 /// [`MoviePartyDb::run_migrations`] and have migrations applied to it. This is
 /// a separate function so that contract is directly testable.
+/// Map one `mobile_devices` row. Column order is fixed by the queries above.
+fn mobile_device_from_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<crate::mobile::PairedDevice> {
+    Ok(crate::mobile::PairedDevice {
+        device_id: row.get(0)?,
+        name: row.get(1)?,
+        platform: row.get(2)?,
+        token_hash: row.get(3)?,
+        capabilities: row.get::<_, i64>(4)? as u8,
+        created_at_ms: row.get(5)?,
+        last_seen_at_ms: row.get(6)?,
+    })
+}
+
 fn read_schema_version(conn: &Connection) -> Result<i32, StorageError> {
     conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i32>(0))
         .map_err(|e| StorageError::Sqlite(e.to_string()))
@@ -2078,6 +2228,129 @@ mod tests {
 
     /// M12 upgrade path: an install that is already on v9 gains the social
     /// tables in place, without losing what it had stored.
+    fn paired_phone(device_id: &str, token: &str, capabilities: u8) -> crate::mobile::PairedDevice {
+        crate::mobile::PairedDevice {
+            device_id: device_id.into(),
+            name: "Ann's iPhone".into(),
+            platform: "iOS".into(),
+            token_hash: crate::mobile::token_hash(token),
+            capabilities,
+            created_at_ms: 1_000,
+            last_seen_at_ms: 1_000,
+        }
+    }
+
+    #[test]
+    fn mobile_devices_round_trip_and_revocation_removes_the_credential() {
+        let db = MoviePartyDb::open_in_memory().expect("open");
+        let granted = crate::mobile::Capability::default_grant();
+        db.upsert_mobile_device(&paired_phone("dev-a", "token-a", granted))
+            .expect("stored");
+        db.upsert_mobile_device(&paired_phone("dev-b", "token-b", 1))
+            .expect("stored");
+
+        let listed = db.list_mobile_devices().expect("listed");
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].device_id, "dev-a");
+        assert_eq!(listed[0].capabilities, granted);
+
+        let found = db
+            .mobile_device_by_token_hash(&crate::mobile::token_hash("token-a"))
+            .expect("lookup");
+        assert_eq!(found.map(|device| device.name), Some("Ann's iPhone".into()));
+        assert!(db
+            .mobile_device_by_token_hash("not-a-digest")
+            .expect("lookup")
+            .is_none());
+
+        assert!(db.delete_mobile_device("dev-a").expect("deleted"));
+        assert!(!db.delete_mobile_device("dev-a").expect("second delete"));
+        assert!(db
+            .mobile_device_by_token_hash(&crate::mobile::token_hash("token-a"))
+            .expect("lookup")
+            .is_none());
+        assert_eq!(db.list_mobile_devices().expect("listed").len(), 1);
+    }
+
+    #[test]
+    fn mobile_device_capabilities_narrow_in_place_and_last_seen_moves() {
+        let db = MoviePartyDb::open_in_memory().expect("open");
+        db.upsert_mobile_device(&paired_phone(
+            "dev-a",
+            "token-a",
+            crate::mobile::Capability::default_grant(),
+        ))
+        .expect("stored");
+
+        let narrowed = crate::mobile::mask(&[crate::mobile::Capability::ViewRoom]);
+        assert!(db
+            .set_mobile_device_capabilities("dev-a", narrowed)
+            .expect("updated"));
+        let stored = db
+            .mobile_device_by_token_hash(&crate::mobile::token_hash("token-a"))
+            .expect("lookup")
+            .expect("present");
+        assert_eq!(stored.capabilities, narrowed);
+        // The credential and the pairing time survive a permission change.
+        assert_eq!(stored.created_at_ms, 1_000);
+        assert!(!db
+            .set_mobile_device_capabilities("missing", narrowed)
+            .expect("updated"));
+
+        db.touch_mobile_device("dev-a", 5_000).expect("touched");
+        let touched = db.list_mobile_devices().expect("listed");
+        assert_eq!(touched[0].last_seen_at_ms, 5_000);
+    }
+
+    #[test]
+    fn mobile_devices_unseen_for_long_are_purged() {
+        let db = MoviePartyDb::open_in_memory().expect("open");
+        db.upsert_mobile_device(&paired_phone("dev-a", "token-a", 1))
+            .expect("stored");
+        db.touch_mobile_device("dev-a", 10_000).expect("touched");
+        assert_eq!(db.purge_mobile_devices_before(9_999).expect("purged"), 0);
+        assert_eq!(db.purge_mobile_devices_before(10_001).expect("purged"), 1);
+        assert!(db.list_mobile_devices().expect("listed").is_empty());
+    }
+
+    /// M14 upgrade path: an install on v10 gains the device table in place and
+    /// keeps everything else it had stored.
+    #[test]
+    fn migration_v11_adds_mobile_devices_to_a_v10_database() {
+        let dir = std::env::temp_dir().join(format!("mp-mobile-mig-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db_path = dir.join("mobile.db");
+        {
+            let db = MoviePartyDb::open(&db_path).expect("open at v11");
+            db.upsert_mobile_device(&paired_phone("dev-a", "token-a", 1))
+                .expect("stored");
+        }
+        {
+            let conn = Connection::open(&db_path).expect("open raw");
+            conn.execute_batch(
+                "DROP TABLE IF EXISTS mobile_devices;
+                 PRAGMA user_version=10;",
+            )
+            .expect("rewind to v10");
+            let has_table: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='mobile_devices'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("count");
+            assert_eq!(has_table, 0, "the fixture must look like v10");
+        }
+
+        let db = MoviePartyDb::open(&db_path).expect("migrate to v11");
+        assert_eq!(db.schema_version().expect("version"), 11);
+        assert!(db.list_mobile_devices().expect("listed").is_empty());
+        db.upsert_mobile_device(&paired_phone("dev-b", "token-b", 1))
+            .expect("pairing works after the upgrade");
+        assert_eq!(db.list_mobile_devices().expect("listed").len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn migration_v10_adds_social_tables_to_a_v9_database() {
         let dir = std::env::temp_dir().join(format!("mp-social-mig-{}", std::process::id()));

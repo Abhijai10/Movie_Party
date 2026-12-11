@@ -1,6 +1,7 @@
 pub mod companion;
 pub mod continue_watching;
 pub mod friendship;
+pub mod mobile;
 pub mod onboarding;
 mod provider_chooser;
 mod provider_playback;
@@ -697,6 +698,8 @@ struct AppRuntimeState {
     guest_provider: crate::providers::selection::GuestSelection,
     youtube: youtube::YoutubeState,
     companion: companion::CompanionState,
+    /// M14: the phone remote's listener, pairing code and attempt counters.
+    mobile: mobile::MobileState,
     onboarding: onboarding::OnboardingState,
     tailscale_access: tailscale_access::TailscaleAccessState,
     provider_verifying: Option<String>,
@@ -1223,6 +1226,7 @@ impl AppRuntime {
                     guest_provider: crate::providers::selection::GuestSelection::default(),
                     youtube: youtube::YoutubeState::default(),
                     companion: companion::CompanionState::default(),
+                    mobile: mobile::MobileState::default(),
                     onboarding: onboarding::OnboardingState::default(),
                     tailscale_access: tailscale_access::TailscaleAccessState::default(),
                     provider_verifying: None,

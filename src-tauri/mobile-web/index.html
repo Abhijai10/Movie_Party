@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>Movie Party remote</title>
+    <link rel="stylesheet" href="/styles.css" />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2305050b'/%3E%3Ccircle cx='16' cy='16' r='6' fill='%238b5cf6'/%3E%3C/svg%3E"
+    />
+  </head>
+  <body>
+    <main class="remote" id="remote" aria-live="polite">
+      <header class="remote__bar">
+        <span class="remote__dot" aria-hidden="true"></span>
+        <span class="remote__brand">Movie Party</span>
+        <span class="remote__link" id="connection" data-state="connecting">Connecting</span>
+      </header>
+
+      <section class="panel" id="pairing" hidden>
+        <p class="eyebrow">PAIR THIS PHONE</p>
+        <h1 class="display">One code, then the lights go down.</h1>
+        <p class="lede">
+          Type the six digits the desktop shows under Settings, Mobile companion.
+          This phone can then pause, chat and react — and never becomes the host.
+        </p>
+        <form class="pair-form" id="pair-form" autocomplete="off">
+          <label class="field">
+            <span class="field__label">Six-digit code</span>
+            <input
+              class="field__input field__input--code"
+              id="pair-code"
+              name="code"
+              inputmode="numeric"
+              pattern="[0-9 ]*"
+              maxlength="7"
+              placeholder="000 000"
+              required
+            />
+          </label>
+          <label class="field">
+            <span class="field__label">Name this phone</span>
+            <input
+              class="field__input"
+              id="pair-name"
+              name="name"
+              maxlength="40"
+              placeholder="Living room phone"
+              autocomplete="off"
+            />
+          </label>
+          <button class="button button--primary" id="pair-submit" type="submit">Pair this phone</button>
+          <p class="notice" id="pair-notice" role="status"></p>
+        </form>
+        <p class="fineprint">
+          No account and no cloud. Your desktop answers this page over your own
+          Tailscale network.
+        </p>
+      </section>
+
+      <section class="panel" id="room" hidden>
+        <div class="room__head">
+          <div>
+            <p class="eyebrow" id="room-state">IN THE LOBBY</p>
+            <h1 class="display display--room" id="room-title">Party</h1>
+          </div>
+          <span class="role" id="room-role">Host</span>
+        </div>
+
+        <div class="transport" id="transport">
+          <button class="transport__button" id="seek-back" type="button" aria-label="Back 15 seconds">
+            <span aria-hidden="true">−15</span>
+          </button>
+          <button class="transport__play" id="toggle" type="button" aria-label="Pause">
+            <svg viewBox="0 0 24 24" aria-hidden="true" width="26" height="26">
+              <path d="M8 5h3v14H8zM13 5h3v14h-3z" fill="currentColor" />
+            </svg>
+          </button>
+          <button class="transport__button" id="seek-forward" type="button" aria-label="Forward 15 seconds">
+            <span aria-hidden="true">+15</span>
+          </button>
+        </div>
+        <p class="transport__readout" id="playback-readout">No film loaded</p>
+        <div class="meter" id="progress" role="presentation"><span class="meter__fill" id="progress-fill"></span></div>
+
+        <div class="callout" id="readonly-note" hidden>
+          This phone can watch the room but not change it. Ask the desktop for
+          playback control.
+        </div>
+
+        <h2 class="section-title">Who is here <span class="count" id="people-count">0</span></h2>
+        <ul class="people" id="people"></ul>
+
+        <h2 class="section-title">Reactions</h2>
+        <div class="reactions" id="reactions"></div>
+
+        <h2 class="section-title">Chat</h2>
+        <ul class="chat" id="chat"></ul>
+        <form class="chat-form" id="chat-form" autocomplete="off">
+          <input
+            class="field__input chat-form__input"
+            id="chat-text"
+            name="text"
+            maxlength="500"
+            placeholder="Say something"
+            aria-label="Chat message"
+          />
+          <button class="button button--quiet" id="chat-send" type="submit">Send</button>
+        </form>
+
+        <h2 class="section-title">Watchlist <span class="count" id="watchlist-count">0</span></h2>
+        <ul class="watchlist" id="watchlist"></ul>
+        <p class="fineprint" id="schedule-note" hidden></p>
+
+        <div class="footer">
+          <button class="button button--quiet" id="refresh" type="button">Refresh</button>
+          <button class="button button--quiet button--danger" id="unpair" type="button">
+            Unpair this phone
+          </button>
+        </div>
+      </section>
+
+      <section class="panel" id="offline" hidden>
+        <p class="eyebrow">DESKTOP NOT ANSWERING</p>
+        <h1 class="display">The desktop went quiet.</h1>
+        <p class="lede" id="offline-reason">
+          Check that Movie Party is open on the desktop and that both devices are
+          on your Tailscale network, then try again.
+        </p>
+        <button class="button button--primary" id="retry" type="button">Try again</button>
+      </section>
+    </main>
+    <script src="/app.js"></script>
+  </body>
+</html>

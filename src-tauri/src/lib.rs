@@ -8,6 +8,7 @@ pub mod encode;
 pub mod friends;
 pub mod identity;
 pub mod media;
+pub mod mobile;
 pub mod network;
 pub mod notifications;
 pub mod onboarding;
@@ -193,6 +194,8 @@ pub fn run() {
             youtube_driver, youtube_attach, youtube_detach, youtube_event,
             companion_status, companion_start, companion_stop, companion_new_code,
             companion_unlink, companion_install_host, companion_remove_host,
+            mobile_start, mobile_status, mobile_stop, mobile_new_code,
+            mobile_revoke_device, mobile_set_device_capabilities, mobile_pairing_qr,
             friend_invite_signed, preview_friend_invite, accept_friend_invitation,
             friendship_states, pending_friend_invites, outgoing_friend_invites,
             revoke_friend_invite,
@@ -1319,6 +1322,72 @@ fn companion_unlink(
 #[tauri::command]
 fn companion_install_host(extension_id: String) -> Result<String, String> {
     app_runtime::AppRuntime::companion_install_host(&extension_id)
+}
+
+/// M14: the opt-in phone remote. It serves one page on this machine's Tailscale
+/// address, so the phone reaches it over the private tailnet and nothing is
+/// hosted anywhere. Turning it on is an explicit action; it is off on every
+/// launch until asked for.
+#[tauri::command]
+async fn mobile_start(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> Result<crate::mobile::MobileStatus, String> {
+    runtime.mobile_start().await
+}
+
+#[tauri::command]
+fn mobile_status(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> crate::mobile::MobileStatus {
+    runtime.mobile_status()
+}
+
+#[tauri::command]
+fn mobile_stop(runtime: tauri::State<'_, app_runtime::AppRuntime>) -> crate::mobile::MobileStatus {
+    runtime.mobile_stop();
+    runtime.mobile_status()
+}
+
+/// A new six-digit code, single use and valid for five minutes. Issuing one
+/// closes the previous code immediately.
+#[tauri::command]
+fn mobile_new_code(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> Result<crate::mobile::MobileStatus, String> {
+    runtime.mobile_new_code()
+}
+
+#[tauri::command]
+fn mobile_revoke_device(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    device_id: String,
+) -> Result<crate::mobile::MobileStatus, String> {
+    runtime.mobile_revoke_device(&device_id)
+}
+
+#[tauri::command]
+fn mobile_set_device_capabilities(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    device_id: String,
+    capabilities: Vec<crate::mobile::Capability>,
+) -> Result<crate::mobile::MobileStatus, String> {
+    runtime.mobile_set_device_capabilities(&device_id, capabilities)
+}
+
+/// The page's address as a QR code, so the phone opens it in one scan instead of
+/// a person copying an IP address. Renderer only: no secret is encoded.
+#[tauri::command]
+fn mobile_pairing_qr(runtime: tauri::State<'_, app_runtime::AppRuntime>) -> Result<String, String> {
+    let url = runtime
+        .mobile_status()
+        .url
+        .ok_or_else(|| "MP-MOB-001 the phone remote is not running".to_string())?;
+    let code = qrcode::QrCode::with_error_correction_level(url.as_bytes(), qrcode::EcLevel::M)
+        .map_err(|e| format!("MP-MOB-010 could not encode the remote address: {e}"))?;
+    Ok(code
+        .render::<qrcode::render::svg::Color>()
+        .min_dimensions(200, 200)
+        .build())
 }
 
 #[tauri::command]
