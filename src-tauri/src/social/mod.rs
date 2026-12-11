@@ -23,6 +23,7 @@
 pub mod episodes;
 pub mod history;
 pub mod recommend;
+pub mod search;
 pub mod stats;
 
 use serde::{Deserialize, Serialize};

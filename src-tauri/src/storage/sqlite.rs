@@ -2013,6 +2013,33 @@ CREATE TABLE IF NOT EXISTS social_preferences (
     share_history INTEGER NOT NULL CHECK (share_history IN (0, 1)),
     share_stats   INTEGER NOT NULL CHECK (share_stats IN (0, 1))
 );
+
+-- The discovery index: one row per searchable document, restated from the
+-- social tables on every rebuild, so it can never drift from them.
+CREATE TABLE IF NOT EXISTS social_search_docs (
+    kind          TEXT NOT NULL,
+    document_id   TEXT NOT NULL,
+    title         TEXT NOT NULL,
+    note          TEXT NOT NULL,
+    provider      TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (kind, document_id)
+);
+CREATE INDEX IF NOT EXISTS idx_social_search_docs_recent
+    ON social_search_docs (updated_at_ms DESC);
+
+-- The inverted index: lowercase tokens with the field they came from and how
+-- often they occur there. The primary key is what makes reindexing idempotent.
+CREATE TABLE IF NOT EXISTS social_search_terms (
+    term        TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    document_id TEXT NOT NULL,
+    field       TEXT NOT NULL,
+    occurrences INTEGER NOT NULL,
+    PRIMARY KEY (term, kind, document_id, field)
+);
+CREATE INDEX IF NOT EXISTS idx_social_search_terms_prefix
+    ON social_search_terms (term, kind);
 ";
 
 const MIGRATION_006_BACKFILL: &str = "
@@ -2086,6 +2113,8 @@ mod tests {
                  DROP TABLE IF EXISTS social_viewing_stats;
                  DROP TABLE IF EXISTS social_playlists;
                  DROP TABLE IF EXISTS social_preferences;
+                 DROP TABLE IF EXISTS social_search_terms;
+                 DROP TABLE IF EXISTS social_search_docs;
                  PRAGMA user_version=9;",
             )
             .expect("rewind to v9");
@@ -2122,6 +2151,23 @@ mod tests {
         .expect("playlist stored");
         assert_eq!(db.list_episode_playlists().expect("loaded").len(), 1);
         assert!(db.list_recommendations().expect("loaded").is_empty());
+        // The discovery index is created by the same migration and is usable.
+        assert_eq!(
+            db.reindex_social(&[crate::social::search::SearchDoc {
+                kind: crate::social::search::SearchKind::Recommendation,
+                document_id: "rec-1".into(),
+                title: "Heat".into(),
+                note: String::new(),
+                provider: String::new(),
+                updated_at_ms: 1_000,
+            }])
+            .expect("indexed"),
+            1
+        );
+        assert_eq!(
+            db.search_social("heat", &[], 10).expect("searched").len(),
+            1
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
