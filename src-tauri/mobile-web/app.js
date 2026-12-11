@@ -45,7 +45,7 @@
         state.deviceId = saved.deviceId || null;
         state.deviceName = saved.deviceName || "";
       }
-    } catch (error) {
+    } catch {
       window.localStorage.removeItem(STORAGE_KEY);
     }
   }
@@ -63,7 +63,7 @@
           deviceName: payload.deviceName || "",
         }),
       );
-    } catch (error) {
+    } catch {
       /* Private mode can refuse storage; the session still works until reload. */
     }
   }
@@ -74,7 +74,7 @@
     state.deviceName = "";
     try {
       window.localStorage.removeItem(STORAGE_KEY);
-    } catch (error) {
+    } catch {
       /* nothing to clear */
     }
   }
@@ -101,7 +101,7 @@
       var payload = null;
       try {
         payload = await response.json();
-      } catch (error) {
+      } catch {
         payload = null;
       }
       return { status: response.status, payload: payload };
@@ -398,7 +398,7 @@
         );
       }
       renderRoom(result.payload.state);
-    } catch (error) {
+    } catch {
       showOffline("Check that Movie Party is open on the desktop and that both devices are on your Tailscale network.");
     }
   }
@@ -422,7 +422,7 @@
         return;
       }
       if (result.payload && result.payload.state) renderRoom(result.payload.state);
-    } catch (error) {
+    } catch {
       showOffline("The desktop stopped answering. Reopen Movie Party on it, then try again.");
     } finally {
       state.busy = false;
@@ -491,7 +491,7 @@
         notice(message);
         setConnection("", "Unpaired");
       }
-    } catch (error) {
+    } catch {
       showOffline("The desktop did not answer. Check the address and that both devices are on your Tailscale network.");
       setConnection("", "Offline");
     } finally {
@@ -572,6 +572,7 @@
 
   window.MoviePartyRemote = {
     boot: boot,
+    wire: wire,
     renderRoom: renderRoom,
     show: show,
     refresh: refresh,
