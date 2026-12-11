@@ -68,6 +68,9 @@
   `subtitlesActive` wiring and the one-shot style application.
 - Three source-contract tests in `src/views/watchlistContracts.test.ts` for the
   attribution copy.
+- `companion-host/tests/entry_point.rs` drives the built host binary over its
+  own pipe: an unknown kind comes back as a `MalformedFrame` refusal, never
+  forwarded, and closing stdin exits cleanly.
 - `fixture_properties::the_generator_declares_the_frame_rate_of_the_committed_fixture`
   — red at 15 fps, green at 30; compares the generator's `fps` constant with
   frames/duration of the committed MP4.
@@ -96,7 +99,7 @@
 | Frontend tests | `npx vitest run` | 54 files, 644 tests passed |
 | Production build | `npm run build` | succeeded (756.79 kB JS, 141.34 kB CSS; chunk-size warning only) |
 | Extension tests | `npx vitest run extension/` | passed (extension tests are vitest, not `node --test`) |
-| companion-host | `cargo test` | compiles, 0 tests |
+| companion-host | `cargo test` | 1 passed, 0 failed (entry-point pipe test) |
 
 `pnpm` could not be installed in this environment; no gate needed it.
 
