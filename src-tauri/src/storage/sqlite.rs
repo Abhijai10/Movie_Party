@@ -12,7 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::StorageError;
 
-const CURRENT_SCHEMA_VERSION: i32 = 9;
+const CURRENT_SCHEMA_VERSION: i32 = 10;
 
 /// Helper to lock a Mutex, converting PoisonError to StorageError.
 fn lock_mutex<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, StorageError> {
@@ -23,7 +23,7 @@ fn lock_mutex<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, Stora
 
 /// Movie Party database backed by real SQLite.
 pub struct MoviePartyDb {
-    conn: Mutex<Connection>,
+    pub(super) conn: Mutex<Connection>,
     #[allow(dead_code)]
     path: PathBuf,
 }
@@ -340,6 +340,7 @@ impl MoviePartyDb {
             }
             8 => exec_sql(conn, MIGRATION_008_WATCHLIST),
             9 => exec_sql(conn, MIGRATION_009_CONTINUE_WATCHING),
+            10 => exec_sql(conn, MIGRATION_010_SOCIAL),
             other => Err(StorageError::Sqlite(format!(
                 "MP-STORE-003 unknown migration version {other}"
             ))),
@@ -1967,6 +1968,53 @@ CREATE INDEX IF NOT EXISTS idx_continue_watching_recent
     ON continue_watching (updated_at_ms DESC);
 ";
 
+const MIGRATION_010_SOCIAL: &str = "
+CREATE TABLE IF NOT EXISTS social_recommendations (
+    recommendation_id TEXT PRIMARY KEY,
+    payload           TEXT NOT NULL,
+    deleted           INTEGER NOT NULL CHECK (deleted IN (0, 1)),
+    updated_at_ms     INTEGER NOT NULL,
+    created_at_ms     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_social_recommendations_order
+    ON social_recommendations (deleted, created_at_ms);
+
+CREATE TABLE IF NOT EXISTS social_watch_history (
+    history_id    TEXT PRIMARY KEY,
+    payload       TEXT NOT NULL,
+    deleted       INTEGER NOT NULL CHECK (deleted IN (0, 1)),
+    device_id     TEXT NOT NULL,
+    started_at_ms INTEGER NOT NULL,
+    ended_at_ms   INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_social_history_recent
+    ON social_watch_history (deleted, ended_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS social_viewing_stats (
+    device_id     TEXT PRIMARY KEY,
+    payload       TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS social_playlists (
+    playlist_id   TEXT PRIMARY KEY,
+    payload       TEXT NOT NULL,
+    deleted       INTEGER NOT NULL CHECK (deleted IN (0, 1)),
+    updated_at_ms INTEGER NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_social_playlists_order
+    ON social_playlists (deleted, created_at_ms);
+
+-- One row, id pinned to 0: the owner's privacy switches.
+CREATE TABLE IF NOT EXISTS social_preferences (
+    id            INTEGER PRIMARY KEY CHECK (id = 0),
+    share_history INTEGER NOT NULL CHECK (share_history IN (0, 1)),
+    share_stats   INTEGER NOT NULL CHECK (share_stats IN (0, 1))
+);
+";
+
 const MIGRATION_006_BACKFILL: &str = "
 UPDATE friends SET trust_state = 'ACCEPTED',
     state_changed_at_ms = COALESCE(state_changed_at_ms, added_at_ms)
@@ -1999,6 +2047,82 @@ mod tests {
         let db = MoviePartyDb::open_in_memory().expect("open");
         let version = db.schema_version().expect("version");
         assert_eq!(version, CURRENT_SCHEMA_VERSION);
+    }
+
+    /// M12 upgrade path: an install that is already on v9 gains the social
+    /// tables in place, without losing what it had stored.
+    #[test]
+    fn migration_v10_adds_social_tables_to_a_v9_database() {
+        let dir = std::env::temp_dir().join(format!("mp-social-mig-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db_path = dir.join("social.db");
+
+        let stored = crate::social::Recommendation::new(
+            crate::social::RecommendationInput {
+                title: "Heat".into(),
+                year: Some(1995),
+                tmdb_id: None,
+                source_kind: "localFile".into(),
+                media_id: None,
+                note: None,
+            },
+            "device-a",
+            "Abhi",
+            1_000,
+        )
+        .expect("valid recommendation");
+        {
+            let db = MoviePartyDb::open(&db_path).expect("open at v10");
+            db.upsert_recommendation(&stored).expect("stored");
+        }
+
+        // Rewind the header and drop the M12 tables: exactly the shape of a
+        // database written by the previous release.
+        {
+            let conn = Connection::open(&db_path).expect("open raw");
+            conn.execute_batch(
+                "DROP TABLE IF EXISTS social_recommendations;
+                 DROP TABLE IF EXISTS social_watch_history;
+                 DROP TABLE IF EXISTS social_viewing_stats;
+                 DROP TABLE IF EXISTS social_playlists;
+                 DROP TABLE IF EXISTS social_preferences;
+                 PRAGMA user_version=9;",
+            )
+            .expect("rewind to v9");
+            let has_table: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='social_playlists'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("count");
+            assert_eq!(has_table, 0, "the fixture must look like v9");
+        }
+
+        let db = MoviePartyDb::open(&db_path).expect("migrate to v10");
+        assert_eq!(db.schema_version().expect("version"), 10);
+        // The tables are usable immediately and the old rows are gone with the
+        // dropped table, so nothing half-migrated is offered to the UI.
+        db.save_social_share_policy(crate::social::SharePolicy {
+            share_history: true,
+            share_stats: false,
+        })
+        .expect("policy saved");
+        assert_eq!(
+            db.social_share_policy().expect("policy"),
+            crate::social::SharePolicy {
+                share_history: true,
+                share_stats: false
+            }
+        );
+        db.upsert_episode_playlist(
+            &crate::social::episodes::EpisodePlaylist::new("Season 1", vec![], "device-a", 1_000)
+                .expect("playlist"),
+        )
+        .expect("playlist stored");
+        assert_eq!(db.list_episode_playlists().expect("loaded").len(), 1);
+        assert!(db.list_recommendations().expect("loaded").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

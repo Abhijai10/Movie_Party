@@ -1,3 +1,4 @@
+pub mod social;
 pub mod sqlite;
 
 pub const MIGRATIONS_DIR: &str = "migrations";
