@@ -99,12 +99,15 @@ Two-device playback:
 3. Record P95 drift, correction count and reconnect time, plus CPU and memory
    on the host, and whether the guest resumed at the host position.
 
-## Reusable harness (not committed)
+## Reusable harness (committed)
 
-The null-origin harness used in step 2 above is deliberately not in the tree:
-it depends on a dev-server port and on browser egress that this host does not
-have. Recreating it takes one HTML page that (a) sandboxes the driver,
-(b) iframes `/src/youtube/bridge.html#video=<id>&lease=<lease>&parent=null`,
-(c) posts `visible` then `PLAY`, `PAUSE`, `SEEK` with increasing serials, and
-(d) records the `movieparty-youtube` reports. Run it only where the browser can
-reach `youtube.com`.
+The null-origin harness used in step 2 above is `src/test-ui/m11a-live-harness.html`
+with `src/test-ui/m11a-live-harness.fixture.ts`. It iframes
+`/src/youtube/bridge.html#video=<id>&lease=<lease>&parent=null` from a sandboxed
+(null-origin) frame and renders each report the app's `acceptsMessage` guard
+accepts. Open it through the dev server at
+`http://127.0.0.1:<port>/src/test-ui/m11a-live-harness.html`; run it where the
+browser can reach `youtube.com` to see real metadata. On this host every YouTube
+request fails at the network layer, so the page shows `error: 1001` and
+`metadata: unavailable` — the real contract output, not a stubbed pass.
+
