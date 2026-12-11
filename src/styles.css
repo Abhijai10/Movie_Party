@@ -8627,3 +8627,23 @@ main.lobby-board > section {
     animation: none;
   }
 }
+
+/* MP-066 — TMDB's required attribution, wherever its data is shown. */
+.tmdb-attribution {
+  margin: 0.5rem 0 0;
+  font-size: 0.625rem;
+  line-height: 1.5;
+  letter-spacing: 0.04em;
+  color: var(--mp-text-2);
+  overflow-wrap: anywhere;
+}
+
+.tmdb-attribution a {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-color: rgba(255, 255, 255, 0.25);
+}
+
+.tmdb-attribution a:hover {
+  text-decoration-color: rgba(255, 255, 255, 0.6);
+}

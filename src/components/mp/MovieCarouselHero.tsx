@@ -293,23 +293,19 @@ export function MovieCarouselHero() {
         </div>
       </div>
 
-      {/* TMDB attribution — required whenever the wall shows its data or
-          images. Hidden on the pure bundled fallback. */}
+      {/* MP-066: TMDB's required sentence, shown whenever its data or images
+          appear. Hidden on the pure bundled fallback. */}
       {usingTmdb && hasTmdbArt ? (
-        <p
-          className="mt-4 text-[9px] tracking-[0.14em] uppercase text-white/30 select-none"
-          data-testid="hero-tmdb-attribution"
-        >
-          Now-trending titles &amp; art from&nbsp;
+        <p className="tmdb-attribution mt-4" data-testid="hero-tmdb-attribution">
+          This product uses the TMDB API but is not endorsed or certified by{" "}
           <a
             href="https://www.themoviedb.org/"
             target="_blank"
             rel="noreferrer noopener"
-            className="underline decoration-white/20 hover:decoration-white/50"
           >
-            The Movie Database (TMDB)
+            TMDB
           </a>
-          &nbsp;· distributed under CC BY-NC 4.0
+          . Trending titles and art are distributed under CC BY-NC 4.0.
         </p>
       ) : null}
     </div>

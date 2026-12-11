@@ -331,22 +331,32 @@ export function WatchlistView({ onBack, onSchedule }: WatchlistViewProps) {
               </span>
             </label>
             {suggestions.length > 0 ? (
-              <ul className="wl-suggestions" role="listbox" aria-label="Matching movies">
-                {suggestions.map((suggestion) => (
-                  <li key={suggestion.tmdbId}>
-                    <button
-                      type="button"
-                      className="wl-suggestion"
-                      onClick={() => {
-                        pickSuggestion(suggestion);
-                      }}
-                    >
-                      <span>{suggestion.title}</span>
-                      {suggestion.year != null ? <span className="wl-year"> {suggestion.year}</span> : null}
-                    </button>
-                  </li>
-                ))}
-              </ul>
+              <>
+                <ul className="wl-suggestions" role="listbox" aria-label="Matching movies">
+                  {suggestions.map((suggestion) => (
+                    <li key={suggestion.tmdbId}>
+                      <button
+                        type="button"
+                        className="wl-suggestion"
+                        onClick={() => {
+                          pickSuggestion(suggestion);
+                        }}
+                      >
+                        <span>{suggestion.title}</span>
+                        {suggestion.year != null ? <span className="wl-year"> {suggestion.year}</span> : null}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+                {/* MP-066: TMDB requires this sentence wherever its data shows. */}
+                <p className="tmdb-attribution" data-testid="watchlist-tmdb-attribution">
+                  This product uses the TMDB API but is not endorsed or certified by{" "}
+                  <a href="https://www.themoviedb.org/" target="_blank" rel="noreferrer noopener">
+                    TMDB
+                  </a>
+                  .
+                </p>
+              </>
             ) : null}
             {searchState === "offline" ? (
               <p className="wl-hint">

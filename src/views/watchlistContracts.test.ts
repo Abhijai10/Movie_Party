@@ -121,3 +121,35 @@ describe("watchlist screen contracts", () => {
     }
   });
 });
+
+/**
+ * MP-066 — TMDB's required sentence must appear wherever its data is shown.
+ *
+ * The search box in the add-a-film dialog shows TMDB results, and the home wall
+ * shows its trending titles and art. Before this, only the wall carried any
+ * attribution, and it did not use the wording TMDB asks for.
+ */
+describe("MP-066 — TMDB attribution", () => {
+  const SENTENCE = "This product uses the TMDB API but is not endorsed or certified by";
+
+  it("the watchlist search shows the required sentence with its results", () => {
+    const source = read("./WatchlistView.tsx");
+    expect(source).toContain("tmdb-attribution");
+    expect(source).toContain(SENTENCE);
+    // It must sit inside the branch that has results, not on the empty search.
+    const results = source.indexOf("suggestions.length > 0");
+    expect(results).toBeGreaterThan(-1);
+    expect(source.indexOf("watchlist-tmdb-attribution")).toBeGreaterThan(results);
+  });
+
+  it("the home wall uses the same sentence when TMDB data is showing", () => {
+    const source = read("../components/mp/MovieCarouselHero.tsx");
+    expect(source).toContain(SENTENCE);
+    expect(source).toContain("hero-tmdb-attribution");
+  });
+
+  it("negative control: the old informal wording is gone", () => {
+    const source = read("../components/mp/MovieCarouselHero.tsx");
+    expect(source.includes("Now-trending titles &amp; art from")).toBe(false);
+  });
+});

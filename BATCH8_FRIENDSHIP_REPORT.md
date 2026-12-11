@@ -142,7 +142,7 @@ it means these tests must not be run in parallel.
   no longer calls them, but the old unconfirmed path is reachable from a renderer,
   which is the exact hole this batch closes. Removing the registration was blocked
   pending your explicit approval — it is a one-line change in
-  [src-tauri/src/lib.rs](file:///Volumes/T7%20Shield/PROJECTS/Movie_Party/src-tauri/src/lib.rs)
+  [src-tauri/src/lib.rs](src-tauri/src/lib.rs)
   plus dropping two dead wrappers. Recommended.
 - **Unsigned links from the previous build are now refused** with "send a new
   invite". Correct for trust, but an invitation in flight must be re-sent.
