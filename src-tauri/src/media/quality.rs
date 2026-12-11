@@ -115,21 +115,16 @@ pub fn next_higher(current: QualityTier, ladder: &[QualityTier]) -> Option<Quali
 }
 
 /// What the host asked for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum QualityMode {
     /// Play the file exactly as it is. The product default.
+    #[default]
     Original,
     /// Drop a rung only while measurements show a sustained shortfall.
     Adaptive,
     /// Hold one tier the host picked; never above the source.
     Fixed(QualityTier),
-}
-
-impl Default for QualityMode {
-    fn default() -> Self {
-        QualityMode::Original
-    }
 }
 
 /// How many consecutive bad samples are needed before a downshift.

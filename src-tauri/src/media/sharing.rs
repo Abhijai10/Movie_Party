@@ -20,7 +20,9 @@ pub const FAILURE_SHARE_NOT_LOCAL: &str = "MP-SHARE-003";
 pub enum ShareError {
     #[error("{FAILURE_SHARE_NO_CONSENT}: the host has not consented to share this media")]
     NoConsent,
-    #[error("{FAILURE_SHARE_PROTECTED}: DRM-protected or unknown-protection media is never shared")]
+    #[error(
+        "{FAILURE_SHARE_PROTECTED}: DRM-protected or unknown-protection media is never shared"
+    )]
     Protected,
     #[error("{FAILURE_SHARE_NOT_LOCAL}: only a local file can be shared")]
     NotLocal,
@@ -182,7 +184,10 @@ mod tests {
         assert!(!policy.state().sharing);
         assert!(!policy.may_share("blake3-film"));
         assert!(policy.state().active.is_none());
-        assert_eq!(policy.resume("blake3-film").unwrap_err(), ShareError::NoConsent);
+        assert_eq!(
+            policy.resume("blake3-film").unwrap_err(),
+            ShareError::NoConsent
+        );
     }
 
     #[test]
@@ -203,7 +208,10 @@ mod tests {
         let mut policy = SharePolicy::new();
         let mut media = local_file();
         media.origin = ShareOrigin::Remote;
-        assert_eq!(policy.grant(media, 1_000).unwrap_err(), ShareError::NotLocal);
+        assert_eq!(
+            policy.grant(media, 1_000).unwrap_err(),
+            ShareError::NotLocal
+        );
         assert!(!policy.state().sharing);
     }
 

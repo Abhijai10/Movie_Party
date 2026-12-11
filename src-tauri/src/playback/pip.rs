@@ -158,14 +158,27 @@ mod tests {
 
     #[test]
     fn the_native_surface_and_web_players_can_pip() {
-        assert_eq!(support_for(AdapterKind::NativeLibmpv), PipSupport::NativeWindow);
-        assert_eq!(support_for(AdapterKind::ManagedChromium), PipSupport::WebDocument);
-        assert_eq!(support_for(AdapterKind::GenericWeb), PipSupport::WebDocument);
+        assert_eq!(
+            support_for(AdapterKind::NativeLibmpv),
+            PipSupport::NativeWindow
+        );
+        assert_eq!(
+            support_for(AdapterKind::ManagedChromium),
+            PipSupport::WebDocument
+        );
+        assert_eq!(
+            support_for(AdapterKind::GenericWeb),
+            PipSupport::WebDocument
+        );
     }
 
     #[test]
     fn the_youtube_iframe_and_a_companion_tab_are_not_ours_to_move() {
-        for adapter in [AdapterKind::YoutubeEmbed, AdapterKind::CompanionBrowser, AdapterKind::SafariCompanion] {
+        for adapter in [
+            AdapterKind::YoutubeEmbed,
+            AdapterKind::CompanionBrowser,
+            AdapterKind::SafariCompanion,
+        ] {
             let support = support_for(adapter);
             assert!(!support.is_supported(), "{adapter:?} claimed PiP");
             assert!(support.reason().is_some());
@@ -176,7 +189,9 @@ mod tests {
     fn entering_pip_needs_a_playing_source() {
         let mut state = PipState::default();
         assert_eq!(
-            state.enter(Some(AdapterKind::NativeLibmpv), false).unwrap_err(),
+            state
+                .enter(Some(AdapterKind::NativeLibmpv), false)
+                .unwrap_err(),
             PipError::NotPlaying
         );
         assert!(!state.active);
@@ -190,7 +205,9 @@ mod tests {
     #[test]
     fn an_unsupported_adapter_refuses_with_its_own_code() {
         let mut state = PipState::default();
-        let error = state.enter(Some(AdapterKind::YoutubeEmbed), true).unwrap_err();
+        let error = state
+            .enter(Some(AdapterKind::YoutubeEmbed), true)
+            .unwrap_err();
         assert_eq!(error, PipError::Unsupported);
         assert_eq!(error.code(), FAILURE_PIP_UNSUPPORTED);
         assert_eq!(
@@ -203,11 +220,16 @@ mod tests {
     #[test]
     fn a_route_change_closes_pip_and_says_so() {
         let mut state = PipState::default();
-        state.enter(Some(AdapterKind::GenericWeb), true).expect("pip");
+        state
+            .enter(Some(AdapterKind::GenericWeb), true)
+            .expect("pip");
         assert!(state.on_route_changed());
         assert!(!state.active);
         assert_eq!(state.adapter, None);
-        assert!(!state.on_route_changed(), "nothing to close the second time");
+        assert!(
+            !state.on_route_changed(),
+            "nothing to close the second time"
+        );
     }
 
     #[test]

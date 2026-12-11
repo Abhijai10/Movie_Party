@@ -9,9 +9,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-use crate::media::quality::{
-    AdvancedMode, ModeBudget, ModeGateReport, QualityMode, QualityTier,
-};
+use crate::media::quality::{AdvancedMode, ModeBudget, ModeGateReport, QualityMode, QualityTier};
 use crate::media::sharing::{ShareCandidate, ShareError, SharePolicy, SharePrivacyState};
 use crate::playback::advanced::{AdvancedCommand, AdvancedOutcome, AdvancedPlayback};
 use crate::playback::contract::AdapterKind;
@@ -137,13 +135,19 @@ impl PlaybackAdvancedState {
             pip: surfaces.playback.pip().clone(),
             sharing: surfaces.shares.state().clone(),
             modes: surfaces.playback.gate().report(),
-            budgets: AdvancedMode::ALL.iter().copied().map(ModeBudgetView::from).collect(),
+            budgets: AdvancedMode::ALL
+                .iter()
+                .copied()
+                .map(ModeBudgetView::from)
+                .collect(),
             last_refusal: surfaces.last_refusal.clone(),
         }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Surfaces> {
-        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn record(&self, surfaces: &mut Surfaces, outcome: AdvancedOutcome) {
@@ -158,7 +162,11 @@ impl PlaybackAdvancedState {
     }
 
     /// The room told us what it is about to play.
-    pub fn note_source(&self, source_height: u32, adapter: AdapterKind) -> PlaybackAdvancedSnapshot {
+    pub fn note_source(
+        &self,
+        source_height: u32,
+        adapter: AdapterKind,
+    ) -> PlaybackAdvancedSnapshot {
         let mut surfaces = self.lock();
         let height = source_height.max(1);
         surfaces.playback.on_route_changed(height);
@@ -180,9 +188,15 @@ impl PlaybackAdvancedState {
     }
 
     /// Pick one tier explicitly; `original` returns to the file as it is.
-    pub fn set_quality_tier(&self, tier: QualityTier, adapter: AdapterKind) -> PlaybackAdvancedSnapshot {
+    pub fn set_quality_tier(
+        &self,
+        tier: QualityTier,
+        adapter: AdapterKind,
+    ) -> PlaybackAdvancedSnapshot {
         let mut surfaces = self.lock();
-        let outcome = surfaces.playback.apply(Some(adapter), AdvancedCommand::SetQuality(tier));
+        let outcome = surfaces
+            .playback
+            .apply(Some(adapter), AdvancedCommand::SetQuality(tier));
         self.record(&mut surfaces, outcome);
         Self::snapshot_of(&surfaces)
     }
@@ -221,9 +235,15 @@ impl PlaybackAdvancedState {
     }
 
     /// Share one local, unprotected file with the room, or refuse and say why.
-    pub fn grant_share(&self, candidate: ShareCandidate) -> Result<PlaybackAdvancedSnapshot, String> {
+    pub fn grant_share(
+        &self,
+        candidate: ShareCandidate,
+    ) -> Result<PlaybackAdvancedSnapshot, String> {
         let mut surfaces = self.lock();
-        match surfaces.shares.grant(candidate, crate::media::transcode::now_ms()) {
+        match surfaces
+            .shares
+            .grant(candidate, crate::media::transcode::now_ms())
+        {
             Ok(_) => {
                 surfaces.last_refusal = None;
                 Ok(Self::snapshot_of(&surfaces))
@@ -253,7 +273,9 @@ impl PlaybackAdvancedState {
             .iter()
             .copied()
             .filter(|mode| match mode {
-                AdvancedMode::AdaptiveQuality => quality.within_budget(*mode) && subtitles.within_budget(*mode),
+                AdvancedMode::AdaptiveQuality => {
+                    quality.within_budget(*mode) && subtitles.within_budget(*mode)
+                }
                 AdvancedMode::PictureInPicture => picture_in_picture.within_budget(*mode),
                 // Encode and stream cost is not measurable without a real
                 // player and encoder, so these never claim a passing budget.
@@ -402,7 +424,10 @@ mod tests {
     fn a_web_surface_refuses_subtitle_styling_and_says_which_code() {
         let state = state();
         let snapshot = state.set_subtitle_style(
-            SubtitleStyle { font_scale: 1.5, ..SubtitleStyle::default() },
+            SubtitleStyle {
+                font_scale: 1.5,
+                ..SubtitleStyle::default()
+            },
             AdapterKind::YoutubeEmbed,
         );
         assert_eq!(
@@ -417,7 +442,10 @@ mod tests {
         let state = state();
         state.note_source(1080, AdapterKind::NativeLibmpv);
         let snapshot = state.set_subtitle_style(
-            SubtitleStyle { font_scale: 1.4, ..SubtitleStyle::default() },
+            SubtitleStyle {
+                font_scale: 1.4,
+                ..SubtitleStyle::default()
+            },
             AdapterKind::NativeLibmpv,
         );
         assert!(snapshot.last_refusal.is_none());
@@ -435,7 +463,10 @@ mod tests {
         assert_eq!(paused.last_refusal.expect("refusal").code, "MP-PIP-002");
 
         let unsupported = state.set_picture_in_picture(true, AdapterKind::YoutubeEmbed, true);
-        assert_eq!(unsupported.last_refusal.expect("refusal").code, "MP-PIP-001");
+        assert_eq!(
+            unsupported.last_refusal.expect("refusal").code,
+            "MP-PIP-001"
+        );
 
         let entered = state.set_picture_in_picture(true, AdapterKind::NativeLibmpv, true);
         assert!(entered.pip.active);
@@ -489,12 +520,18 @@ mod tests {
             "adaptive p95 {}us is outside the 2ms budget",
             report.quality.p95_us
         );
-        assert!(report.within_budget.contains(&AdvancedMode::AdaptiveQuality));
+        assert!(report
+            .within_budget
+            .contains(&AdvancedMode::AdaptiveQuality));
         assert!(
-            !report.within_budget.contains(&AdvancedMode::AuthorizedTranscode),
+            !report
+                .within_budget
+                .contains(&AdvancedMode::AuthorizedTranscode),
             "encode cost is not measurable here, so it must never claim a pass"
         );
-        assert!(!report.within_budget.contains(&AdvancedMode::UnprotectedSharing));
+        assert!(!report
+            .within_budget
+            .contains(&AdvancedMode::UnprotectedSharing));
     }
 
     #[test]
@@ -510,10 +547,8 @@ mod tests {
     #[test]
     fn the_subtitle_presentation_matches_the_style_the_panel_set() {
         let state = state();
-        let snapshot = state.set_subtitle_style(
-            SubtitleStyle::default(),
-            AdapterKind::NativeLibmpv,
-        );
+        let snapshot =
+            state.set_subtitle_style(SubtitleStyle::default(), AdapterKind::NativeLibmpv);
         assert_eq!(snapshot.subtitles.format, None);
         let showing = SubtitlePresentation::showing(
             SubtitleFormat::Plain,

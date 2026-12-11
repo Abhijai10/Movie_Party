@@ -219,7 +219,13 @@ mod tests {
         ] {
             assert_eq!(
                 planner
-                    .plan(&source, QualityTier::P720, 1080, &working_encoder(), Path::new("/tmp"))
+                    .plan(
+                        &source,
+                        QualityTier::P720,
+                        1080,
+                        &working_encoder(),
+                        Path::new("/tmp")
+                    )
                     .unwrap_err(),
                 TranscodeError::UnauthorizedSource
             );
@@ -231,7 +237,13 @@ mod tests {
         let planner = TranscodePlanner::new();
         assert_eq!(
             planner
-                .plan(&local_file(), QualityTier::P720, 1080, &working_encoder(), Path::new("/tmp"))
+                .plan(
+                    &local_file(),
+                    QualityTier::P720,
+                    1080,
+                    &working_encoder(),
+                    Path::new("/tmp")
+                )
                 .unwrap_err(),
             TranscodeError::NoConsent
         );
@@ -240,14 +252,30 @@ mod tests {
     #[test]
     fn consent_covers_one_fingerprint_and_tier_only() {
         let mut planner = TranscodePlanner::new();
-        planner.grant_consent(TranscodeConsent::grant("blake3-abc123", QualityTier::P720, 1_000));
+        planner.grant_consent(TranscodeConsent::grant(
+            "blake3-abc123",
+            QualityTier::P720,
+            1_000,
+        ));
 
         assert!(planner
-            .plan(&local_file(), QualityTier::P720, 1080, &working_encoder(), Path::new("/tmp"))
+            .plan(
+                &local_file(),
+                QualityTier::P720,
+                1080,
+                &working_encoder(),
+                Path::new("/tmp")
+            )
             .is_ok());
         assert_eq!(
             planner
-                .plan(&local_file(), QualityTier::P480, 1080, &working_encoder(), Path::new("/tmp"))
+                .plan(
+                    &local_file(),
+                    QualityTier::P480,
+                    1080,
+                    &working_encoder(),
+                    Path::new("/tmp")
+                )
                 .unwrap_err(),
             TranscodeError::NoConsent
         );
@@ -258,7 +286,13 @@ mod tests {
         };
         assert_eq!(
             planner
-                .plan(&other_file, QualityTier::P720, 1080, &working_encoder(), Path::new("/tmp"))
+                .plan(
+                    &other_file,
+                    QualityTier::P720,
+                    1080,
+                    &working_encoder(),
+                    Path::new("/tmp")
+                )
                 .unwrap_err(),
             TranscodeError::NoConsent
         );
@@ -267,34 +301,71 @@ mod tests {
     #[test]
     fn revoked_consent_stops_every_later_plan() {
         let mut planner = TranscodePlanner::new();
-        planner.grant_consent(TranscodeConsent::grant("blake3-abc123", QualityTier::P720, 1_000));
+        planner.grant_consent(TranscodeConsent::grant(
+            "blake3-abc123",
+            QualityTier::P720,
+            1_000,
+        ));
         assert!(planner
-            .plan(&local_file(), QualityTier::P720, 1080, &working_encoder(), Path::new("/tmp"))
+            .plan(
+                &local_file(),
+                QualityTier::P720,
+                1080,
+                &working_encoder(),
+                Path::new("/tmp")
+            )
             .is_ok());
 
         planner.revoke_consent();
         assert_eq!(
             planner
-                .plan(&local_file(), QualityTier::P720, 1080, &working_encoder(), Path::new("/tmp"))
+                .plan(
+                    &local_file(),
+                    QualityTier::P720,
+                    1080,
+                    &working_encoder(),
+                    Path::new("/tmp")
+                )
                 .unwrap_err(),
             TranscodeError::NoConsent
         );
-        assert!(planner.consent().expect("consent kept for the audit trail").revoked);
+        assert!(
+            planner
+                .consent()
+                .expect("consent kept for the audit trail")
+                .revoked
+        );
     }
 
     #[test]
     fn a_plan_never_targets_a_tier_at_or_above_the_source() {
         let mut planner = TranscodePlanner::new();
-        planner.grant_consent(TranscodeConsent::grant("blake3-abc123", QualityTier::Original, 1_000));
+        planner.grant_consent(TranscodeConsent::grant(
+            "blake3-abc123",
+            QualityTier::Original,
+            1_000,
+        ));
         assert_eq!(
             planner
-                .plan(&local_file(), QualityTier::Original, 1080, &working_encoder(), Path::new("/tmp"))
+                .plan(
+                    &local_file(),
+                    QualityTier::Original,
+                    1080,
+                    &working_encoder(),
+                    Path::new("/tmp")
+                )
                 .unwrap_err(),
             TranscodeError::TierAboveSource
         );
         assert_eq!(
             planner
-                .plan(&local_file(), QualityTier::P2160, 1080, &working_encoder(), Path::new("/tmp"))
+                .plan(
+                    &local_file(),
+                    QualityTier::P2160,
+                    1080,
+                    &working_encoder(),
+                    Path::new("/tmp")
+                )
                 .unwrap_err(),
             TranscodeError::TierAboveSource
         );
@@ -303,21 +374,44 @@ mod tests {
     #[test]
     fn the_plan_names_a_scratch_output_and_keeps_the_original() {
         let mut planner = TranscodePlanner::new();
-        planner.grant_consent(TranscodeConsent::grant("blake3-abc123", QualityTier::P720, 1_000));
+        planner.grant_consent(TranscodeConsent::grant(
+            "blake3-abc123",
+            QualityTier::P720,
+            1_000,
+        ));
         let plan = planner
-            .plan(&local_file(), QualityTier::P720, 1080, &working_encoder(), Path::new("/tmp/scratch"))
+            .plan(
+                &local_file(),
+                QualityTier::P720,
+                1080,
+                &working_encoder(),
+                Path::new("/tmp/scratch"),
+            )
             .expect("plan");
         assert_eq!(plan.original, PathBuf::from("/movies/film.mkv"));
-        assert_eq!(plan.output, PathBuf::from("/tmp/scratch/mp-transcode-blake3-abc123.720p"));
+        assert_eq!(
+            plan.output,
+            PathBuf::from("/tmp/scratch/mp-transcode-blake3-abc123.720p")
+        );
         assert_ne!(plan.original, plan.output);
     }
 
     #[test]
     fn an_unavailable_encoder_refuses_with_its_own_code() {
         let mut planner = TranscodePlanner::new();
-        planner.grant_consent(TranscodeConsent::grant("blake3-abc123", QualityTier::P720, 1_000));
+        planner.grant_consent(TranscodeConsent::grant(
+            "blake3-abc123",
+            QualityTier::P720,
+            1_000,
+        ));
         let error = planner
-            .plan(&local_file(), QualityTier::P720, 1080, &UnavailableEncoder, Path::new("/tmp"))
+            .plan(
+                &local_file(),
+                QualityTier::P720,
+                1080,
+                &UnavailableEncoder,
+                Path::new("/tmp"),
+            )
             .unwrap_err();
         assert_eq!(error, TranscodeError::EncoderUnavailable);
         assert_eq!(error.code(), FAILURE_ENCODER_UNAVAILABLE);
@@ -326,8 +420,14 @@ mod tests {
     #[test]
     fn every_error_carries_its_stable_code() {
         assert_eq!(TranscodeError::NoConsent.code(), "MP-TRANSCODE-001");
-        assert_eq!(TranscodeError::UnauthorizedSource.code(), "MP-TRANSCODE-002");
+        assert_eq!(
+            TranscodeError::UnauthorizedSource.code(),
+            "MP-TRANSCODE-002"
+        );
         assert_eq!(TranscodeError::TierAboveSource.code(), "MP-TRANSCODE-003");
-        assert_eq!(TranscodeError::EncoderUnavailable.code(), "MP-TRANSCODE-004");
+        assert_eq!(
+            TranscodeError::EncoderUnavailable.code(),
+            "MP-TRANSCODE-004"
+        );
     }
 }

@@ -64,9 +64,11 @@ mockIPC((cmd, payload) => {
       view = { ...view, qualityMode: "original", lastRefusal: null };
       return view;
     }
-    case "set_playback_quality_tier":
-      view = { ...view, qualityTier: String(args.tier ?? "original"), lastRefusal: null };
+    case "set_playback_quality_tier": {
+      const tier = typeof args.tier === "string" ? args.tier : "original";
+      view = { ...view, qualityTier: tier, lastRefusal: null };
       return view;
+    }
     case "set_playback_subtitle_style": {
       const style = args.style as PlaybackAdvancedSnapshot["subtitles"]["style"];
       if (args.adapter !== "nativeLibmpv") {

@@ -132,7 +132,11 @@ mod tests {
 
     #[test]
     fn the_subtitle_mapping_fits_its_latency_budget() {
-        let timing = subtitle_mapping_timing(2_000);
+        let timing = subtitle_mapping_timing(20_000);
+        eprintln!(
+            "MP-PERF subtitles p95={}us mean={:.2}us max={}us",
+            timing.p95_us, timing.mean_us, timing.max_us
+        );
         assert!(
             timing.within_budget(AdvancedMode::AdaptiveQuality),
             "subtitle mapping p95 was {}us",
@@ -142,7 +146,11 @@ mod tests {
 
     #[test]
     fn the_pip_capability_check_fits_its_latency_budget() {
-        let timing = pip_authorize_timing(2_000);
+        let timing = pip_authorize_timing(20_000);
+        eprintln!(
+            "MP-PERF pip p95={}us mean={:.2}us max={}us",
+            timing.p95_us, timing.mean_us, timing.max_us
+        );
         assert!(
             timing.within_budget(AdvancedMode::PictureInPicture),
             "pip check p95 was {}us",

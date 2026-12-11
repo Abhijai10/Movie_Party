@@ -14,7 +14,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::media::quality::{
-    AdaptiveQuality, AdvancedMode, ModeGate, QualityDecision, QualityMode, QualitySample, QualityTier,
+    AdaptiveQuality, AdvancedMode, ModeGate, QualityDecision, QualityMode, QualitySample,
+    QualityTier,
 };
 use crate::playback::contract::AdapterKind;
 use crate::playback::pip::{PipError, PipState, PipSupport};
@@ -122,9 +123,12 @@ impl AdvancedPlayback {
     /// refusal says which mode and why.
     pub fn subscribe_quality(&mut self, mode: QualityMode) -> AdvancedOutcome {
         if matches!(mode, QualityMode::Adaptive)
-            && !self.gate.may_enable_by_default(AdvancedMode::AdaptiveQuality)
+            && !self
+                .gate
+                .may_enable_by_default(AdvancedMode::AdaptiveQuality)
         {
-            self.quality = AdaptiveQuality::new(QualityMode::Original, self.quality.source_height());
+            self.quality =
+                AdaptiveQuality::new(QualityMode::Original, self.quality.source_height());
             return AdvancedOutcome::refused(
                 FAILURE_QUALITY_GATE_CLOSED,
                 "adaptive quality has no measured evidence inside its budget, so original quality stays",
@@ -174,9 +178,10 @@ impl AdvancedPlayback {
                 // libmpv property calls are the only real subtitle control we have.
                 Some(AdapterKind::NativeLibmpv) => {
                     self.subtitles.style = style.clamped();
-                    let format = self.subtitles.format.unwrap_or(
-                        crate::playback::subtitles::SubtitleFormat::Plain,
-                    );
+                    let format = self
+                        .subtitles
+                        .format
+                        .unwrap_or(crate::playback::subtitles::SubtitleFormat::Plain);
                     AdvancedOutcome::SubtitleApplied {
                         properties: self.subtitles.style.mpv_properties(format),
                     }
@@ -284,7 +289,9 @@ mod tests {
     fn adaptive_engages_once_measured_evidence_fits_the_budget() {
         let mut playback = AdvancedPlayback::new(1080);
         playback.record_evidence(evidence_fitting_adaptive());
-        assert!(!playback.subscribe_quality(QualityMode::Adaptive).is_refusal());
+        assert!(!playback
+            .subscribe_quality(QualityMode::Adaptive)
+            .is_refusal());
         assert_eq!(playback.quality().mode(), QualityMode::Adaptive);
 
         playback.observe_quality(starved(0));
@@ -301,7 +308,10 @@ mod tests {
     #[test]
     fn choosing_a_tier_never_exceeds_the_source() {
         let mut playback = AdvancedPlayback::new(720);
-        let outcome = playback.apply(Some(AdapterKind::NativeLibmpv), AdvancedCommand::SetQuality(QualityTier::P2160));
+        let outcome = playback.apply(
+            Some(AdapterKind::NativeLibmpv),
+            AdvancedCommand::SetQuality(QualityTier::P2160),
+        );
         match outcome {
             AdvancedOutcome::QualityApplied { decision } => {
                 assert_eq!(decision.tier, QualityTier::Original);
@@ -313,14 +323,19 @@ mod tests {
     #[test]
     fn subtitle_style_applies_only_on_the_native_surface() {
         let mut playback = AdvancedPlayback::new(1080);
-        let style = SubtitleStyle { font_scale: 1.4, ..SubtitleStyle::default() };
+        let style = SubtitleStyle {
+            font_scale: 1.4,
+            ..SubtitleStyle::default()
+        };
 
         let refused = playback.apply(
             Some(AdapterKind::YoutubeEmbed),
             AdvancedCommand::SetSubtitleStyle(style),
         );
         match refused {
-            AdvancedOutcome::Refused { code, .. } => assert_eq!(code, FAILURE_SUBTITLES_UNSUPPORTED),
+            AdvancedOutcome::Refused { code, .. } => {
+                assert_eq!(code, FAILURE_SUBTITLES_UNSUPPORTED)
+            }
             other => panic!("expected refusal, got {other:?}"),
         }
 
@@ -365,7 +380,10 @@ mod tests {
     fn pip_follows_the_adapter_support_matrix() {
         let mut playback = AdvancedPlayback::new(1080);
         playback.note_playback_state(true);
-        match playback.apply(Some(AdapterKind::NativeLibmpv), AdvancedCommand::EnterPictureInPicture) {
+        match playback.apply(
+            Some(AdapterKind::NativeLibmpv),
+            AdvancedCommand::EnterPictureInPicture,
+        ) {
             AdvancedOutcome::PictureInPicture { support, active } => {
                 assert_eq!(support, PipSupport::NativeWindow);
                 assert!(active);
@@ -376,7 +394,10 @@ mod tests {
 
         let mut companion = AdvancedPlayback::new(1080);
         companion.note_playback_state(true);
-        match companion.apply(Some(AdapterKind::CompanionBrowser), AdvancedCommand::EnterPictureInPicture) {
+        match companion.apply(
+            Some(AdapterKind::CompanionBrowser),
+            AdvancedCommand::EnterPictureInPicture,
+        ) {
             AdvancedOutcome::Refused { code, .. } => assert_eq!(code, "MP-PIP-001"),
             other => panic!("expected refusal, got {other:?}"),
         }
@@ -385,25 +406,39 @@ mod tests {
     #[test]
     fn a_paused_room_refuses_pip_and_a_pause_closes_it() {
         let mut playback = AdvancedPlayback::new(1080);
-        match playback.apply(Some(AdapterKind::NativeLibmpv), AdvancedCommand::EnterPictureInPicture) {
+        match playback.apply(
+            Some(AdapterKind::NativeLibmpv),
+            AdvancedCommand::EnterPictureInPicture,
+        ) {
             AdvancedOutcome::Refused { code, .. } => assert_eq!(code, "MP-PIP-002"),
             other => panic!("expected not-playing refusal, got {other:?}"),
         }
 
         playback.note_playback_state(true);
-        playback.apply(Some(AdapterKind::NativeLibmpv), AdvancedCommand::EnterPictureInPicture);
+        playback.apply(
+            Some(AdapterKind::NativeLibmpv),
+            AdvancedCommand::EnterPictureInPicture,
+        );
         assert!(playback.pip().active);
         playback.note_playback_state(false);
-        assert!(!playback.pip().active, "a paused room has no floating picture");
+        assert!(
+            !playback.pip().active,
+            "a paused room has no floating picture"
+        );
     }
 
     #[test]
     fn exiting_pip_is_always_allowed() {
         let mut playback = AdvancedPlayback::new(1080);
         playback.note_playback_state(true);
-        playback
-            .apply(Some(AdapterKind::GenericWeb), AdvancedCommand::EnterPictureInPicture);
-        let outcome = playback.apply(Some(AdapterKind::GenericWeb), AdvancedCommand::ExitPictureInPicture);
+        playback.apply(
+            Some(AdapterKind::GenericWeb),
+            AdvancedCommand::EnterPictureInPicture,
+        );
+        let outcome = playback.apply(
+            Some(AdapterKind::GenericWeb),
+            AdvancedCommand::ExitPictureInPicture,
+        );
         assert!(matches!(
             outcome,
             AdvancedOutcome::PictureInPicture { active: false, .. }
@@ -415,8 +450,10 @@ mod tests {
     fn a_route_change_closes_pip_and_re_anchors_the_ladder() {
         let mut playback = AdvancedPlayback::new(1080);
         playback.note_playback_state(true);
-        playback
-            .apply(Some(AdapterKind::NativeLibmpv), AdvancedCommand::EnterPictureInPicture);
+        playback.apply(
+            Some(AdapterKind::NativeLibmpv),
+            AdvancedCommand::EnterPictureInPicture,
+        );
         assert!(playback.on_route_changed(720));
         assert!(!playback.pip().active);
         assert_eq!(playback.quality().current(), QualityTier::Original);

@@ -98,14 +98,24 @@ impl SubtitleStyle {
         let style = self.clamped();
         let mut properties = vec![
             ("sub-scale".to_string(), format!("{:.2}", style.font_scale)),
-            ("sub-pos".to_string(), format!("{:.0}", style.position_percent)),
+            (
+                "sub-pos".to_string(),
+                format!("{:.0}", style.position_percent),
+            ),
         ];
         if format.allows_full_style() {
             properties.push(("sub-back-color".to_string(), style.back_color()));
-            properties.push(("sub-border-size".to_string(), format!("{:.1}", style.outline)));
+            properties.push((
+                "sub-border-size".to_string(),
+                format!("{:.1}", style.outline),
+            ));
             properties.push((
                 "sub-bold".to_string(),
-                if style.bold { "yes".to_string() } else { "no".to_string() },
+                if style.bold {
+                    "yes".to_string()
+                } else {
+                    "no".to_string()
+                },
             ));
         }
         properties
@@ -187,18 +197,33 @@ mod tests {
         assert_eq!(clamped.outline, 6.0);
         assert!(clamped.bold);
 
-        let tiny = SubtitleStyle { font_scale: 0.1, ..SubtitleStyle::default() }.clamped();
+        let tiny = SubtitleStyle {
+            font_scale: 0.1,
+            ..SubtitleStyle::default()
+        }
+        .clamped();
         assert_eq!(tiny.font_scale, 0.6);
     }
 
     #[test]
     fn plain_subtitles_get_the_whole_style() {
-        let style = SubtitleStyle { font_scale: 1.5, outline: 3.0, bold: true, ..SubtitleStyle::default() };
+        let style = SubtitleStyle {
+            font_scale: 1.5,
+            outline: 3.0,
+            bold: true,
+            ..SubtitleStyle::default()
+        };
         let properties = style.mpv_properties(SubtitleFormat::Plain);
         let keys: Vec<&str> = properties.iter().map(|(key, _)| key.as_str()).collect();
         assert_eq!(
             keys,
-            vec!["sub-scale", "sub-pos", "sub-back-color", "sub-border-size", "sub-bold"]
+            vec![
+                "sub-scale",
+                "sub-pos",
+                "sub-back-color",
+                "sub-border-size",
+                "sub-bold"
+            ]
         );
         assert_eq!(properties[0].1, "1.50");
         assert_eq!(properties[4].1, "yes");
@@ -206,7 +231,12 @@ mod tests {
 
     #[test]
     fn authored_ass_keeps_its_colour_outline_and_weight() {
-        let style = SubtitleStyle { font_scale: 1.3, bold: true, outline: 5.0, ..SubtitleStyle::default() };
+        let style = SubtitleStyle {
+            font_scale: 1.3,
+            bold: true,
+            outline: 5.0,
+            ..SubtitleStyle::default()
+        };
         let properties = style.mpv_properties(SubtitleFormat::Ass);
         let keys: Vec<&str> = properties.iter().map(|(key, _)| key.as_str()).collect();
         assert_eq!(keys, vec!["sub-scale", "sub-pos"]);
@@ -214,7 +244,11 @@ mod tests {
 
     #[test]
     fn bitmap_subtitles_are_only_moved_not_restyled() {
-        let style = SubtitleStyle { font_scale: 0.8, position_percent: 80.0, ..SubtitleStyle::default() };
+        let style = SubtitleStyle {
+            font_scale: 0.8,
+            position_percent: 80.0,
+            ..SubtitleStyle::default()
+        };
         let properties = style.mpv_properties(SubtitleFormat::Bitmap);
         assert_eq!(properties[0], ("sub-scale".to_string(), "0.80".to_string()));
         assert_eq!(properties[1], ("sub-pos".to_string(), "80".to_string()));
@@ -224,11 +258,19 @@ mod tests {
     #[test]
     fn the_backing_box_opacity_becomes_an_mpv_alpha() {
         assert_eq!(
-            SubtitleStyle { background_opacity: 0.0, ..SubtitleStyle::default() }.back_color(),
+            SubtitleStyle {
+                background_opacity: 0.0,
+                ..SubtitleStyle::default()
+            }
+            .back_color(),
             "#00000000"
         );
         assert_eq!(
-            SubtitleStyle { background_opacity: 1.0, ..SubtitleStyle::default() }.back_color(),
+            SubtitleStyle {
+                background_opacity: 1.0,
+                ..SubtitleStyle::default()
+            }
+            .back_color(),
             "#E6000000",
             "opacity clamps at 0.9, which is 230 (0xE6) of 255"
         );
@@ -236,8 +278,14 @@ mod tests {
 
     #[test]
     fn a_larger_style_reserves_a_wider_chat_zone_but_never_the_whole_frame() {
-        let small = SubtitleStyle { font_scale: 0.6, ..SubtitleStyle::default() };
-        let large = SubtitleStyle { font_scale: 2.0, ..SubtitleStyle::default() };
+        let small = SubtitleStyle {
+            font_scale: 0.6,
+            ..SubtitleStyle::default()
+        };
+        let large = SubtitleStyle {
+            font_scale: 2.0,
+            ..SubtitleStyle::default()
+        };
         assert!(large.zone_fraction() > small.zone_fraction());
         assert!(large.zone_fraction() <= 0.30);
         assert!(small.zone_fraction() >= 0.08);
@@ -252,7 +300,10 @@ mod tests {
         let showing = SubtitlePresentation::showing(
             SubtitleFormat::Plain,
             Some("en".to_string()),
-            SubtitleStyle { font_scale: 1.2, ..SubtitleStyle::default() },
+            SubtitleStyle {
+                font_scale: 1.2,
+                ..SubtitleStyle::default()
+            },
         );
         assert!(showing.active);
         assert!(showing.zone_fraction() > 0.0);
