@@ -254,6 +254,32 @@ impl SocialSnapshot {
         self
     }
 
+    /// Keep only the records a peer may speak for: its own.
+    ///
+    /// A frame that names a third device is a forged record, and accepting it
+    /// would let one participant's consent redistribute another participant's
+    /// history to the room. This is applied to what a guest sends the host; the
+    /// host's converged relay is authoritative and is merged as it stands.
+    pub fn retain_owned_by(&mut self, sender: &str) -> bool {
+        let before = self.recommendations.len()
+            + self.history.len()
+            + self.stats.len()
+            + self.playlists.len();
+        self.recommendations
+            .retain(|record| record.added_by_device_id == sender);
+        self.history
+            .retain(|entry| entry.device_id == sender && entry.updated_by_device_id == sender);
+        self.stats
+            .retain(|stats| stats.device_id == sender && stats.updated_by_device_id == sender);
+        self.playlists
+            .retain(|playlist| playlist.added_by_device_id == sender);
+        let after = self.recommendations.len()
+            + self.history.len()
+            + self.stats.len()
+            + self.playlists.len();
+        before != after
+    }
+
     pub fn encoded_len(&self) -> usize {
         serde_json::to_vec(self)
             .map(|bytes| bytes.len())

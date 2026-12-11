@@ -5674,6 +5674,14 @@ impl AppRuntime {
                     let Some(db) = state.db.clone() else {
                         return;
                     };
+                    // A guest may speak only for its own records. The host's
+                    // converged relay is authoritative and is merged as it
+                    // stands; a guest frame naming a third device is dropped
+                    // before it can be stored or redistributed.
+                    let mut snapshot = snapshot;
+                    if Self::is_host_role(&state) && envelope.sender != state.local_participant.id {
+                        snapshot.retain_owned_by(&envelope.sender);
+                    }
                     let mut report = crate::social::MergeReport::default();
 
                     let mut recs = db.list_recommendations().unwrap_or_default();
@@ -5759,6 +5767,15 @@ impl AppRuntime {
                     // that one. An out-of-order ordinal or an episode this
                     // device has not merged yet is ignored — following our own
                     // guess is how participants end up on different episodes.
+                    // A guest that sends this frame is not the host and holds no
+                    // control grant, so the advance is dropped instead.
+                    if !state
+                        .invite
+                        .as_ref()
+                        .is_some_and(|invite| invite.host_device_id == envelope.sender)
+                    {
+                        return;
+                    }
                     let current_ordinal = state
                         .current_episode
                         .as_ref()
@@ -16078,6 +16095,110 @@ mod m13_group_runtime {
         assert_eq!(
             snapshot.call.status,
             crate::call::CallRuntimeStatus::Connecting
+        );
+    }
+
+    #[test]
+    fn host_drops_social_records_a_guest_cannot_own() {
+        use crate::network::quic::ServerEvent;
+        use crate::social::history::{WatchHistoryEntry, WatchHistoryInput};
+
+        let runtime = AppRuntime::new();
+        let db = std::sync::Arc::new(
+            crate::storage::sqlite::MoviePartyDb::open_in_memory().expect("in-memory db"),
+        );
+        {
+            let mut state = runtime.lock();
+            state.db = Some(db.clone());
+            state.local_participant.role = "Host".into();
+        }
+        let history = |title: &str, owner: &str| {
+            WatchHistoryEntry::new(
+                WatchHistoryInput {
+                    title: title.into(),
+                    year: Some(2024),
+                    tmdb_id: None,
+                    provider: None,
+                    source_kind: "localFile".into(),
+                    media_id: None,
+                    party_id: None,
+                    started_at_ms: 1,
+                    watched_ms: 1_000,
+                    duration_ms: Some(2_000),
+                },
+                owner,
+                10,
+            )
+            .expect("history entry")
+        };
+        let forged = crate::social::SocialSnapshot {
+            history: vec![history("Mine", "guest-c"), history("Theirs", "guest-b")],
+            ..Default::default()
+        };
+        let envelope = guest_envelope("guest-c", 1, ServerEvent::SocialSync { snapshot: forged });
+        AppRuntime::apply_peer_event(&runtime.inner, &envelope, envelope.event.clone());
+
+        let stored = db.list_watch_history().expect("history");
+        assert_eq!(stored.len(), 1, "only the sender's own row may merge");
+        assert_eq!(stored[0].title, "Mine");
+        assert_eq!(stored[0].device_id, "guest-c");
+    }
+
+    #[test]
+    fn a_guest_cannot_advance_the_episode() {
+        use crate::network::quic::ServerEvent;
+        use crate::social::episodes::{EpisodeInput, EpisodePlaylist};
+
+        let runtime = guest_runtime();
+        let playlist = EpisodePlaylist::new(
+            "Season one",
+            vec![
+                EpisodeInput {
+                    title: "One".into(),
+                    source_kind: "localFile".into(),
+                    media_id: None,
+                    duration_ms: Some(1_000),
+                },
+                EpisodeInput {
+                    title: "Two".into(),
+                    source_kind: "localFile".into(),
+                    media_id: None,
+                    duration_ms: Some(1_000),
+                },
+            ],
+            "host-device",
+            1,
+        )
+        .expect("playlist");
+        let playlist_id = playlist.playlist_id.clone();
+        let episode_id = playlist.items[1].episode_id.clone();
+        runtime.lock().episode_playlists = vec![playlist];
+
+        let advance = |sender: &str, seq: u64| {
+            guest_envelope(
+                sender,
+                seq,
+                ServerEvent::EpisodeAdvance {
+                    playlist_id: playlist_id.clone(),
+                    episode_id: episode_id.clone(),
+                    ordinal: 1,
+                    from_episode_id: None,
+                },
+            )
+        };
+        let forged = advance("guest-b", 1);
+        AppRuntime::apply_peer_event(&runtime.inner, &forged, forged.event.clone());
+        assert!(
+            runtime.lock().current_episode.is_none(),
+            "a guest is not the host and must not move the room"
+        );
+
+        let from_host = advance("host-device", 2);
+        AppRuntime::apply_peer_event(&runtime.inner, &from_host, from_host.event.clone());
+        assert_eq!(
+            runtime.lock().current_episode.as_ref().map(|c| c.ordinal),
+            Some(1),
+            "the host's own advance still applies"
         );
     }
 }
