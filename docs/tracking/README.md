@@ -10,6 +10,7 @@ Created by batch M0A (2026-12-09). Start here for "where are we".
 | [FEATURE_COMPLETENESS_MATRIX.md](FEATURE_COMPLETENESS_MATRIX.md) | Which features are implemented — and at what evidence level. |
 | [COMPATIBILITY_MATRIX.md](COMPATIBILITY_MATRIX.md) | Which browsers and providers are actually supported (and the explicit no-universal-compatibility statement). |
 | [PHYSICAL_VALIDATION_MATRIX.md](PHYSICAL_VALIDATION_MATRIX.md) | Everything only real devices/accounts can prove, and how to run it. |
+| [../security/M16B_THREAT_MODEL.md](../security/M16B_THREAT_MODEL.md) | Assets, trust boundaries, the controls on each entry point, what M16B reproduced and fixed, and the residual-risk register. |
 
 ## Working rules
 
