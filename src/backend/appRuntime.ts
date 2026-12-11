@@ -1761,3 +1761,303 @@ export async function tailscaleRevocationState(peerKey: string): Promise<Revocat
 export async function tailscaleOpenConsole(action: DestructiveActionId): Promise<void> {
   await invoke("tailscale_open_console", { action });
 }
+
+// ── M12: expanded social and discovery ──────────────────────────────────────
+
+/** M12: one friend's vote on a recommendation. `0` is a withdrawn vote. */
+export type RecommendationVote = {
+  voterDeviceId: string;
+  value: number;
+  updatedAtMs: number;
+  updatedByDeviceId: string;
+};
+
+/** M12: a movie someone proposed, with everyone's current votes. */
+export type Recommendation = {
+  recommendationId: string;
+  title: string;
+  year: number | null;
+  tmdbId: number | null;
+  sourceKind: string;
+  mediaId: string | null;
+  note: string | null;
+  addedByDeviceId: string;
+  addedByName: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+  updatedByDeviceId: string;
+  deleted: boolean;
+  votes: RecommendationVote[];
+};
+
+/** M12: what proposing a movie sends (ids and stamps come from the backend). */
+export type RecommendationInput = {
+  title: string;
+  year: number | null;
+  tmdbId: number | null;
+  sourceKind: string;
+  mediaId: string | null;
+  note: string | null;
+};
+
+/**
+ * M12: one watched title. There is deliberately no field for a page address or
+ * a file path: the provider is a short id, and `mediaId`/`partyId` never leave
+ * this device.
+ */
+export type WatchHistoryEntry = {
+  historyId: string;
+  title: string;
+  year: number | null;
+  tmdbId: number | null;
+  provider: string | null;
+  sourceKind: string;
+  mediaId: string | null;
+  partyId: string | null;
+  deviceId: string;
+  startedAtMs: number;
+  endedAtMs: number;
+  watchedMs: number;
+  durationMs: number | null;
+  completed: boolean;
+  deleted: boolean;
+  updatedAtMs: number;
+  updatedByDeviceId: string;
+};
+
+/** M12: what the runtime records when a movie stops. */
+export type WatchHistoryInput = {
+  title: string;
+  year: number | null;
+  tmdbId: number | null;
+  provider: string | null;
+  sourceKind: string;
+  mediaId: string | null;
+  partyId: string | null;
+  startedAtMs: number;
+  watchedMs: number;
+  durationMs: number | null;
+};
+
+/** M12: one device's viewing totals — counts only, never titles. */
+export type ViewingStats = {
+  deviceId: string;
+  displayName: string;
+  partiesJoined: number;
+  titlesWatched: number;
+  minutesWatched: number;
+  updatedAtMs: number;
+  updatedByDeviceId: string;
+};
+
+/** M12: the room's combined numbers. */
+export type RoomTotals = {
+  participants: number;
+  titlesWatched: number;
+  minutesWatched: number;
+};
+
+/** M12: one episode in a playlist. `mediaId` is the host's local identity. */
+export type EpisodeItem = {
+  episodeId: string;
+  ordinal: number;
+  title: string;
+  sourceKind: string;
+  mediaId: string | null;
+  durationMs: number | null;
+  watched: boolean;
+  deleted: boolean;
+  updatedAtMs: number;
+  updatedByDeviceId: string;
+};
+
+export type EpisodeInput = {
+  title: string;
+  sourceKind: string;
+  mediaId: string | null;
+  durationMs: number | null;
+};
+
+/** M12: an ordered set of episodes, host-owned and peer-merged. */
+export type EpisodePlaylist = {
+  playlistId: string;
+  title: string;
+  addedByDeviceId: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+  updatedByDeviceId: string;
+  deleted: boolean;
+  items: EpisodeItem[];
+};
+
+/** M12: where the live party sits in a playlist. Host-authoritative. */
+export type EpisodeCursor = {
+  playlistId: string;
+  episodeId: string;
+  ordinal: number;
+};
+
+/** M12: what this device is allowed to share. Both default to off. */
+export type SocialSharePolicy = {
+  shareHistory: boolean;
+  shareStats: boolean;
+};
+
+/** M12: everything the Discover screen renders. */
+export type SocialView = {
+  recommendations: Recommendation[];
+  history: WatchHistoryEntry[];
+  localStats: ViewingStats | null;
+  peerStats: ViewingStats[];
+  totals: RoomTotals;
+  playlists: EpisodePlaylist[];
+  sharePolicy: SocialSharePolicy;
+  currentEpisode: EpisodeCursor | null;
+};
+
+export type TransitionHoldReason =
+  | "notEveryoneReady"
+  | "partyInactive"
+  | "currentEpisodeUnknown"
+  | "noFurtherEpisodes";
+
+/** M12: the answer to "may the room move to the next episode?". */
+export type EpisodeTransition =
+  | {
+      kind: "advance";
+      playlistId: string;
+      episodeId: string;
+      ordinal: number;
+      fromEpisodeId: string | null;
+      hold: null;
+      message: string;
+    }
+  | { kind: "hold"; playlistId: null; hold: TransitionHoldReason; message: string }
+  | { kind: "complete"; playlistId: string; hold: null; message: string };
+
+function socialCommandError(command: string, error: unknown): BackendCommandError {
+  const commandError = toBackendCommandError(command, error);
+  console.error(commandError.message, commandError);
+  return commandError;
+}
+
+export async function getSocialView(): Promise<SocialView> {
+  try {
+    return await invoke<SocialView>("get_social_view");
+  } catch (error) {
+    throw socialCommandError("get_social_view", error);
+  }
+}
+
+export async function addRecommendation(input: RecommendationInput): Promise<SocialView> {
+  try {
+    return await invoke<SocialView>("add_recommendation", { input });
+  } catch (error) {
+    throw socialCommandError("add_recommendation", error);
+  }
+}
+
+/** `value` is 1 (up), -1 (down) or 0 (withdraw). */
+export async function voteRecommendation(
+  recommendationId: string,
+  value: number,
+): Promise<SocialView> {
+  try {
+    return await invoke<SocialView>("vote_recommendation", { recommendationId, value });
+  } catch (error) {
+    throw socialCommandError("vote_recommendation", error);
+  }
+}
+
+export async function removeRecommendation(recommendationId: string): Promise<SocialView> {
+  try {
+    return await invoke<SocialView>("remove_recommendation", { recommendationId });
+  } catch (error) {
+    throw socialCommandError("remove_recommendation", error);
+  }
+}
+
+export async function recordWatchHistory(input: WatchHistoryInput): Promise<SocialView> {
+  try {
+    return await invoke<SocialView>("record_watch_history", { input });
+  } catch (error) {
+    throw socialCommandError("record_watch_history", error);
+  }
+}
+
+export async function clearWatchHistory(): Promise<SocialView> {
+  try {
+    return await invoke<SocialView>("clear_watch_history");
+  } catch (error) {
+    throw socialCommandError("clear_watch_history", error);
+  }
+}
+
+export async function setSocialSharePolicy(policy: SocialSharePolicy): Promise<SocialView> {
+  try {
+    return await invoke<SocialView>("set_social_share_policy", { policy });
+  } catch (error) {
+    throw socialCommandError("set_social_share_policy", error);
+  }
+}
+
+export async function createEpisodePlaylist(
+  title: string,
+  episodes: EpisodeInput[],
+): Promise<SocialView> {
+  try {
+    return await invoke<SocialView>("create_episode_playlist", { title, episodes });
+  } catch (error) {
+    throw socialCommandError("create_episode_playlist", error);
+  }
+}
+
+export async function addPlaylistEpisode(
+  playlistId: string,
+  input: EpisodeInput,
+): Promise<SocialView> {
+  try {
+    return await invoke<SocialView>("add_playlist_episode", { playlistId, input });
+  } catch (error) {
+    throw socialCommandError("add_playlist_episode", error);
+  }
+}
+
+export async function removePlaylistEpisode(
+  playlistId: string,
+  episodeId: string,
+): Promise<SocialView> {
+  try {
+    return await invoke<SocialView>("remove_playlist_episode", { playlistId, episodeId });
+  } catch (error) {
+    throw socialCommandError("remove_playlist_episode", error);
+  }
+}
+
+export async function deleteEpisodePlaylist(playlistId: string): Promise<SocialView> {
+  try {
+    return await invoke<SocialView>("delete_episode_playlist", { playlistId });
+  } catch (error) {
+    throw socialCommandError("delete_episode_playlist", error);
+  }
+}
+
+export async function advanceEpisode(
+  playlistId: string,
+  currentEpisodeId: string | null,
+): Promise<EpisodeTransition> {
+  try {
+    return await invoke<EpisodeTransition>("advance_episode", { playlistId, currentEpisodeId });
+  } catch (error) {
+    throw socialCommandError("advance_episode", error);
+  }
+}
+
+/** Merge with the room now (a guest pushes, a host broadcasts). */
+export async function pushLocalSocialToHost(): Promise<void> {
+  try {
+    await invoke("push_local_social_to_host");
+  } catch (error) {
+    throw socialCommandError("push_local_social_to_host", error);
+  }
+}

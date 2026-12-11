@@ -1,5 +1,5 @@
 import { motion } from "framer-motion";
-import { ArrowRight, Bookmark, CalendarDays, Film, Play, Settings, Ticket, UserPlus, Users } from "lucide-react";
+import { ArrowRight, Bookmark, CalendarDays, Film, Play, Settings, Sparkles, Ticket, UserPlus, Users } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import type { ResumeView, StoredSchedule } from "../backend/appRuntime";
 import { MovieCarouselHero } from "../components/mp/MovieCarouselHero";
@@ -29,6 +29,8 @@ type HomeViewProps = {
   onOpenFriends: () => void;
   /** M9B: open the shared watchlist. */
   onOpenWatchlist: () => void;
+  /** M12: open Discover — recommendations, history, statistics, playlists. */
+  onOpenDiscover: () => void;
   /** F39: cancel a pending schedule. Absent when the caller cannot cancel. */
   onCancelSchedule?: (scheduleId: string) => void;
   /** M9B: interrupted parties this device recorded, newest first. */
@@ -130,6 +132,7 @@ export function HomeView({
   onOpenSchedule,
   onOpenFriends,
   onOpenWatchlist,
+  onOpenDiscover,
   onCancelSchedule,
   resumeCandidates = [],
   resumingSessionId = null,
@@ -181,6 +184,12 @@ export function HomeView({
             label="Watchlist"
             onClick={onOpenWatchlist}
             testId="home-watchlist-btn"
+          />
+          <NavChip
+            icon={Sparkles}
+            label="Discover"
+            onClick={onOpenDiscover}
+            testId="home-discover-btn"
           />
           <NavChip
             icon={Settings}

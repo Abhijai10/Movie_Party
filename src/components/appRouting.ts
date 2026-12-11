@@ -37,6 +37,7 @@ export type AppScreen =
   | "FRIENDS"
   /** M9B: the shared watchlist. */
   | "WATCHLIST"
+  | "DISCOVER"
   /** Batch 9: the guided friend + Tailscale wizard. */
   | "ONBOARDING"
   /** §69 window-close-during-party confirmation. */
@@ -113,6 +114,9 @@ export function resolveAppScreen(input: AppRouteInput): AppScreen {
   }
   if (input.localScreen === "WATCHLIST") {
     return "WATCHLIST";
+  }
+  if (input.localScreen === "DISCOVER") {
+    return "DISCOVER";
   }
   if (input.localScreen === "ONBOARDING") {
     return "ONBOARDING";

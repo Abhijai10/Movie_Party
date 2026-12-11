@@ -81,6 +81,7 @@ import { EndPartyConfirmView } from "../views/EndPartyConfirmView";
 import { HomeView } from "../views/HomeView";
 import { FriendsView } from "../views/FriendsView";
 import { WatchlistView } from "../views/WatchlistView";
+import { DiscoverView } from "../views/DiscoverView";
 import { OnboardingWizardView } from "../views/OnboardingWizardView";
 import { JoinPartyView } from "../views/JoinPartyView";
 import { LobbyView } from "../views/LobbyView";
@@ -107,6 +108,8 @@ type LocalScreen =
   | "FRIENDS"
   /** M9B: the shared watchlist. */
   | "WATCHLIST"
+  /** M12: recommendations, shared history, statistics and episodic playlists. */
+  | "DISCOVER"
   /** Batch 9: the guided friend + Tailscale wizard. */
   | "ONBOARDING"
   | "FIRST_RUN"
@@ -639,6 +642,13 @@ function AppShellContent({
     setLocalScreen("WATCHLIST");
   };
 
+  const goDiscover = () => {
+    abandonFlows();
+    setCommandError(null);
+    setDevScreen(null);
+    setLocalScreen("DISCOVER");
+  };
+
   /** One in-flight wizard action at a time; any failure stays readable. */
   const runWizard = useCallback(async (action: string, call: () => Promise<OnboardingView>) => {
     setWizardBusy(action);
@@ -1105,6 +1115,7 @@ function AppShellContent({
           onOpenSchedule={goSchedule}
           onOpenFriends={goFriends}
           onOpenWatchlist={goWatchlist}
+          onOpenDiscover={goDiscover}
           onCancelSchedule={cancelSchedule}
           resumeCandidates={resumeCandidates}
           resumingSessionId={resumingSessionId}
@@ -1167,6 +1178,16 @@ function AppShellContent({
             void refreshConnectivity();
           }}
         />
+        {debugHudEnabled ? <DebugHud snapshot={snapshot} /> : null}
+      </>
+    );
+  }
+
+  // M12: Discover — recommendations, shared history, statistics, playlists.
+  if (appScreen === "DISCOVER") {
+    return (
+      <>
+        <DiscoverView onBack={goHome} />
         {debugHudEnabled ? <DebugHud snapshot={snapshot} /> : null}
       </>
     );
@@ -1401,6 +1422,7 @@ function AppShellContent({
         onOpenSchedule={goSchedule}
         onOpenFriends={goFriends}
         onOpenWatchlist={goWatchlist}
+        onOpenDiscover={goDiscover}
         onCancelSchedule={cancelSchedule}
         resumeCandidates={resumeCandidates}
         resumingSessionId={resumingSessionId}

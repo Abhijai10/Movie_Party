@@ -67,6 +67,9 @@ function Fixture(): JSX.Element {
         onOpenWatchlist={() => {
           setNote("watchlist");
         }}
+        onOpenDiscover={() => {
+          setNote("discover");
+        }}
         onCancelSchedule={(scheduleId) => {
           setNote(`cancel:${scheduleId}`);
         }}
