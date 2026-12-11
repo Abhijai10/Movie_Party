@@ -104,3 +104,51 @@ export function statsLine(stats: ViewingStats | null): string {
     stats.titlesWatched === 1 ? "1 title" : `${String(stats.titlesWatched)} titles`;
   return `${titles} · ${formatMinutes(stats.minutesWatched)}`;
 }
+
+/**
+ * The release year typed into the propose form, or null when it is not a year a
+ * film could have been released in.
+ *
+ * The rule is a range, not a digit count: the first surviving film is from 1888,
+ * and a title cannot be released later than next year, so every value inside
+ * that window is accepted and everything outside it is dropped.
+ */
+export function parseReleaseYear(raw: string, now: Date = new Date()): number | null {
+  const text = raw.trim();
+  if (!/^[0-9]+$/.test(text)) return null;
+  const parsed = Number.parseInt(text, 10);
+  if (!Number.isFinite(parsed)) return null;
+  const latest = now.getFullYear() + 1;
+  return parsed >= 1888 && parsed <= latest ? parsed : null;
+}
+
+/** The surface a search hit came from, in the words the list shows. */
+export function searchHitKindLabel(kind: string): string {
+  switch (kind) {
+    case "recommendation":
+      return "Recommendation";
+    case "history":
+      return "Watch history";
+    case "playlist":
+      return "Playlist";
+    default:
+      return "Result";
+  }
+}
+
+/**
+ * "Watch history · netflix · matched bear" — the explanation line under a hit.
+ *
+ * The matched terms are shown rather than hidden, so a result the reader did not
+ * expect says which word of theirs found it.
+ */
+export function searchHitLine(hit: {
+  kind: string;
+  provider: string;
+  matchedTerms: string[];
+}): string {
+  const parts = [searchHitKindLabel(hit.kind)];
+  if (hit.provider.length > 0) parts.push(hit.provider);
+  if (hit.matchedTerms.length > 0) parts.push(`matched ${hit.matchedTerms.join(", ")}`);
+  return parts.join(" · ");
+}

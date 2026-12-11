@@ -10,7 +10,9 @@ import {
   historySubtitle,
   myVote,
   nextVoteValue,
+  parseReleaseYear,
   privacySummary,
+  searchHitLine,
   statsLine,
   tallyVotes,
   transitionAdvanced,
@@ -165,5 +167,46 @@ describe("statistics line", () => {
     expect(statsLine(stats)).toBe("1 title · 4 h 20 min");
     expect(statsLine({ ...stats, titlesWatched: 4 })).toBe("4 titles · 4 h 20 min");
     expect(statsLine(null)).toBe("No viewing recorded yet");
+  });
+});
+
+describe("release year", () => {
+  const now = new Date("2026-12-11T00:00:00Z");
+
+  it("accepts any year a film could have been released in", () => {
+    expect(parseReleaseYear("1995", now)).toBe(1995);
+    expect(parseReleaseYear(" 2016 ", now)).toBe(2016);
+    expect(parseReleaseYear("1888", now)).toBe(1888);
+    expect(parseReleaseYear("2027", now)).toBe(2027);
+  });
+
+  it("rejects what the form could not mean", () => {
+    expect(parseReleaseYear("", now)).toBeNull();
+    expect(parseReleaseYear("nineteen", now)).toBeNull();
+    expect(parseReleaseYear("1995.5", now)).toBeNull();
+    expect(parseReleaseYear("995", now)).toBeNull();
+    expect(parseReleaseYear("1887", now)).toBeNull();
+    expect(parseReleaseYear("2028", now)).toBeNull();
+  });
+});
+
+describe("search hit line", () => {
+  it("names the surface, the provider and the words that matched", () => {
+    expect(
+      searchHitLine({
+        kind: "history",
+        provider: "netflix",
+        matchedTerms: ["bear"],
+      }),
+    ).toBe("Watch history · netflix · matched bear");
+  });
+
+  it("drops the parts that would be empty", () => {
+    expect(
+      searchHitLine({ kind: "playlist", provider: "", matchedTerms: ["season"] }),
+    ).toBe("Playlist · matched season");
+    expect(searchHitLine({ kind: "something-else", provider: "", matchedTerms: [] })).toBe(
+      "Result",
+    );
   });
 });

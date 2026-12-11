@@ -2061,3 +2061,36 @@ export async function pushLocalSocialToHost(): Promise<void> {
     throw socialCommandError("push_local_social_to_host", error);
   }
 }
+
+/** M12: which surface a search hit came from — also the facet filter. */
+export type SocialSearchKind = "recommendation" | "history" | "playlist";
+
+/** M12: one ranked hit from the local discovery index. */
+export type SocialSearchHit = {
+  kind: SocialSearchKind;
+  documentId: string;
+  title: string;
+  note: string;
+  provider: string;
+  score: number;
+  matchedTerms: string[];
+};
+
+/**
+ * Search the local discovery index.
+ *
+ * The index lives in this device's SQLite database and is restated from the
+ * social tables on every change, so results are the same offline as online.
+ * `kinds` empty means every surface.
+ */
+export async function searchSocial(
+  query: string,
+  kinds: SocialSearchKind[] = [],
+  limit?: number,
+): Promise<SocialSearchHit[]> {
+  try {
+    return await invoke<SocialSearchHit[]>("search_social", { query, kinds, limit });
+  } catch (error) {
+    throw socialCommandError("search_social", error);
+  }
+}

@@ -23,10 +23,12 @@ import {
   getSocialView,
   removePlaylistEpisode,
   removeRecommendation,
+  searchSocial,
   setSocialSharePolicy,
   voteRecommendation,
   type EpisodePlaylist,
   type Recommendation,
+  type SocialSearchHit,
   type SocialView,
 } from "../backend/appRuntime";
 import {
@@ -34,7 +36,9 @@ import {
   historySubtitle,
   myVote,
   nextVoteValue,
+  parseReleaseYear,
   privacySummary,
+  searchHitLine,
   statsLine,
   tallyVotes,
   transitionCopy,
@@ -64,6 +68,9 @@ export function DiscoverView({ onBack }: DiscoverViewProps) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  const [results, setResults] = useState<SocialSearchHit[] | null>(null);
+  const [searching, setSearching] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -76,6 +83,34 @@ export function DiscoverView({ onBack }: DiscoverViewProps) {
   useEffect(() => {
     void load();
   }, [load]);
+
+  // The query is answered by the local index, so the only delay is the debounce.
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (trimmed.length < 2) {
+      setResults(null);
+      setSearching(false);
+      return;
+    }
+    let cancelled = false;
+    setSearching(true);
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const hits = await searchSocial(trimmed);
+          if (!cancelled) setResults(hits);
+        } catch {
+          if (!cancelled) setResults([]);
+        } finally {
+          if (!cancelled) setSearching(false);
+        }
+      })();
+    }, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [query]);
 
   const run = useCallback((work: () => Promise<SocialView>, done?: string): void => {
     void (async () => {
@@ -153,6 +188,45 @@ export function DiscoverView({ onBack }: DiscoverViewProps) {
           );
         })}
       </nav>
+
+      <div className="ds-search">
+        <label className="ds-search__field">
+          <span className="ds-search__label">Search your lists</span>
+          <input
+            type="search"
+            className="ds-search__input"
+            value={query}
+            placeholder="Title, note or playlist"
+            autoComplete="off"
+            onChange={(event) => { setQuery(event.target.value); }}
+          />
+        </label>
+      </div>
+      {query.trim().length >= 2 ? (
+        <section className="ds-search__results" aria-label="Search results">
+          <h2 className="ds-section">Results</h2>
+          {searching ? (
+            <p className="qi-lead" role="status">
+              Searching…
+            </p>
+          ) : null}
+          {!searching && results !== null && results.length === 0 ? (
+            <p className="qi-note">
+              No matches. The index is local, so nothing about this search left the device.
+            </p>
+          ) : null}
+          <ul className="ds-list">
+            {(results ?? []).map((hit) => (
+              <li key={`${hit.kind}-${hit.documentId}`} className="ds-row">
+                <div className="ds-row__main">
+                  <p className="ds-row__title">{hit.title}</p>
+                  <p className="ds-row__meta">{searchHitLine(hit)}</p>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
 
       <div className="ds-body">
         {notice ? (
@@ -265,10 +339,7 @@ function RecommendationsTab({
   const [note, setNote] = useState("");
 
   const trimmed = title.trim();
-  const yearValue = useMemo(() => {
-    const parsed = Number.parseInt(year, 10);
-    return Number.isFinite(parsed) && year.length === 4 ? parsed : null;
-  }, [year]);
+  const yearValue = useMemo(() => parseReleaseYear(year), [year]);
 
   return (
     <div className="ds-panel">

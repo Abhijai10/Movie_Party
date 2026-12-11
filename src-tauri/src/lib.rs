@@ -222,6 +222,7 @@ pub fn run() {
             set_watchlist_watched,
             remove_watchlist_entry,
             get_social_view,
+            search_social,
             add_recommendation,
             vote_recommendation,
             remove_recommendation,
@@ -1669,6 +1670,16 @@ fn get_social_view(
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
 ) -> app_runtime::social::SocialView {
     runtime.get_social_view()
+}
+
+#[tauri::command]
+fn search_social(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    query: String,
+    kinds: Option<Vec<String>>,
+    limit: Option<u32>,
+) -> Result<Vec<crate::social::search::SearchHit>, String> {
+    runtime.search_social(query, kinds.unwrap_or_default(), limit)
 }
 
 #[tauri::command]

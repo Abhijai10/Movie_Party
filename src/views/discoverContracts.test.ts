@@ -83,3 +83,14 @@ describe("Discover is reachable", () => {
     expect(home).toContain("home-discover-btn");
   });
 });
+describe("Discover search runs on the local index", () => {
+  it("asks the backend for ranked hits instead of filtering in React", () => {
+    expect(VIEW).toContain("searchSocial(");
+    expect(VIEW).toContain("(results ?? []).map(");
+    expect(VIEW).not.toContain("entry.title.includes(");
+  });
+
+  it("shows which words matched, and where the result came from", () => {
+    expect(VIEW).toContain("searchHitLine(hit)");
+  });
+});

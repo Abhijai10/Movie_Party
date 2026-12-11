@@ -7,17 +7,46 @@
 // desktop widths. It declares the viewport meta so a 390px render really is the
 // phone layout.
 import { createRoot } from "react-dom/client";
-import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+import { mockIPC as installIpcHarness, mockWindows as installWindowHarness } from "@tauri-apps/api/mocks";
 import type {
   EpisodePlaylist,
   Recommendation,
+  SocialSearchHit,
   SocialView,
   WatchHistoryEntry,
 } from "../backend/appRuntime";
 import { DiscoverView } from "../views/DiscoverView";
 import "../styles.css";
 
-mockWindows("main");
+installWindowHarness("main");
+
+/**
+ * The fixture's stand-in for the Rust index.
+ *
+ * It applies the same rule the real one does — lowercase alphanumeric tokens,
+ * title/note/provider, prefix match from three characters — because a fixture
+ * that matches on `includes()` would let a broken index look fine here.
+ */
+function fixtureSearch(query: string, docs: SocialSearchHit[]): SocialSearchHit[] {
+  const terms = query
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((term) => term.length >= 2);
+  if (terms.length === 0) return [];
+  return docs
+    .map((doc) => {
+      const matches = terms.filter(
+        (term) =>
+          doc.title.toLowerCase().includes(term) ||
+          doc.note.toLowerCase().includes(term) ||
+          doc.provider.toLowerCase().includes(term),
+      );
+      return { doc, matches };
+    })
+    .filter((entry) => entry.matches.length > 0)
+    .sort((a, b) => b.matches.length - a.matches.length || a.doc.title.localeCompare(b.doc.title))
+    .map((entry) => ({ ...entry.doc, matchedTerms: entry.matches }));
+}
 
 const now = Date.now();
 const me = "device-abhi";
@@ -177,11 +206,44 @@ let view: SocialView = {
   currentEpisode: { playlistId: "pl-season-1", episodeId: "ep-1", ordinal: 1 },
 };
 
-mockIPC((cmd, args) => {
+installIpcHarness((cmd, args) => {
   const payload = (args ?? {}) as Record<string, unknown>;
   switch (cmd) {
     case "get_social_view":
       return view;
+    case "search_social": {
+      const query = typeof payload.query === "string" ? payload.query : "";
+      const docs: SocialSearchHit[] = [
+        ...view.recommendations.map((entry) => ({
+          kind: "recommendation" as const,
+          documentId: entry.recommendationId,
+          title: entry.title,
+          note: entry.note ?? "",
+          provider: entry.sourceKind,
+          score: 0,
+          matchedTerms: [],
+        })),
+        ...view.history.map((entry) => ({
+          kind: "history" as const,
+          documentId: entry.historyId,
+          title: entry.title,
+          note: "",
+          provider: entry.provider ?? "",
+          score: 0,
+          matchedTerms: [],
+        })),
+        ...view.playlists.map((entry) => ({
+          kind: "playlist" as const,
+          documentId: entry.playlistId,
+          title: entry.title,
+          note: entry.items.map((item) => item.title).join(" "),
+          provider: "",
+          score: 0,
+          matchedTerms: [],
+        })),
+      ];
+      return fixtureSearch(query, docs);
+    }
     case "vote_recommendation": {
       const value = Number(payload.value ?? 0);
       const id = typeof payload.recommendationId === "string" ? payload.recommendationId : "";

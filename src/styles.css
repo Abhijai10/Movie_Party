@@ -8162,6 +8162,39 @@ main.lobby-board > section {
   letter-spacing: 0.04em;
   text-transform: uppercase;
 }
+.ds-search {
+  padding: 4px 0 0;
+}
+.ds-search__field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ds-search__label {
+  font-size: 0.78rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--qi-ink-soft, var(--qi-ink));
+}
+.ds-search__input {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--qi-rule);
+  border-radius: calc(var(--qi-radius) * 0.6);
+  background: var(--qi-surface, transparent);
+  color: var(--qi-ink);
+  font-size: 0.95rem;
+}
+.ds-search__input:focus-visible {
+  outline: 2px solid var(--qi-accent);
+  outline-offset: 2px;
+}
+.ds-search__results {
+  padding: 8px 0 0;
+}
+.ds-search__results .ds-list {
+  margin-top: 6px;
+}
 @media (max-width: 520px) {
   .ds-item {
     flex-direction: column;

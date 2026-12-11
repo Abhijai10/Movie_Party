@@ -135,7 +135,71 @@ impl AppRuntime {
                 current_episode: state.current_episode.clone(),
             }
         };
+        self.refresh_search_index(db, &view)?;
         Ok(view)
+    }
+
+    /// Restate the discovery index from the state that was just read, so the
+    /// index is a function of the social tables and can never drift from them.
+    fn refresh_search_index(&self, db: &MoviePartyDb, view: &SocialView) -> Result<(), String> {
+        let mut docs: Vec<crate::social::search::SearchDoc> = Vec::new();
+        for entry in &view.recommendations {
+            docs.push(crate::social::search::SearchDoc {
+                kind: crate::social::search::SearchKind::Recommendation,
+                document_id: entry.recommendation_id.clone(),
+                title: entry.title.clone(),
+                note: entry.note.clone().unwrap_or_default(),
+                provider: entry.source_kind.clone(),
+                updated_at_ms: entry.updated_at_ms,
+            });
+        }
+        for entry in &view.history {
+            docs.push(crate::social::search::SearchDoc {
+                kind: crate::social::search::SearchKind::History,
+                document_id: entry.history_id.clone(),
+                title: entry.title.clone(),
+                note: String::new(),
+                provider: entry.provider.clone().unwrap_or_default(),
+                updated_at_ms: entry.ended_at_ms,
+            });
+        }
+        for entry in &view.playlists {
+            docs.push(crate::social::search::SearchDoc {
+                kind: crate::social::search::SearchKind::Playlist,
+                document_id: entry.playlist_id.clone(),
+                title: entry.title.clone(),
+                note: entry
+                    .items
+                    .iter()
+                    .map(|item| item.title.clone())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                provider: String::new(),
+                updated_at_ms: entry.updated_at_ms,
+            });
+        }
+        db.reindex_social(&docs)
+            .map_err(|e| format!("MP-STORE-001 {e}"))?;
+        Ok(())
+    }
+
+    /// Search the local discovery index, optionally limited to some kinds.
+    pub fn search_social(
+        &self,
+        query: String,
+        kinds: Vec<String>,
+        limit: Option<u32>,
+    ) -> Result<Vec<crate::social::search::SearchHit>, String> {
+        let db = self.social_db()?;
+        let kinds: Vec<crate::social::search::SearchKind> = kinds
+            .iter()
+            .filter_map(|raw| crate::social::search::SearchKind::parse(raw))
+            .collect();
+        let limit = limit
+            .map(|value| usize::try_from(value).unwrap_or(usize::MAX))
+            .unwrap_or(crate::social::search::SEARCH_LIMIT_DEFAULT);
+        db.search_social(&query, &kinds, limit)
+            .map_err(|e| format!("MP-STORE-001 {e}"))
     }
 
     /// Refresh from storage; a storage failure falls back to the last mirror
