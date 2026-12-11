@@ -316,6 +316,7 @@ fn app_metadata() -> AppMetadata {
     AppMetadata {
         app_name: APP_NAME,
         app_version: env!("CARGO_PKG_VERSION"),
+        git_sha: option_env!("MOVIE_PARTY_GIT_SHA").unwrap_or("unknown"),
         protocol_major: PROTOCOL_MAJOR,
         protocol_minor: PROTOCOL_MINOR,
     }
@@ -2028,6 +2029,7 @@ fn retention_save_as(
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 struct AppMetadata {
     app_name: &'static str,
     /// The application version, taken from the crate's own package metadata
@@ -2037,6 +2039,9 @@ struct AppMetadata {
     /// `package.json`, `tauri.conf.json` and `Cargo.lock`, so there is exactly
     /// one place to bump and no way for this field to drift from the others.
     app_version: &'static str,
+    /// The commit the binary was built from, captured by `build.rs`. Diagnostics
+    /// shows it beside the version so a bug report names an exact build.
+    git_sha: &'static str,
     protocol_major: u16,
     protocol_minor: u16,
 }
@@ -2087,6 +2092,35 @@ mod tests {
                 metadata.app_version
             );
         }
+    }
+
+    /// The wire format, not the struct: `AppMetadata` serialises for the
+    /// frontend, which reads `appName`, `appVersion`, `gitSha` and
+    /// `protocolMajor`. It went out as snake_case for a while because the
+    /// struct had no rename attribute, so every row read `undefined` even
+    /// though the pure mapping test passed.
+    #[test]
+    fn metadata_serialises_the_camel_case_keys_the_frontend_reads() {
+        let json = serde_json::to_value(app_metadata()).expect("metadata serialises");
+
+        for key in [
+            "appName",
+            "appVersion",
+            "gitSha",
+            "protocolMajor",
+            "protocolMinor",
+        ] {
+            assert!(json.get(key).is_some(), "missing {key} in {json}");
+        }
+
+        // The build script always writes something: a 7–40 character hex commit
+        // or the literal "unknown". Never an empty string that renders blank.
+        let sha = json["gitSha"].as_str().expect("gitSha is a string");
+        assert!(!sha.is_empty(), "gitSha must not be empty");
+        assert!(
+            sha == "unknown" || sha.chars().all(|c| c.is_ascii_hexdigit()),
+            "gitSha must be a hex commit or \"unknown\", got {sha:?}"
+        );
     }
 
     /// §16: the invite QR renderer produces a real scannable SVG for a

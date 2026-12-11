@@ -24,12 +24,14 @@ import type { AppMetadataInfo } from "../backend/appRuntime";
 /** What the Settings rows show before the backend answers. */
 export type MetadataDisplay = {
   appVersion: string;
+  build: string;
   protocol: string;
 };
 
 /** The placeholder shown until (or unless) the backend answers. */
 export const UNKNOWN_METADATA: MetadataDisplay = {
   appVersion: "—",
+  build: "—",
   protocol: "—",
 };
 
@@ -46,6 +48,7 @@ export function metadataDisplay(info: AppMetadataInfo | null): MetadataDisplay {
   }
   return {
     appVersion: info.appVersion,
+    build: info.gitSha.length > 0 ? info.gitSha : "—",
     protocol: `V${String(info.protocolMajor)}.${String(info.protocolMinor)}`,
   };
 }

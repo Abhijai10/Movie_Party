@@ -20,6 +20,7 @@ import {
 const REAL: AppMetadataInfo = {
   appName: "Movie Party",
   appVersion: "0.9.9",
+  gitSha: "70b05dff1234",
   protocolMajor: 1,
   protocolMinor: 0,
 };
@@ -37,6 +38,15 @@ describe("settings metadata rows", () => {
     expect(
       metadataDisplay({ ...REAL, protocolMajor: 2, protocolMinor: 3 }).protocol,
     ).toBe("V2.3");
+  });
+
+  it("shows the commit the binary was built from", () => {
+    expect(metadataDisplay(REAL).build).toBe("70b05dff1234");
+    expect(metadataDisplay(null).build).toBe("—");
+    expect(
+      metadataDisplay({ ...REAL, gitSha: "" }).build,
+      "an empty commit must not render as a blank cell",
+    ).toBe("—");
   });
 
   it("falls back to the placeholder when the backend did not answer", () => {

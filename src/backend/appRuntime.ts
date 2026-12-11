@@ -1058,6 +1058,9 @@ export type AppMetadataInfo = {
   /** The application version, e.g. "0.9.9". Derived on the Rust side from the
    *  crate's package metadata, so it always matches the shipped manifests. */
   appVersion: string;
+  /** The commit the binary was built from ("unknown" outside a git checkout),
+   *  captured at build time so Diagnostics can name an exact build. */
+  gitSha: string;
   protocolMajor: number;
   protocolMinor: number;
 };

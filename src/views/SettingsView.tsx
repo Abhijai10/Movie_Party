@@ -862,6 +862,9 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
           {section === "diagnostics" ? (
             <div data-testid="settings-diagnostics">
               <Row label="App version">{metadata.appVersion}</Row>
+              <Row label="Build" hint="Commit this binary was built from">
+                <span className="font-mono text-xs">{metadata.build}</span>
+              </Row>
               <Row label="Protocol version" hint="Wire compatibility (ADR-0001)">
                 {metadata.protocol}
               </Row>
