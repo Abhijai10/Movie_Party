@@ -223,9 +223,13 @@ impl PlaybackAdvancedState {
         tracks: &crate::media::player::PlayerTracks,
     ) -> PlaybackAdvancedSnapshot {
         let mut surfaces = self.lock();
-        let selected = tracks
-            .selected_subtitle
-            .and_then(|id| tracks.subtitles.iter().find(|track| track.id == id).cloned());
+        let selected = tracks.selected_subtitle.and_then(|id| {
+            tracks
+                .subtitles
+                .iter()
+                .find(|track| track.id == id)
+                .cloned()
+        });
         let format = selected
             .as_ref()
             .and_then(|track| track.codec.as_deref())
@@ -400,7 +404,10 @@ pub fn set_playback_subtitle_style(
         return Ok(snapshot);
     }
     let tracks = runtime.playback_tracks().unwrap_or_default();
-    let properties = snapshot.subtitles.style.mpv_properties(subtitle_format(&tracks));
+    let properties = snapshot
+        .subtitles
+        .style
+        .mpv_properties(subtitle_format(&tracks));
     runtime.apply_player_properties(&properties)?;
     Ok(state.note_subtitle_selection(&tracks))
 }

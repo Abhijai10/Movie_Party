@@ -8095,7 +8095,9 @@ impl AppRuntime {
                 "MP-MEDIA-010 track {id:?} is not in the current track list"
             ));
         }
-        self.apply_player_properties(&crate::media::player::tracks::selection_properties(kind, id))?;
+        self.apply_player_properties(&crate::media::player::tracks::selection_properties(
+            kind, id,
+        ))?;
         // Re-read rather than assume: libmpv is the authority on what is
         // selected, and a refused selection must not be reported as applied.
         self.playback_tracks()

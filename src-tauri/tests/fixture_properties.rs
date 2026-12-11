@@ -199,8 +199,8 @@ fn the_generator_declares_the_frame_rate_of_the_committed_fixture() {
     let duration = duration_seconds(&buf);
     let committed_fps = f64::from(frames) / duration;
 
-    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../scripts/make-test-media-macos.swift");
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/make-test-media-macos.swift");
     let source = std::fs::read_to_string(&script).unwrap_or_else(|e| {
         panic!("PREREQUISITE MISSING: the generator is unreadable at {script:?}: {e}")
     });

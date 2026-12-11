@@ -16,11 +16,11 @@ use std::os::raw::{c_char, c_int, c_void};
 use std::path::Path;
 use std::ptr;
 
+use super::tracks::{assemble_tracks, RawTrack};
 use super::{
     is_streaming_media_source, presentation, LocalPlayer, PlayerError, PlayerSnapshot, PlayerState,
     PlayerTracks,
 };
-use super::tracks::{assemble_tracks, RawTrack};
 
 type MpvHandle = *mut c_void;
 type MpvEvent = *const c_void;
@@ -153,7 +153,9 @@ unsafe fn mpv_set_string(
 /// libmpv exposes the list only through indices and scalar properties, so the
 /// rows are read one property at a time and handed to the pure assembler.
 unsafe fn read_tracks(mpv: MpvHandle, fns: &MpvFns) -> PlayerTracks {
-    let count = mpv_get_int64(mpv, fns, "track-list/count").unwrap_or(0).max(0);
+    let count = mpv_get_int64(mpv, fns, "track-list/count")
+        .unwrap_or(0)
+        .max(0);
     // Which track is actually playing is `current-tracks/*/id`, not the
     // `selected` flag on the list row: the row flag stays false until libmpv
     // activates the file, and `aid=auto` resolves only then.
@@ -342,11 +344,10 @@ impl MpvPlayer {
                 })?
             },
             mpv_free: unsafe {
-                *lib.get::<unsafe extern "C" fn(*mut c_void)>(b"mpv_free\0").map_err(|e| {
-                    PlayerError::InitFailed {
+                *lib.get::<unsafe extern "C" fn(*mut c_void)>(b"mpv_free\0")
+                    .map_err(|e| PlayerError::InitFailed {
                         reason: format!("mpv_free symbol: {e}"),
-                    }
-                })?
+                    })?
             },
             mpv_wait_event: unsafe {
                 *lib.get::<unsafe extern "C" fn(MpvHandle, f64) -> MpvEvent>(b"mpv_wait_event\0")

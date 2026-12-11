@@ -73,7 +73,9 @@ pub enum PlayerError {
     LoadFailed { reason: String },
     #[error("MP-MEDIA-008 native video surface is unavailable: {reason}")]
     NativeSurfaceUnavailable { reason: String },
-    #[error("MP-MEDIA-009 this player backend cannot enumerate tracks or apply presentation properties")]
+    #[error(
+        "MP-MEDIA-009 this player backend cannot enumerate tracks or apply presentation properties"
+    )]
     PresentationUnsupported,
 }
 

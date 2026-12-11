@@ -61,7 +61,9 @@ impl PlayerTrack {
             .or_else(|| self.title.clone())
             .unwrap_or_else(|| format!("Track {}", self.id));
         match self.codec.as_deref() {
-            Some(codec) if !codec.is_empty() => format!("{language} · {}", codec.to_ascii_uppercase()),
+            Some(codec) if !codec.is_empty() => {
+                format!("{language} · {}", codec.to_ascii_uppercase())
+            }
             _ => language,
         }
     }
