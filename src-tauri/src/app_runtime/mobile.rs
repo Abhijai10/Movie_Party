@@ -21,7 +21,7 @@ use crate::mobile::{
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 
 /// The page, stylesheet and script are embedded at compile time: what runs on
@@ -42,6 +42,16 @@ const TOUCH_INTERVAL_MS: i64 = 5_000;
 
 /// Bounds on what the phone may ask for in one seek.
 const MAX_SEEK_DELTA_MS: i64 = 10 * 60 * 1000;
+
+/// Connections answered at once. The page polls a few times a minute, so four
+/// workers is generous; the point is that no single client owns the listener.
+const MOBILE_WORKERS: usize = 4;
+/// Connections waiting for a worker. Past this the socket is closed.
+const MOBILE_QUEUE: usize = 16;
+/// One request's whole budget, from accept to the last byte written. The socket
+/// timeout alone resets on every read, so a client trickling bytes could hold a
+/// worker forever; this is the deadline that actually bounds it.
+const MOBILE_REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Remote state of the phone server. The devices themselves live in SQLite, so
 /// a revoked phone stays revoked across a restart.
@@ -114,6 +124,30 @@ fn require(capabilities: u8, capability: Capability) -> Result<(), MobileError> 
     ))
 }
 
+/// Reads the request while holding it to one absolute deadline. Each socket
+/// read would otherwise restart the timeout, so a client that sends a byte
+/// every few seconds could keep a worker busy for as long as it liked.
+struct DeadlineReader<'a> {
+    stream: &'a TcpStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "request deadline",
+            ));
+        }
+        let _ = self
+            .stream
+            .set_read_timeout(Some(left.min(Duration::from_secs(5))));
+        (&*self.stream).read(buffer)
+    }
+}
+
 impl AppRuntime {
     /// Turn the remote on. Idempotent: a second call reports the running
     /// server instead of opening a second listener.
@@ -164,8 +198,9 @@ impl AppRuntime {
         self.mobile_serve(listener, address)
     }
 
-    /// The accept loop. Each connection is answered on this thread with socket
-    /// timeouts, which is enough for a page that polls a few times a minute.
+    /// The accept loop. Connections are handed to a small fixed pool of
+    /// workers, so one slow or silent client cannot hold the listener for the
+    /// next phone poll; a full queue is closed rather than grown without bound.
     pub(super) fn mobile_serve(
         &self,
         listener: TcpListener,
@@ -180,21 +215,45 @@ impl AppRuntime {
             .map_err(|_| MobileError::new(ErrorCode::PortUnavailable))?;
         let stop = Arc::new(AtomicBool::new(false));
         let quit = stop.clone();
-        let runtime = self.clone();
+        let (queue, receiver) =
+            std::sync::mpsc::sync_channel::<(TcpStream, SocketAddr)>(MOBILE_QUEUE);
+        let receiver = Arc::new(std::sync::Mutex::new(receiver));
+        let mut workers = Vec::with_capacity(MOBILE_WORKERS);
+        for _ in 0..MOBILE_WORKERS {
+            let receiver = receiver.clone();
+            let runtime = self.clone();
+            workers.push(std::thread::spawn(move || loop {
+                let next = {
+                    let receiver = receiver.lock().unwrap_or_else(|error| error.into_inner());
+                    receiver.recv()
+                };
+                match next {
+                    Ok((stream, peer)) => runtime.serve_mobile_connection(stream, peer),
+                    Err(_) => break,
+                }
+            }));
+        }
         let task = std::thread::spawn(move || {
             while !quit.load(Ordering::Acquire) {
                 match listener.accept() {
-                    Ok((stream, peer)) => {
-                        runtime.serve_mobile_connection(stream, peer);
-                        if quit.load(Ordering::Acquire) {
-                            break;
-                        }
-                    }
+                    Ok((stream, peer)) => match queue.try_send((stream, peer)) {
+                        Ok(()) => {}
+                        // The queue is full: closing the socket is the honest
+                        // answer, and it costs the flood a connection each try.
+                        Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
+                    },
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(15));
                     }
                     Err(_) => break,
                 }
+            }
+            // Dropping the queue ends every worker; joining them makes
+            // `mobile_stop` deterministic instead of leaving readers behind.
+            drop(queue);
+            for worker in workers {
+                let _ = worker.join();
             }
         });
 
@@ -297,13 +356,27 @@ impl AppRuntime {
         Ok(self.mobile_status())
     }
 
-    fn serve_mobile_connection(&self, mut stream: TcpStream, peer: SocketAddr) {
+    fn serve_mobile_connection(&self, stream: TcpStream, peer: SocketAddr) {
+        self.serve_mobile_connection_within(stream, peer, MOBILE_REQUEST_DEADLINE);
+    }
+
+    fn serve_mobile_connection_within(
+        &self,
+        mut stream: TcpStream,
+        peer: SocketAddr,
+        budget: Duration,
+    ) {
         // macOS copies the listener's O_NONBLOCK onto accepted sockets; clear it
         // or the first read fails before the request has arrived.
         let _ = stream.set_nonblocking(false);
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-        let response = match http::read_request(&mut stream, MAX_BODY_BYTES) {
+        let deadline = Instant::now() + budget;
+        let response = match http::read_request(
+            &mut DeadlineReader {
+                stream: &stream,
+                deadline,
+            },
+            MAX_BODY_BYTES,
+        ) {
             Ok(request) => self.route_mobile_request(&request, peer),
             Err(error) => http::error(
                 error.status(),
@@ -316,11 +389,51 @@ impl AppRuntime {
             state.mobile.requests = state.mobile.requests.saturating_add(1);
             state.mobile.last_request_ms = wall_now_ms();
         }
+        let left = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
+        let _ = stream.set_write_timeout(Some(left));
         let _ = stream.write_all(&response);
         let _ = stream.flush();
     }
 
+    /// A request is answered only when its `Host` is the address this server is
+    /// bound to (or loopback), and a browser-supplied `Origin` points at that
+    /// same authority. Without this a page could reach the server under its own
+    /// name after a DNS rebind, and any site could try pairing codes for a phone
+    /// that is on the same tailnet.
+    fn mobile_origin_allowed(&self, request: &Request) -> bool {
+        let state = self.lock();
+        let Some(address) = state.mobile.address else {
+            return false;
+        };
+        let port = state.mobile.port;
+        let allowed = |authority: &str| {
+            let authority = authority.to_ascii_lowercase();
+            authority == format!("{address}:{port}")
+                || authority == format!("127.0.0.1:{port}")
+                || authority == format!("localhost:{port}")
+        };
+        let Some(host) = request.header("host") else {
+            return false;
+        };
+        if !allowed(host) {
+            return false;
+        }
+        match request.header("origin") {
+            Some(origin) => origin.strip_prefix("http://").map(allowed).unwrap_or(false),
+            None => true,
+        }
+    }
+
     fn route_mobile_request(&self, request: &Request, peer: SocketAddr) -> Vec<u8> {
+        if !self.mobile_origin_allowed(request) {
+            return http::error(
+                403,
+                ErrorCode::BadRequest.as_str(),
+                "That request did not come from the phone page.",
+            );
+        }
         let method = request.method.as_str();
         match (method, request.path.as_str()) {
             ("GET", "/") => http::response(200, "text/html; charset=utf-8", PAGE_HTML.as_bytes()),
@@ -573,6 +686,13 @@ impl AppRuntime {
             .map_err(|_| MobileError::new(ErrorCode::RoomRefused))?
             .ok_or_else(|| MobileError::new(ErrorCode::Unauthorized))?;
         let now = wall_now_ms();
+        // Expiry is enforced on the request that would use the token, not only
+        // by the purge that runs when the server starts: a desktop left running
+        // for a month must still forget a phone that stopped checking in.
+        if now.saturating_sub(device.last_seen_at_ms) >= DEVICE_IDLE.as_millis() as i64 {
+            let _ = db.delete_mobile_device(&device.device_id);
+            return Err(MobileError::new(ErrorCode::Unauthorized));
+        }
         if now.saturating_sub(device.last_seen_at_ms) >= TOUCH_INTERVAL_MS {
             let _ = db.touch_mobile_device(&device.device_id, now);
         }
@@ -796,12 +916,12 @@ mod tests {
         std::thread::sleep(Duration::from_millis(150));
         let body = body.unwrap_or("");
         let mut request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)\r\nContent-Length: {}\r\n\r\n{body}",
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
         if let Some(token) = token {
             request = format!(
-                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nUser-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)\r\nContent-Length: {}\r\n\r\n{body}",
+                "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nUser-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             );
         }
@@ -893,9 +1013,8 @@ mod tests {
         // data, only the form that asks for a code.
         let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
         std::thread::sleep(Duration::from_millis(150));
-        stream
-            .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-            .expect("write");
+        let request = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        stream.write_all(request.as_bytes()).expect("write");
         let mut response = Vec::new();
         stream.read_to_end(&mut response).expect("read");
         let text = String::from_utf8_lossy(&response).to_string();
@@ -1146,5 +1265,131 @@ mod tests {
         assert_eq!(chat.len(), 30);
         assert_eq!(chat[0]["body"], "line 10");
         assert_eq!(chat[29]["body"], "line 39");
+    }
+
+    #[test]
+    fn a_phone_idle_past_the_window_is_refused_and_forgotten() {
+        let runtime = runtime_with_db();
+        let port = start_server(&runtime);
+        let (token, device_id) = pair(port, &runtime, "Old iPhone");
+        let stale = wall_now_ms() - DEVICE_IDLE.as_millis() as i64 - 1;
+        runtime
+            .lock()
+            .db
+            .as_ref()
+            .expect("db")
+            .touch_mobile_device(&device_id, stale)
+            .expect("age the device");
+
+        let (status, _) = call(port, "GET", "/api/state", Some(&token), None);
+
+        assert_eq!(status, 401, "an expired token must not authenticate");
+        let devices = runtime
+            .lock()
+            .db
+            .as_ref()
+            .expect("db")
+            .list_mobile_devices()
+            .expect("devices");
+        assert!(
+            devices.iter().all(|device| device.device_id != device_id),
+            "the expired device must be deleted, not merely refused"
+        );
+        runtime.mobile_stop();
+    }
+
+    #[test]
+    fn a_silent_client_does_not_hold_the_listener() {
+        let runtime = runtime_with_db();
+        let port = start_server(&runtime);
+        // A client that connects and sends nothing would have owned the only
+        // accept thread before the worker pool.
+        let silent = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        std::thread::sleep(Duration::from_millis(50));
+
+        let (status, _) = call(port, "GET", "/health", None, None);
+
+        assert_eq!(status, 200, "a second request must be answered promptly");
+        drop(silent);
+        runtime.mobile_stop();
+    }
+
+    #[test]
+    fn a_trickling_client_is_cut_off_at_the_deadline() {
+        let runtime = runtime_with_db();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        let server = {
+            let runtime = runtime.clone();
+            std::thread::spawn(move || {
+                let (stream, peer) = listener.accept().expect("accept");
+                runtime.serve_mobile_connection_within(stream, peer, Duration::from_millis(250));
+            })
+        };
+        let started = Instant::now();
+        let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        std::thread::sleep(Duration::from_millis(50));
+        // One byte at a time, slower than any single-read timeout would allow
+        // but well inside the whole-request deadline only if it were reset.
+        for _ in 0..6 {
+            // The server stops reading at its deadline, so a later write can
+            // fail with EPIPE; that is the deadline working, not the test.
+            if client.write_all(b"G").is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        let mut response = Vec::new();
+        let _ = client.read_to_end(&mut response);
+        let elapsed = started.elapsed();
+        let text = String::from_utf8_lossy(&response).to_string();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "the server kept reading for {elapsed:?}"
+        );
+        assert!(text.starts_with("HTTP/1.1 400"), "answered: {text}");
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn a_rebound_host_or_foreign_origin_is_refused() {
+        let runtime = runtime_with_db();
+        let port = start_server(&runtime);
+        let send = |host: &str, origin: Option<&str>| {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("timeout");
+            std::thread::sleep(Duration::from_millis(50));
+            let origin = origin
+                .map(|origin| format!("\r\nOrigin: {origin}"))
+                .unwrap_or_default();
+            stream
+                .write_all(
+                    format!("GET /health HTTP/1.1\r\nHost: {host}{origin}\r\n\r\n").as_bytes(),
+                )
+                .expect("write");
+            let mut response = Vec::new();
+            let _ = stream.read_to_end(&mut response);
+            String::from_utf8_lossy(&response)
+                .split(' ')
+                .nth(1)
+                .and_then(|value| value.parse::<u16>().ok())
+                .unwrap_or(0)
+        };
+
+        assert_eq!(send(&format!("127.0.0.1:{port}"), None), 200);
+        assert_eq!(send(&format!("evil.example:{port}"), None), 403);
+        assert_eq!(
+            send(
+                &format!("127.0.0.1:{port}"),
+                Some(&format!("http://evil.example:{port}"))
+            ),
+            403
+        );
+        runtime.mobile_stop();
     }
 }
