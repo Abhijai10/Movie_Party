@@ -163,6 +163,8 @@ pub fn run() {
             send_chat_message,
             send_reaction,
             set_shared_controls,
+            set_party_uplink_bps,
+            remove_party_member,
             report_buffer_status,
             set_call_mode,
             set_call_ducking,
@@ -614,6 +616,26 @@ fn set_shared_controls(
     enabled: bool,
 ) -> app_runtime::AppSnapshot {
     runtime.set_shared_controls(enabled)
+}
+
+/// M13: the host's uplink budget, in bits per second. Absent means "not
+/// configured", which the core treats as the conservative default rather than a
+/// guess.
+#[tauri::command]
+fn set_party_uplink_bps(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    bits_per_second: Option<u64>,
+) -> app_runtime::AppSnapshot {
+    runtime.set_party_uplink_bps(bits_per_second)
+}
+
+/// M13: remove a member from a party this device hosts.
+#[tauri::command]
+fn remove_party_member(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    device_id: String,
+) -> Result<app_runtime::AppSnapshot, String> {
+    runtime.remove_party_member(device_id)
 }
 
 #[tauri::command]

@@ -731,6 +731,62 @@ pub struct QuicServer {
     auth_deadline: Duration,
 }
 
+/// M13: the host's handle on party membership after the server has been moved
+/// into its run task. Cheap to clone; shares the live seat registry and the
+/// connection map with the server.
+#[derive(Clone, Debug)]
+pub struct MemberControl {
+    peers: AuthenticatedPeers,
+    live: Arc<Mutex<std::collections::BTreeMap<String, Connection>>>,
+}
+
+impl MemberControl {
+    /// Remove a seated member. Frees the seat, refuses the device id for the
+    /// life of the room, and closes the live connection with
+    /// `MEMBER_REMOVED_CLOSE_CODE`. Returns whether the member was seated — a
+    /// host removing someone who is not in the party is a no-op, reported as
+    /// such so the UI can say "not in this party" instead of pretending.
+    pub fn remove_member(&self, device_id: &str) -> bool {
+        let was_seated = {
+            let seats = match self.peers.seats.lock() {
+                Ok(seats) => seats,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            seats.contains_key(device_id)
+        };
+
+        self.peers.remove(device_id);
+
+        let connection = {
+            let mut live = match self.live.lock() {
+                Ok(live) => live,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            live.remove(device_id)
+        };
+        if let Some(connection) = connection {
+            connection.close(
+                MEMBER_REMOVED_CLOSE_CODE.into(),
+                b"removed_from_party".as_slice(),
+            );
+        }
+
+        was_seated
+    }
+
+    pub fn seated_members(&self) -> Vec<String> {
+        self.peers
+            .seats
+            .lock()
+            .map(|seats| seats.keys().cloned().collect())
+            .unwrap_or_else(|poisoned| poisoned.into_inner().keys().cloned().collect())
+    }
+
+    pub fn seated_count(&self) -> usize {
+        self.seated_members().len()
+    }
+}
+
 impl QuicServer {
     pub fn bind(
         bind_addr: SocketAddr,
@@ -829,38 +885,20 @@ impl QuicServer {
     /// Returns whether the member was seated (removing a stranger is a no-op
     /// and reports `false`, so the caller can tell the host "no such member").
     pub fn remove_member(&self, device_id: &str) -> bool {
-        let was_seated = {
-            let seats = match self.peers.seats.lock() {
-                Ok(seats) => seats,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            seats.contains_key(device_id)
-        };
-
-        self.peers.remove(device_id);
-
-        let connection = {
-            let mut live = match self.live.lock() {
-                Ok(live) => live,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            live.remove(device_id)
-        };
-        if let Some(connection) = connection {
-            connection.close(
-                MEMBER_REMOVED_CLOSE_CODE.into(),
-                b"removed_from_party".as_slice(),
-            );
-        }
-
-        was_seated
+        self.member_control().remove_member(device_id)
     }
 
     /// The device ids currently seated, in stable order.
     pub fn seated_members(&self) -> Vec<String> {
-        match self.peers.seats.lock() {
-            Ok(seats) => seats.keys().cloned().collect(),
-            Err(poisoned) => poisoned.into_inner().keys().cloned().collect(),
+        self.member_control().seated_members()
+    }
+
+    /// M13: a handle the host runtime keeps after the server is moved into its
+    /// task, so membership commands (removal) can reach the live transport.
+    pub fn member_control(&self) -> MemberControl {
+        MemberControl {
+            peers: self.peers.clone(),
+            live: self.live.clone(),
         }
     }
 

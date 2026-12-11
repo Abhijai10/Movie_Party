@@ -169,6 +169,12 @@ impl Default for AppSnapshot {
                 host_only_controls: true,
                 shared_controls: false,
                 strict_sync: true,
+                party_capacity: PartyCapacitySnapshot {
+                    guests: quic::DEFAULT_MAX_GUESTS,
+                    per_guest_bps: 0,
+                    uplink_bps: crate::room::CONSERVATIVE_UPLINK_BPS,
+                    measured: false,
+                },
             },
             participants: vec![],
             media: None,
@@ -247,6 +253,24 @@ pub struct RoomSnapshot {
     pub host_only_controls: bool,
     pub shared_controls: bool,
     pub strict_sync: bool,
+    /// M13: what this host's connection can carry, and whether that number came
+    /// from a configured uplink or the conservative default. The UI must not
+    /// promise a party size beyond this.
+    pub party_capacity: PartyCapacitySnapshot,
+}
+
+/// M13: the capacity the UI may advertise, with its provenance.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PartyCapacitySnapshot {
+    /// Guests that fit (host excluded), 1..=MAX_GUESTS.
+    pub guests: usize,
+    /// Bits per second one guest costs the host's uplink.
+    pub per_guest_bps: u64,
+    pub uplink_bps: u64,
+    /// `true` when the uplink came from the host; `false` means the
+    /// conservative default, so copy may not claim the connection was measured.
+    pub measured: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -716,6 +740,12 @@ struct AppRuntimeState {
     pending_operations: VecDeque<ScheduledPlayback>,
     #[allow(dead_code)]
     host_event_tx: Option<std::sync::Arc<broadcast::Sender<EventEnvelope>>>,
+    /// M13: the host's uplink budget in bits per second, when the host has
+    /// configured one. `None` means the conservative default, never a guess.
+    party_uplink_bps: Option<u64>,
+    /// M13: membership control for the live host server, kept after the server
+    /// moved into its task so the host can remove a member.
+    member_control: Option<quic::MemberControl>,
     // ── M2 closure: distributed protocol orchestration ─────────────────────
     /// Canonical Shared-Controls flag shared with QuicServer for
     /// ControlRequest granting. Host-only toggle via set_shared_controls.
@@ -1227,6 +1257,8 @@ impl AppRuntime {
                     host_event_task: None,
                     pending_operations: VecDeque::new(),
                     host_event_tx: None,
+                    party_uplink_bps: None,
+                    member_control: None,
                     shared_controls_flag: Arc::new(AtomicBool::new(false)),
                     pending_operation_id: None,
                     pending_operation_kind: None,
@@ -3265,6 +3297,62 @@ impl AppRuntime {
         snapshot_from_state(&state)
     }
 
+    /// M13: record the host's uplink budget, which is what limits how many
+    /// guests this host may seat. Applies to the next party: a live room keeps
+    /// the capacity it was created with, because changing seats under a seated
+    /// group would either evict people silently or promise seats that do not
+    /// exist yet.
+    pub fn set_party_uplink_bps(&self, bits_per_second: Option<u64>) -> AppSnapshot {
+        let mut state = self.lock();
+        state.party_uplink_bps = bits_per_second.filter(|value| *value > 0);
+        // Keep the local participant's view of the room honest: the invite copy
+        // reads the same capacity the transport will enforce.
+        sync_room_snapshot(&mut state);
+        let snapshot = snapshot_from_state(&state);
+        drop(state);
+        self.inner.emit(snapshot.clone());
+        snapshot
+    }
+
+    /// M13: the host removes a seated member. Authority is the host's: a guest
+    /// cannot remove anyone, and a host cannot remove itself (it ends the party
+    /// instead). The transport frees the seat and refuses the device for the
+    /// life of the room, so the removal is real and not cosmetic.
+    pub fn remove_party_member(&self, device_id: String) -> Result<AppSnapshot, String> {
+        let control = {
+            let state = self.lock();
+            if !Self::is_host_role(&state) {
+                return Err("Only the host can remove a member from the party.".into());
+            }
+            if device_id == state.local_participant.id {
+                return Err(
+                    "That is you. To leave a party you host, end the party instead.".into(),
+                );
+            }
+            state
+                .member_control
+                .clone()
+                .ok_or_else(|| "There is no party to remove anyone from.".to_string())?
+        };
+
+        if !control.remove_member(&device_id) {
+            return Err("That person is not in this party.".into());
+        }
+
+        let mut state = self.lock();
+        state.peers.remove(&device_id);
+        if state.peers.is_empty() {
+            state.room_state = RoomState::WaitingForGuest;
+            state.network.connected = false;
+            state.network.path = "Waiting for guests".to_string();
+        }
+        sync_room_snapshot(&mut state);
+        let snapshot = snapshot_from_state(&state);
+        drop(state);
+        self.inner.emit(snapshot.clone());
+        Ok(snapshot)
+    }
+
     pub fn return_home(&self) -> AppSnapshot {
         let _ = self.leave_party();
         let mut state = self.lock();
@@ -3461,6 +3549,13 @@ impl AppRuntime {
         // disagree about when this room stops accepting new guests.
         let invite_expires_at_ms = now_ms + room::INVITE_TTL_MS;
 
+        // M13: seat the party this host's connection can actually carry, not a
+        // constant. An unconfigured host gets the conservative capacity (one
+        // guest), which is the two-person party V1 verified.
+        let capacity = {
+            let state = self.lock();
+            party_capacity_snapshot(&state)
+        };
         let server = if let Some(ref path) = maybe_media_path {
             QuicServer::bind_with_local_media(
                 bind_addr,
@@ -3479,6 +3574,7 @@ impl AppRuntime {
         }
         .map_err(|e| e.to_string())?
         .with_invite_expiry(invite_expires_at_ms)
+        .with_max_guests(capacity.guests)
         .with_provider_room(provider_room.clone());
 
         let bound_addr = server.local_addr().map_err(|e| e.to_string())?;
@@ -3561,6 +3657,9 @@ impl AppRuntime {
             .with_event_callback(event_callback)
             .with_event_broadcast(Arc::new(event_tx))
             .with_shared_controls(Arc::clone(&shared_controls_flag));
+        // M13: take the membership handle before the server is moved into its
+        // task, so the host can still remove a member afterwards.
+        let member_control = server.member_control();
         let coordinator_for_run = Arc::clone(&coordinator);
         let server_handle = tokio::spawn(server.run(Some(coordinator_for_run)));
 
@@ -3572,6 +3671,7 @@ impl AppRuntime {
             state.credentials = Some(credentials);
             state.invite = Some(invite);
             state.host_event_tx = Some(event_tx_arc.clone());
+            state.member_control = Some(member_control);
             state.host_session = Some(HostSession {
                 server_handle,
                 bound_addr,
@@ -9318,6 +9418,23 @@ fn movie_bitrate_estimate_bps(state: &AppRuntimeState) -> u64 {
     FALLBACK_MOVIE_BITRATE_BPS
 }
 
+/// M13: the capacity this host may advertise, computed from the configured
+/// uplink (or the conservative default) and the stream being served. Pure so it
+/// is testable without a room.
+fn party_capacity_snapshot(state: &AppRuntimeState) -> PartyCapacitySnapshot {
+    let uplink = match state.party_uplink_bps {
+        Some(bits_per_second) => crate::room::MeasuredUplink::measured(bits_per_second),
+        None => crate::room::MeasuredUplink::conservative_default(),
+    };
+    let capacity = crate::room::recommend_capacity(uplink, movie_bitrate_estimate_bps(state));
+    PartyCapacitySnapshot {
+        guests: capacity.guests,
+        per_guest_bps: capacity.per_guest_bps,
+        uplink_bps: capacity.uplink.bits_per_second,
+        measured: capacity.uplink.source == crate::room::UplinkSource::Measured,
+    }
+}
+
 /// Bump the room/session lifecycle identity (MP-01 / MP-08).
 ///
 /// Called from every session teardown *and* every session start. A delayed
@@ -9516,6 +9633,7 @@ fn snapshot_from_state(state: &AppRuntimeState) -> AppSnapshot {
             host_only_controls: !state.shared_controls,
             shared_controls: state.shared_controls,
             strict_sync: true,
+            party_capacity: party_capacity_snapshot(state),
         },
         participants,
         media: state.media.clone(),
@@ -15550,6 +15668,83 @@ mod m13_group_runtime {
         assert!(
             !snapshot.network.connected,
             "with nobody left the host has no peer, exactly as in V1"
+        );
+    }
+
+    // ── capacity and authority ──────────────────────────────────────────
+
+    #[test]
+    fn an_unconfigured_host_advertises_the_two_person_party() {
+        let runtime = host_runtime();
+        let snapshot = snapshot_from_state(&runtime.lock());
+        assert_eq!(
+            snapshot.room.party_capacity.guests, 1,
+            "an unmeasured uplink must not promise a group"
+        );
+        assert!(
+            !snapshot.room.party_capacity.measured,
+            "the UI must be able to say this is a safe default, not a measurement"
+        );
+    }
+
+    #[test]
+    fn a_configured_uplink_raises_the_advertised_capacity() {
+        let runtime = host_runtime();
+        let snapshot = runtime.set_party_uplink_bps(Some(20_000_000));
+        assert!(
+            snapshot.room.party_capacity.measured,
+            "a host-supplied figure is marked as such"
+        );
+        assert_eq!(
+            snapshot.room.party_capacity.guests, 3,
+            "20 Mbps up against the 5 Mbps fallback stream: (20 - 2) / 5.064 -> 3 guests"
+        );
+        assert!(snapshot.room.party_capacity.guests <= crate::network::quic::MAX_GUESTS);
+    }
+
+    #[test]
+    fn a_zero_uplink_is_treated_as_unconfigured() {
+        let runtime = host_runtime();
+        let snapshot = runtime.set_party_uplink_bps(Some(0));
+        assert!(!snapshot.room.party_capacity.measured);
+        assert_eq!(snapshot.room.party_capacity.guests, 1);
+    }
+
+    #[test]
+    fn a_guest_cannot_remove_anyone() {
+        let runtime = host_runtime();
+        {
+            let mut state = runtime.lock();
+            state.local_participant.role = "Guest".into();
+        }
+        let error = runtime
+            .remove_party_member("device-a".into())
+            .expect_err("guests have no removal authority");
+        assert!(error.contains("host"), "the refusal explains who can: {error}");
+    }
+
+    #[test]
+    fn the_host_cannot_remove_itself() {
+        let runtime = host_runtime();
+        let own_id = runtime.lock().local_participant.id.clone();
+        let error = runtime
+            .remove_party_member(own_id)
+            .expect_err("the host ends the party instead of removing itself");
+        assert!(error.contains("end the party"));
+    }
+
+    #[test]
+    fn removing_a_member_who_is_not_seated_reports_it_honestly() {
+        let runtime = host_runtime();
+        join(&runtime, "device-a", "Ada");
+        // No live server in this test, so there is no membership handle: the
+        // error must still be a clear statement, never a silent success.
+        let error = runtime
+            .remove_party_member("device-a".into())
+            .expect_err("there is no party transport here");
+        assert!(
+            error.contains("no party"),
+            "the error names the real condition: {error}"
         );
     }
 }
