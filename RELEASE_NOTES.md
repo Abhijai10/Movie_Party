@@ -68,6 +68,17 @@ before: it is not implemented and cannot be enabled.
   one advertised the previous release's changes. A missing notes section now
   fails the release rather than publishing stale text.
 
+- **A download can now be verified.** Every release now carries a manifest naming
+  each installer with its SHA-256 and size, signed with an Ed25519 release key,
+  plus a `SHA256SUMS` file and a verification command
+  (`docs/RELEASE_INTEGRITY.md`). This is provenance, not platform trust: the
+  builds are still unsigned and unnotarized, and the notes say so. There is still
+  no automatic updater — nothing downloads or replaces an executable.
+- **A tag can no longer publish untested code.** `release.yml`, `build.yml` and
+  `rc-build.yml` now depend on a shared `release-gates` workflow (lint, tests,
+  production build, rustfmt, clippy, library tests), because `ci.yml` only runs
+  when dispatched by hand and never saw a tag push.
+
 ### Testing
 - **The test suite no longer reports passes it did not earn.** Tests that needed
   a real media runtime used to return early and report success without running a

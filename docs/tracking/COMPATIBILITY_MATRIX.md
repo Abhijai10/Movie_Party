@@ -34,3 +34,12 @@ working, on a named OS and date, with the failure half also handled.
    silently replaced by a black webview (`BATCH6` requirement 10).
 3. Each viewer plays in their own managed profile; accounts, entitlements and
    regions are never assumed shared (PRD §108).
+
+## M11B status (2026-12-11)
+
+No row changed in M11B. No real provider account was loaded against a packaged
+build in this milestone, so every non-YouTube provider row stays where it was:
+built, covered by automated tests where noted, and **not** live-verified. The
+YouTube row's dated evidence is from the October single-machine run and was not
+repeated. Treat this matrix as the maximum of what may be claimed, not as proof
+that a release plays on any given account.

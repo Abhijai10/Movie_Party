@@ -53,7 +53,10 @@ this machine. PRD phase references in brackets.
 | DLL integrity pinning | — | IMPLEMENTED AND VERIFIED | SHA-256 refusal in workflows (MP-046) |
 | Signing | 32 | PARTIALLY IMPLEMENTED | ad-hoc only (`signingIdentity: "-"`) |
 | Notarization | 32 | NOT IMPLEMENTED | needs Apple Developer ID (MP-014) |
-| Auto-updater | 32 | NOT IMPLEMENTED | no `tauri-plugin-updater` (MP-014) |
+| Auto-updater | 32 | NOT IMPLEMENTED (deliberate) | no `tauri-plugin-updater`; manual update with a signed manifest (`docs/RELEASE_INTEGRITY.md`) |
+| Signed release manifest | 32 | IMPLEMENTED AND VERIFIED (locally) | `scripts/release/manifest.mjs`: sign/verify exercised, tamper and unsigned cases refused; CI job wired (MP-063: needs the owner's key) |
+| Release test gates | — | IMPLEMENTED | `release-gates.yml` required by `release.yml`, `build.yml`, `rc-build.yml` (MP-062) |
+| Browser companion packaging | 12 | IMPLEMENTED (automated) | app binary serves native messaging; both manifests + Windows `HKCU` keys (MP-060); physical pairing outstanding |
 | Resilience/chaos suites | 28 | IMPLEMENTED AND VERIFIED (loopback) | chaos tests §103 |
 | 10 Mbps certification | 29 | NOT IMPLEMENTED | MP-023 |
 | Cross-platform regression pass | 30 | PARTIALLY IMPLEMENTED | CI green; no physical Windows/macOS pair run |

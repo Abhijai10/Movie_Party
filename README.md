@@ -4,6 +4,23 @@ Private two-person desktop cinema app for synchronized local media and provider 
 
 Movie Party V1 is governed by the locked specifications in `docs/core_docs/`.
 
+## Install (beta)
+
+- **macOS (Apple Silicon)** — the `.dmg` from the latest release. The build is
+  ad-hoc signed and **not notarized**, so the first launch asks you to confirm
+  (right-click → Open). Never disable Gatekeeper to run any app.
+- **Windows 10/11 x64** — the `-setup.exe` (per-user install), unsigned; check the
+  SHA-256 before running it past SmartScreen.
+- **Tailscale** is a separate download and a hard requirement for two devices:
+  Movie Party has no relay server.
+- Before installing, verify the download against the release's signed manifest —
+  `docs/RELEASE_INTEGRITY.md`.
+
+Per-platform status, browser support and what is still unverified:
+`docs/SUPPORTED_PLATFORMS.md`. Using it: `docs/USER_GUIDE.md`,
+`docs/TROUBLESHOOTING.md`. Honest gaps: `docs/KNOWN_LIMITATIONS.md`. How the app is
+put together: `docs/ARCHITECTURE.md`. Licence notices: `docs/LICENCE_NOTICES.md`.
+
 ## Development
 
 ```bash
