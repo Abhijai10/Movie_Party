@@ -54,6 +54,16 @@ describe("phone remote page", () => {
     expect(script).toContain("showOffline");
     expect(page).toContain("The desktop went quiet.");
   });
+
+  it("reads the fixture's page and script past the dev server's stale src-tauri cache", () => {
+    // The dev server does not watch src-tauri/, so it can keep serving a copy of
+    // these files from before the page was edited. Reading them without a unique
+    // query string rendered a page whose transport buttons had no data-action.
+    const fixture = readFileSync("src/test-ui/mobile-remote.fixture.ts", "utf8");
+    expect(fixture).toContain("const stamp = String(Date.now());");
+    expect(fixture).toContain('"/src-tauri/mobile-web/index.html?fixture=" + stamp');
+    expect(fixture).toContain('"/src-tauri/mobile-web/app.js?fixture=" + stamp');
+  });
 });
 
 describe("Settings › Mobile companion", () => {

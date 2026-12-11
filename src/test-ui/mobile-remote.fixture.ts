@@ -73,7 +73,11 @@ const view: MobileRoomView = {
 };
 
 async function main() {
-  const response = await fetch("/src-tauri/mobile-web/index.html");
+  // The dev server does not watch src-tauri/, so it can keep serving the copy of
+  // a page asset it cached before the page was edited. A unique query string on
+  // every read makes the fixture render the files as they are on disk.
+  const stamp = String(Date.now());
+  const response = await fetch("/src-tauri/mobile-web/index.html?fixture=" + stamp);
   const markup = await response.text();
   const parsed = new DOMParser().parseFromString(markup, "text/html");
   const remote = parsed.getElementById("remote");
@@ -136,10 +140,7 @@ async function main() {
     JSON.stringify({ token: "fixture-token", deviceId: "d1", deviceName: "Living room phone" }),
   );
   window.MOVIE_PARTY_REMOTE_FIXTURE = true;
-  // The dev server does not watch src-tauri/, so it can keep serving the
-  // transform it cached before the page was edited. A unique query string makes
-  // every fixture load read the file as it is on disk.
-  await loadScript("/src-tauri/mobile-web/app.js?fixture=" + String(Date.now()));
+  await loadScript("/src-tauri/mobile-web/app.js?fixture=" + stamp);
   const api = window.MoviePartyRemote;
   if (!api) throw new Error("phone remote fixture: app.js did not register");
   api.boot();
