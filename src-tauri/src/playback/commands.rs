@@ -9,12 +9,13 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
+use crate::media::player::native_surface::NativeVideoSurfaceState;
 use crate::media::quality::{AdvancedMode, ModeBudget, ModeGateReport, QualityMode, QualityTier};
 use crate::media::sharing::{ShareCandidate, ShareError, SharePolicy, SharePrivacyState};
 use crate::playback::advanced::{AdvancedCommand, AdvancedOutcome, AdvancedPlayback};
 use crate::playback::contract::AdapterKind;
 use crate::playback::measure::{self, Timing};
-use crate::playback::pip::PipState;
+use crate::playback::pip::{self, PipState, PipSupport};
 use crate::playback::subtitles::{SubtitlePresentation, SubtitleStyle};
 
 /// The height the UI reports for the media it is about to play. Until a room
@@ -234,6 +235,27 @@ impl PlaybackAdvancedState {
         Self::snapshot_of(&surfaces)
     }
 
+    /// The floating window could not open: leave PiP and say why. The panel
+    /// must never show an active PiP that has no window behind it.
+    pub fn refuse_picture_in_picture(
+        &self,
+        adapter: AdapterKind,
+        playing: bool,
+        error: pip::PipError,
+    ) -> PlaybackAdvancedSnapshot {
+        let mut surfaces = self.lock();
+        surfaces.playback.note_playback_state(playing);
+        let outcome = surfaces
+            .playback
+            .apply(Some(adapter), AdvancedCommand::ExitPictureInPicture);
+        self.record(&mut surfaces, outcome);
+        surfaces.last_refusal = Some(SurfaceRefusal {
+            code: error.code().to_string(),
+            reason: error.to_string(),
+        });
+        Self::snapshot_of(&surfaces)
+    }
+
     /// Share one local, unprotected file with the room, or refuse and say why.
     pub fn grant_share(
         &self,
@@ -344,11 +366,30 @@ pub fn set_playback_subtitle_style(
 #[tauri::command]
 pub fn set_playback_picture_in_picture(
     state: tauri::State<'_, PlaybackAdvancedState>,
+    surface: tauri::State<'_, NativeVideoSurfaceState>,
+    app: tauri::AppHandle,
     enabled: bool,
     adapter: AdapterKind,
     playing: bool,
 ) -> PlaybackAdvancedSnapshot {
-    state.set_picture_in_picture(enabled, adapter, playing)
+    let snapshot = state.set_picture_in_picture(enabled, adapter, playing);
+    // Refused upstream (not playing, unsupported adapter): nothing to move.
+    if snapshot.pip.active != enabled {
+        return snapshot;
+    }
+    // Web players run the page's own document PiP; only the native surface
+    // needs a floating window from us.
+    if pip::support_for(adapter) != PipSupport::NativeWindow {
+        return snapshot;
+    }
+    match surface.set_picture_in_picture(&app, enabled) {
+        Ok(()) => snapshot,
+        Err(error) => state.refuse_picture_in_picture(
+            adapter,
+            playing,
+            pip::PipError::Window(error.to_string()),
+        ),
+    }
 }
 
 #[tauri::command]
@@ -472,6 +513,26 @@ mod tests {
         assert!(entered.pip.active);
         let exited = state.set_picture_in_picture(false, AdapterKind::NativeLibmpv, true);
         assert!(!exited.pip.active);
+    }
+
+    #[test]
+    fn a_pip_window_that_cannot_open_leaves_no_active_claim() {
+        let state = state();
+        let entered = state.set_picture_in_picture(true, AdapterKind::NativeLibmpv, true);
+        assert!(entered.pip.active);
+
+        let refused = state.refuse_picture_in_picture(
+            AdapterKind::NativeLibmpv,
+            true,
+            pip::PipError::Window("no native video surface is attached".to_string()),
+        );
+        assert!(
+            !refused.pip.active,
+            "a panel must not claim PiP without a window"
+        );
+        let refusal = refused.last_refusal.expect("refusal");
+        assert_eq!(refusal.code, pip::FAILURE_PIP_WINDOW);
+        assert!(refusal.reason.contains("no native video surface"));
     }
 
     #[test]

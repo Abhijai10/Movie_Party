@@ -22,6 +22,7 @@ use crate::playback::contract::AdapterKind;
 pub const FAILURE_PIP_UNSUPPORTED: &str = "MP-PIP-001";
 pub const FAILURE_PIP_NOT_PLAYING: &str = "MP-PIP-002";
 pub const FAILURE_PIP_ROUTE_CHANGED: &str = "MP-PIP-003";
+pub const FAILURE_PIP_WINDOW: &str = "MP-PIP-004";
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PipError {
@@ -31,6 +32,8 @@ pub enum PipError {
     NotPlaying,
     #[error("{FAILURE_PIP_ROUTE_CHANGED}: the room's route changed, so PiP was closed")]
     RouteChanged,
+    #[error("{FAILURE_PIP_WINDOW}: the picture-in-picture window could not open: {0}")]
+    Window(String),
 }
 
 impl PipError {
@@ -39,6 +42,7 @@ impl PipError {
             PipError::Unsupported => FAILURE_PIP_UNSUPPORTED,
             PipError::NotPlaying => FAILURE_PIP_NOT_PLAYING,
             PipError::RouteChanged => FAILURE_PIP_ROUTE_CHANGED,
+            PipError::Window(_) => FAILURE_PIP_WINDOW,
         }
     }
 }
@@ -237,5 +241,14 @@ mod tests {
         let state = PipState::default();
         assert!(state.reports_position);
         assert!(state.closes_on_route_change);
+    }
+
+    #[test]
+    fn a_window_failure_carries_its_own_code_and_reason() {
+        let error = PipError::Window("no native video surface is attached".to_string());
+        assert_eq!(error.code(), FAILURE_PIP_WINDOW);
+        let message = error.to_string();
+        assert!(message.contains("could not open"));
+        assert!(message.contains("no native video surface"));
     }
 }

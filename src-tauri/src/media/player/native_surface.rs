@@ -206,12 +206,130 @@ impl NativeVideoSurfaceState {
         webview_opaque(&webview);
         Ok(())
     }
+
+    #[cfg(target_os = "macos")]
+    const PIP_WINDOW_LABEL: &'static str = "pip";
+
+    /// Float the attached native surface in its own always-on-top window.
+    /// Web players keep their own document PiP; only this native path needs a
+    /// window from the desktop shell, and the coordinator keeps owning the
+    /// timeline, so the same playhead continues in the floating window.
+    #[cfg(target_os = "macos")]
+    pub fn set_picture_in_picture(
+        &self,
+        app: &AppHandle,
+        enabled: bool,
+    ) -> Result<(), PlayerError> {
+        let inner = self.inner.clone();
+        let events = self.inner.clone();
+        let app = app.clone();
+        let worker = app.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.run_on_main_thread(move || {
+            let app = worker;
+            let outcome = (|| -> Result<(), PlayerError> {
+                let mut guard = inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !enabled {
+                    let window = match guard.as_mut() {
+                        Some(surface) => surface.take_pip_window(),
+                        None => None,
+                    };
+                    // Close after the lock is released: window events may
+                    // re-enter this state from the same thread.
+                    drop(guard);
+                    if let Some(window) = window {
+                        let _ = window.close();
+                    }
+                    return Ok(());
+                }
+                if guard.is_none() {
+                    return Err(PlayerError::NativeSurfaceUnavailable {
+                        reason: "no native video surface is attached".to_string(),
+                    });
+                }
+                let window = match app.get_window(Self::PIP_WINDOW_LABEL) {
+                    Some(window) => window,
+                    None => tauri::window::WindowBuilder::new(&app, Self::PIP_WINDOW_LABEL)
+                        .title("Movie Party — Picture in picture")
+                        .inner_size(480.0, 270.0)
+                        .decorations(false)
+                        .resizable(true)
+                        .always_on_top(true)
+                        .shadow(true)
+                        .build()
+                        .map_err(|error| PlayerError::NativeSurfaceUnavailable {
+                            reason: format!("picture-in-picture window: {error}"),
+                        })?,
+                };
+                // A user-closed window puts the movie back under the UI
+                // instead of leaving a hole in the main window.
+                let watcher = events.clone();
+                window.on_window_event(move |event| {
+                    if matches!(event, tauri::WindowEvent::Destroyed) {
+                        let mut guard = watcher
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if let Some(surface) = guard.as_mut() {
+                            surface.restore_from_pip();
+                        }
+                    }
+                });
+                let surface = guard.as_mut().expect("checked above");
+                match surface.enter_pip(&window) {
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        surface.restore_from_pip();
+                        drop(guard);
+                        let _ = window.close();
+                        Err(error)
+                    }
+                }
+            })();
+            let _ = sender.send(outcome);
+        })
+        .map_err(|error| PlayerError::NativeSurfaceUnavailable {
+            reason: error.to_string(),
+        })?;
+        receiver
+            .recv()
+            .map_err(|_| PlayerError::NativeSurfaceUnavailable {
+                reason: "the picture-in-picture worker stopped".to_string(),
+            })?
+    }
+
+    /// Windows keeps the child-HWND surface; a floating window is not wired
+    /// there yet, so PiP is refused instead of claiming a window that does
+    /// not exist.
+    #[cfg(not(target_os = "macos"))]
+    pub fn set_picture_in_picture(
+        &self,
+        _app: &AppHandle,
+        _enabled: bool,
+    ) -> Result<(), PlayerError> {
+        Err(PlayerError::NativeSurfaceUnavailable {
+            reason: "the picture-in-picture window is not wired on this platform".to_string(),
+        })
+    }
 }
 
 #[cfg(target_os = "macos")]
 struct PlatformSurface {
     view: *mut std::ffi::c_void,
     layer: *mut std::ffi::c_void,
+    /// The WKWebView view; the video sits below it in the shared superview.
+    host_view: *mut std::ffi::c_void,
+    /// Where the view lived before it moved into the floating window.
+    restore: Option<PipRestore>,
+    /// The always-on-top window while picture-in-picture is active.
+    pip_window: Option<tauri::Window>,
+}
+
+#[cfg(target_os = "macos")]
+struct PipRestore {
+    parent: *mut std::ffi::c_void,
+    frame: NsRect,
 }
 
 #[cfg(target_os = "macos")]
@@ -282,7 +400,13 @@ impl PlatformSurface {
                         });
                     }
                     msg_void(layer, "retain");
-                    *current = Some(Self { view, layer });
+                    *current = Some(Self {
+                        view,
+                        layer,
+                        host_view: webview_view,
+                        restore: None,
+                        pip_window: None,
+                    });
                     current
                         .as_mut()
                         .ok_or_else(|| PlayerError::NativeSurfaceUnavailable {
@@ -290,15 +414,109 @@ impl PlatformSurface {
                         })?
                 }
             };
-            msg_void_rect(surface.view, "setFrame:", native_frame);
+            surface.host_view = webview_view;
+            // While picture-in-picture owns the view, main-window bounds must
+            // not pull it back to the full-screen frame.
+            if surface.pip_window.is_none() {
+                msg_void_rect(surface.view, "setFrame:", native_frame);
+            }
             Ok(surface.layer as usize)
         }
     }
 
-    fn detach(self, webview: tauri::webview::PlatformWebview) {
+    /// Move the same NSView into the floating window. libmpv keeps painting
+    /// the identical layer, so the playhead does not restart or jump.
+    fn enter_pip(&mut self, window: &tauri::Window) -> Result<(), PlayerError> {
+        if self.pip_window.is_some() {
+            let _ = window.set_focus();
+            return Ok(());
+        }
+        unsafe {
+            let ns_window =
+                window
+                    .ns_window()
+                    .map_err(|error| PlayerError::NativeSurfaceUnavailable {
+                        reason: format!("picture-in-picture window: {error}"),
+                    })?;
+            if ns_window.is_null() {
+                return Err(PlayerError::NativeSurfaceUnavailable {
+                    reason: "picture-in-picture window has no NSWindow".to_string(),
+                });
+            }
+            let content = msg_id(ns_window, "contentView");
+            if content.is_null() {
+                return Err(PlayerError::NativeSurfaceUnavailable {
+                    reason: "picture-in-picture window has no content view".to_string(),
+                });
+            }
+            if self.restore.is_none() {
+                self.restore = Some(PipRestore {
+                    parent: msg_id(self.view, "superview"),
+                    frame: msg_rect(self.view, "frame"),
+                });
+            }
+            msg_void(self.view, "removeFromSuperview");
+            msg_void_id(content, "addSubview:", self.view);
+            msg_void_rect(self.view, "setFrame:", msg_rect(content, "bounds"));
+            // NSViewWidthSizable | NSViewHeightSizable: the movie follows the
+            // window as the user resizes it.
+            msg_void_usize(self.view, "setAutoresizingMask:", 18);
+            if let Ok(nscolor) = class("NSColor") {
+                let black = msg_id(nscolor, "blackColor");
+                if !black.is_null() {
+                    msg_void_id(ns_window, "setBackgroundColor:", black);
+                }
+            }
+            msg_void_id(ns_window, "makeKeyAndOrderFront:", std::ptr::null_mut());
+            // The UI webview is uncovered again, so its opaque background is
+            // safe to restore; the video now lives in the floating window.
+            set_wkwebview_background_transparency(self.host_view, false);
+        }
+        self.pip_window = Some(window.clone());
+        Ok(())
+    }
+
+    /// Put the view back under the transparent webview at its saved frame.
+    /// Idempotent: a `Destroyed` event after `exit_pip` is a no-op.
+    fn restore_from_pip(&mut self) {
+        if self.pip_window.is_none() && self.restore.is_none() {
+            return;
+        }
+        unsafe {
+            msg_void(self.view, "removeFromSuperview");
+            if let Some(saved) = self.restore.take() {
+                if !saved.parent.is_null() {
+                    msg_void_id_isize_id(
+                        saved.parent,
+                        "addSubview:positioned:relativeTo:",
+                        self.view,
+                        -1,
+                        self.host_view,
+                    );
+                }
+                msg_void_rect(self.view, "setFrame:", saved.frame);
+            }
+            msg_void_usize(self.view, "setAutoresizingMask:", 0);
+            set_wkwebview_background_transparency(self.host_view, true);
+        }
+        self.pip_window = None;
+    }
+
+    /// Restore the view and hand the window to the caller, so it can be
+    /// closed after the state lock is released.
+    fn take_pip_window(&mut self) -> Option<tauri::Window> {
+        let window = self.pip_window.take();
+        self.restore_from_pip();
+        window
+    }
+
+    fn detach(mut self, webview: tauri::webview::PlatformWebview) {
         unsafe {
             msg_void(self.layer, "release");
             msg_void(self.view, "removeFromSuperview");
+            if let Some(window) = self.pip_window.take() {
+                let _ = window.close();
+            }
             // Restore the opaque webview background (crash-safe KVC path).
             set_wkwebview_background_transparency(webview.inner(), false);
             msg_void(self.view, "release");
@@ -749,6 +967,12 @@ unsafe fn msg_void(target: *mut std::ffi::c_void, name: &'static str) {
 #[cfg(target_os = "macos")]
 unsafe fn msg_void_bool(target: *mut std::ffi::c_void, name: &'static str, value: bool) {
     let f: extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, bool) =
+        std::mem::transmute(objc_msgSend as *const ());
+    f(target, selector(name), value);
+}
+#[cfg(target_os = "macos")]
+unsafe fn msg_void_usize(target: *mut std::ffi::c_void, name: &'static str, value: usize) {
+    let f: extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, usize) =
         std::mem::transmute(objc_msgSend as *const ());
     f(target, selector(name), value);
 }
