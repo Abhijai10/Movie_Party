@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>M11A bridge contract harness</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --ink: #191713;
+        --paper: #faf8f4;
+        --accent: #b4471f;
+        --line: #d9d2c7;
+      }
+      body {
+        margin: 0;
+        padding: 32px;
+        background: var(--paper);
+        color: var(--ink);
+        font-family: ui-sans-serif, system-ui, sans-serif;
+        font-size: 16px;
+        line-height: 1.5;
+      }
+      main {
+        max-width: 72ch;
+      }
+      h1 {
+        margin: 0 0 12px;
+        font-size: 22px;
+        line-height: 1.25;
+      }
+      .note {
+        margin: 0 0 16px;
+      }
+      code {
+        font-family: ui-monospace, monospace;
+        font-size: 0.9em;
+      }
+      .status {
+        margin: 0 0 16px;
+        padding: 10px 14px;
+        border-left: 3px solid var(--accent);
+        font-weight: 600;
+      }
+      .log {
+        margin: 0 0 20px;
+        padding: 12px 14px;
+        min-height: 6em;
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        background: #fff;
+        font-family: ui-monospace, monospace;
+        font-size: 13px;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+      .bridge-frame {
+        width: 100%;
+        height: 240px;
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        background: #000;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>M11A live harness: YouTube bridge contract</h1>
+      <p class="note">
+        Runs <code>/src/youtube/bridge.html</code> unmodified from a null-origin
+        frame (the origin the desktop WebView parent presents) and renders the
+        report fields the app's own guard accepts. This host's browser cannot
+        reach youtube.com, so the report shows <code>error: 1001</code> and no
+        metadata; that is the contract output here, not a stubbed pass.
+      </p>
+      <p id="harness-status" class="status">Waiting for the bridge's first report.</p>
+      <pre id="harness-log" class="log" aria-live="polite"></pre>
+    </main>
+    <iframe
+      id="bridge"
+      class="bridge-frame"
+      sandbox="allow-scripts"
+      title="YouTube bridge player"
+    ></iframe>
+    <script type="module" src="/src/test-ui/m11a-live-harness.fixture.ts"></script>
+  </body>
+</html>
