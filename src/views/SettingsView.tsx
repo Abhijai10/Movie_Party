@@ -5,6 +5,7 @@ import { ArrowLeft, Download, RotateCcw } from "lucide-react";
 import { CinemaButton } from "../components/mp/CinemaButton";
 import { CompanionSettings } from "./CompanionSettings";
 import { MobileCompanionSettings } from "./MobileCompanionSettings";
+import { PlaybackPersonalizationPanel } from "../components/mp/PlaybackPersonalizationPanel";
 import {
   announceCallDevicePreferences,
   enumerateCallDevices,
@@ -555,7 +556,6 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
 
           {section === "playback" ? (
             <div data-testid="settings-playback">
-              <Row label="Subtitle preference" hint="Chosen per-title in the player" />
               <Row label="Preferred audio track" hint="Chosen per-title in the player" />
               <Row label="Default volume">
                 {`${String(Math.round(snapshot.player.volume * 100))}%`}
@@ -569,6 +569,12 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
               >
                 <span className="text-sky-200/80">Always on</span>
               </Row>
+              <div className="mt-6 border-t border-white/[0.06] pt-6">
+                <PlaybackPersonalizationPanel
+                  adapter={snapshot.playback.adapter}
+                  playing={snapshot.playback.lifecycle === "playing"}
+                />
+              </div>
             </div>
           ) : null}
 

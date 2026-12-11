@@ -2158,3 +2158,142 @@ export async function searchSocial(
     throw socialCommandError("search_social", error);
   }
 }
+
+/** M15: a subtitle style as the desktop stores and applies it. */
+export type SubtitleStyle = {
+  fontScale: number;
+  positionPercent: number;
+  backgroundOpacity: number;
+  outline: number;
+  bold: boolean;
+};
+
+/** M15: one advanced mode and whether measurement has earned its default. */
+export type AdvancedModeGate = {
+  mode: "adaptiveQuality" | "authorizedTranscode" | "pictureInPicture" | "unprotectedSharing";
+  enabledByDefault: boolean;
+  evidence: {
+    latencyP95Ms: number;
+    cpuDeltaPercent: number;
+    bandwidthBps: number;
+    driftMs: number;
+    samples: number;
+  } | null;
+};
+
+export type AdvancedModeBudget = {
+  mode: AdvancedModeGate["mode"];
+  maxLatencyP95Ms: number;
+  maxCpuDeltaPercent: number;
+  maxDriftMs: number;
+  minSamples: number;
+};
+
+/** M15: the whole advanced-playback state, as the panel renders it. */
+export type PlaybackAdvancedSnapshot = {
+  qualityMode: "original" | "adaptive" | { fixed: string };
+  qualityTier: string;
+  sourceHeight: number;
+  ladder: string[];
+  subtitles: {
+    active: boolean;
+    format: "plain" | "ass" | "bitmap" | null;
+    language: string | null;
+    style: SubtitleStyle;
+  };
+  pip: {
+    active: boolean;
+    adapter: string | null;
+    reportsPosition: boolean;
+    closesOnRouteChange: boolean;
+  };
+  sharing: {
+    sharing: boolean;
+    active: { fingerprint: string; displayName: string; grantedAtMs: number } | null;
+    history: Array<{ fingerprint: string; displayName: string; grantedAtMs: number }>;
+  };
+  modes: AdvancedModeGate[];
+  budgets: AdvancedModeBudget[];
+  lastRefusal: { code: string; reason: string } | null;
+};
+
+export type PlaybackMeasurementReport = {
+  quality: { samples: number; p95Us: number; maxUs: number };
+  subtitles: { samples: number; p95Us: number; maxUs: number };
+  pictureInPicture: { samples: number; p95Us: number; maxUs: number };
+  withinBudget: Array<AdvancedModeGate["mode"]>;
+};
+
+export type PlaybackAdapter = AppSnapshot["playback"]["adapter"];
+
+/** M15: read the room's advanced playback state. */
+export async function getPlaybackAdvancedSnapshot(): Promise<PlaybackAdvancedSnapshot> {
+  return invoke<PlaybackAdvancedSnapshot>("playback_advanced_snapshot");
+}
+
+/** M15: tell the advanced surfaces what the room is about to play. */
+export async function notePlaybackAdvancedSource(
+  sourceHeight: number,
+  adapter: PlaybackAdapter,
+): Promise<PlaybackAdvancedSnapshot> {
+  return invoke<PlaybackAdvancedSnapshot>("note_playback_advanced_source", {
+    sourceHeight,
+    adapter,
+  });
+}
+
+/** M15: "original" (the default) or "adaptive" (only with measured evidence). */
+export async function setPlaybackQualityMode(
+  mode: "original" | "adaptive",
+): Promise<PlaybackAdvancedSnapshot> {
+  return invoke<PlaybackAdvancedSnapshot>("set_playback_quality_mode", { mode });
+}
+
+/** M15: hold one tier explicitly; "original" returns the file as it is. */
+export async function setPlaybackQualityTier(
+  tier: string,
+  adapter: PlaybackAdapter,
+): Promise<PlaybackAdvancedSnapshot> {
+  return invoke<PlaybackAdvancedSnapshot>("set_playback_quality_tier", { tier, adapter });
+}
+
+/** M15: apply a subtitle style on the surface that owns the picture. */
+export async function setPlaybackSubtitleStyle(
+  style: SubtitleStyle,
+  adapter: PlaybackAdapter,
+): Promise<PlaybackAdvancedSnapshot> {
+  return invoke<PlaybackAdvancedSnapshot>("set_playback_subtitle_style", { style, adapter });
+}
+
+/** M15: enter or leave picture-in-picture for the playing surface. */
+export async function setPlaybackPictureInPicture(
+  enabled: boolean,
+  adapter: PlaybackAdapter,
+  playing: boolean,
+): Promise<PlaybackAdvancedSnapshot> {
+  return invoke<PlaybackAdvancedSnapshot>("set_playback_picture_in_picture", {
+    enabled,
+    adapter,
+    playing,
+  });
+}
+
+/** M15: share one local, unprotected file with the room. */
+export async function grantPlaybackShare(candidate: {
+  fingerprint: string;
+  displayName: string;
+  origin: "localFile" | "remote";
+  protection: "unprotected" | "protected" | "unknown";
+}): Promise<PlaybackAdvancedSnapshot> {
+  return invoke<PlaybackAdvancedSnapshot>("grant_playback_share", { candidate });
+}
+
+/** M15: stop sharing immediately; the audit trail keeps the grant. */
+export async function revokePlaybackShare(): Promise<PlaybackAdvancedSnapshot> {
+  return invoke<PlaybackAdvancedSnapshot>("revoke_playback_share");
+}
+
+/** M15: measure the decision paths this machine can measure. */
+export async function runPlaybackMeasurement(): Promise<PlaybackMeasurementReport> {
+  return invoke<PlaybackMeasurementReport>("run_playback_measurement");
+}

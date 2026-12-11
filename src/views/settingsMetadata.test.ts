@@ -1,6 +1,15 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { metadataDisplay, UNKNOWN_METADATA } from "./settingsMetadata";
 import type { AppMetadataInfo } from "../backend/appRuntime";
+import {
+  DEFAULT_PERSONALIZATION,
+  DEFAULT_SUBTITLE_STYLE,
+  adaptiveAllowed,
+  clampSubtitleStyle,
+  parsePersonalization,
+  subtitleZoneFraction,
+} from "../playback/personalization";
 
 /**
  * Regression guard for the Settings "App version" defect: the row used to
@@ -38,5 +47,74 @@ describe("settings metadata rows", () => {
   it("never renders an empty version row", () => {
     expect(metadataDisplay(REAL).appVersion.length).toBeGreaterThan(0);
     expect(metadataDisplay(null).appVersion.length).toBeGreaterThan(0);
+  });
+});
+
+/**
+ * M15: the Playback panel's contract.
+ *
+ * SettingsView is not renderable without a live Tauri app, and the panel's
+ * behaviour lives in Rust (commands, gate, refusals). What can be pinned here
+ * is the wiring: the panel is mounted with the room's own adapter and playback
+ * state, it talks to the real commands rather than local state, adaptive
+ * quality is offered only when the measurement gate opened it, and the
+ * device-side preferences are the same defaults the Rust side uses.
+ */
+describe("playback personalisation wiring", () => {
+  const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
+
+  it("mounts the panel inside the Playback section with the room's adapter and lifecycle", () => {
+    const settings = read("./SettingsView.tsx");
+    expect(settings).toContain('from "../components/mp/PlaybackPersonalizationPanel"');
+    expect(settings).toContain("<PlaybackPersonalizationPanel");
+    expect(settings).toContain("adapter={snapshot.playback.adapter}");
+    expect(settings).toContain('playing={snapshot.playback.lifecycle === "playing"}');
+  });
+
+  it("drives the real commands instead of keeping state to itself", () => {
+    const panel = read("../components/mp/PlaybackPersonalizationPanel.tsx");
+    for (const command of [
+      "getPlaybackAdvancedSnapshot",
+      "setPlaybackQualityMode",
+      "setPlaybackQualityTier",
+      "setPlaybackSubtitleStyle",
+      "setPlaybackPictureInPicture",
+      "grantPlaybackShare",
+      "revokePlaybackShare",
+      "runPlaybackMeasurement",
+    ]) {
+      expect(panel).toContain(command);
+    }
+    const backend = read("../backend/appRuntime.ts");
+    for (const command of [
+      "playback_advanced_snapshot",
+      "set_playback_quality_mode",
+      "set_playback_subtitle_style",
+      "set_playback_picture_in_picture",
+      "grant_playback_share",
+      "revoke_playback_share",
+      "run_playback_measurement",
+    ]) {
+      expect(backend).toContain(command);
+    }
+  });
+
+  it("offers adaptive quality only when the measurement gate opened it", () => {
+    expect(adaptiveAllowed([{ mode: "adaptiveQuality", enabledByDefault: false }])).toBe(false);
+    expect(adaptiveAllowed([{ mode: "adaptiveQuality", enabledByDefault: true }])).toBe(true);
+    const panel = read("../components/mp/PlaybackPersonalizationPanel.tsx");
+    expect(panel).toContain("disabled={busy || !adaptiveOpen}");
+    expect(panel).toContain("off until measured");
+  });
+
+  it("defaults to original quality and clamps what it stores", () => {
+    expect(DEFAULT_PERSONALIZATION.qualityMode).toBe("original");
+    expect(clampSubtitleStyle({ ...DEFAULT_SUBTITLE_STYLE, fontScale: 9 }).fontScale).toBe(2);
+    expect(parsePersonalization("{broken")).toEqual(DEFAULT_PERSONALIZATION);
+  });
+
+  it("reserves no chat zone while nothing is showing", () => {
+    expect(subtitleZoneFraction(false, 2)).toBe(0);
+    expect(subtitleZoneFraction(true, 1)).toBeCloseTo(0.15, 5);
   });
 });
