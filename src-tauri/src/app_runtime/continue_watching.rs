@@ -51,9 +51,7 @@ fn interrupted_candidate(state: &AppRuntimeState, now_ms: i64) -> Option<Continu
         .filter(|duration| *duration > 0);
     let participants: Vec<String> = {
         let mut names = vec![state.local_participant.display_name.clone()];
-        if let Some(peer) = &state.peer_participant {
-            names.push(peer.display_name.clone());
-        }
+        names.extend(state.peers.iter().map(|peer| peer.display_name.clone()));
         names
     };
     let (media_id, media_title, source_kind, source_url) = match &state.media {

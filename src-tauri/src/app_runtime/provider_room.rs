@@ -203,7 +203,7 @@ impl AppRuntime {
         state.commit_scheduled_for = None;
         state.committed_playback = None;
         state.local_participant.media_ready = false;
-        if let Some(peer) = &mut state.peer_participant {
+        for peer in state.peers.iter_mut() {
             peer.media_ready = false;
         }
         state.sync.strict_sync_paused = true;
@@ -338,9 +338,9 @@ impl AppRuntime {
                 peer_state: if !state.network.connected {
                     ContentLoadingState::Error
                 } else if state
-                    .peer_participant
-                    .as_ref()
-                    .is_some_and(|p| p.media_ready)
+                    .peers
+                    .iter()
+                    .any(|participant| participant.connected && participant.media_ready)
                 {
                     ContentLoadingState::PlaybackReady
                 } else {
@@ -430,7 +430,7 @@ impl AppRuntime {
                         && (state.room_state == RoomState::Playing
                             || state.provider_verifying.is_some());
                     if !peer_ready {
-                        if let Some(peer) = &mut state.peer_participant {
+                        for peer in state.peers.iter_mut() {
                             peer.media_ready = false;
                         }
                     }

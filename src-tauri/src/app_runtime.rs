@@ -5,6 +5,7 @@ pub mod onboarding;
 mod provider_chooser;
 mod provider_playback;
 mod provider_room;
+pub mod roster;
 pub mod social;
 pub mod tailscale_access;
 pub mod youtube;
@@ -178,6 +179,7 @@ impl Default for AppSnapshot {
                 guest_buffer_ahead_ms: 0,
                 percent: 0,
                 buffering_participant: None,
+                buffering_participants: Vec::new(),
             },
             sync: SyncSnapshot {
                 room_state: "CREATED".to_string(),
@@ -266,6 +268,11 @@ pub struct BufferSnapshot {
     pub guest_buffer_ahead_ms: u64,
     pub percent: u8,
     pub buffering_participant: Option<String>,
+    /// M13: every member currently short of buffer, in roster order. The
+    /// singular `buffering_participant` above is kept for older UI paths and is
+    /// the first entry here.
+    #[serde(default)]
+    pub buffering_participants: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -480,6 +487,11 @@ impl Default for PlayerSnapshot {
 /// discarded in another. Protocol and storage limits elsewhere stay byte-based
 /// on purpose; only this user-visible rule is character-counted.
 const MAX_DISPLAY_NAME_CHARS: usize = 40;
+/// The buffer the host requires before it will start (or resume) the room for
+/// everyone. Named because M13's group blame uses the same threshold the
+/// PLAY prepare uses, so "who is buffering" and "who is holding the start" can
+/// never disagree.
+const READY_MINIMUM_BUFFER_MS: u64 = 5_000;
 
 /// Canonical wire name for a failed player.
 ///
@@ -627,11 +639,12 @@ struct AppRuntimeState {
     room_state: RoomState,
     sync_coordinator: Arc<Mutex<LocalSyncCoordinator>>,
     local_participant: ParticipantSnapshot,
-    peer_participant: Option<ParticipantSnapshot>,
+    /// M13: everyone else in the room, in join order. V1 kept a single
+    /// `Option<ParticipantSnapshot>` because the transport seated one guest;
+    /// the roster is what makes a group session addressable per member.
+    peers: roster::PeerRoster,
     #[allow(dead_code)]
     local_readiness: ParticipantReadiness,
-    #[allow(dead_code)]
-    peer_readiness: Option<ParticipantReadiness>,
     media: Option<MediaManifest>,
     /// the host's local media path. The play gate
     /// re-checks existence — a moved/renamed file fires the modeled
@@ -1135,9 +1148,8 @@ impl AppRuntime {
                         microphone_enabled: false,
                         buffer_ahead_ms: 0,
                     },
-                    peer_participant: None,
+                    peers: roster::PeerRoster::new(),
                     local_readiness: ParticipantReadiness::ready(0),
-                    peer_readiness: None,
                     media: None,
                     local_media_path: None,
                     provider_shared_attempts: std::collections::HashMap::new(),
@@ -1146,6 +1158,7 @@ impl AppRuntime {
                         guest_buffer_ahead_ms: 0,
                         percent: 0,
                         buffering_participant: None,
+                        buffering_participants: Vec::new(),
                     },
                     sync: SyncSnapshot {
                         room_state: "CREATED".to_string(),
@@ -3271,6 +3284,7 @@ impl AppRuntime {
             guest_buffer_ahead_ms: 0,
             percent: 0,
             buffering_participant: None,
+            buffering_participants: Vec::new(),
         };
         state.network.connected = false;
         state.network.path = "Not connected".to_string();
@@ -3775,6 +3789,7 @@ impl AppRuntime {
                 guest_buffer_ahead_ms: 0,
                 percent: 0,
                 buffering_participant: None,
+                buffering_participants: Vec::new(),
             };
             state.sync = SyncSnapshot {
                 room_state: "CREATED".to_string(),
@@ -3864,7 +3879,10 @@ impl AppRuntime {
             state.invite = Some(invite.clone());
             state.client = Some(client);
             state.local_participant.role = "Guest".to_string();
-            state.peer_participant = Some(ParticipantSnapshot {
+            // A guest's roster always has exactly one member: its host. Joining
+            // replaces any roster left over from a previous room.
+            state.peers.clear();
+            state.peers.upsert(ParticipantSnapshot {
                 id: invite.host_device_id.clone(),
                 display_name: auth_accept.host_display_name,
                 role: "Host".to_string(),
@@ -4014,7 +4032,7 @@ impl AppRuntime {
                 ..
             } => {
                 let mut state = self.lock();
-                state.peer_participant = Some(ParticipantSnapshot {
+                state.peers.upsert(ParticipantSnapshot {
                     id: device_id.clone(),
                     display_name,
                     role: "Guest".to_string(),
@@ -4025,7 +4043,11 @@ impl AppRuntime {
                     buffer_ahead_ms: 0,
                 });
                 state.network.connected = true;
-                state.network.path = "Guest authenticated over QUIC".to_string();
+                state.network.path = if state.peers.len() > 1 {
+                    format!("{} members authenticated over QUIC", state.peers.len())
+                } else {
+                    "Guest authenticated over QUIC".to_string()
+                };
                 // Batch 9: this is the only event allowed to make the wizard say
                 // Connected — the guest's join secret, device id and signature
                 // just verified. A tailnet status entry is not this.
@@ -4058,26 +4080,26 @@ impl AppRuntime {
                 }
                 let is_ours = {
                     let state = self.lock();
-                    state
-                        .peer_participant
-                        .as_ref()
-                        .map(|p| p.id == device_id)
-                        .unwrap_or(false)
+                    state.peers.get(&device_id).is_some()
                 };
                 if is_ours {
-                    let _ = Self::apply_disconnect(&self.inner);
+                    let _ = Self::apply_peer_disconnect(&self.inner, &device_id);
                 }
             }
             QuicHostEvent::GuestReadyState {
+                broadcaster_device_id,
                 coordinator_ready,
                 coordinator_buffer_ahead_ms,
                 ..
             } => {
                 let mut state = self.lock();
-                if let Some(peer) = &mut state.peer_participant {
-                    peer.media_ready = coordinator_ready;
+                // M13: readiness is attributed to the member that reported it.
+                // An unknown device id is ignored rather than creating a
+                // phantom participant.
+                if let Some(member) = state.peers.get_mut(&broadcaster_device_id) {
+                    member.media_ready = coordinator_ready;
                     if coordinator_ready {
-                        peer.buffer_ahead_ms = coordinator_buffer_ahead_ms;
+                        member.buffer_ahead_ms = coordinator_buffer_ahead_ms;
                     }
                 }
             }
@@ -4684,7 +4706,9 @@ impl AppRuntime {
         {
             let mut state = self.lock();
             state.client = Some(client);
-            if let Some(peer) = &mut state.peer_participant {
+            // A guest's roster holds exactly its host, so the reconnect path
+            // refreshes that single entry rather than guessing among members.
+            if let Some(peer) = state.peers.sole_mut() {
                 peer.connected = true;
                 peer.display_name = auth_accept.host_display_name;
             }
@@ -4706,11 +4730,44 @@ impl AppRuntime {
         Ok(())
     }
 
+    /// M13: one member's transport dropped. The group keeps playing when other
+    /// members are still connected; the room only goes to the reconnect/ended
+    /// path when nobody is left, which for a two-person party is exactly the V1
+    /// behaviour.
+    fn apply_peer_disconnect(inner: &Arc<RuntimeInner>, device_id: &str) -> Result<(), ()> {
+        let remaining = {
+            let mut state = inner.lock();
+            if let Some(member) = state.peers.get_mut(device_id) {
+                member.connected = false;
+                member.media_ready = false;
+            }
+            let remaining = state.peers.connected_count();
+            if remaining > 0 {
+                state.network.path = if remaining == 1 {
+                    "1 member still connected".to_string()
+                } else {
+                    format!("{remaining} members still connected")
+                };
+                // A departing member's pending answer is no longer awaited by
+                // the coordinator (it reports readiness per member); playback
+                // for everyone else stays exactly as the coordinator holds it.
+                sync_room_snapshot(&mut state);
+                let snapshot = snapshot_from_state(&state);
+                drop(state);
+                inner.emit(snapshot);
+            }
+            remaining
+        };
+
+        if remaining > 0 {
+            return Ok(());
+        }
+        Self::apply_disconnect(inner)
+    }
+
     fn apply_disconnect(inner: &Arc<RuntimeInner>) -> Result<(), ()> {
         let mut state = inner.lock();
-        if let Some(peer) = &mut state.peer_participant {
-            peer.connected = false;
-        }
+        state.peers.mark_all_disconnected();
         state.network.connected = false;
         state.network.path = "Peer disconnected".to_string();
         let _ = state
@@ -5248,11 +5305,25 @@ impl AppRuntime {
                     state.buffer.buffering_participant = if sender == &state.local_participant.id {
                         Some(state.local_participant.display_name.clone())
                     } else {
-                        state
-                            .peer_participant
-                            .as_ref()
-                            .map(|p| p.display_name.clone())
+                        state.peers.get(sender).map(|p| p.display_name.clone())
                     };
+                    // M13: blame is a set, not one slot — in a group more than
+                    // one member can be short of buffer at the same time.
+                    let mut buffering = Vec::new();
+                    if buffer_ahead_ms < READY_MINIMUM_BUFFER_MS {
+                        if let Some(name) = state.buffer.buffering_participant.clone() {
+                            buffering.push(name);
+                        }
+                    }
+                    for member in state.peers.iter() {
+                        if member.connected
+                            && member.buffer_ahead_ms < READY_MINIMUM_BUFFER_MS
+                            && !buffering.contains(&member.display_name)
+                        {
+                            buffering.push(member.display_name.clone());
+                        }
+                    }
+                    state.buffer.buffering_participants = buffering;
                     state.buffer.guest_buffer_ahead_ms = buffer_ahead_ms;
                     let room_state = state
                         .sync_coordinator
@@ -5313,11 +5384,20 @@ impl AppRuntime {
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .apply_coordinator_state(host_ready, guest_ready, &coordinator_play_state);
                     // Peer readiness mirrors the coordinator's genuine flags:
-                    // the host reflects the guest's ready, the guest reflects
+                    // the host reflects the members' ready, the guest reflects
                     // the host's ready. Never fabricated locally.
                     let is_host = Self::is_host_role(&state);
-                    if let Some(peer) = &mut state.peer_participant {
-                        peer.media_ready = if is_host { guest_ready } else { host_ready };
+                    if is_host {
+                        // M13: the coordinator's `guest_ready` is the group's
+                        // aggregated peer readiness, so every connected member
+                        // reflects the same authoritative flag.
+                        for member in state.peers.iter_mut() {
+                            if member.connected {
+                                member.media_ready = guest_ready;
+                            }
+                        }
+                    } else if let Some(peer) = state.peers.sole_mut() {
+                        peer.media_ready = host_ready;
                     }
                     let room_state = state
                         .sync_coordinator
@@ -8053,6 +8133,7 @@ impl AppRuntime {
             guest_buffer_ahead_ms: 0,
             percent: 0,
             buffering_participant: None,
+            buffering_participants: Vec::new(),
         };
         state.sync = SyncSnapshot {
             room_state: "ENDED".to_string(),
@@ -8095,7 +8176,7 @@ impl AppRuntime {
         state.room_state = RoomState::Ended;
         state.network.connected = false;
         state.local_participant.role = "Host".to_string();
-        state.peer_participant = None;
+        state.peers.clear();
         state.error = None;
         state.pending_operation_id = None;
         state.pending_operation_kind = None;
@@ -9400,9 +9481,7 @@ where
 
 fn snapshot_from_state(state: &AppRuntimeState) -> AppSnapshot {
     let mut participants = vec![state.local_participant.clone()];
-    if let Some(peer) = &state.peer_participant {
-        participants.push(peer.clone());
-    }
+    participants.extend(state.peers.iter().cloned());
     // §M5B: roles cross the Tauri boundary in the same uppercase form as
     // `room.state`, because the TypeScript layer gates every host-only control
     // on `role === "HOST"` and the call session on `"GUEST"`. The internal
@@ -9411,6 +9490,9 @@ fn snapshot_from_state(state: &AppRuntimeState) -> AppSnapshot {
     for participant in &mut participants {
         participant.role = participant.role.to_ascii_uppercase();
     }
+    // M13: ordering is local participant first, then the roster in join order,
+    // which is the order V1 used and the order the cinema overlay draws. Group
+    // membership only adds entries; it never reorders the local participant.
 
     AppSnapshot {
         screen: state.screen.clone(),
@@ -9635,13 +9717,18 @@ fn apply_recovery_to_state(state: &mut AppRuntimeState, event: FailureEvent, pla
 
     match event {
         FailureEvent::GuestCrash => {
-            if let Some(peer) = &mut state.peer_participant {
-                peer.connected = false;
-            }
-            state.buffer.buffering_participant = state
-                .peer_participant
-                .as_ref()
-                .map(|participant| participant.display_name.clone());
+            // M13: a crash event is room-wide, so every member is marked
+            // disconnected and the blame list names the members that were
+            // holding the room, not one anonymous "Guest".
+            let stalled = state.peers.stalled_members(READY_MINIMUM_BUFFER_MS);
+            let names: Vec<String> = state
+                .peers
+                .iter()
+                .map(|participant| participant.display_name.clone())
+                .collect();
+            state.peers.mark_all_disconnected();
+            state.buffer.buffering_participant = names.first().cloned();
+            state.buffer.buffering_participants = if stalled.is_empty() { names } else { stalled };
         }
         FailureEvent::TransferInterrupted => {
             state.buffer.guest_buffer_ahead_ms = 0;
@@ -11874,7 +11961,7 @@ mod tests {
         let runtime = AppRuntime::new();
         {
             let mut state = runtime.lock();
-            state.peer_participant = Some(super::ParticipantSnapshot {
+            state.peers.upsert(super::ParticipantSnapshot {
                 id: "guest-id".to_string(),
                 display_name: "Guest".to_string(),
                 role: "Guest".to_string(),
@@ -11912,7 +11999,7 @@ mod tests {
         let runtime = AppRuntime::new();
         {
             let mut state = runtime.lock();
-            state.peer_participant = Some(super::ParticipantSnapshot {
+            state.peers.upsert(super::ParticipantSnapshot {
                 id: "guest-id".to_string(),
                 display_name: "Guest".to_string(),
                 role: "Guest".to_string(),
@@ -13212,7 +13299,7 @@ fn local_device_toggles_never_mutate_peer_snapshot() {
     let runtime = AppRuntime::new();
     {
         let mut state = runtime.lock();
-        state.peer_participant = Some(ParticipantSnapshot {
+        state.peers.upsert(ParticipantSnapshot {
             id: "peer-id".to_string(),
             display_name: "Peer".to_string(),
             role: "Guest".to_string(),
@@ -15301,7 +15388,7 @@ mod m3b_playback_integration_tests {
         {
             let mut state = runtime.lock();
             state.local_participant.role = "Guest".into();
-            state.peer_participant = Some(super::ParticipantSnapshot {
+            state.peers.upsert(super::ParticipantSnapshot {
                 id: "host-device".into(),
                 display_name: "Host".into(),
                 role: "Host".into(),
@@ -15316,5 +15403,153 @@ mod m3b_playback_integration_tests {
         assert_eq!(guest.room.role, "GUEST");
         assert_eq!(guest.participants[0].role, "GUEST");
         assert_eq!(guest.participants[1].role, "HOST");
+    }
+}
+
+/// M13: group membership behaviour at the runtime boundary. These tests drive
+/// the same `QuicHostEvent`s the transport emits, so they pin the wiring the
+/// cinema and lobby read, not a private helper.
+#[cfg(test)]
+mod m13_group_runtime {
+    use super::*;
+
+    fn host_runtime() -> AppRuntime {
+        let runtime = AppRuntime::new();
+        {
+            let mut state = runtime.lock();
+            state.local_participant.role = "Host".into();
+        }
+        runtime
+    }
+
+    fn join(runtime: &AppRuntime, id: &str, name: &str) {
+        runtime.apply_host_event(QuicHostEvent::PeerAuthenticated {
+            device_id: id.into(),
+            display_name: name.into(),
+        });
+    }
+
+    fn report_ready(runtime: &AppRuntime, id: &str, ready: bool, buffer: u64) {
+        runtime.apply_host_event(QuicHostEvent::GuestReadyState {
+            broadcaster_device_id: id.into(),
+            coordinator_play_state: "PAUSED".into(),
+            coordinator_ready: ready,
+            coordinator_buffer_ahead_ms: buffer,
+        });
+    }
+
+    #[test]
+    fn every_seated_guest_appears_in_the_roster_after_the_host() {
+        let runtime = host_runtime();
+        join(&runtime, "device-a", "Ada");
+        join(&runtime, "device-b", "Bo");
+        join(&runtime, "device-c", "Cy");
+
+        let snapshot = snapshot_from_state(&runtime.lock());
+        let local_name = runtime.lock().local_participant.display_name.clone();
+        let names: Vec<&str> = snapshot
+            .participants
+            .iter()
+            .map(|participant| participant.display_name.as_str())
+            .collect();
+
+        assert_eq!(
+            names,
+            vec![local_name.as_str(), "Ada", "Bo", "Cy"],
+            "the host stays first and guests keep join order"
+        );
+        assert_eq!(snapshot.participants[0].role, "HOST");
+        assert!(snapshot.participants[1..]
+            .iter()
+            .all(|participant| participant.role == "GUEST"));
+    }
+
+    #[test]
+    fn readiness_is_attributed_to_the_member_that_reported_it() {
+        let runtime = host_runtime();
+        join(&runtime, "device-a", "Ada");
+        join(&runtime, "device-b", "Bo");
+
+        report_ready(&runtime, "device-a", true, 9_000);
+
+        let snapshot = snapshot_from_state(&runtime.lock());
+        let ada = snapshot
+            .participants
+            .iter()
+            .find(|participant| participant.id == "device-a")
+            .expect("ada seated");
+        let bo = snapshot
+            .participants
+            .iter()
+            .find(|participant| participant.id == "device-b")
+            .expect("bo seated");
+
+        assert!(ada.media_ready, "the reporting member is ready");
+        assert_eq!(ada.buffer_ahead_ms, 9_000);
+        assert!(!bo.media_ready, "another member must not inherit readiness");
+    }
+
+    #[test]
+    fn readiness_from_an_unknown_device_invents_no_participant() {
+        let runtime = host_runtime();
+        join(&runtime, "device-a", "Ada");
+
+        report_ready(&runtime, "device-ghost", true, 9_000);
+
+        let snapshot = snapshot_from_state(&runtime.lock());
+        assert_eq!(snapshot.participants.len(), 2, "host plus one guest only");
+        assert!(!snapshot
+            .participants
+            .iter()
+            .any(|participant| participant.id == "device-ghost"));
+    }
+
+    #[test]
+    fn one_member_leaving_does_not_end_the_party_for_everyone() {
+        let runtime = host_runtime();
+        join(&runtime, "device-a", "Ada");
+        join(&runtime, "device-b", "Bo");
+
+        runtime.apply_host_event(QuicHostEvent::PeerDisconnected {
+            device_id: "device-a".into(),
+        });
+
+        let snapshot = snapshot_from_state(&runtime.lock());
+        assert_ne!(
+            snapshot.room.state, "ENDED",
+            "the party must survive one member leaving"
+        );
+        assert!(
+            snapshot.network.connected,
+            "the host is still connected to the remaining member"
+        );
+        let ada = snapshot
+            .participants
+            .iter()
+            .find(|participant| participant.id == "device-a")
+            .expect("the departed member stays visible");
+        assert!(!ada.connected, "the departed member is marked disconnected");
+        let bo = snapshot
+            .participants
+            .iter()
+            .find(|participant| participant.id == "device-b")
+            .expect("bo seated");
+        assert!(bo.connected, "the remaining member is untouched");
+    }
+
+    #[test]
+    fn the_last_member_leaving_takes_the_two_person_disconnect_path() {
+        let runtime = host_runtime();
+        join(&runtime, "device-a", "Ada");
+
+        runtime.apply_host_event(QuicHostEvent::PeerDisconnected {
+            device_id: "device-a".into(),
+        });
+
+        let snapshot = snapshot_from_state(&runtime.lock());
+        assert!(
+            !snapshot.network.connected,
+            "with nobody left the host has no peer, exactly as in V1"
+        );
     }
 }

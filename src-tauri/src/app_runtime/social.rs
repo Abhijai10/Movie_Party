@@ -444,12 +444,15 @@ impl AppRuntime {
                     | RoomState::Buffering
             );
             let local_ready = state.local_readiness.player_ready && !state.local_readiness.stalled;
-            let peer_ready = state
-                .peer_readiness
-                .as_ref()
-                .map(|peer| peer.player_ready && !peer.stalled)
-                .unwrap_or(true);
-            (active, local_ready && peer_ready)
+            // M13: "everyone" is the whole roster, not one peer slot. A member
+            // that has not reported ready holds the transition, which is what
+            // stops an episode change from desynchronising the party.
+            let peers_ready = state
+                .peers
+                .iter()
+                .filter(|participant| participant.connected)
+                .all(|participant| participant.media_ready);
+            (active, local_ready && peers_ready)
         };
 
         let transition = crate::social::episodes::plan_transition(

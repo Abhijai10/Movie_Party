@@ -2216,8 +2216,7 @@ async fn handle_request(
                             // M13: keep the live handle so the host can remove
                             // this member immediately instead of waiting for a
                             // heartbeat timeout.
-                            authorization
-                                .track_connection(&authenticated_device_id, &connection);
+                            authorization.track_connection(&authenticated_device_id, &connection);
                             {
                                 let mut room = authorization
                                     .provider_room
@@ -4836,9 +4835,7 @@ mod tests {
                 host_device_id: TEST_DEVICE_ID.to_string(),
                 invite_expires_at_ms: expires_at_ms,
                 peers: super::AuthenticatedPeers::default(),
-                live: std::sync::Arc::new(std::sync::Mutex::new(
-                    std::collections::BTreeMap::new(),
-                )),
+                live: std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
                 provider_room: std::sync::Arc::new(std::sync::Mutex::new(
                     crate::providers::selection::ProviderRoomAuthority::default(),
                 )),
