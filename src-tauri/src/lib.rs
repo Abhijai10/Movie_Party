@@ -81,6 +81,7 @@ pub fn run() {
         .manage(PendingDeepLinks::default())
         .manage(ChromeOperations::default())
         .manage(media::player::native_surface::NativeVideoSurfaceState::default())
+        .manage(playback::commands::PlaybackAdvancedState::new())
         .setup(|app| {
             // M4: Initialize the SQLite database on startup, restore identity,
             // detect overdue preloads (notification-only — never consumes
@@ -128,6 +129,15 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            playback::commands::playback_advanced_snapshot,
+            playback::commands::note_playback_advanced_source,
+            playback::commands::set_playback_quality_mode,
+            playback::commands::set_playback_quality_tier,
+            playback::commands::set_playback_subtitle_style,
+            playback::commands::set_playback_picture_in_picture,
+            playback::commands::grant_playback_share,
+            playback::commands::revoke_playback_share,
+            playback::commands::run_playback_measurement,
             app_metadata,
             get_prerequisite_statuses,
             take_pending_deep_links,
