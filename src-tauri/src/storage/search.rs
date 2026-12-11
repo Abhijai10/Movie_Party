@@ -15,7 +15,8 @@ use rusqlite::params;
 use super::sqlite::MoviePartyDb;
 use super::StorageError;
 use crate::social::search::{
-    doc_terms, rank, query_terms, IndexedDoc, SearchDoc, SearchHit, SearchKind, TermRow, SEARCH_LIMIT_MAX,
+    doc_terms, query_terms, rank, IndexedDoc, SearchDoc, SearchHit, SearchKind, TermRow,
+    SEARCH_LIMIT_MAX,
 };
 
 fn storage_error(error: impl std::fmt::Display) -> StorageError {
@@ -50,7 +51,9 @@ impl MoviePartyDb {
                 .prepare("SELECT kind, document_id FROM social_search_docs")
                 .map_err(storage_error)?;
             let rows = stmt
-                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
                 .map_err(storage_error)?;
             for row in rows {
                 existing.push(row.map_err(storage_error)?);
@@ -173,12 +176,7 @@ impl MoviePartyDb {
                 let occurrences: i64 = row.get(8).map_err(storage_error)?;
                 let document_id: String = row.get(1).map_err(storage_error)?;
                 let term: String = row.get(6).map_err(storage_error)?;
-                if !seen.insert((
-                    kind_raw,
-                    document_id.clone(),
-                    field_raw,
-                    term.clone(),
-                )) {
+                if !seen.insert((kind_raw, document_id.clone(), field_raw, term.clone())) {
                     continue;
                 }
                 let indexed_doc = SearchDoc {
@@ -233,7 +231,13 @@ mod tests {
     fn reindexing_the_same_documents_twice_changes_nothing() {
         let db = db();
         let docs = vec![
-            doc(SearchKind::Recommendation, "rec-1", "Arrival", "slow burn", ""),
+            doc(
+                SearchKind::Recommendation,
+                "rec-1",
+                "Arrival",
+                "slow burn",
+                "",
+            ),
             doc(SearchKind::History, "h-1", "The Bear", "", "netflix"),
         ];
         assert_eq!(db.reindex_social(&docs).unwrap(), 2);
@@ -275,7 +279,13 @@ mod tests {
         let db = db();
         db.reindex_social(&[
             doc(SearchKind::Recommendation, "rec-1", "Dark City", "", ""),
-            doc(SearchKind::Recommendation, "rec-2", "Heat", "a riff on dark city", ""),
+            doc(
+                SearchKind::Recommendation,
+                "rec-2",
+                "Heat",
+                "a riff on dark city",
+                "",
+            ),
             doc(SearchKind::History, "h-1", "The Bear", "", "netflix"),
         ])
         .unwrap();
@@ -310,15 +320,7 @@ mod tests {
     fn the_result_limit_is_clamped() {
         let db = db();
         let docs: Vec<SearchDoc> = (0..5)
-            .map(|index| {
-                doc(
-                    SearchKind::Playlist,
-                    &format!("p-{index}"),
-                    "Dune",
-                    "",
-                    "",
-                )
-            })
+            .map(|index| doc(SearchKind::Playlist, &format!("p-{index}"), "Dune", "", ""))
             .collect();
         db.reindex_social(&docs).unwrap();
         assert_eq!(db.search_social("dune", &[], 2).unwrap().len(), 2);

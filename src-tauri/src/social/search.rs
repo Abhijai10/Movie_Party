@@ -310,7 +310,13 @@ mod tests {
 
     #[test]
     fn a_prefix_finds_a_title() {
-        let docs = vec![indexed(&doc(SearchKind::Recommendation, "rec-1", "Arrival", "", ""))];
+        let docs = vec![indexed(&doc(
+            SearchKind::Recommendation,
+            "rec-1",
+            "Arrival",
+            "",
+            "",
+        ))];
         let hits = rank(&docs, "arri", &[], SEARCH_LIMIT_DEFAULT);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].document_id, "rec-1");
@@ -321,8 +327,20 @@ mod tests {
     #[test]
     fn a_title_match_outscores_a_note_match() {
         let docs = vec![
-            indexed(&doc(SearchKind::Recommendation, "note", "Heat", "a riff on dark city", "")),
-            indexed(&doc(SearchKind::Recommendation, "title", "Dark City", "", "")),
+            indexed(&doc(
+                SearchKind::Recommendation,
+                "note",
+                "Heat",
+                "a riff on dark city",
+                "",
+            )),
+            indexed(&doc(
+                SearchKind::Recommendation,
+                "title",
+                "Dark City",
+                "",
+                "",
+            )),
         ];
         let hits = rank(&docs, "dark city", &[], SEARCH_LIMIT_DEFAULT);
         assert_eq!(hits[0].document_id, "title");
@@ -331,7 +349,13 @@ mod tests {
 
     #[test]
     fn the_provider_is_searchable() {
-        let docs = vec![indexed(&doc(SearchKind::History, "h-1", "The Bear", "", "netflix"))];
+        let docs = vec![indexed(&doc(
+            SearchKind::History,
+            "h-1",
+            "The Bear",
+            "",
+            "netflix",
+        ))];
         let hits = rank(&docs, "netflix", &[], SEARCH_LIMIT_DEFAULT);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].kind, SearchKind::History);
@@ -354,8 +378,20 @@ mod tests {
     fn ranking_does_not_depend_on_the_order_documents_arrive_in() {
         let forward = vec![
             indexed(&doc(SearchKind::Recommendation, "rec-a", "Alien", "", "")),
-            indexed(&doc(SearchKind::Recommendation, "rec-b", "Aliens", "alien queen", "")),
-            indexed(&doc(SearchKind::Recommendation, "rec-c", "Prometheus", "an alien prequel", "")),
+            indexed(&doc(
+                SearchKind::Recommendation,
+                "rec-b",
+                "Aliens",
+                "alien queen",
+                "",
+            )),
+            indexed(&doc(
+                SearchKind::Recommendation,
+                "rec-c",
+                "Prometheus",
+                "an alien prequel",
+                "",
+            )),
         ];
         let backward: Vec<IndexedDoc> = forward.iter().rev().cloned().collect();
         assert_eq!(
@@ -366,7 +402,13 @@ mod tests {
 
     #[test]
     fn an_empty_query_returns_nothing() {
-        let docs = vec![indexed(&doc(SearchKind::Recommendation, "rec-1", "Arrival", "", ""))];
+        let docs = vec![indexed(&doc(
+            SearchKind::Recommendation,
+            "rec-1",
+            "Arrival",
+            "",
+            "",
+        ))];
         assert!(rank(&docs, "", &[], SEARCH_LIMIT_DEFAULT).is_empty());
         assert!(rank(&docs, "   ", &[], SEARCH_LIMIT_DEFAULT).is_empty());
         assert!(rank(&docs, "a", &[], SEARCH_LIMIT_DEFAULT).is_empty());
