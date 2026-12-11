@@ -17,7 +17,7 @@ export default tseslint.config(
   ...tseslint.configs.strictTypeChecked,
   {
     ...tseslint.configs.disableTypeChecked,
-    files: ["src/youtube/bridge.js", "extension/**/*.js", "scripts/**/*.mjs"],
+    files: ["src/youtube/bridge.js", "src-tauri/mobile-web/app.js", "extension/**/*.js", "scripts/**/*.mjs"],
     languageOptions: {
       globals: {
         chrome: "readonly",
@@ -30,6 +30,12 @@ export default tseslint.config(
         TextEncoder: "readonly",
         URL: "readonly",
         window: "readonly",
+        fetch: "readonly",
+        AbortController: "readonly",
+        setTimeout: "readonly",
+        clearTimeout: "readonly",
+        setInterval: "readonly",
+        clearInterval: "readonly",
       },
     },
   },
