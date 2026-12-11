@@ -2,6 +2,7 @@ pub mod cache;
 pub mod local_perfect;
 pub mod manifest;
 pub mod player;
+pub mod quality;
 // AUD-08 (CLOSED): `shared_pipeline.rs` was deleted in this batch. It sat here
 // undeclared — never compiled by any build, its one `#[ignore]`d test unable to
 // run — because declaring it did not compile. It drove three APIs that no longer
