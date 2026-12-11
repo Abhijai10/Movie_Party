@@ -375,11 +375,21 @@ impl AppRuntime {
     }
 
     fn companion_host_payload(extension_id: &str) -> Result<String, String> {
+        // The manifest names this executable: `main` switches it into
+        // native-messaging mode for a browser launch (`companion::stdio`), so
+        // there is no second binary to bundle or keep in step.
         let executable = std::env::current_exe()
-            .map_err(|_| "Could not locate the Movie Party companion host".to_string())?
-            .to_string_lossy()
-            .to_string();
-        companion::host::host_manifest(&executable, extension_id)
+            .map_err(|_| "Could not locate the Movie Party application".to_string())?;
+        companion::host::host_manifest(&executable.to_string_lossy(), extension_id)
+            .map_err(|error| error.guidance().to_string())
+    }
+
+    #[cfg(test)]
+    fn companion_host_payload_at(
+        executable: &std::path::Path,
+        extension_id: &str,
+    ) -> Result<String, String> {
+        companion::host::host_manifest(&executable.to_string_lossy(), extension_id)
             .map_err(|error| error.guidance().to_string())
     }
 
@@ -387,16 +397,12 @@ impl AppRuntime {
     /// clicked Install. Both are deliberate, so this is an opt-in installation and
     /// not a silent one; it registers one origin, and nothing else.
     pub fn companion_install_host(extension_id: &str) -> Result<String, String> {
-        let (path, json) = Self::companion_host_manifest(extension_id)?;
-        let directory = std::path::Path::new(&path)
-            .parent()
-            .ok_or("Could not resolve the browser host directory".to_string())?;
-        std::fs::create_dir_all(directory)
-            .map_err(|_| "Could not create the browser host directory".to_string())?;
-        std::fs::write(&path, json).map_err(|_| {
-            "Could not write the browser host manifest. Check disk access.".to_string()
-        })?;
-        Ok(path)
+        let (first, json) = Self::companion_host_manifest(extension_id)?;
+        let directories = companion_host_directories()?;
+        install_host_manifests(&directories, &json)?;
+        #[cfg(target_os = "windows")]
+        register_windows_hosts(std::path::Path::new(&first))?;
+        Ok(first)
     }
 
     /// Removal is reversible and leaves the extension itself alone: unloading an
@@ -410,6 +416,8 @@ impl AppRuntime {
                 Err(_) => return Err("Could not remove the browser host manifest.".to_string()),
             }
         }
+        #[cfg(target_os = "windows")]
+        unregister_windows_hosts()?;
         Ok(())
     }
 
@@ -764,6 +772,66 @@ fn companion_host_directories() -> Result<Vec<std::path::PathBuf>, String> {
         .iter()
         .map(|vendor| base.join(vendor).join("NativeMessagingHosts"))
         .collect())
+}
+
+/// Chrome and Edge each read their own manifest, so the same JSON goes into
+/// both profile directories; writing only the first left Edge users with a
+/// manifest their browser never saw.
+fn install_host_manifests(directories: &[std::path::PathBuf], json: &str) -> Result<(), String> {
+    if directories.is_empty() {
+        return Err("Could not resolve the browser host directory".to_string());
+    }
+    for directory in directories {
+        std::fs::create_dir_all(directory)
+            .map_err(|_| "Could not create the browser host directory".to_string())?;
+        std::fs::write(directory.join(format!("{HOST_FILE_NAME}.json")), json).map_err(|_| {
+            "Could not write the browser host manifest. Check disk access.".to_string()
+        })?;
+    }
+    Ok(())
+}
+
+/// On Windows the manifest file alone is never read: the host is found through a
+/// per-user registry key, one per browser. macOS uses the files alone, which is
+/// why the two platforms need different registration.
+#[cfg(target_os = "windows")]
+fn windows_host_registry_keys() -> [String; 2] {
+    ["Google\\Chrome", "Microsoft\\Edge"]
+        .map(|vendor| format!(r"HKCU\Software\{vendor}\NativeMessagingHosts\{HOST_FILE_NAME}"))
+}
+
+#[cfg(target_os = "windows")]
+fn register_windows_hosts(manifest: &std::path::Path) -> Result<(), String> {
+    for key in windows_host_registry_keys() {
+        let status = std::process::Command::new("reg")
+            .args([
+                "add",
+                &key,
+                "/ve",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &manifest.to_string_lossy(),
+                "/f",
+            ])
+            .status()
+            .map_err(|_| "Could not run reg.exe to register the browser host".to_string())?;
+        if !status.success() {
+            return Err("Windows refused the browser host registry entry".to_string());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn unregister_windows_hosts() -> Result<(), String> {
+    for key in windows_host_registry_keys() {
+        // Already absent is the desired end state, so a non-zero exit is fine.
+        let _ = std::process::Command::new("reg")
+            .args(["delete", &key, "/f"])
+            .status();
+    }
+    Ok(())
 }
 
 fn write_companion(stream: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
@@ -1307,20 +1375,55 @@ mod tests {
 
     #[test]
     fn the_host_manifest_never_trusts_more_than_one_extension_id() {
-        let (path, json) = AppRuntime::companion_host_manifest(&"k".repeat(32)).expect("manifest");
-        assert!(
-            path.ends_with("desktop.movieparty.companion.json"),
-            "{path}"
-        );
+        let bridge = std::path::Path::new("/bundle/Contents/MacOS/movie-party-companion-host");
+        let json =
+            AppRuntime::companion_host_payload_at(bridge, &"k".repeat(32)).expect("manifest");
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value["allowed_origins"].as_array().unwrap().len(), 1);
         assert_eq!(value["name"], "desktop.movieparty.companion".to_string());
         for bogus in ["", &"k".repeat(31), "*", "chrome-extension://x/"] {
             assert!(
-                AppRuntime::companion_host_manifest(bogus).is_err(),
+                AppRuntime::companion_host_payload_at(bridge, bogus).is_err(),
                 "accepted {bogus}"
             );
         }
+    }
+
+    /// The browser launches the manifest's `path` with the extension origin and
+    /// nothing else, so that path has to be an executable that becomes the stdio
+    /// bridge on that launch — this one, not a sibling binary a bundle may not
+    /// have shipped.
+    #[test]
+    fn the_registered_host_is_this_executable() {
+        let executable = std::env::current_exe().expect("current exe");
+        let json = AppRuntime::companion_host_payload(&"k".repeat(32)).expect("manifest payload");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["path"], executable.to_string_lossy().to_string());
+        assert_eq!(value["type"], "stdio");
+        assert!(crate::companion::stdio::host_mode_requested(&[
+            executable.to_string_lossy().to_string(),
+            "chrome-extension://abcdefghijklmnop/".to_string(),
+        ]));
+    }
+
+    /// Both browsers read their own manifest file; writing only the first left
+    /// Edge with a manifest its browser never saw.
+    #[test]
+    fn installing_the_host_writes_one_manifest_per_browser() {
+        let base = std::env::temp_dir().join(format!("mp-hosts-{}", std::process::id()));
+        let directories = vec![base.join("Chrome"), base.join("Edge")];
+        let json = AppRuntime::companion_host_payload_at(
+            std::path::Path::new("/bundle/movie-party-companion-host"),
+            &"k".repeat(32),
+        )
+        .expect("manifest");
+        install_host_manifests(&directories, &json).expect("installed");
+        for directory in &directories {
+            let path = directory.join("desktop.movieparty.companion.json");
+            assert!(path.is_file(), "{}", path.display());
+        }
+        assert!(install_host_manifests(&[], &json).is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// The capability that carries live position must not require a

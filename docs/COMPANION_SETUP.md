@@ -107,15 +107,27 @@ On macOS the manifest is written for **both** Chrome
 supporting one and documenting the other would be a half-truth. **Remove browser
 host** deletes both.
 
-**Windows only:** Chrome and Edge look up native hosts in the registry, so after
-installing, add the key that points at the manifest Movie Party reports:
+The manifest names the Movie Party application itself. Chrome and Edge launch
+that executable for every message; when the first argument is an extension
+origin, the app runs only the stdio bridge — no window, no cinema — and exits
+when the browser closes the port. There is no second binary to install or keep
+in step.
 
-```bat
-reg add "HKCU\Software\Google\Chrome\NativeMessagingHosts\desktop.movieparty.companion" /ve /t REG_SZ /d "C:\Users\<you>\AppData\Local\Google\Chrome\NativeMessagingHosts\desktop.movieparty.companion.json" /f
+**Windows:** Chrome and Edge look native hosts up in the registry, so a manifest
+file alone is never read there. **Install browser host** therefore writes both
+manifest files *and* both registry values:
+
+```
+HKCU\Software\Google\Chrome\NativeMessagingHosts\desktop.movieparty.companion
+HKCU\Software\Microsoft\Edge\NativeMessagingHosts\desktop.movieparty.companion
 ```
 
-For Edge, use `HKCU\Software\Microsoft\Edge\NativeMessagingHosts\...` with Edge's
-own path. Only your own registry hive (`HKCU`) is touched.
+**Remove browser host** deletes the keys again. Only your own registry hive
+(`HKCU`) is touched. To check by hand:
+
+```bat
+reg query "HKCU\Software\Google\Chrome\NativeMessagingHosts\desktop.movieparty.companion"
+```
 
 ## 4. Pair
 
@@ -220,12 +232,12 @@ If the tab navigates or closes, the session ends and says so.
 
 ## 6. Remove it
 
-- **Remove browser host** in Settings deletes the manifest files.
+- **Remove browser host** in Settings deletes the manifest files, and on Windows
+  the two `HKCU` registry values the install wrote.
 - **Unlink browser** drops the session key, so an extension left loaded keeps no
   access.
 - To finish removal, remove the extension in `chrome://extensions` or
-  `edge://extensions` (your browser's action, not ours), and on Windows delete the
-  `HKCU` key you added.
+  `edge://extensions` (your browser's action, not ours).
 
 Uninstalling Movie Party leaves the browser host manifest behind until you remove it
 — that is deliberate, because silently editing a browser's configuration from an

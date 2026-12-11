@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub mod host;
+pub mod stdio;
 
 /// One protocol revision. A host and an extension that disagree must fail closed.
 ///
