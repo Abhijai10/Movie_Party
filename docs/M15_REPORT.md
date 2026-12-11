@@ -8,10 +8,10 @@ Original-quality playback remains the default and is unchanged.
 | Request | Delivered | Where |
 | --- | --- | --- |
 | Optional adaptive local-media quality | Per-source ladder (Original → strictly shorter rungs) and a policy that only drops a rung after 3 consecutive measured shortfall samples, climbs back after 8 healthy ones, and cools down between changes | `src-tauri/src/media/quality.rs` |
-| Authorized transcoding | Plan only for a local file the host owns, at a tier below the source, under a revocable per-fingerprint/per-tier consent. Encoder backend reports unavailable rather than pretending | `src-tauri/src/media/transcode.rs` |
+| Authorized transcoding | Plan only for a local file the host owns, at a tier below the source, under a revocable per-fingerprint/per-tier consent. Backend: the built-in AVFoundation encoder (`avconvert`) on macOS, with the exact argv built and tested; unsupported containers and platforms refuse with `MP-TRANSCODE-004` | `src-tauri/src/media/transcode.rs` |
 | Improved subtitle presentation | Clamped style mapped to libmpv properties; ASS keeps authored colour/outline/weight, bitmap is only moved; published chat-zone fraction | `src-tauri/src/playback/subtitles.rs` |
 | Additional personalization | Device preferences (quality mode, subtitle style) persisted under a versioned key and clamped on load on both sides | `src/playback/personalization.ts`, `src-tauri/src/playback/commands.rs` |
-| Supported picture-in-picture | Adapter-gated: native window, web document; never the YouTube iframe or a companion's tab. Needs a playing source, reports position, closes on route change and on pause | `src-tauri/src/playback/pip.rs` |
+| Supported picture-in-picture | Adapter-gated: native window, web document; never the YouTube iframe or a companion's tab. Needs a playing source, reports position, closes on route change and on pause. On macOS the native surface is reparented into a real always-on-top window and restored when that window closes; other platforms refuse with `MP-PIP-004` | `src-tauri/src/playback/pip.rs`, `src-tauri/src/media/player/native_surface.rs` |
 | Unprotected-media sharing | Local + unprotected only, explicit session consent, visible indicator, immediate revoke, audit trail kept | `src-tauri/src/media/sharing.rs` |
 | Unified coordinator integration | `AdvancedPlayback` is the single dispatch point for quality, subtitles and PiP; every refusal carries a stable code | `src-tauri/src/playback/advanced.rs` |
 
@@ -46,12 +46,12 @@ document.
 
 ### Not measured, and why
 
-- **Encode cost, throughput and quality of a transcode.** This machine has no
-  `ffmpeg`/`ffprobe` on PATH; libmpv ships only as `src-tauri/mpv_runtime/libmpv.dylib`
-  and the app has no encoder wiring yet. Reproduce with:
-  `ffmpeg -i input.mkv -vf scale=-2:720 -c:v h264_videotoolbox -b:v 3M out.mkv`
-  once ffmpeg is installed. Until then `TranscodePlanner` refuses with
-  `MP-TRANSCODE-004` (encoder unavailable) and the mode cannot be on by default.
+- **Encode cost, throughput and quality of a transcode.** The backend is now
+  the built-in `avconvert` (verified live on the committed fixture; see the
+  follow-up verification), but a full encode of a real film with its cost
+  measured against `ModeBudget::AuthorizedTranscode` has not run yet, so the
+  mode stays off by default. Containers `avconvert` cannot open (mkv and
+  friends) still refuse with `MP-TRANSCODE-004`.
 - **Stream bandwidth and end-to-end sync drift of adaptive/shared playback.**
   Needs two devices on the tailnet plus a real film; the measurement harness
   only reports what it measured, so these modes stay opt-in.
@@ -76,13 +76,14 @@ document.
 | `MP-TRANSCODE-001` | no revocable consent covers this media and tier |
 | `MP-TRANSCODE-002` | source is not a local file the host owns |
 | `MP-TRANSCODE-003` | requested tier is at or above the source |
-| `MP-TRANSCODE-004` | no encoder backend can run this plan |
+| `MP-TRANSCODE-004` | no encoder on this host can open this container |
 | `MP-SHARE-001` | the host has not consented to share this media |
 | `MP-SHARE-002` | DRM-protected or unknown-protection media |
 | `MP-SHARE-003` | source is not a local file |
 | `MP-PIP-001` | this adapter cannot be moved into picture-in-picture |
 | `MP-PIP-002` | PiP needs a loaded, playing source |
 | `MP-PIP-003` | the room's route changed, so PiP was closed |
+| `MP-PIP-004` | the picture-in-picture window could not open |
 | `MP-SUB-001` | this adapter does not expose subtitle styling |
 | `MP-QUALITY-001` | adaptive quality has no measured evidence inside its budget |
 
@@ -96,12 +97,47 @@ document.
   console errors. The controls were driven for real: share → indicator →
   stop, and run-measurement → p95 lines.
 
+## Follow-up verification (2026-12-12, HEAD at commit time: `82d0ca6`)
+
+Conflicting final-verification claims resolved by rerunning everything on the
+clean tree:
+
+- `npx tsc --noEmit`, `npx eslint . --max-warnings=0`, `npx vitest run` → all clean (635 passed).
+- Personalization panel browser check at 390 / 768 / 1440 → `passed`, no
+  overflow, clipped text, overlap, contrast or console errors at any width.
+
+Gaps closed this follow-up:
+
+- **Native PiP window** (`native_surface.rs`, `pip.rs`, `playback/commands.rs`):
+  entering native PiP now reparents the attached mpv layer into a real
+  always-on-top window; closing it (command, pause, route change, or the user
+  closing the window) restores the view under the transparent webview at its
+  saved frame. If the window cannot open, the PiP claim is rolled back and
+  refused with the new `MP-PIP-004` instead of showing an active PiP with no
+  window behind it. `tauri` gains its own `unstable` feature (no new
+  dependency); Windows still refuses with `MP-PIP-004` rather than pretending.
+- **Supported encoder path** (`transcode.rs`): the backend is now macOS's
+  built-in AVFoundation encoder `avconvert`, with the exact argv built and
+  unit-tested per tier. Live evidence on this machine: `avconvert --preset
+  Preset640x480 --source tests/fixtures/movie_party_test_320x240.mp4 …`
+  exited 0 and produced a 53 239-byte MP4. Containers it cannot open (mkv and
+  friends) and non-macOS hosts refuse with `MP-TRANSCODE-004`. No tool was
+  installed, no protection touched, original quality still never re-encoded.
+
+Suite after the follow-up: `cargo test --lib --offline -- --test-threads=1` →
+**1154 passed, 0 failed, 5 ignored**; `cargo +1.98.0 fmt`/`clippy -D warnings`
+clean; frontend unchanged and green.
+
 ## Open items
 
-- Wire an encoder backend so `MP-TRANSCODE-004` stops being the answer, then
-  measure encode cost and record it against `ModeBudget::AuthorizedTranscode`.
+- Run a real movie through the `avconvert` path end to end and measure encode
+  cost against `ModeBudget::AuthorizedTranscode` before any transcode tier may
+  default on (the argument builder and the refusal path are tested; the
+  long-running job and its measurement are not).
+- Exercise the new PiP window by hand in the running app (window opens, movie
+  continues, closing it restores the cinema view) and only then consider
+  turning the mode on by default.
 - Measure two-device adaptive/shared playback (bandwidth, drift, CPU) on a real
   tailnet before any of those modes may default on.
-- PiP for the native surface needs the floating-window call in
-  `media/player/native_surface.rs`; the rules, gating and state are in place and
-  tested, the window itself is not created yet.
+- Windows native-surface PiP stays refused (`MP-PIP-004`); wire a floating
+  window there or keep the refusal, but do not advertise it.

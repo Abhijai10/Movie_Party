@@ -90,10 +90,29 @@ impl TranscodeConsent {
     }
 }
 
-/// The thing that would actually do the encode. Shipped as unavailable; the
-/// libmpv re-encode wiring reports here when it exists.
+/// The thing that would actually do the encode.
 pub trait EncoderBackend {
     fn can_encode(&self) -> bool;
+
+    /// Short name for the report and refusal text.
+    fn name(&self) -> &'static str {
+        "unavailable"
+    }
+
+    /// The exact process that would encode this plan, or `None` when the
+    /// backend cannot express it (for example an input container its decoder
+    /// does not open).
+    fn command(&self, _plan: &TranscodePlan) -> Option<EncodeCommand> {
+        None
+    }
+}
+
+/// A concrete encode process. Nothing in this module runs it; the caller
+/// decides when to start the host's encode and reports its result.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodeCommand {
+    pub program: PathBuf,
+    pub arguments: Vec<String>,
 }
 
 /// The backend as it ships: honest about not being wired yet.
@@ -103,6 +122,64 @@ pub struct UnavailableEncoder;
 impl EncoderBackend for UnavailableEncoder {
     fn can_encode(&self) -> bool {
         false
+    }
+}
+
+/// Apple's built-in AVFoundation encoder. It ships with every macOS install,
+/// so an authorized local file can be re-encoded without bundling or
+/// installing an external tool. It opens the MP4/MOV family only, and it
+/// never sees a DRM-protected source because none can enter a plan.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AvConvertEncoder;
+
+pub const AV_CONVERT_PATH: &str = "/usr/bin/avconvert";
+
+impl EncoderBackend for AvConvertEncoder {
+    fn can_encode(&self) -> bool {
+        cfg!(target_os = "macos") && Path::new(AV_CONVERT_PATH).is_file()
+    }
+
+    fn name(&self) -> &'static str {
+        "avconvert"
+    }
+
+    fn command(&self, plan: &TranscodePlan) -> Option<EncodeCommand> {
+        if !self.can_encode() {
+            return None;
+        }
+        let preset = avconvert_preset(plan.tier)?;
+        let extension = plan
+            .original
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(|extension| extension.to_ascii_lowercase())?;
+        if !matches!(extension.as_str(), "mp4" | "mov" | "m4v" | "m4a") {
+            return None;
+        }
+        Some(EncodeCommand {
+            program: PathBuf::from(AV_CONVERT_PATH),
+            arguments: vec![
+                "--preset".to_string(),
+                preset.to_string(),
+                "--source".to_string(),
+                plan.original.display().to_string(),
+                "--output".to_string(),
+                plan.output.display().to_string(),
+                "--replace".to_string(),
+            ],
+        })
+    }
+}
+
+/// The ladder mapped onto AVFoundation's own presets.
+fn avconvert_preset(tier: QualityTier) -> Option<&'static str> {
+    match tier {
+        QualityTier::P360 => Some("Preset640x480"),
+        QualityTier::P480 => Some("Preset640x480"),
+        QualityTier::P720 => Some("Preset1280x720"),
+        QualityTier::P1080 => Some("Preset1920x1080"),
+        QualityTier::P2160 => Some("Preset3840x2160"),
+        QualityTier::Original => None,
     }
 }
 
@@ -174,10 +251,29 @@ impl TranscodePlanner {
 
         Ok(TranscodePlan {
             original: path.clone(),
-            output: scratch_dir.join(format!("mp-transcode-{}.{}", fingerprint, tier.as_str())),
+            // A movie container the built-in encoder can open; the tier is in
+            // the name so two renditions of one file never collide.
+            output: scratch_dir.join(format!(
+                "mp-transcode-{}-{}.mp4",
+                fingerprint,
+                tier.as_str()
+            )),
             tier,
             fingerprint: fingerprint.clone(),
         })
+    }
+
+    /// The exact process for an accepted plan, or the honest refusal. Kept
+    /// separate from [`TranscodePlanner::plan`] so a plan can be shown (with
+    /// its consent trail) even when this host has no usable encoder.
+    pub fn encode_command(
+        &self,
+        plan: &TranscodePlan,
+        encoder: &dyn EncoderBackend,
+    ) -> Result<EncodeCommand, TranscodeError> {
+        encoder
+            .command(plan)
+            .ok_or(TranscodeError::EncoderUnavailable)
     }
 }
 
@@ -391,7 +487,7 @@ mod tests {
         assert_eq!(plan.original, PathBuf::from("/movies/film.mkv"));
         assert_eq!(
             plan.output,
-            PathBuf::from("/tmp/scratch/mp-transcode-blake3-abc123.720p")
+            PathBuf::from("/tmp/scratch/mp-transcode-blake3-abc123-720p.mp4")
         );
         assert_ne!(plan.original, plan.output);
     }
@@ -428,6 +524,63 @@ mod tests {
         assert_eq!(
             TranscodeError::EncoderUnavailable.code(),
             "MP-TRANSCODE-004"
+        );
+    }
+
+    #[test]
+    fn every_tier_maps_to_an_avconvert_preset() {
+        assert_eq!(avconvert_preset(QualityTier::P480), Some("Preset640x480"));
+        assert_eq!(avconvert_preset(QualityTier::P720), Some("Preset1280x720"));
+        assert_eq!(
+            avconvert_preset(QualityTier::P1080),
+            Some("Preset1920x1080")
+        );
+        assert_eq!(
+            avconvert_preset(QualityTier::P2160),
+            Some("Preset3840x2160")
+        );
+        assert_eq!(
+            avconvert_preset(QualityTier::Original),
+            None,
+            "original quality is never re-encoded"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_built_in_encoder_builds_the_exact_avconvert_arguments() {
+        let plan = TranscodePlan {
+            original: PathBuf::from("/movies/film.mp4"),
+            output: PathBuf::from("/tmp/scratch/mp-transcode-abc-720p.mp4"),
+            tier: QualityTier::P720,
+            fingerprint: "abc".to_string(),
+        };
+        let command = AvConvertEncoder
+            .command(&plan)
+            .expect("avconvert ships with macOS");
+        assert_eq!(command.program, PathBuf::from(AV_CONVERT_PATH));
+        assert_eq!(
+            command.arguments.join(" "),
+            "--preset Preset1280x720 --source /movies/film.mp4 \
+             --output /tmp/scratch/mp-transcode-abc-720p.mp4 --replace"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_container_the_built_in_encoder_cannot_open_is_refused() {
+        let plan = TranscodePlan {
+            original: PathBuf::from("/movies/film.mkv"),
+            output: PathBuf::from("/tmp/scratch/mp-transcode-abc-720p.mp4"),
+            tier: QualityTier::P720,
+            fingerprint: "abc".to_string(),
+        };
+        assert_eq!(AvConvertEncoder.command(&plan), None);
+        assert_eq!(
+            TranscodePlanner::new()
+                .encode_command(&plan, &AvConvertEncoder)
+                .unwrap_err(),
+            TranscodeError::EncoderUnavailable
         );
     }
 }
