@@ -1359,6 +1359,70 @@ export async function focusProviderPlayback(): Promise<AppSnapshot> {
   return invoke<AppSnapshot>("focus_provider_playback");
 }
 
+/** M14: the optional phone remote. The desktop is the server and the authority. */
+export type MobileCapability =
+  | "viewRoom"
+  | "controlPlayback"
+  | "sendChat"
+  | "react"
+  | "watchlist";
+
+export type MobileDeviceView = {
+  deviceId: string;
+  name: string;
+  platform: string;
+  capabilities: MobileCapability[];
+  createdAtMs: number;
+  lastSeenAtMs: number;
+  online: boolean;
+};
+
+export type MobileStatus = {
+  enabled: boolean;
+  address: string | null;
+  port: number;
+  url: string | null;
+  pairingCode: string | null;
+  pairingSecondsLeft: number | null;
+  devices: MobileDeviceView[];
+  protocolVersion: number;
+  maxDevices: number;
+  error: string | null;
+};
+
+export async function getMobileStatus(): Promise<MobileStatus> {
+  return invoke<MobileStatus>("mobile_status");
+}
+
+/** Turning the remote on needs a Tailscale address, so it can refuse. */
+export async function startMobileRemote(): Promise<MobileStatus> {
+  return invoke<MobileStatus>("mobile_start");
+}
+
+export async function stopMobileRemote(): Promise<MobileStatus> {
+  return invoke<MobileStatus>("mobile_stop");
+}
+
+export async function newMobileCode(): Promise<MobileStatus> {
+  return invoke<MobileStatus>("mobile_new_code");
+}
+
+export async function revokeMobileDevice(deviceId: string): Promise<MobileStatus> {
+  return invoke<MobileStatus>("mobile_revoke_device", { deviceId });
+}
+
+export async function setMobileDeviceCapabilities(
+  deviceId: string,
+  capabilities: MobileCapability[],
+): Promise<MobileStatus> {
+  return invoke<MobileStatus>("mobile_set_device_capabilities", { deviceId, capabilities });
+}
+
+/** The remote's address as an SVG QR code: the page URL, no secret. */
+export async function mobilePairingQr(): Promise<string> {
+  return invoke<string>("mobile_pairing_qr");
+}
+
 /** The opt-in existing-browser companion, as Movie Party actually sees it. */
 export type CompanionStatus = {
   listening: boolean;

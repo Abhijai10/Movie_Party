@@ -4,6 +4,7 @@ import { motion } from "framer-motion";
 import { ArrowLeft, Download, RotateCcw } from "lucide-react";
 import { CinemaButton } from "../components/mp/CinemaButton";
 import { CompanionSettings } from "./CompanionSettings";
+import { MobileCompanionSettings } from "./MobileCompanionSettings";
 import {
   announceCallDevicePreferences,
   enumerateCallDevices,
@@ -813,6 +814,7 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
                 );
               })}
               <CompanionSettings />
+              <MobileCompanionSettings />
             </div>
           ) : null}
 
