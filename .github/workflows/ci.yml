@@ -158,8 +158,9 @@ jobs:
               --skip production_player_is_not_completed_mid_playback \
               --skip production_player_leaves_completed_after_seeking_back \
               --skip audio_bearing_fixture_yields_an_audio_track \
-              --skip bundled_libmpv_plays_a_film_through_bounded_range_responses
-            echo "EXPLICIT SKIP: the 10 libmpv-dependent tests above did not execute (no libmpv runtime in this job). The committed media fixtures they need ARE present; only the runtime is missing."
+              --skip bundled_libmpv_plays_a_film_through_bounded_range_responses \
+              --skip the_end_of_a_real_episode_advances_the_room_on_its_own
+            echo "EXPLICIT SKIP: the 11 libmpv-dependent tests above did not execute (no libmpv runtime in this job). The committed media fixtures they need ARE present; only the runtime is missing. This includes real_episode_end_to_end's end-of-media advance, which needs the bundled runtime to decode a real clip."
           fi
 
       # ── M18A: the ten generic-website browser scenarios ──────────────────
