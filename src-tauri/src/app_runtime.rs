@@ -752,6 +752,10 @@ struct AppRuntimeState {
     served_media: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
     /// M12: the host-authoritative episode cursor for the live party.
     current_episode: Option<crate::app_runtime::social::EpisodeCursor>,
+    /// M19A follow-up: Cinema's native surface, remembered so the player a
+    /// transition opens for the next episode renders in the same place the
+    /// finished one did.
+    native_surface_handle: Option<usize>,
     /// M12: what this device is allowed to share with peers.
     share_policy: crate::social::SharePolicy,
     /// M9B: interrupted parties, newest first, refreshed when written or read.
@@ -1215,6 +1219,7 @@ impl AppRuntime {
                     episode_launch: None,
                     served_media: None,
                     current_episode: None,
+                    native_surface_handle: None,
                     share_policy: crate::social::SharePolicy::default(),
                     room_state: RoomState::Created,
                     sync_coordinator: Arc::new(Mutex::new(LocalSyncCoordinator::new())),
@@ -6761,6 +6766,38 @@ impl AppRuntime {
         true
     }
 
+    /// Open the host's own player on the source the room is about to play.
+    ///
+    /// `end_session_for_episode_transition` closes and clears the old player
+    /// before the next episode is announced, so a load that does not open the
+    /// new source leaves the host with no player at all — and the readiness
+    /// gate then refuses the transition with MP-EP-019 for good. The source is
+    /// opened exactly as `create_local_party_at` opens the first one; the
+    /// caller holds the room with an honest error when it cannot be opened.
+    fn open_host_source(
+        state: &mut AppRuntimeState,
+        path: &std::path::Path,
+    ) -> Result<(), PlayerError> {
+        #[cfg(feature = "mpv")]
+        let mut player = MpvPlayer::new();
+        #[cfg(not(feature = "mpv"))]
+        let mut player = crate::media::player::LibMpvPlayer::new();
+        player.open(path)?;
+        if let Some(surface_handle) = state.native_surface_handle {
+            // Cinema keeps its surface across an episode change; the new
+            // player must render into the same place or the next episode
+            // would play with no picture.
+            player.attach_native_surface(surface_handle)?;
+        }
+        state.player_snapshot = PlayerSnapshot::from_player(&player);
+        state.player = Some(Arc::new(std::sync::Mutex::new(player)));
+        if let Some(player) = state.player.clone() {
+            state.playback.install_native(player);
+        }
+        state.local_participant.media_ready = true;
+        Ok(())
+    }
+
     /// The drift correction the player event loop must apply, if any.
     ///
     /// Returns `(drift_ms, local_position_ms)`, where `drift_ms` is the local
@@ -7810,10 +7847,30 @@ impl AppRuntime {
                     // AUD-03: end of movie. Checked before the snapshot is
                     // built so the room state the frontend receives is
                     // already truthful.
-                    Self::apply_end_of_media(&mut state, snap.state);
+                    let media_ended = Self::apply_end_of_media(&mut state, snap.state);
+                    let finished_episode = if media_ended {
+                        state
+                            .current_episode
+                            .as_ref()
+                            .map(|cursor| (cursor.playlist_id.clone(), cursor.episode_id.clone()))
+                    } else {
+                        None
+                    };
                     let out = snapshot_from_state(&state);
                     drop(state);
                     inner.emit(out);
+                    if let Some((playlist_id, episode_id)) = finished_episode {
+                        // M19A follow-up: at the end of an episode the room
+                        // moves itself on, through the same host-authorized
+                        // transition a manual advance takes. It runs in its own
+                        // task because that transition retires this poll loop.
+                        let advancing = runtime.clone();
+                        tokio::spawn(async move {
+                            advancing
+                                .advance_episode_after_end_of_media(&playlist_id, &episode_id)
+                                .await;
+                        });
+                    }
                     if let Some((position_ms, buffer_ahead_ms, stalled)) = buffer_transition {
                         // This is the canonical BUFFER_LOW/RECOVERED path.
                         // Recovery only returns the room to Ready Check; it
@@ -8004,6 +8061,12 @@ impl AppRuntime {
                 return snapshot_from_state(&state);
             }
             if is_host {
+                // The local readiness record feeds the next episode
+                // transition's gate in `advance_episode`. A transition clears
+                // it, so without this a second advance in the same session
+                // would hold on "not everyone ready" after this device had
+                // just said it was ready.
+                state.local_readiness = ParticipantReadiness::ready(5_000);
                 state
                     .sync_coordinator
                     .lock()
@@ -8132,6 +8195,7 @@ impl AppRuntime {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match player.attach_native_surface(surface_handle) {
             Ok(()) => {
+                state.native_surface_handle = Some(surface_handle);
                 state.player_snapshot = PlayerSnapshot::from_player(&*player);
                 sync_room_snapshot(&mut state);
                 snapshot_from_state(&state)
@@ -8158,6 +8222,7 @@ impl AppRuntime {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             player.detach_native_surface();
+            state.native_surface_handle = None;
             state.player_snapshot = PlayerSnapshot::from_player(&*player);
         }
         sync_room_snapshot(&mut state);
@@ -16887,5 +16952,173 @@ mod m13_group_runtime {
             "the peer's newer text still wins"
         );
         let _ = EpisodePlaylist::new; // keep the import honest
+    }
+
+    /// Short synthetic clips on a real filesystem: the load reads and serves a
+    /// real file, the same way a device does.
+    fn synthetic_episode_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mp-m19a-end-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        for name in ["episode-one.mp4", "episode-two.mp4"] {
+            std::fs::write(dir.join(name), vec![0u8; 8_192]).expect("synthetic clip");
+        }
+        dir
+    }
+
+    fn playlist_over(dir: &std::path::Path) -> crate::social::EpisodePlaylist {
+        let clip = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        crate::social::EpisodePlaylist::new(
+            "Season one",
+            vec![
+                crate::social::episodes::EpisodeInput {
+                    title: "One".into(),
+                    source_kind: "localFile".into(),
+                    media_id: Some(clip("episode-one.mp4")),
+                    duration_ms: Some(1_000),
+                },
+                crate::social::episodes::EpisodeInput {
+                    title: "Two".into(),
+                    source_kind: "localFile".into(),
+                    media_id: Some(clip("episode-two.mp4")),
+                    duration_ms: Some(1_000),
+                },
+            ],
+            "host-device",
+            1,
+        )
+        .expect("playlist")
+    }
+
+    /// M19A follow-up: the end of an episode is the room's own cue to move on.
+    /// Before this, the host had to press "next" by hand at the credits and the
+    /// request's end-of-media transition never happened at all.
+    #[tokio::test]
+    async fn the_end_of_an_episode_advances_the_playlist_on_the_host() {
+        let dir = synthetic_episode_dir();
+        let (runtime, playlist_id, first_episode) = host_with_playlist(playlist_over(&dir));
+        runtime.lock().current_episode = Some(crate::app_runtime::social::EpisodeCursor {
+            playlist_id: playlist_id.clone(),
+            episode_id: first_episode.clone(),
+            ordinal: 1,
+        });
+        assert!(
+            AppRuntime::apply_end_of_media(&mut runtime.lock(), PlayerState::Completed),
+            "the host's own media reaching its end ends the room"
+        );
+
+        let transition = runtime
+            .advance_episode_after_end_of_media(&playlist_id, &first_episode)
+            .await
+            .expect("the finished episode moves the playlist on");
+
+        match transition {
+            crate::social::episodes::EpisodeTransition::Advance {
+                episode_id,
+                ordinal,
+                from_episode_id,
+                ..
+            } => {
+                assert_eq!(ordinal, 2, "the room lands on the second episode");
+                assert_eq!(
+                    from_episode_id.as_deref(),
+                    Some(first_episode.as_str()),
+                    "the announcement names the episode that finished"
+                );
+                assert_eq!(
+                    runtime
+                        .lock()
+                        .current_episode
+                        .as_ref()
+                        .map(|cursor| cursor.episode_id.clone()),
+                    Some(episode_id),
+                    "the cursor follows the announcement"
+                );
+            }
+            other => panic!("expected the next episode, got {other:?}"),
+        }
+        assert_ne!(
+            runtime.lock().room_state,
+            RoomState::Ended,
+            "the finished room is replaced by the new episode's transition"
+        );
+    }
+
+    /// One finished episode moves the playlist once. A repeated completion —
+    /// the poll loop seeing `Completed` on a later tick — must not skip an
+    /// episode.
+    #[tokio::test]
+    async fn a_second_end_of_media_does_not_advance_again() {
+        let dir = synthetic_episode_dir();
+        let (runtime, playlist_id, first_episode) = host_with_playlist(playlist_over(&dir));
+        runtime.lock().current_episode = Some(crate::app_runtime::social::EpisodeCursor {
+            playlist_id: playlist_id.clone(),
+            episode_id: first_episode.clone(),
+            ordinal: 1,
+        });
+        AppRuntime::apply_end_of_media(&mut runtime.lock(), PlayerState::Completed);
+        runtime
+            .advance_episode_after_end_of_media(&playlist_id, &first_episode)
+            .await
+            .expect("the first completion advances");
+
+        let cursor = runtime
+            .lock()
+            .current_episode
+            .as_ref()
+            .map(|cursor| cursor.ordinal);
+        assert_eq!(cursor, Some(2), "the first advance landed once");
+
+        let replay = runtime
+            .advance_episode_after_end_of_media(&playlist_id, &first_episode)
+            .await;
+        assert!(
+            replay.is_none(),
+            "the same finished episode cannot move the playlist twice"
+        );
+        assert_eq!(
+            runtime
+                .lock()
+                .current_episode
+                .as_ref()
+                .map(|cursor| cursor.ordinal),
+            Some(2),
+            "and the cursor did not move a second time"
+        );
+    }
+
+    /// A guest never advances on end of media: the decision belongs to the
+    /// host's player, and the transition itself refuses a guest.
+    #[tokio::test]
+    async fn a_guest_never_advances_on_end_of_media() {
+        let dir = synthetic_episode_dir();
+        let (runtime, playlist_id, first_episode) = host_with_playlist(playlist_over(&dir));
+        {
+            let mut state = runtime.lock();
+            state.local_participant.role = "Guest".into();
+            state.current_episode = Some(crate::app_runtime::social::EpisodeCursor {
+                playlist_id: playlist_id.clone(),
+                episode_id: first_episode.clone(),
+                ordinal: 1,
+            });
+            state.room_state = RoomState::Ended;
+        }
+        assert!(
+            runtime
+                .advance_episode_after_end_of_media(&playlist_id, &first_episode)
+                .await
+                .is_none(),
+            "a guest does not move the room at the end of media"
+        );
+        assert!(
+            runtime.lock().current_episode.is_some(),
+            "and its cursor stays where the host left it"
+        );
     }
 }

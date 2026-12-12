@@ -662,6 +662,11 @@ impl AppRuntime {
         self.lock().episode_launch.clone()
     }
 
+    /// The episode the room is on, as the host's authority has it.
+    pub fn current_episode(&self) -> Option<EpisodeCursor> {
+        self.lock().current_episode.clone()
+    }
+
     /// Tear the old playback session down before anything new is announced.
     ///
     /// Nothing from the finished episode may survive into the next one: the
@@ -691,6 +696,13 @@ impl AppRuntime {
         }
         state.player_tracks = None;
         state.guest_cache = None;
+        // The playback runtime holds its own clone of the player it was
+        // installed with, and `install_native` refuses a second native install
+        // while a backend is attached — so a session that is not detached here
+        // keeps issuing commands at the closed player and reports
+        // MP-MEDIA-001 as soon as the room resumes. `open_host_source` attaches
+        // the new player once it exists.
+        state.playback.detach();
         state.media = None;
         state.local_readiness = crate::sync::consensus::ParticipantReadiness {
             player_ready: false,
@@ -698,6 +710,15 @@ impl AppRuntime {
             stalled: false,
         };
         state.local_participant.media_ready = false;
+        // The finished media ended the room (`Ended` is terminal), so the new
+        // episode opens a fresh session instead of inheriting the old one's
+        // state — otherwise the room would stay Ended with a new announcement
+        // standing in it.
+        state
+            .sync_coordinator
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .begin_new_session();
         state.room_state = RoomState::ReadyCheck;
         sync_room_snapshot(&mut state);
     }
@@ -760,9 +781,103 @@ impl AppRuntime {
             if let Some(launch) = state.episode_launch.as_mut() {
                 launch.phase = crate::social::episodes::LaunchPhase::Loading;
             }
+            // M19A follow-up: the host plays its own copy of the new episode.
+            // The transition already closed the old player, so without this the
+            // room could never pass its own readiness gate.
+            if let Err(error) = Self::open_host_source(&mut state, &media_path) {
+                state.local_participant.media_ready = false;
+                Self::set_player_diagnostic_error(&mut state, Self::media_load_error_message(&error));
+            }
             sync_room_snapshot(&mut state);
         }
+        if self.lock().player.is_some() {
+            self.spawn_player_event_loop();
+        }
         Ok(())
+    }
+
+    /// Host: the episode that was playing ended, so the playlist moves on.
+    ///
+    /// This is the same host-authorized transition a manual advance takes —
+    /// announce, retire the old session, load, readiness, play — reached from
+    /// the room's own end of media instead of a button. A guest never gets
+    /// here: it does not run the host's end-of-media decision, and
+    /// `advance_episode` refuses it anyway. One finished episode advances the
+    /// playlist exactly once, because the room has already left `Ended` and the
+    /// cursor has moved before a second completion can be seen.
+    pub async fn advance_episode_after_end_of_media(
+        &self,
+        playlist_id: &str,
+        episode_id: &str,
+    ) -> Option<crate::social::episodes::EpisodeTransition> {
+        {
+            let state = self.lock();
+            let on_the_finished_episode = state.room_state == RoomState::Ended
+                && state.current_episode.as_ref().is_some_and(|cursor| {
+                    cursor.playlist_id == playlist_id && cursor.episode_id == episode_id
+                });
+            if !Self::is_host_role(&state) || !on_the_finished_episode {
+                return None;
+            }
+        }
+        let transition = self.advance_episode(playlist_id, Some(episode_id)).ok()?;
+        if let crate::social::episodes::EpisodeTransition::Advance {
+            episode_id: next, ..
+        } = &transition
+        {
+            let next = next.clone();
+            if self
+                .host_load_episode_media(playlist_id, &next)
+                .await
+                .is_ok()
+            {
+                // Readiness before playback: the participants have to load
+                // and report ready for the new source first. The room stays
+                // on Ready Check if they never do, and a person can press
+                // Start themselves. The window covers a guest that has to
+                // fetch the new source before it can honestly vote: its media
+                // preparation is as long as the transfer, not as short as the
+                // host's local open.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+                loop {
+                    let ready = {
+                        let mut state = self.lock();
+                        // The host votes on the same terms as everyone else:
+                        // its own new source is loaded, so it records the
+                        // readiness it would have pressed for by hand. Without
+                        // this vote `all_ready` can never be true after a
+                        // transition reset the session — the room would wait
+                        // for a person to press Start.
+                        let genuinely_ready = Self::local_media_genuinely_ready(&state);
+                        if genuinely_ready {
+                            state.local_readiness =
+                                crate::sync::consensus::ParticipantReadiness::ready(5_000);
+                        }
+                        let mut coordinator = state
+                            .sync_coordinator
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if genuinely_ready {
+                            coordinator
+                                .host_ready(crate::sync::consensus::ParticipantReadiness::ready(
+                                    5_000,
+                                ));
+                            coordinator.update_readiness_consensus(5_000);
+                        }
+                        coordinator.all_ready(5_000)
+                    };
+                    if ready {
+                        self.host_begin_transition_playback();
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+        }
+        Some(transition)
     }
 
     /// Guest side: validate, tear down, load the host's new source, report ready.
