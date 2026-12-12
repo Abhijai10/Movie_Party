@@ -128,9 +128,15 @@ failed, 5 ignored**. New coverage:
   — unchanged in intent: a signature is trust, not reachability.
 
 Frontend: `npx vitest run` → 650 passed; `npx tsc --noEmit` and
-`npx eslint . --max-warnings=0` → exit 0. The friends fixture renders the pending
-card at 390, 768 and 1440 px with no overflow, clipped text, overlap or low
-contrast.
+`npx eslint . --max-warnings=0` → exit 0. The app root renders at 390, 768 and
+1440 px with no overflow, clipped text, overlap or low contrast; the friends
+fixture renders the pending card at the same widths.
+
+The boot splash no longer covers live content: `src/main.tsx` commits the first
+React frame with `flushSync` and removes `#boot-splash` in the same turn, instead
+of fading a fixed overlay over the page for ~280 ms (and up to the 4 s safety net
+when the transition never fired). That overlay was what the phone-width check
+reported as overlapping text.
 
 ## Not verified
 
