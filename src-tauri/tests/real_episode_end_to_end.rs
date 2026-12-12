@@ -9,7 +9,9 @@
 //!
 //! This test drives the shipped path with a real clip and a real player: the
 //! clip is played to its end, and from that moment on the room is on its own.
-//! Every command it issues stops at the first episode.
+//! Every command it issues stops at the first episode. Both peers must be
+//! decoding the next episode afterwards — a room that only reports `PLAYING`
+//! while a player sits at 0 ms is exactly the MP-098 stall this pins.
 //!
 //! Prerequisites fail loudly (missing libmpv runtime or fixture), like the
 //! other `real_*` targets: a silently skipped native test is worse than a
@@ -108,18 +110,28 @@ mod macos {
 
     /// A room can report PLAYING while its player is stuck at zero; playback is
     /// proven by the position moving, not by the state string.
-    async fn wait_for_position(runtime: &AppRuntime, from_ms: u64, who: &str) {
+    ///
+    /// The host's canonical `sync.position_ms` follows its live player. A
+    /// guest's `sync` field is the commit-derived anchor by design (the drift
+    /// projection is never written into it), so the guest's own player
+    /// position is what proves it is decoding the new episode.
+    async fn wait_for_position(
+        runtime: &AppRuntime,
+        from_ms: u64,
+        who: &str,
+        position: impl Fn(&movie_party_lib::app_runtime::AppSnapshot) -> u64,
+    ) {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             let snapshot = runtime.snapshot();
-            if snapshot.sync.position_ms >= from_ms + 750 {
+            if position(&snapshot) >= from_ms + 750 {
                 return;
             }
             assert!(
                 Instant::now() < deadline,
                 "{who} position never advanced from {from_ms} ms (at {} ms, room {:?}, \
                  player {:?} at {} ms, error {:?})",
-                snapshot.sync.position_ms,
+                position(&snapshot),
                 snapshot.room.state,
                 snapshot.player.state,
                 snapshot.player.position_ms,
@@ -150,11 +162,10 @@ mod macos {
         }
     }
 
-    /// MP-098: quarantined while the guest's reloaded session stalls — its
-    /// player reports PLAYING at 0 ms and the launch advances only on the
-    /// host, so the two-peer assertion below fails on the guest leg. Keep the
-    /// assertions; remove the ignore when that leg is fixed.
-    #[ignore = "MP-098 open: guest player reports PLAYING at 0 ms after the episode-two reload"]
+    /// MP-098: the two-peer regression. It asserts that the announced episode
+    /// really starts on both devices, that both positions advance, that the
+    /// launch leaves `Loading` only then, that exactly one advance happens and
+    /// that selection alone does not mark the episode watched.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_end_of_a_real_episode_advances_the_room_on_its_own() {
         let (bundled, fixture) = common::require_runtime_and_fixture();
@@ -213,6 +224,12 @@ mod macos {
         let guest_db = first_clip.with_file_name("movie-party-m19a-guest.sqlite");
         guest.init_db_at_path(&guest_db);
         guest.join_party(invite).await.expect("the guest joins");
+        // The guest is a real device too. Cinema's surface arrives with the
+        // view, before the guest has any player; a player opened later (the
+        // next episode) must attach that same surface or libmpv decodes no
+        // frames and reports PLAYING at 0 ms forever (MP-098).
+        let guest_layer = RealLayer::new();
+        guest.attach_native_video_surface(guest_layer.layer as usize);
         tokio::time::sleep(Duration::from_millis(300)).await;
         wait_until(&guest, "the guest sees the room", |snapshot| {
             snapshot.room.state == "LOBBY"
@@ -253,6 +270,16 @@ mod macos {
             .host_load_episode_media(&playlist_id, &first_episode)
             .await
             .expect("load the first episode");
+        // The guest loads the same source asynchronously and votes ready when
+        // its own player is genuine; the host can only schedule the play after
+        // that vote, so wait for it instead of racing it.
+        wait_until(&runtime, "the guest ready for the first episode", |snapshot| {
+            snapshot
+                .participants
+                .iter()
+                .any(|participant| participant.role == "GUEST" && participant.media_ready)
+        })
+        .await;
         runtime.set_ready();
         runtime.host_play();
         wait_until_playing(&runtime, "the first episode").await;
@@ -364,9 +391,15 @@ mod macos {
         );
 
         let host_from = runtime.snapshot().sync.position_ms;
-        let guest_from = guest.snapshot().sync.position_ms;
-        wait_for_position(&runtime, host_from, "the host").await;
-        wait_for_position(&guest, guest_from, "the guest").await;
+        let guest_from = guest.snapshot().player.position_ms;
+        wait_for_position(&runtime, host_from, "the host", |snapshot| {
+            snapshot.sync.position_ms
+        })
+        .await;
+        wait_for_position(&guest, guest_from, "the guest", |snapshot| {
+            snapshot.player.position_ms
+        })
+        .await;
 
         // Exactly one advance: the finished episode must not move the room on
         // again while the next one plays.
