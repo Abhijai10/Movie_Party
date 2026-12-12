@@ -11,8 +11,10 @@
 //! uplink divided by what one guest costs.
 //!
 //! Nothing here measures the network; the numbers are inputs. [`MeasuredUplink`]
-//! makes the caller say which it has: a measured figure, or the conservative
-//! default used when the host has not configured anything.
+//! makes the caller say which it has: a figure observed from real host→guest
+//! traffic, a figure the host typed in, or the conservative default used when
+//! neither exists. The distinction matters because only an observation may be
+//! presented as measured.
 
 /// Opus call audio one guest costs the host's uplink, with headroom for
 /// packetisation and jitter buffers.
@@ -32,7 +34,11 @@ pub const CONSERVATIVE_UPLINK_BPS: u64 = 8_000_000;
 /// say what the connection supports, a default may only say "safe default".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UplinkSource {
+    /// Observed while the host was actually sending a stream to a guest.
     Measured,
+    /// The host told the app what its uplink is. A real input, but not an
+    /// observation, so copy must not call it measured.
+    HostConfigured,
     ConservativeDefault,
 }
 
@@ -47,6 +53,14 @@ impl MeasuredUplink {
         Self {
             bits_per_second,
             source: UplinkSource::Measured,
+        }
+    }
+
+    /// The host supplied the number itself (Settings › Host my uplink).
+    pub fn configured(bits_per_second: u64) -> Self {
+        Self {
+            bits_per_second,
+            source: UplinkSource::HostConfigured,
         }
     }
 
@@ -142,6 +156,15 @@ mod tests {
         // choice), not a capacity of zero.
         let capacity = recommend_capacity(MeasuredUplink::measured(2 * MEGABIT), 5 * MEGABIT);
         assert_eq!(capacity.guests, 1);
+    }
+
+    #[test]
+    fn a_host_configured_uplink_is_not_reported_as_measured() {
+        // A typed-in number is a real input but not an observation. Labelling it
+        // measured would let the UI claim a test that never ran.
+        let capacity = recommend_capacity(MeasuredUplink::configured(20 * MEGABIT), 4 * MEGABIT);
+        assert_eq!(capacity.guests, 4);
+        assert_eq!(capacity.uplink.source, UplinkSource::HostConfigured);
     }
 
     #[test]

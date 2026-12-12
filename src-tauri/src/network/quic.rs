@@ -741,6 +741,14 @@ pub enum QuicHostEvent {
         sample_count: u64,
         quality: String,
     },
+    /// M19B: the host observed its own send rate while serving real media
+    /// bytes to a guest. `bits_per_second` is measured from that transfer, not
+    /// synthesised; the runtime may use it as the party's uplink figure.
+    UplinkSample {
+        device_id: String,
+        bits_per_second: u64,
+        sample_bytes: u64,
+    },
 }
 
 pub struct QuicServer {
@@ -2274,6 +2282,21 @@ fn broadcast_guest_event(
     }
 }
 
+/// A 256 KiB write that took at least 1 ms of real stream time is a lower
+/// bound on what the host's uplink delivered: 256 KiB in 1 ms is ~2 Gbps, so
+/// anything accepted here was observed on the wire, never invented. The bound
+/// is deliberately loose; capacity built from a lower bound stays honest.
+const UPLINK_SAMPLE_MIN_BYTES: u64 = 256 * 1024;
+const UPLINK_SAMPLE_MIN_ELAPSED: Duration = Duration::from_millis(1);
+
+fn uplink_sample_bps(bytes: u64, elapsed: Duration) -> Option<u64> {
+    if bytes < UPLINK_SAMPLE_MIN_BYTES || elapsed < UPLINK_SAMPLE_MIN_ELAPSED {
+        return None;
+    }
+    let micros = elapsed.as_micros().max(1) as u64;
+    Some(bytes.saturating_mul(8).saturating_mul(1_000_000) / micros)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_request(
     (mut send, mut recv): (quinn::SendStream, quinn::RecvStream),
@@ -2961,8 +2984,29 @@ async fn handle_request(
                             };
                             match crate::media::transfer::encode_chunk_stream(&packet) {
                                 Ok(bytes) => {
+                                    // M19B: a served chunk is a real host→guest
+                                    // transfer, so time it and report what the
+                                    // link actually delivered.
+                                    let sent_before = connection.stats().udp_tx.bytes;
+                                    let started = Instant::now();
                                     send.write_all(&bytes).await.map_err(QuicError::Write)?;
                                     send.finish().map_err(|_| QuicError::ClosedStream)?;
+                                    let elapsed = started.elapsed();
+                                    let sent = connection
+                                        .stats()
+                                        .udp_tx
+                                        .bytes
+                                        .saturating_sub(sent_before)
+                                        .max(bytes.len() as u64);
+                                    if let (Some(callback), Some(bits_per_second)) =
+                                        (&event_callback, uplink_sample_bps(sent, elapsed))
+                                    {
+                                        callback(QuicHostEvent::UplinkSample {
+                                            device_id: sender.clone(),
+                                            bits_per_second,
+                                            sample_bytes: sent,
+                                        });
+                                    }
                                     return Ok(());
                                 }
                                 Err(_) => ServerResponse::MediaError {
@@ -5694,6 +5738,30 @@ mod tests {
         // A deadline already in the past still fires immediately.
         let past = super::instant_for_host_mono(0, 0);
         assert!(past <= std::time::Instant::now());
+    }
+
+    /// M19B: an uplink figure may only come from a transfer large enough and
+    /// slow enough to have been paced by the link. A tiny or instant write
+    /// measures socket buffers, not the host's uplink, and must be refused.
+    #[test]
+    fn uplink_samples_need_real_bytes_over_real_time() {
+        use std::time::Duration;
+
+        assert_eq!(
+            super::uplink_sample_bps(64 * 1024, Duration::from_millis(500)),
+            None
+        );
+        assert_eq!(
+            super::uplink_sample_bps(4_000_000, Duration::from_micros(100)),
+            None,
+            "an instant write is not an uplink measurement"
+        );
+
+        // 4 MB in 2 s = 16 Mbps.
+        assert_eq!(
+            super::uplink_sample_bps(4_000_000, Duration::from_secs(2)),
+            Some(16_000_000)
+        );
     }
 
     /// `chunk_index` is peer-controlled and unbounded. Multiplying it by the

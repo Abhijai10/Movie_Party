@@ -183,6 +183,8 @@ impl Default for AppSnapshot {
                     per_guest_bps: 0,
                     uplink_bps: crate::room::CONSERVATIVE_UPLINK_BPS,
                     measured: false,
+                    source: "conservativeDefault".to_string(),
+                    seat_ceiling: quic::MAX_GUESTS,
                 },
             },
             participants: vec![],
@@ -281,9 +283,15 @@ pub struct PartyCapacitySnapshot {
     /// Bits per second one guest costs the host's uplink.
     pub per_guest_bps: u64,
     pub uplink_bps: u64,
-    /// `true` when the uplink came from the host; `false` means the
-    /// conservative default, so copy may not claim the connection was measured.
+    /// `true` only when real host→guest traffic produced the uplink figure.
     pub measured: bool,
+    /// Where `uplink_bps` came from: `measured`, `hostConfigured` or
+    /// `conservativeDefault`. Copy branches on this; `measured` is kept for
+    /// callers of the older shape.
+    pub source: String,
+    /// The build's seat ceiling (`network::quic::MAX_GUESTS`), so the UI can
+    /// name the limiting factor without hardcoding it.
+    pub seat_ceiling: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -778,6 +786,10 @@ struct AppRuntimeState {
     /// M13: the host's uplink budget in bits per second, when the host has
     /// configured one. `None` means the conservative default, never a guess.
     party_uplink_bps: Option<u64>,
+    /// M19B: the slowest host→guest send rate actually observed in this room.
+    /// `None` until a real chunk transfer completes; capacity prefers this over
+    /// the conservative default and labels it as measured.
+    party_measured_uplink_bps: Option<u64>,
     /// M13: membership control for the live host server, kept after the server
     /// moved into its task so the host can remove a member.
     member_control: Option<quic::MemberControl>,
@@ -1319,6 +1331,7 @@ impl AppRuntime {
                     pending_operations: VecDeque::new(),
                     host_event_tx: None,
                     party_uplink_bps: None,
+                    party_measured_uplink_bps: None,
                     member_control: None,
                     shared_controls_flag: Arc::new(AtomicBool::new(false)),
                     pending_operation_id: None,
@@ -3402,17 +3415,25 @@ impl AppRuntime {
         }
 
         let mut state = self.lock();
-        state.peers.remove(&device_id);
-        if state.peers.is_empty() {
-            state.room_state = RoomState::WaitingForGuest;
-            state.network.connected = false;
-            state.network.path = "Waiting for guests".to_string();
-        }
+        Self::forget_member(&mut state, &device_id);
         sync_room_snapshot(&mut state);
         let snapshot = snapshot_from_state(&state);
         drop(state);
         self.inner.emit(snapshot.clone());
         Ok(snapshot)
+    }
+
+    /// Drop a seated member from the room model. The remaining party is left
+    /// intact; the coordinator's vote is recomputed without the leaver so a
+    /// ghost readiness cannot hold (or wrongly allow) the next start.
+    fn forget_member(state: &mut AppRuntimeState, device_id: &str) {
+        state.peers.remove(device_id);
+        Self::refresh_group_consensus(state);
+        if state.peers.is_empty() {
+            state.room_state = RoomState::WaitingForGuest;
+            state.network.connected = false;
+            state.network.path = "Waiting for guests".to_string();
+        }
     }
 
     pub fn return_home(&self) -> AppSnapshot {
@@ -3428,6 +3449,9 @@ impl AppRuntime {
         state.local_participant.connected = false;
         state.local_participant.media_ready = false;
         state.local_participant.buffer_ahead_ms = 0;
+        // A measurement belongs to the room that observed it; the next party
+        // must start conservative again.
+        state.party_measured_uplink_bps = None;
         state.media = None;
         state.transfer = None;
         state.buffer = BufferSnapshot {
@@ -4268,6 +4292,35 @@ impl AppRuntime {
                         member.buffer_ahead_ms = coordinator_buffer_ahead_ms;
                     }
                 }
+                // M19B: the group's consensus is the roster's, not the last
+                // voter's, and the UI must see the change immediately (this
+                // arm used to mutate without emitting).
+                Self::refresh_group_consensus(&mut state);
+                sync_room_snapshot(&mut state);
+                let snapshot = snapshot_from_state(&state);
+                drop(state);
+                self.inner.emit(snapshot);
+            }
+            QuicHostEvent::UplinkSample {
+                device_id,
+                bits_per_second,
+                sample_bytes: _,
+            } => {
+                // M19B: a real host→guest transfer was observed. The weakest
+                // observed link is the one the room must promise, so the
+                // measured figure only ever falls.
+                let mut state = self.lock();
+                if !Self::is_host_role(&state) {
+                    return;
+                }
+                if state.peers.get(&device_id).is_none() {
+                    return;
+                }
+                let previous = state.party_measured_uplink_bps;
+                let measured = previous
+                    .map(|value| value.min(bits_per_second))
+                    .unwrap_or(bits_per_second);
+                state.party_measured_uplink_bps = Some(measured);
             }
             QuicHostEvent::GuestPlayReady {
                 broadcaster_device_id: _,
@@ -4436,9 +4489,7 @@ impl AppRuntime {
             let completes_launch = state
                 .episode_launch
                 .as_ref()
-                .filter(|launch| {
-                    launch.phase == crate::social::episodes::LaunchPhase::Loading
-                })
+                .filter(|launch| launch.phase == crate::social::episodes::LaunchPhase::Loading)
                 .map(|launch| launch.transition_id.clone());
             // M3: dispatch to live player
             Self::dispatch_player_play(&mut state);
@@ -4923,6 +4974,11 @@ impl AppRuntime {
             }
             let remaining = state.peers.connected_count();
             if remaining > 0 {
+                // M19B: the remaining group's vote must be recomputed without
+                // the departed member, so one drop cannot hold the room in
+                // Ready Check (ADR-0008: a dropped guest must not stall a
+                // group).
+                Self::refresh_group_consensus(&mut state);
                 state.network.path = if remaining == 1 {
                     "1 member still connected".to_string()
                 } else {
@@ -6143,6 +6199,55 @@ impl AppRuntime {
         }
     }
 
+    /// M19B: aggregate the group's readiness into the coordinator's single
+    /// vote. V1 stored readiness as one guest bool, so with three guests the
+    /// last vote won and a ready third member could start a room that still
+    /// had an unready second. The roster is per-device; this projects it onto
+    /// the pair gate the coordinator keeps.
+    ///
+    /// Returns the names still holding the room up, or `None` when nobody is
+    /// seated (the original pair gate then rejects the start, as before).
+    fn group_readiness_blockers(state: &mut AppRuntimeState) -> Option<Vec<String>> {
+        if state.peers.is_empty() {
+            return None;
+        }
+        let blocking: Vec<String> = state
+            .peers
+            .blocking_members(5_000)
+            .into_iter()
+            .map(|member| member.display_name)
+            .collect();
+        state
+            .sync_coordinator
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .guest_ready(if blocking.is_empty() {
+                ParticipantReadiness::ready(5_000)
+            } else {
+                ParticipantReadiness::not_ready("group")
+            });
+        Some(blocking)
+    }
+
+    /// Recompute the coordinator's guest vote from the roster after a
+    /// membership change (a ready vote, a disconnect, a removal). An empty
+    /// roster is never ready: removing the last guest must not leave a stale
+    /// `ready` vote behind for the next start.
+    fn refresh_group_consensus(state: &mut AppRuntimeState) {
+        let ready = state.peers.all_ready(5_000);
+        let mut coordinator = state
+            .sync_coordinator
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        coordinator.guest_ready(if ready {
+            ParticipantReadiness::ready(5_000)
+        } else {
+            ParticipantReadiness::not_ready("group")
+        });
+        coordinator.update_readiness_consensus(5_000);
+        state.room_state = coordinator.room_state;
+    }
+
     // Host-initiated play — runs the distributed PLAY protocol:
     //   PLAY_PREPARE (host) → PLAY_READY (guest) → PLAY_COMMIT (host)
     // Both sides execute the commit at the shared host-monotonic deadline
@@ -6266,6 +6371,19 @@ impl AppRuntime {
             let target_position = state.sync.position_ms;
             let lead = clock::play_lead_us(state.peer_rtt_p95_us);
             let now = monotonic_us();
+            if let Some(blocking) = Self::group_readiness_blockers(&mut state) {
+                if !blocking.is_empty() {
+                    state.error = Some(format!(
+                        "MP-SYNC-004 waiting for {} to be ready",
+                        blocking.join(", ")
+                    ));
+                    sync_room_snapshot(&mut state);
+                    return snapshot_from_state(&state);
+                }
+            }
+            // The gates passed: a stale "waiting for …" from an earlier
+            // attempt must not survive into a successful start.
+            state.error = None;
             let prepared = state
                 .sync_coordinator
                 .lock()
@@ -6368,6 +6486,19 @@ impl AppRuntime {
             }
             let target_position = state.sync.position_ms;
             let now = monotonic_us();
+            if let Some(blocking) = Self::group_readiness_blockers(&mut state) {
+                if !blocking.is_empty() {
+                    state.error = Some(format!(
+                        "MP-SYNC-004 waiting for {} to be ready",
+                        blocking.join(", ")
+                    ));
+                    sync_room_snapshot(&mut state);
+                    return snapshot_from_state(&state);
+                }
+            }
+            // The gates passed: a stale "waiting for …" from an earlier
+            // attempt must not survive into a successful start.
+            state.error = None;
             let prepared = state
                 .sync_coordinator
                 .lock()
@@ -9817,16 +9948,26 @@ fn movie_bitrate_estimate_bps(state: &AppRuntimeState) -> u64 {
 /// uplink (or the conservative default) and the stream being served. Pure so it
 /// is testable without a room.
 fn party_capacity_snapshot(state: &AppRuntimeState) -> PartyCapacitySnapshot {
-    let uplink = match state.party_uplink_bps {
-        Some(bits_per_second) => crate::room::MeasuredUplink::measured(bits_per_second),
-        None => crate::room::MeasuredUplink::conservative_default(),
+    // An explicit host setting wins (it is a decision, not a guess); otherwise
+    // a figure observed from real traffic; otherwise the conservative default.
+    let uplink = match (state.party_uplink_bps, state.party_measured_uplink_bps) {
+        (Some(bits_per_second), _) => crate::room::MeasuredUplink::configured(bits_per_second),
+        (None, Some(bits_per_second)) => crate::room::MeasuredUplink::measured(bits_per_second),
+        (None, None) => crate::room::MeasuredUplink::conservative_default(),
     };
     let capacity = crate::room::recommend_capacity(uplink, movie_bitrate_estimate_bps(state));
+    let source = match capacity.uplink.source {
+        crate::room::UplinkSource::Measured => "measured",
+        crate::room::UplinkSource::HostConfigured => "hostConfigured",
+        crate::room::UplinkSource::ConservativeDefault => "conservativeDefault",
+    };
     PartyCapacitySnapshot {
         guests: capacity.guests,
         per_guest_bps: capacity.per_guest_bps,
         uplink_bps: capacity.uplink.bits_per_second,
         measured: capacity.uplink.source == crate::room::UplinkSource::Measured,
+        source: source.to_string(),
+        seat_ceiling: crate::network::quic::MAX_GUESTS,
     }
 }
 
@@ -16205,6 +16346,46 @@ mod m13_group_runtime {
     }
 
     #[test]
+    fn concurrent_joins_seat_every_device_with_its_own_identity() {
+        let runtime = host_runtime();
+        let handles: Vec<_> = (0..4)
+            .map(|index| {
+                let runtime = runtime.clone();
+                std::thread::spawn(move || {
+                    runtime.apply_host_event(QuicHostEvent::PeerAuthenticated {
+                        device_id: format!("device-{index}"),
+                        display_name: format!("Guest {index}"),
+                    });
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("a join thread panicked");
+        }
+
+        let snapshot = snapshot_from_state(&runtime.lock());
+        assert_eq!(
+            snapshot.participants.len(),
+            5,
+            "the host and all four guests keep a seat"
+        );
+        let mut ids: Vec<&str> = snapshot
+            .participants
+            .iter()
+            .map(|participant| participant.id.as_str())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 5, "each device is one identity, not a slot");
+        assert!(
+            snapshot.participants[1..]
+                .iter()
+                .all(|participant| participant.connected && !participant.media_ready),
+            "a fresh join is connected but has not voted ready"
+        );
+    }
+
+    #[test]
     fn readiness_is_attributed_to_the_member_that_reported_it() {
         let runtime = host_runtime();
         join(&runtime, "device-a", "Ada");
@@ -16314,14 +16495,252 @@ mod m13_group_runtime {
         let runtime = host_runtime();
         let snapshot = runtime.set_party_uplink_bps(Some(20_000_000));
         assert!(
-            snapshot.room.party_capacity.measured,
-            "a host-supplied figure is marked as such"
+            !snapshot.room.party_capacity.measured,
+            "a host-supplied figure was never measured and must not claim to be"
         );
+        assert_eq!(snapshot.room.party_capacity.source, "hostConfigured");
         assert_eq!(
             snapshot.room.party_capacity.guests, 3,
             "20 Mbps up against the 5 Mbps fallback stream: (20 - 2) / 5.064 -> 3 guests"
         );
         assert!(snapshot.room.party_capacity.guests <= crate::network::quic::MAX_GUESTS);
+    }
+
+    #[test]
+    fn a_measured_uplink_from_real_transfer_raises_capacity_honestly() {
+        let runtime = host_runtime();
+        join(&runtime, "device-a", "Ada");
+        runtime.apply_host_event(QuicHostEvent::UplinkSample {
+            device_id: "device-a".into(),
+            bits_per_second: 20_000_000,
+            sample_bytes: 4_000_000,
+        });
+
+        let snapshot = snapshot_from_state(&runtime.lock());
+        assert!(snapshot.room.party_capacity.measured);
+        assert_eq!(snapshot.room.party_capacity.source, "measured");
+        assert_eq!(
+            snapshot.room.party_capacity.uplink_bps, 20_000_000,
+            "the observed figure becomes the advertised uplink"
+        );
+        assert_eq!(snapshot.room.party_capacity.guests, 3);
+        assert_eq!(
+            snapshot.room.party_capacity.seat_ceiling,
+            crate::network::quic::MAX_GUESTS
+        );
+    }
+
+    #[test]
+    fn the_weakest_observed_transfer_is_the_advertised_uplink() {
+        let runtime = host_runtime();
+        join(&runtime, "device-a", "Ada");
+        join(&runtime, "device-b", "Bo");
+        runtime.apply_host_event(QuicHostEvent::UplinkSample {
+            device_id: "device-a".into(),
+            bits_per_second: 24_000_000,
+            sample_bytes: 8_000_000,
+        });
+        runtime.apply_host_event(QuicHostEvent::UplinkSample {
+            device_id: "device-b".into(),
+            bits_per_second: 11_000_000,
+            sample_bytes: 8_000_000,
+        });
+
+        let snapshot = snapshot_from_state(&runtime.lock());
+        assert_eq!(
+            snapshot.room.party_capacity.uplink_bps, 11_000_000,
+            "the room must promise what its slowest observed link delivered"
+        );
+    }
+
+    #[test]
+    fn an_uplink_sample_from_an_unseated_device_is_ignored() {
+        let runtime = host_runtime();
+        runtime.apply_host_event(QuicHostEvent::UplinkSample {
+            device_id: "device-ghost".into(),
+            bits_per_second: 100_000_000,
+            sample_bytes: 8_000_000,
+        });
+
+        let snapshot = snapshot_from_state(&runtime.lock());
+        assert_eq!(
+            snapshot.room.party_capacity.source, "conservativeDefault",
+            "a stranger's sample cannot raise the room's advertised capacity"
+        );
+    }
+
+    #[test]
+    fn group_countdown_waits_for_every_member_and_names_the_blocker() {
+        let runtime = host_runtime();
+        {
+            let state = runtime.lock();
+            use crate::sync::consensus::ParticipantReadiness;
+            state
+                .sync_coordinator
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .host_ready(ParticipantReadiness::ready(5_000));
+        }
+        join(&runtime, "device-a", "Ada");
+        join(&runtime, "device-b", "Bo");
+        join(&runtime, "device-c", "Cy");
+        report_ready(&runtime, "device-a", true, 9_000);
+        report_ready(&runtime, "device-b", true, 9_000);
+
+        let blocked = runtime.request_play_countdown();
+        let error = blocked
+            .error
+            .expect("one unready member must block the start");
+        assert!(
+            error.contains("Cy"),
+            "the refusal names who is missing, not a generic gate: {error}"
+        );
+        assert!(
+            blocked.sync.pending_operation.is_none(),
+            "no countdown may be scheduled while a member is unready"
+        );
+
+        report_ready(&runtime, "device-c", true, 9_000);
+        let started = runtime.request_play_countdown();
+        assert!(
+            started.error.is_none(),
+            "all members ready: {}",
+            started.error.unwrap_or_default()
+        );
+        assert_eq!(
+            started
+                .sync
+                .pending_operation
+                .expect("the countdown is now scheduled")
+                .kind,
+            "PLAY"
+        );
+    }
+
+    #[test]
+    fn a_member_that_disconnects_stops_blocking_the_rest() {
+        let runtime = host_runtime();
+        {
+            let state = runtime.lock();
+            use crate::sync::consensus::ParticipantReadiness;
+            state
+                .sync_coordinator
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .host_ready(ParticipantReadiness::ready(5_000));
+        }
+        join(&runtime, "device-a", "Ada");
+        join(&runtime, "device-b", "Bo");
+        report_ready(&runtime, "device-a", true, 9_000);
+
+        let blocked = runtime.request_play_countdown();
+        assert!(blocked.error.unwrap_or_default().contains("Bo"));
+
+        runtime.apply_host_event(QuicHostEvent::PeerDisconnected {
+            device_id: "device-b".into(),
+        });
+        let started = runtime.request_play_countdown();
+        assert!(
+            started.error.is_none(),
+            "a dropped guest must not stall the group: {:?}",
+            started.error
+        );
+    }
+
+    #[test]
+    fn a_late_join_must_vote_ready_before_the_group_can_start() {
+        let runtime = host_runtime();
+        {
+            let state = runtime.lock();
+            use crate::sync::consensus::ParticipantReadiness;
+            state
+                .sync_coordinator
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .host_ready(ParticipantReadiness::ready(5_000));
+        }
+        join(&runtime, "device-a", "Ada");
+        report_ready(&runtime, "device-a", true, 9_000);
+
+        // The late joiner arrives while the room is already in Ready Check.
+        join(&runtime, "device-late", "Late");
+        let seated = snapshot_from_state(&runtime.lock());
+        assert!(
+            seated
+                .participants
+                .iter()
+                .any(|member| member.id == "device-late"
+                    && member.connected
+                    && !member.media_ready),
+            "the late joiner is seated as itself, not folded into Ada"
+        );
+
+        let blocked = runtime.request_play_countdown();
+        assert!(
+            blocked.error.unwrap_or_default().contains("Late"),
+            "a late join cannot inherit the room's earlier ready state"
+        );
+        assert!(blocked.sync.pending_operation.is_none());
+
+        report_ready(&runtime, "device-late", true, 9_000);
+        let started = runtime.request_play_countdown();
+        assert!(
+            started.error.is_none(),
+            "the late joiner voted ready: {:?}",
+            started.error
+        );
+        assert!(started.sync.pending_operation.is_some());
+    }
+
+    #[test]
+    fn a_reconnecting_member_keeps_its_identity_and_must_vote_again() {
+        let runtime = host_runtime();
+        {
+            let state = runtime.lock();
+            use crate::sync::consensus::ParticipantReadiness;
+            state
+                .sync_coordinator
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .host_ready(ParticipantReadiness::ready(5_000));
+        }
+        join(&runtime, "device-a", "Ada");
+        join(&runtime, "device-b", "Bo");
+        report_ready(&runtime, "device-a", true, 9_000);
+        report_ready(&runtime, "device-b", true, 9_000);
+        assert!(runtime.lock().peers.all_ready(5_000));
+
+        runtime.apply_host_event(QuicHostEvent::PeerDisconnected {
+            device_id: "device-a".into(),
+        });
+        // Ada comes back through the same device identity.
+        join(&runtime, "device-a", "Ada");
+
+        let reconnected = snapshot_from_state(&runtime.lock());
+        let ada = reconnected
+            .participants
+            .iter()
+            .find(|participant| participant.id == "device-a")
+            .expect("the reconnecting member keeps its seat");
+        assert!(ada.connected, "Ada is connected again");
+        assert!(
+            !ada.media_ready,
+            "reconnecting is not a ready vote; the old one must not survive"
+        );
+
+        let blocked = runtime.request_play_countdown();
+        assert!(
+            blocked.error.unwrap_or_default().contains("Ada"),
+            "the restarted member has to vote before the group starts"
+        );
+
+        report_ready(&runtime, "device-a", true, 9_000);
+        let started = runtime.request_play_countdown();
+        assert!(
+            started.error.is_none(),
+            "the reconnected member's fresh vote unblocks the group: {:?}",
+            started.error
+        );
     }
 
     #[test]
@@ -16370,6 +16789,85 @@ mod m13_group_runtime {
         assert!(
             error.contains("no party"),
             "the error names the real condition: {error}"
+        );
+    }
+
+    #[test]
+    fn removing_one_member_leaves_the_rest_seated_and_ready() {
+        let runtime = host_runtime();
+        {
+            let state = runtime.lock();
+            use crate::sync::consensus::ParticipantReadiness;
+            state
+                .sync_coordinator
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .host_ready(ParticipantReadiness::ready(5_000));
+        }
+        join(&runtime, "device-a", "Ada");
+        join(&runtime, "device-b", "Bo");
+        join(&runtime, "device-c", "Cy");
+        for device in ["device-a", "device-b", "device-c"] {
+            report_ready(&runtime, device, true, 9_000);
+        }
+
+        {
+            let mut state = runtime.lock();
+            AppRuntime::forget_member(&mut state, "device-b");
+        }
+
+        let snapshot = snapshot_from_state(&runtime.lock());
+        let ids: Vec<&str> = snapshot
+            .participants
+            .iter()
+            .map(|member| member.id.as_str())
+            .collect();
+        assert_eq!(ids.len(), 3, "the host and the two remaining guests");
+        assert!(ids.contains(&"device-a") && ids.contains(&"device-c"));
+        assert!(!ids.contains(&"device-b"), "the removed member is gone");
+        assert!(
+            snapshot
+                .participants
+                .iter()
+                .filter(|member| member.role == "GUEST")
+                .all(|member| member.media_ready),
+            "the members who stayed keep their readiness"
+        );
+
+        let started = runtime.request_play_countdown();
+        assert!(
+            started.error.is_none(),
+            "removal must not strand the room in Ready Check: {:?}",
+            started.error
+        );
+        assert!(started.sync.pending_operation.is_some());
+    }
+
+    #[test]
+    fn a_new_party_does_not_inherit_the_last_measurement() {
+        let runtime = host_runtime();
+        join(&runtime, "device-a", "Ada");
+        runtime.apply_host_event(QuicHostEvent::UplinkSample {
+            device_id: "device-a".into(),
+            bits_per_second: 24_000_000,
+            sample_bytes: 8_000_000,
+        });
+        assert_eq!(
+            snapshot_from_state(&runtime.lock())
+                .room
+                .party_capacity
+                .source,
+            "measured"
+        );
+
+        let home = runtime.return_home();
+        assert_eq!(
+            home.room.party_capacity.source, "conservativeDefault",
+            "a measurement belongs to the room that observed it"
+        );
+        assert_eq!(
+            home.room.party_capacity.uplink_bps,
+            crate::room::CONSERVATIVE_UPLINK_BPS
         );
     }
 
