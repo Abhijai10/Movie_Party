@@ -11,12 +11,14 @@ import SwiftUI
 struct MoviePartySafariApp: App {
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            MoviePartyInstructionsView()
         }
     }
 }
 
-struct ContentView: View {
+/// Named apart from the converter template's `ContentView` so this file can
+/// replace the template's `@main` source in place without a duplicate symbol.
+struct MoviePartyInstructionsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Movie Party")

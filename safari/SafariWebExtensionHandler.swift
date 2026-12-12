@@ -46,7 +46,7 @@ func relay(_ payload: Data) throws -> Data {
     }
     var framed = UInt32(payload.count).littleEndian
     let head = Data(bytes: &framed, count: 4)
-    var stream = TCPConnection()
+    let stream = TCPConnection()
     try stream.connect(host: "127.0.0.1", port: Int(port))
     try stream.send(head)
     try stream.send(payload)
@@ -80,7 +80,7 @@ final class TCPConnection {
             }
         }
         guard connected == 0 else {
-            close(descriptor)
+            Darwin.close(descriptor)
             descriptor = -1
             throw BridgeError.refused
         }
@@ -143,7 +143,7 @@ final class SafariWebExtensionHandler: SFSafariExtensionHandler {
               let payload = try? JSONSerialization.data(withJSONObject: message) else {
             reply = ["ok": false, "error": "MalformedFrame"]
             context.completeRequest(
-                withReturnItems: [replyItem(reply)],
+                returningItems: [replyItem(reply)],
                 completionHandler: nil,
             )
             return
@@ -159,7 +159,7 @@ final class SafariWebExtensionHandler: SFSafariExtensionHandler {
             reply = ["ok": false, "error": "ExtensionMissing"]
         }
         context.completeRequest(
-            withReturnItems: [replyItem(reply)],
+            returningItems: [replyItem(reply)],
             completionHandler: nil,
         )
     }

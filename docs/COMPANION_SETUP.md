@@ -34,8 +34,8 @@ get an acknowledgement for.
 ## Requirements
 
 - Google Chrome or Microsoft Edge, current stable, on **Windows 11 x64** or **macOS**.
-  **Safari** on macOS 16.4+ (Ventura or later) with the packaged Movie Party app —
-  see the Safari section below; it needs no host manifest.
+  **Safari** 16.4 or later on macOS 13.3 (Ventura) or later, with the packaged
+  Movie Party app — see the Safari section below; it needs no host manifest.
 - Movie Party running, with a provider party in progress or about to start.
 - You are already signed in to the provider in that browser. Movie Party never
   handles, stores or automates provider credentials.
@@ -57,12 +57,16 @@ a browser or OS protection.
 4. **Pair**: Movie Party shows a short code, type it in the popup.
 5. Open a provider title, click the extension, **Use this tab**.
 
-**Safari on macOS 16.4+**
+**Safari 16.4 or later on macOS 13.3 or later**
 
-Requires Xcode on the tester's machine, because macOS only loads a Safari web
-extension from an app bundle. `scripts/make-safari-extension.sh` builds it; then open
-the app once, enable **Movie Party Companion** in Safari → Settings → Extensions,
-allow only the provider site you are testing with, and pair the same way.
+Requires the full **Xcode** app on the tester's machine — Apple ships
+`safari-web-extension-converter` and `xcodebuild` inside `Xcode.app`, not in the
+Command Line Tools — because macOS only loads a Safari web extension from an app
+bundle. `scripts/make-safari-extension.sh` builds it; then, once per Safari launch,
+turn on Settings → Developer → **Allow unsigned extensions** (an ad-hoc build is not
+listed without it), enable **Movie Party Companion** in Settings → Extensions, allow
+only the provider site you are testing with, and pair the same way. No paid Apple
+Developer account is needed for this: the build is ad-hoc signed.
 
 **What testers should expect**
 
@@ -153,27 +157,58 @@ Build and install (macOS with Xcode installed):
 scripts/make-safari-extension.sh
 ```
 
-This runs `xcrun safari-web-extension-converter` on `extension/`, swaps in the
-Movie Party bridge (`safari/SafariWebExtensionHandler.swift`) and builds the
-app with `xcodebuild`. Then:
+This runs `xcrun safari-web-extension-converter` on `extension/`, replaces the
+generated native handler and the generated app entry source with ours
+(`safari/SafariWebExtensionHandler.swift`, `safari/MoviePartyApp.swift` — both are
+already referenced by the generated project, so the build picks them up), names
+`safari/MovieParty.entitlements` to `xcodebuild` as `CODE_SIGN_ENTITLEMENTS`, and
+builds the app. Then:
 
-1. Open the built **Movie Party** app once.
-2. Safari → Settings → Extensions → **Movie Party Companion** → Enable.
-3. Allow the provider sites you want (per-site, not blanket).
+1. Build with **Sign to Run Locally** (the default for an account-less project: team
+   `None`, identity `-`). Xcode may be needed once for the GUI flow
+   (Signing & Capabilities, both targets); `scripts/make-safari-extension.sh` does the
+   same from the command line with an ad-hoc signature.
+2. Safari → Settings → Developer → **Allow unsigned extensions** (Safari's own naming
+   since 17; the Develop → Allow Unsigned Extensions menu item before that). Safari
+   resets this every time it quits, so repeat it after a restart.
+3. Safari → Settings → Extensions → **Movie Party Companion** → Enable, and allow the
+   provider sites you want (per-site, not blanket).
 4. In Movie Party: Settings → Providers → Companion → pair with the code.
 
-**Signing and entitlements.** For local development and private beta, the app
-builds unsigned or with an ad-hoc signature; Safari accepts it after one manual
-enable because it is launched by you. Distribution outside your machine needs a
-paid Apple Developer account: sign the containing app with a Developer ID
-certificate (`codesign --options runtime`) and notarise it; the App Store path
-instead signs with an Apple Development/Distribution profile. The entitlements
-shipped in `safari/MovieParty.entitlements` are deliberately minimal —
-`com.apple.security.app-sandbox` plus outbound-only networking
-(`com.apple.security.network.client`); there is no `network.server`, no file
-access, no user-selected files, no Apple Events. Do not add entitlements to
-work around a problem; widen the *feature* and its test instead. Nothing in
-this workflow disables Gatekeeper, SIP, or any browser or OS security control.
+**Prerequisites and what is missing on this machine.** Check them with:
+
+```sh
+xcode-select -p                       # must print /Applications/Xcode.app/Contents/Developer
+xcrun safari-web-extension-converter --help
+xcodebuild -version
+```
+
+This machine has only the Command Line Tools (`/Library/Developer/CommandLineTools`,
+macOS 27.2.1, Swift 6.4.2), so the converter and `xcodebuild` are absent and the
+packaging step is not run. The owner action, once, is:
+
+```sh
+# install Xcode from the App Store, then:
+sudo xcode-select --switch /Applications/Xcode.app/Contents/Developer
+sudo xcodebuild -license accept
+xcodebuild -runFirstLaunch
+```
+
+Do not substitute a Chrome build for a Safari check: the extension API surface,
+the native-message bridge and Safari's own permission prompts are all different.
+
+**Signing and entitlements.** For local development and private beta no Apple
+Developer account is involved: the app builds ad-hoc (or unsigned) and Safari loads
+it while **Allow unsigned extensions** is on, which is why that toggle is a per-launch
+step. Ad-hoc is fine for your own machine; a build handed to someone else needs
+either their own Xcode build or a paid account to sign with a Developer ID
+(`codesign --options runtime`) and notarise. The entitlements shipped in
+`safari/MovieParty.entitlements` are deliberately minimal — `com.apple.security.app-sandbox`
+plus outbound-only networking (`com.apple.security.network.client`); there is no
+`network.server`, no file access, no user-selected files, no Apple Events. Do not add
+entitlements to work around a problem; widen the *feature* and its test instead.
+Nothing in this workflow disables Gatekeeper, SIP, or any browser or OS security
+control.
 
 
 The code is short-lived and stops working after five attempts; **New pairing code**
@@ -254,7 +289,7 @@ browser; `BLOCKED` names what has to exist before the row can be answered.
 | C1 | Load unpacked, host installed, pairing succeeds | PARTIAL — the worker itself is driven end-to-end with a chrome stub (`extension/background.test.js`: pairing with a base64url key, payload-bound token, sequence resume, refusal handling); a real unpacked extension + packaged app has never been run | — | — | — |
 | C2 | A provider tab is recognised and reported | AUTOMATED (`a_reported_provider_tab_becomes_a_real_selection`, `a_playback_report_updates_the_selected_tab_without_naming_a_url`) — not yet driven from a real extension page | — | — | — |
 | C3 | A non-provider tab is refused and nothing is sent | PASS, AUTOMATED (`off_allowlist_tabs_and_unsupported_providers_are_refused_nothing_stored`, `content_reports_are_limited_to_supported_provider_hosts`) | — | — | — |
-| C4 | Play/pause/seek are granted and applied to the tab | PASS, AUTOMATED (M7B: `a_queued_command_rides_out_with_the_next_report_and_settles_on_the_ack`, `a_refused_command_is_recorded_as_refused_and_a_stale_one_is_dropped`, `a_companion_route_reaches_its_sink`; extension `reports the page's real numbers and applies the command the app sends`) | — | — | — |
+| C4 | Play/pause/seek are granted and applied to the tab | PASS, AUTOMATED (M7B: `a_queued_command_rides_out_with_the_next_report_and_settles_on_the_ack`, `a_refused_command_is_recorded_as_refused_and_a_stale_one_is_dropped`, `a_companion_route_reaches_its_sink`; extension `reports the page's real numbers and applies the command the app sends`). M18B adds settlement for every way a command can end unanswered: `a_command_replaced_before_delivery_settles_as_superseded`, `a_command_for_a_tab_the_user_left_settles_as_cancelled`, `a_refusal_settles_the_delivered_command_not_a_newer_one`, `a_delivery_whose_ack_never_comes_settles_as_a_timeout`, `unlinking_the_browser_settles_what_it_still_owed` | — | — | — |
 | C5 | Extension absent → `ExtensionMissing` wording, not a hang | PARTIAL — the code and its guidance exist and are unit-tested; the in-app wording path (`companionState.test.ts`) has not been seen with the extension genuinely missing | — | — | — |
 | C6 | Permission prompt declined → `PermissionDenied` recovery | BLOCKED — needs a live browser permission prompt | — | — | — |
 | C7 | Tab closed or navigated → `TabChanged`, session ends cleanly | PASS, LIVE (macOS, 2026-10-26, real Chrome: `real_chrome_follows_active_tabs_and_detects_closed_targets`) | — | — | — |
@@ -267,9 +302,9 @@ browser; `BLOCKED` names what has to exist before the row can be answered.
 | C14 | Current tab resumes after the worker is suspended | PASS, AUTOMATED (`extension/background.test.js`: "keeps the sequence across a worker revival" now resumes the stored tab instead of dropping it) |
 | C15 | A stored tab that navigated away is refused on resume | PASS, AUTOMATED ("drops a stored tab that navigated somewhere else while the worker slept") |
 | C16 | Taking site access away ends the session | PASS, AUTOMATED ("ends the session when the user takes site access away") |
-| C17 | Autoplay refused → `Blocked` copy, never a claimed play | AUTOMATED half only: `ackFromOutcome` maps `NotAllowedError` to `Blocked` and the popup prints the "press play in the tab once" line; the real Safari block was not seen |
+| C17 | Autoplay refused → `Blocked` copy, never a claimed play | AUTOMATED half only: `ackFromOutcome` maps `NotAllowedError` to `Blocked` and the popup prints the "press play in the tab once" line; the real block was not seen, and M18B did not launch Safari, Chrome or Edge on this Mac (test restriction) |
 | C18 | A page that refuses a seek says `Unsupported`/`NotReady` | PASS, LIVE (probe fixture: `setRate` → `Unsupported`, seek on a detached player → `NotReady`) |
-| C19 | Safari loads the extension from its containing app | BLOCKED — needs Xcode to build `safari/MoviePartyApp`; this machine has Command Line Tools only, no Xcode |
+| C19 | Safari loads the extension from its containing app | BLOCKED for build, discovery, enablement and pairing — no Xcode on this machine (`xcode-select -p` prints `/Library/Developer/CommandLineTools`; `xcrun safari-web-extension-converter` and `xcodebuild` are absent, macOS 27.2.1). What did run in M18B: both Swift sources type-check against the installed macOS 27.2 SDK (`swiftc -typecheck -sdk … -target arm64-apple-macos13`), after fixing two defects that stopped them compiling at all; and the packaging script's build path was driven end to end against a stubbed `xcrun`/`xcodebuild` — the generated app entry and handler are replaced in place and our entitlements are named to the build. Owner action: install Xcode, then `sudo xcode-select --switch /Applications/Xcode.app/Contents/Developer`, `sudo xcodebuild -license accept`, `xcodebuild -runFirstLaunch` |
 | C20 | Two browsers, two devices, one film | BLOCKED — one machine, no second device, no provider account | — | — | — |
 
 ## Run log

@@ -7,8 +7,9 @@
 #   1. Checks the inputs it needs (extension sources, Swift bridge, entitlements).
 #   2. Runs `xcrun safari-web-extension-converter` on `extension/` to generate
 #      the Xcode project (app name Movie Party, bundle com.movieparty.safari).
-#   3. Replaces the generated handler with our bridge and pins our entitlements,
-#      so the packaged app dials the loopback endpoint and nothing more.
+#   3. Replaces the generated native handler and the generated app entry source
+#      with ours (the project references both paths, so the build picks them up),
+#      and names our least-privilege entitlements to xcodebuild.
 #   4. Builds with xcodebuild.
 #
 # Requirements: macOS with Xcode installed (xcodebuild + the converter).
@@ -60,24 +61,39 @@ run xcrun safari-web-extension-converter "$ROOT/extension" \
 
 PROJECT_DIR="$(ls -d "$OUT/$APP_NAME" 2>/dev/null || true)"
 if [[ "$DRY_RUN" == 1 ]]; then
-  echo "+ cp safari/SafariWebExtensionHandler.swift \"$OUT/$APP_NAME/\""
-  echo "+ cp safari/MoviePartyApp.swift \"$OUT/$APP_NAME/\""
-  echo "+ cp safari/MovieParty.entitlements \"$OUT/$APP_NAME/\""
-  echo "+ xcodebuild -project \"$OUT/$APP_NAME/$APP_NAME.xcodeproj\" -scheme \"$APP_NAME\" -configuration Release build"
+  echo "+ replace the converter's @main source with safari/MoviePartyApp.swift"
+  echo "+ cp safari/SafariWebExtensionHandler.swift \"$OUT/$APP_NAME/SafariWebExtensionHandler.swift\""
+  echo "+ xcodebuild -project \"$OUT/$APP_NAME/$APP_NAME.xcodeproj\" -scheme \"$APP_NAME\" -configuration Release CODE_SIGN_ENTITLEMENTS=... build"
   echo "dry run — nothing built."
   exit 0
 fi
 [[ -n "$PROJECT_DIR" ]] || fail "converter did not create the expected project directory"
 
-# Our bridge replaces the converter's placeholder handler (same file name the
-# generated project references), and the entitlements pin least privilege.
+# Our bridge replaces the converter's placeholder handler (the generated project
+# already references this file name, so target membership is preserved).
 cp "$ROOT/safari/SafariWebExtensionHandler.swift" "$PROJECT_DIR/SafariWebExtensionHandler.swift"
-cp "$ROOT/safari/MoviePartyApp.swift" "$PROJECT_DIR/MoviePartyApp.swift"
-cp "$ROOT/safari/MovieParty.entitlements" "$PROJECT_DIR/MovieParty.entitlements"
 
+# One @main per app target. The converter writes its template app source and the
+# project references that exact path, so replacement in place is what puts our
+# containing app in the build; a new file would sit in the folder unreferenced.
+entry_sources=()
+while IFS= read -r candidate; do entry_sources+=("$candidate"); done < <(
+  grep -rl '^@main' "$PROJECT_DIR" --include='*.swift' || true
+)
+if [[ ${#entry_sources[@]} -ne 1 ]]; then
+  fail "expected one generated @main source in $PROJECT_DIR, found ${#entry_sources[@]}: ${entry_sources[*]:-none}. Replace it by hand with safari/MoviePartyApp.swift, or re-run the converter."
+fi
+cp "$ROOT/safari/MoviePartyApp.swift" "${entry_sources[0]}"
+echo "make-safari-extension: containing app source is ${entry_sources[0]##*/}"
+
+# The entitlements file must be named to the build, not merely present: the
+# generated project has no CODE_SIGN_ENTITLEMENTS of its own. Passing it here
+# covers the containing app and the extension, which both need only the sandbox
+# and an outbound loopback connection.
 run xcodebuild -project "$PROJECT_DIR/$APP_NAME.xcodeproj" \
   -scheme "$APP_NAME" \
   -configuration Release \
+  CODE_SIGN_ENTITLEMENTS="$ROOT/safari/MovieParty.entitlements" \
   build
 
 echo "make-safari-extension: built. Open the app once, then enable the"
