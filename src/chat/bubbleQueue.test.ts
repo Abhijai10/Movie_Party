@@ -100,6 +100,30 @@ describe("chat bubble queue (ADR-0003 / UI_UX_SPEC §35)", () => {
     expect(bubbleStackOffsetPx(Number.NaN, true)).toBe(0);
   });
 
+  it("M17A: the measured caption band stays below the chat stack at both window heights", () => {
+    // Measured, not assumed: `real_native_surface_e2e.rs::
+    // bundled_libmpv_draws_real_captions_clear_of_the_chat_band` renders the
+    // committed SRT through the production player and reports the top of the
+    // drawn band as a fraction of the picture height. Re-measure there if the
+    // style ranges or the subtitle renderer change.
+    const measuredBand = [
+      { scale: 1, position: 100, band: 0.092 },
+      { scale: 2, position: 100, band: 0.183 },
+      { scale: 1.75, position: 60, band: 0.529 },
+    ];
+    // tauri.conf.json minHeight 600, and a 16:9 window maximised at 1080.
+    const windowHeights = [600, 1080];
+    for (const { scale, position, band } of measuredBand) {
+      for (const height of windowHeights) {
+        const captionTopPx = band * height;
+        // ChatBubbles positions the stack at `bottom: calc(18% + offsetPx)`.
+        const chatBottomPx = height * 0.18 + bubbleStackOffsetPx(height, true, scale, position);
+        const where = `scale ${String(scale)} at ${String(position)}% in a ${String(height)}px window`;
+        expect(chatBottomPx, where).toBeGreaterThan(captionTopPx);
+      }
+    }
+  });
+
   it("reduced motion selects a plain fade (§35 / accessibility)", () => {
     expect(bubbleMotion(true)).toBe("fade");
     expect(bubbleMotion(false)).toBe("float");

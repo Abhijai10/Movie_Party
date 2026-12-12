@@ -116,6 +116,7 @@ describe("M2B sync diagnostics panel", () => {
     expect(values["Audio"]).toBe("hin");
     expect(values["Subtitles"]).toBe("eng");
     expect(values["Sub tracks"]).toBe("eng subrip");
+    expect(values["Goodput"]).toBe("8.0 Mbps");
   });
 
   it("M17A: subtitles off and no loaded media are reported as such, not guessed", () => {
