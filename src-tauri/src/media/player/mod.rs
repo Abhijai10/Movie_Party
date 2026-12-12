@@ -77,6 +77,8 @@ pub enum PlayerError {
         "MP-MEDIA-009 this player backend cannot enumerate tracks or apply presentation properties"
     )]
     PresentationUnsupported,
+    #[error("MP-MEDIA-011 subtitle file refused: {reason}")]
+    ExternalSubtitle { reason: String },
 }
 
 /// Player abstraction layer. The sync coordinator communicates ONLY through
@@ -115,6 +117,12 @@ pub trait LocalPlayer {
     /// Apply presentation properties to the live player (subtitle style, and
     /// `aid`/`sid` selection). Default: the backend accepts none of them.
     fn set_properties(&mut self, _properties: &[(String, String)]) -> Result<(), PlayerError> {
+        Err(PlayerError::PresentationUnsupported)
+    }
+
+    /// Add a subtitle file the participant picked on this device, selecting it
+    /// when `select` is set. Default: the backend cannot load external files.
+    fn add_subtitle_file(&mut self, _path: &Path, _select: bool) -> Result<(), PlayerError> {
         Err(PlayerError::PresentationUnsupported)
     }
 

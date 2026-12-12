@@ -12,6 +12,11 @@
 
 use serde::{Deserialize, Serialize};
 
+use std::fs;
+use std::path::Path;
+
+use super::PlayerError;
+
 /// The two track kinds a room participant can choose between. Video tracks are
 /// deliberately absent: libmpv picks the only video stream a movie carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +187,74 @@ fn non_empty(value: Option<&str>) -> Option<String> {
     value.filter(|text| !text.is_empty()).map(str::to_string)
 }
 
+/// Subtitle containers the bundled libmpv can actually demux and libass can
+/// parse. The list is deliberately the intersection of both: a format that
+/// passes this check but fails in libmpv would look like a broken feature.
+/// Keep it in step with the `--enable-demuxer=...` list in
+/// `scripts/build-libmpv-macos.sh`.
+pub const EXTERNAL_SUBTITLE_EXTENSIONS: &[&str] = &["srt", "ass", "ssa", "vtt", "sub", "sup"];
+
+/// A subtitle file has no business being larger than this; refusing early
+/// keeps a mistaken 4 GiB movie pick from blocking the player.
+pub const MAX_EXTERNAL_SUBTITLE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// `sub-add` flags. `select` makes the new file current; `cached` demuxes it
+/// without touching the current selection.
+pub fn external_subtitle_flags(select: bool) -> &'static str {
+    if select {
+        "select"
+    } else {
+        "cached"
+    }
+}
+
+/// Validate a subtitle path before it is handed to the player.
+///
+/// Only a local, regular, non-empty file in a container libass understands is
+/// accepted. The reason strings are what the participant sees, so each names
+/// the actual problem instead of a generic failure.
+pub fn validate_external_subtitle(path: &Path) -> Result<(), PlayerError> {
+    let refuse = |reason: String| Err(PlayerError::ExternalSubtitle { reason });
+
+    let text = path.to_string_lossy();
+    if text.contains("://") {
+        return refuse("network locations cannot be loaded as subtitles".to_string());
+    }
+    if !path.is_absolute() {
+        return refuse("choose the file again; the path is not absolute".to_string());
+    }
+    let extension = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(str::to_ascii_lowercase);
+    let Some(extension) = extension else {
+        return refuse("the file has no extension".to_string());
+    };
+    if !EXTERNAL_SUBTITLE_EXTENSIONS.contains(&extension.as_str()) {
+        return refuse(format!(
+            ".{extension} is not a subtitle format Movie Party can read ({} are)",
+            EXTERNAL_SUBTITLE_EXTENSIONS.join(", ")
+        ));
+    }
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) => return refuse(format!("the file cannot be read: {error}")),
+    };
+    if !metadata.is_file() {
+        return refuse("that path is not a file".to_string());
+    }
+    if metadata.len() == 0 {
+        return refuse("the file is empty".to_string());
+    }
+    if metadata.len() > MAX_EXTERNAL_SUBTITLE_BYTES {
+        return refuse(format!(
+            "the file is larger than {} MiB",
+            MAX_EXTERNAL_SUBTITLE_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,5 +376,68 @@ mod tests {
         let tracks = assemble_tracks(&[titled]);
 
         assert_eq!(tracks.subtitles[0].label(), "Director commentary");
+    }
+
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("mp-subtitle-{}-{name}", std::process::id()));
+        fs::create_dir_all(&dir).expect("scratch directory");
+        dir
+    }
+
+    #[test]
+    fn an_existing_subtitle_file_is_accepted() {
+        let dir = scratch_dir("accept");
+        let file = dir.join("movie.eng.srt");
+        fs::write(&file, "1\n00:00:01,000 --> 00:00:02,000\nHello\n").expect("write");
+
+        assert!(
+            validate_external_subtitle(&file).is_ok(),
+            "an existing .srt must be accepted"
+        );
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_network_location_is_refused_before_libmpv_sees_it() {
+        let error = validate_external_subtitle(Path::new("https://example.com/movie.srt"))
+            .expect_err("URLs are not subtitle files on disk");
+        assert!(error.to_string().contains("MP-MEDIA-011"), "{error}");
+        assert!(error.to_string().contains("network"), "{error}");
+    }
+
+    #[test]
+    fn unsupported_extension_empty_file_and_directory_are_refused() {
+        let dir = scratch_dir("refuse");
+
+        let wrong_kind = dir.join("notes.txt");
+        fs::write(&wrong_kind, "not a subtitle").expect("write");
+        let error = validate_external_subtitle(&wrong_kind).expect_err("txt is not a container");
+        assert!(error.to_string().contains(".txt"), "{error}");
+
+        let empty = dir.join("empty.srt");
+        fs::write(&empty, "").expect("write");
+        let error = validate_external_subtitle(&empty).expect_err("empty file");
+        assert!(error.to_string().contains("empty"), "{error}");
+
+        let error = validate_external_subtitle(&dir).expect_err("directory");
+        assert!(error.to_string().contains("no extension"), "{error}");
+
+        let nested = dir.join("folder.srt");
+        fs::create_dir_all(&nested).expect("nested dir");
+        let error = validate_external_subtitle(&nested).expect_err("directory named like a file");
+        assert!(error.to_string().contains("not a file"), "{error}");
+
+        let missing = dir.join("gone.srt");
+        let error = validate_external_subtitle(&missing).expect_err("missing file");
+        assert!(error.to_string().contains("cannot be read"), "{error}");
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn sub_add_flags_select_only_when_asked() {
+        assert_eq!(external_subtitle_flags(true), "select");
+        assert_eq!(external_subtitle_flags(false), "cached");
     }
 }

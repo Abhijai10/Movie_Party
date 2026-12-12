@@ -129,6 +129,14 @@ pub struct AppSnapshot {
     pub last_recovery: Option<RuntimeRecoverySnapshot>,
     pub error: Option<String>,
     pub player: PlayerSnapshot,
+    /// M17A: what libmpv actually reports for this media — including a track
+    /// added at runtime from a subtitle file — so the interface never has to
+    /// guess whether a subtitle is on screen.
+    #[serde(default)]
+    pub player_tracks: Option<crate::media::player::PlayerTracks>,
+    /// M17A: the commit this binary was built from, shown in Diagnostics.
+    #[serde(default)]
+    pub build_sha: String,
     /// M3A: normalized playback contract view (adapter, lifecycle, capabilities).
     pub playback: playback::PlaybackView,
     /// §56: schedule id the guest has an un-answered accept request for
@@ -227,6 +235,10 @@ impl Default for AppSnapshot {
             last_recovery: None,
             error: None,
             player: PlayerSnapshot::default(),
+            player_tracks: None,
+            build_sha: option_env!("MOVIE_PARTY_GIT_SHA")
+                .unwrap_or("unknown")
+                .to_string(),
             playback: playback::PlaybackView::from_runtime(
                 "LOCAL_PERFECT",
                 None,
@@ -863,6 +875,11 @@ struct AppRuntimeState {
     /// Cached player snapshot for the frontend (synced from the live player
     /// on coordinator commits).
     player_snapshot: PlayerSnapshot,
+    /// M17A: the track list libmpv last reported, cached so the snapshot and
+    /// diagnostics show what is actually selected instead of a UI guess. It is
+    /// cleared with `player_snapshot` so a previous movie's tracks can never
+    /// describe the next one.
+    player_tracks: Option<crate::media::player::PlayerTracks>,
     /// M3B: the room's unified playback runtime — the single entry point for
     /// canonical play/pause/seek on every route (native mpv, YouTube, managed
     /// Chromium, generic web, companion). Commands issued anywhere else would
@@ -1294,6 +1311,7 @@ impl AppRuntime {
                     range_server_handle: None,
                     guest_cache: None,
                     player_snapshot: PlayerSnapshot::default(),
+                    player_tracks: None,
                     playback: crate::playback::runtime::RoomPlayback::new(),
                     player_event_task: None,
                     player_render_task: None,
@@ -3480,6 +3498,7 @@ impl AppRuntime {
             state.media = None;
             state.transfer = None;
             state.player_snapshot = PlayerSnapshot::default();
+            state.player_tracks = None;
             state.chat.clear();
             state.reactions.clear();
             state.invite = None;
@@ -3916,6 +3935,7 @@ impl AppRuntime {
             state.chat.clear();
             state.reactions.clear();
             state.player_snapshot = PlayerSnapshot::default();
+            state.player_tracks = None;
             state.call_signals.clear();
             state.call_signal_ledger.reset();
             // MP-01: a fresh guest session is starting — commit tasks still
@@ -8096,7 +8116,43 @@ impl AppRuntime {
         let mut guard = player
             .lock()
             .map_err(|_| "The local player is unavailable.".to_string())?;
-        guard.tracks().map_err(|error| error.to_string())
+        let tracks = guard.tracks().map_err(|error| error.to_string())?;
+        drop(guard);
+        self.lock().player_tracks = Some(tracks.clone());
+        Ok(tracks)
+    }
+
+    /// M17A: load a subtitle file the user picked, on this device only.
+    ///
+    /// The path is validated before it reaches libmpv: a URL, a directory, an
+    /// unsupported container or an oversized file is refused with its own
+    /// message instead of being handed to the player. `select` makes the new
+    /// track current; without it the file is added but playback stays as it was.
+    pub fn add_external_subtitle(
+        &self,
+        path: &std::path::Path,
+        select: bool,
+    ) -> Result<crate::media::player::PlayerTracks, String> {
+        crate::media::player::tracks::validate_external_subtitle(path)
+            .map_err(|error| error.to_string())?;
+        if !self.has_live_player() {
+            return Err("MP-MEDIA-012 start the movie before loading a subtitle file".to_string());
+        }
+        let player = self.lock().player.clone();
+        let Some(player) = player else {
+            return Err("MP-MEDIA-012 start the movie before loading a subtitle file".to_string());
+        };
+        {
+            let mut guard = player
+                .lock()
+                .map_err(|_| "The local player is unavailable.".to_string())?;
+            guard
+                .add_subtitle_file(path, select)
+                .map_err(|error| error.to_string())?;
+        }
+        // Read back from libmpv: a file it accepted but could not parse must
+        // not be reported as a selectable track.
+        self.playback_tracks()
     }
 
     /// M16: choose an audio or subtitle track on this device only. Track choice
@@ -8403,6 +8459,7 @@ impl AppRuntime {
         state.chat.clear();
         state.reactions.clear();
         state.player_snapshot = PlayerSnapshot::default();
+        state.player_tracks = None;
         state.call.status = CallRuntimeStatus::Ended;
         state.call.connected = false;
         state.call.camera = CameraState::disabled();
@@ -8958,6 +9015,7 @@ impl AppRuntime {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .close();
             }
+            state.player_tracks = None;
             state.guest_cache = None;
         }
 
@@ -9659,6 +9717,7 @@ impl DeferredTeardown {
     /// "MP-PROVIDER-002 provider URL mismatch" — the "Create party does nothing"
     /// defect. Passing `true` keeps the browser alive across room creation.
     fn take(state: &mut AppRuntimeState, keep_chrome: bool) -> Self {
+        state.player_tracks = None;
         Self {
             chrome_session: if keep_chrome {
                 None
@@ -9842,6 +9901,10 @@ fn snapshot_from_state(state: &AppRuntimeState) -> AppSnapshot {
         last_recovery: state.last_recovery.clone(),
         error: state.error.clone(),
         player: state.player_snapshot.clone(),
+        player_tracks: state.player_tracks.clone(),
+        build_sha: option_env!("MOVIE_PARTY_GIT_SHA")
+            .unwrap_or("unknown")
+            .to_string(),
         playback: {
             let view = state
                 .playback
@@ -15191,6 +15254,39 @@ mod runtime_spawn_tests {
         assert!(recovered.sync.strict_sync_paused);
         assert!(runtime.validate_provider_ready_for_room().is_err());
         runtime.leave_party();
+    }
+
+    #[test]
+    fn leaving_a_party_forgets_the_previous_movies_track_state() {
+        let runtime = AppRuntime::new_without_emitter();
+        {
+            let mut state = runtime.lock();
+            state.player_tracks = Some(crate::media::player::PlayerTracks {
+                audio: vec![crate::media::player::PlayerTrack {
+                    id: 1,
+                    kind: crate::media::player::TrackKind::Audio,
+                    language: Some("eng".to_string()),
+                    title: None,
+                    codec: Some("aac".to_string()),
+                }],
+                subtitles: vec![crate::media::player::PlayerTrack {
+                    id: 2,
+                    kind: crate::media::player::TrackKind::Subtitle,
+                    language: Some("eng".to_string()),
+                    title: None,
+                    codec: Some("subrip".to_string()),
+                }],
+                selected_audio: Some(1),
+                selected_subtitle: Some(2),
+            });
+        }
+
+        let snapshot = runtime.leave_party();
+
+        assert!(
+            snapshot.player_tracks.is_none(),
+            "a new party must not inherit the previous movie's track state"
+        );
     }
 
     #[test]

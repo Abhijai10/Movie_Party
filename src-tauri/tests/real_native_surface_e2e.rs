@@ -310,6 +310,106 @@ fn bundled_libmpv_reports_and_switches_real_tracks_through_production_player() {
     player
         .set_properties(&[("sub-scale".to_string(), "1.40".to_string())])
         .expect("libmpv must accept sub-scale");
+
+    // M17A: read the property back from libmpv itself. Without this, the test
+    // proves only that a map was built and sent, not that styling reached the
+    // renderer that draws the glyphs.
+    let scale = player
+        .property_text("sub-scale")
+        .expect("libmpv must report sub-scale");
+    let scale: f64 = scale.parse().expect("sub-scale reads as a number");
+    assert!(
+        (scale - 1.40).abs() < 0.01,
+        "libmpv must hold the applied sub-scale (read back {scale})"
+    );
+
+    let style = movie_party_lib::playback::subtitles::SubtitleStyle {
+        font_scale: 1.75,
+        position_percent: 88.0,
+        background_opacity: 0.3,
+        outline: 3.0,
+        bold: true,
+    };
+    player
+        .set_properties(
+            &style.mpv_properties(movie_party_lib::playback::subtitles::SubtitleFormat::Plain),
+        )
+        .expect("apply the M15 style");
+    let position: f64 = player
+        .property_text("sub-pos")
+        .expect("sub-pos")
+        .parse()
+        .expect("sub-pos is numeric");
+    let scale: f64 = player
+        .property_text("sub-scale")
+        .expect("sub-scale")
+        .parse()
+        .expect("sub-scale is numeric");
+    assert!(
+        (position - 88.0).abs() < 0.5 && (scale - 1.75).abs() < 0.01,
+        "the chosen style must be live in libmpv (sub-pos {position}, sub-scale {scale})"
+    );
+    eprintln!("PASS: subtitle style reached libmpv and reads back");
+
+    // ── M17A: an external subtitle file becomes a real, selectable track ──
+    // The committed fixture is used so the test proves the libmpv path, not
+    // this process's access to a temp directory.
+    let srt = common::require_external_subtitle();
+
+    player
+        .add_subtitle_file(&srt, true)
+        .expect("libmpv must accept an srt file");
+    let tracks = player.tracks().expect("tracks");
+    let external = tracks
+        .subtitles
+        .iter()
+        .find(|track| {
+            track
+                .codec
+                .as_deref()
+                .is_some_and(|codec| codec.contains("subrip"))
+        })
+        .or_else(|| tracks.subtitles.last())
+        .expect("the added file must appear in libmpv's track list");
+    assert_eq!(
+        tracks.selected_subtitle,
+        Some(external.id),
+        "the added file must be the current subtitle track (got {tracks:?})"
+    );
+    assert_eq!(
+        player.property_text("sid").as_deref(),
+        Some(external.id.to_string().as_str()),
+        "libmpv's own sid must match the track it reported"
+    );
+
+    player
+        .set_properties(&[("sid".to_string(), "no".to_string())])
+        .expect("turn subtitles off");
+    assert_eq!(
+        player.tracks().expect("tracks").selected_subtitle,
+        None,
+        "sid=no must clear the subtitle selection inside libmpv"
+    );
+    assert!(
+        !player.tracks().expect("tracks").subtitles_active(),
+        "subtitles must read as inactive after disabling them"
+    );
+
+    player
+        .set_properties(&[("sid".to_string(), external.id.to_string())])
+        .expect("reselect the external subtitle");
+    assert_eq!(
+        player.tracks().expect("tracks").selected_subtitle,
+        Some(external.id),
+        "the external track must be selectable again"
+    );
+
+    let missing = std::env::temp_dir().join("movie-party-does-not-exist.srt");
+    assert!(
+        player.add_subtitle_file(&missing, true).is_err(),
+        "a missing subtitle file must be refused, not silently accepted"
+    );
+
     let refused = player.set_properties(&[("not-a-mpv-property".to_string(), "1".to_string())]);
     assert!(
         refused.is_err(),

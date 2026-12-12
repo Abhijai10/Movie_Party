@@ -446,6 +446,24 @@ pub fn select_playback_track(
     Ok(tracks)
 }
 
+/// M17A: load a subtitle file the participant picked on this device.
+///
+/// The file is `sub-add`ed to the live player and the returned list is read
+/// back from libmpv, so a file it refused or could not parse never appears as
+/// a selectable track. `select` defaults to selecting the new file.
+#[tauri::command]
+pub fn add_external_subtitle(
+    state: tauri::State<'_, PlaybackAdvancedState>,
+    runtime: tauri::State<'_, crate::app_runtime::AppRuntime>,
+    path: String,
+    select: Option<bool>,
+) -> Result<crate::media::player::PlayerTracks, String> {
+    let tracks =
+        runtime.add_external_subtitle(std::path::Path::new(&path), select.unwrap_or(true))?;
+    state.note_subtitle_selection(&tracks);
+    Ok(tracks)
+}
+
 #[tauri::command]
 pub fn set_playback_picture_in_picture(
     state: tauri::State<'_, PlaybackAdvancedState>,

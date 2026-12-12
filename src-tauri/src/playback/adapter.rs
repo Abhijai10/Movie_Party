@@ -69,6 +69,9 @@ pub fn failure_from_player_error(error: &PlayerError) -> PlaybackFailure {
         // M16: a backend that cannot enumerate tracks or take presentation
         // properties will not start doing so on retry.
         PlayerError::PresentationUnsupported => (super::contract::FAILURE_PLAYBACK, false),
+        // M17A: a subtitle file the player refused will be refused again;
+        // retrying the same path cannot succeed.
+        PlayerError::ExternalSubtitle { .. } => (super::contract::FAILURE_PLAYBACK, false),
     };
     PlaybackFailure {
         code: code.to_string(),

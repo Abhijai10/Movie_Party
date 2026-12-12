@@ -16,7 +16,7 @@ use std::os::raw::{c_char, c_int, c_void};
 use std::path::Path;
 use std::ptr;
 
-use super::tracks::{assemble_tracks, RawTrack};
+use super::tracks::{assemble_tracks, external_subtitle_flags, RawTrack};
 use super::{
     is_streaming_media_source, presentation, LocalPlayer, PlayerError, PlayerSnapshot, PlayerState,
     PlayerTracks,
@@ -63,6 +63,8 @@ const MPV_FORMAT_FLAG: u64 = 3;
 const MPV_FORMAT_DOUBLE: u64 = 5;
 const MPV_FORMAT_INT64: u64 = 4;
 const MPV_ERROR_SUCCESS: c_int = 0;
+/// libmpv's `MPV_ERROR_COMMAND`: the command was refused or failed to run.
+const MPV_ERROR_COMMAND: c_int = -12;
 
 unsafe fn mpv_get_double(mpv: MpvHandle, fns: &MpvFns, name: &str) -> Option<f64> {
     let c_name = CString::new(name).ok()?;
@@ -547,6 +549,17 @@ impl MpvPlayer {
             }
         }
     }
+
+    /// Read one libmpv property as text.
+    ///
+    /// Diagnostics and the real-player tests use this to confirm that a value
+    /// actually reached libmpv instead of only being built into a map.
+    pub fn property_text(&self, name: &str) -> Option<String> {
+        let (Some(handle), Some(fns)) = (self.handle, self.fns) else {
+            return None;
+        };
+        unsafe { mpv_get_string(handle, &fns, name) }
+    }
 }
 
 impl Default for MpvPlayer {
@@ -991,6 +1004,76 @@ impl LocalPlayer for MpvPlayer {
         for (name, value) in properties {
             unsafe { mpv_set_string(handle, &fns, name, value) }
                 .map_err(|message| PlayerError::PlaybackError { message })?;
+        }
+        Ok(())
+    }
+
+    /// `sub-add <path> select|cached` — the one libmpv command that turns a
+    /// file the participant chose into a real subtitle track.
+    fn add_subtitle_file(&mut self, path: &Path, select: bool) -> Result<(), PlayerError> {
+        if self.unavailable {
+            return Err(PlayerError::LibMpvUnavailable);
+        }
+        let (Some(handle), Some(fns)) = (self.handle, self.fns) else {
+            return Err(PlayerError::NotReady);
+        };
+        let path_str = path.to_str().ok_or_else(|| PlayerError::ExternalSubtitle {
+            reason: "path contains invalid UTF-8".to_string(),
+        })?;
+        let command = CString::new("sub-add").expect("literal");
+        let c_path = CString::new(path_str).map_err(|_| PlayerError::ExternalSubtitle {
+            reason: "path contains a null byte".to_string(),
+        })?;
+        let flags = CString::new(external_subtitle_flags(select)).expect("literal");
+        let before: Vec<i64> = unsafe { read_tracks(handle, &fns) }
+            .subtitles
+            .iter()
+            .map(|track| track.id)
+            .collect();
+        let args = [
+            command.as_ptr(),
+            c_path.as_ptr(),
+            flags.as_ptr(),
+            ptr::null(),
+        ];
+        let result = unsafe { (fns.mpv_command)(handle, args.as_ptr()) };
+        let result = if result == MPV_ERROR_COMMAND {
+            // Some libmpv builds reject the flags argument even for commands
+            // they support; the bare form still adds the file, and the
+            // explicit `sid` write below makes the user's choice stick.
+            let args = [command.as_ptr(), c_path.as_ptr(), ptr::null()];
+            unsafe { (fns.mpv_command)(handle, args.as_ptr()) }
+        } else {
+            result
+        };
+        if result != MPV_ERROR_SUCCESS {
+            let err_str = unsafe { (fns.mpv_error_string)(result) };
+            let reason = if err_str.is_null() {
+                "sub-add failed".to_string()
+            } else {
+                unsafe { CStr::from_ptr(err_str).to_string_lossy().into_owned() }
+            };
+            return Err(PlayerError::ExternalSubtitle {
+                reason: format!("{reason} (mpv code {result})"),
+            });
+        }
+        // Let the demuxer finish registering the file before the caller reads
+        // the track list; a sub-add is asynchronous in libmpv.
+        for _ in 0..10 {
+            unsafe { (fns.mpv_wait_event)(handle, 0.05) };
+        }
+        if select {
+            // Select the track that appeared, by id, so the choice does not
+            // depend on the flags argument having been understood.
+            let after = unsafe { read_tracks(handle, &fns) };
+            if let Some(added) = after
+                .subtitles
+                .iter()
+                .find(|track| !before.contains(&track.id))
+            {
+                unsafe { mpv_set_string(handle, &fns, "sid", &added.id.to_string()) }
+                    .map_err(|message| PlayerError::ExternalSubtitle { reason: message })?;
+            }
         }
         Ok(())
     }

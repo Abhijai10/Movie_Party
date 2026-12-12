@@ -136,6 +136,8 @@ pub fn run() {
             playback::commands::set_playback_subtitle_style,
             playback::commands::playback_tracks,
             playback::commands::select_playback_track,
+            playback::commands::add_external_subtitle,
+            pick_subtitle_file,
             playback::commands::set_playback_picture_in_picture,
             playback::commands::grant_playback_share,
             playback::commands::revoke_playback_share,
@@ -728,6 +730,24 @@ fn pick_media_file() -> Result<String, String> {
         .add_filter(
             "Media Files",
             &["mp4", "mkv", "webm", "avi", "mov", "m4v", "ts", "flv"],
+        );
+
+    match dialog.pick_file() {
+        Some(path) => path
+            .to_str()
+            .map(|s| s.to_string())
+            .ok_or_else(|| "Path is not valid UTF-8".to_string()),
+        None => Err("File selection was cancelled".to_string()),
+    }
+}
+
+#[tauri::command]
+fn pick_subtitle_file() -> Result<String, String> {
+    let dialog = rfd::FileDialog::new()
+        .set_title("Choose a subtitle file")
+        .add_filter(
+            "Subtitle Files",
+            crate::media::player::tracks::EXTERNAL_SUBTITLE_EXTENSIONS,
         );
 
     match dialog.pick_file() {

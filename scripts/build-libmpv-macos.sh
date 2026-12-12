@@ -68,6 +68,13 @@ if [ ! -f "$STAGE/lib/libavcodec.dylib" ]; then
     # and libavformat is the only thing that can open it. Without these flags
     # libmpv reports "Protocol not found" and every guest playback fails, which
     # real_range_server_playback_test now catches.
+    #
+    # Subtitle demuxers and decoders ARE optional for the movie itself, but M17A
+    # makes "load a subtitle file" a real feature: libmpv's `sub-add` demuxes the
+    # chosen file through libavformat. A build without `srt`/`ass`/`webvtt` fails
+    # with "Can not open external file", which the real-player test now pins.
+    # Keep this list in step with EXTERNAL_SUBTITLE_EXTENSIONS in
+    # src-tauri/src/media/player/tracks.rs.
     ./configure --prefix="$STAGE" --enable-shared --disable-static --disable-programs \
         --disable-doc --enable-pic --enable-videotoolbox --enable-audiotoolbox --disable-everything \
         --enable-avcodec --enable-avformat --enable-avutil --enable-swresample --enable-swscale --enable-avfilter \
@@ -76,8 +83,10 @@ if [ ! -f "$STAGE/lib/libavcodec.dylib" ]; then
         --enable-decoder=vorbis --enable-decoder=opus --enable-decoder=flac --enable-decoder=alac \
         --enable-decoder=pcm_s16le --enable-decoder=pcm_s16be --enable-decoder=pcm_s24le --enable-decoder=pcm_f32le \
         --enable-decoder=mjpeg \
+        --enable-decoder=subrip --enable-decoder=ass --enable-decoder=webvtt --enable-decoder=text --enable-decoder=microdvd --enable-decoder=subviewer --enable-decoder=subviewer1 --enable-decoder=jacosub --enable-decoder=pgssub --enable-decoder=dvdsub --enable-decoder=dvbsub --enable-decoder=xsub \
         --enable-parser=h264 --enable-parser=hevc --enable-parser=aac --enable-parser=mpegaudio --enable-parser=vp9 --enable-parser=av1 --enable-parser=opus --enable-parser=flac \
         --enable-demuxer=mov --enable-demuxer=matroska --enable-demuxer=mp3 --enable-demuxer=flac --enable-demuxer=ogg --enable-demuxer=wav --enable-demuxer=avi --enable-demuxer=image2 --enable-demuxer=aac \
+        --enable-demuxer=srt --enable-demuxer=ass --enable-demuxer=webvtt --enable-demuxer=microdvd --enable-demuxer=subviewer --enable-demuxer=subviewer1 --enable-demuxer=sami --enable-demuxer=realtext --enable-demuxer=stl --enable-demuxer=vplayer --enable-demuxer=mpl2 --enable-demuxer=aqtitle --enable-demuxer=jacosub --enable-demuxer=lrc --enable-demuxer=sup --enable-demuxer=pjs --enable-demuxer=vividas \
         --enable-muxer=null --enable-network \
         --enable-protocol=file --enable-protocol=pipe --enable-protocol=concat \
         --enable-protocol=tcp --enable-protocol=http \

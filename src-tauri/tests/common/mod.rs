@@ -142,3 +142,19 @@ pub fn require_audio_fixture() -> PathBuf {
 pub fn require_runtime_fixture_and_audio() -> (PathBuf, PathBuf, PathBuf) {
     (require_libmpv(), require_fixture(), require_audio_fixture())
 }
+
+/// The committed external subtitle fixture (M17A), or a loud failure.
+pub fn require_external_subtitle() -> PathBuf {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/movie_party_external_subtitle.srt");
+    if !path.is_file() {
+        panic!(
+            "PREREQUISITE MISSING: the committed subtitle fixture is absent at {path:?}.\n\
+             \n\
+             This file is tracked in git, so a missing copy means the checkout is\n\
+             incomplete — NOT that this test may pass.\n"
+        );
+    }
+    eprintln!("PREREQUISITE OK: subtitle fixture at {path:?}");
+    path
+}
