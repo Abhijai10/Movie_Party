@@ -69,6 +69,159 @@ pub(super) struct MobileState {
     pub last_request_ms: i64,
     /// Failed pairing attempts per address, pruned to the window on read.
     pub peer_failures: HashMap<String, (u32, Instant)>,
+    /// What each phone is allowed to do, as of the last change. A command
+    /// captures this when it is authorized and must find the same value in the
+    /// critical section that applies it, so a grant cannot be spent after it
+    /// was withdrawn. See [`MobileAuthorization`].
+    pub grants: HashMap<String, DeviceGrant>,
+    /// The room the command being committed was authorized against, left here
+    /// by [`AppRuntime::begin_mobile_commit`] and taken by the effect under the
+    /// runtime lock, so a room that moved on refuses the effect in the same
+    /// critical section that would apply it. Only one command can be committing
+    /// at a time (the commit gate), so a single slot is enough.
+    commit_room: Option<RoomStamp>,
+}
+
+/// One phone's authorization, versioned.
+///
+/// The epoch moves whenever the desktop changes what this device may do, and
+/// `revoked` stays set once the row is gone. Both live in memory, next to the
+/// runtime lock, because the authority they describe is the running app's: the
+/// SQLite row is the durable copy, and the disk is read outside that lock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct DeviceGrant {
+    pub epoch: u64,
+    pub revoked: bool,
+}
+
+/// Record a change to what `device_id` may do.
+///
+/// Called by every path that changes a grant, before its SQLite write and
+/// while the runtime lock is held, so that a command whose commit takes the
+/// same lock afterwards sees the new epoch and refuses.
+fn bump_device_grant(state: &mut AppRuntimeState, device_id: &str, revoked: bool) {
+    let grant = state
+        .mobile
+        .grants
+        .entry(device_id.to_string())
+        .or_default();
+    grant.epoch = grant.epoch.wrapping_add(1);
+    grant.revoked |= revoked;
+}
+
+/// Refuse the effect if the room it was authorized against has moved on.
+///
+/// Called at the top of every room-scoped effect, under the runtime lock, so
+/// that the room check and the mutation are one critical section: a phone
+/// command authorized in a room that has since ended applies nothing. Desktop
+/// calls have nothing stamped and are untouched.
+pub(super) fn take_stale_room(state: &mut AppRuntimeState) -> bool {
+    let Some(room) = state.mobile.commit_room.take() else {
+        return false;
+    };
+    if room.0 == state.session_generation {
+        return false;
+    }
+    state.error = Some("The room changed before this command was applied.".to_string());
+    true
+}
+
+/// The commit gate, held for the length of one phone command's side effect.
+///
+/// Dropping it releases the gate and clears the room the command was stamped
+/// with, so nothing outlives the command that set it.
+struct MobileCommit<'a> {
+    runtime: &'a AppRuntime,
+    _gate: std::sync::MutexGuard<'a, ()>,
+}
+
+impl Drop for MobileCommit<'_> {
+    fn drop(&mut self) {
+        self.runtime.finish_mobile_commit();
+    }
+}
+
+#[cfg(test)]
+type DesktopAction = Box<dyn FnOnce(&AppRuntime)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs between a command's recheck and its commit: the window a grant
+    /// change has to be able to land in without the command being applied.
+    static COMMIT_HOOK: std::cell::RefCell<Option<DesktopAction>> =
+        const { std::cell::RefCell::new(None) };
+    /// Runs with the commit gate held, after the grant was verified: the window
+    /// a room change has to be able to land in without the effect applying.
+    static ROOM_HOOK: std::cell::RefCell<Option<DesktopAction>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The authorization a command was dispatched under.
+///
+/// The recheck in `AppRuntime::recheck_mobile_command` reads the device row
+/// from SQLite, which has to happen outside the runtime lock. That leaves an
+/// interval in which a grant could be withdrawn after the check and before the
+/// effect. The commit gate closes the interval: this is verified under the gate
+/// and the gate is held until the effect has finished, while every grant change
+/// needs the same gate first.
+struct MobileAuthorization {
+    device_id: String,
+    grant: DeviceGrant,
+    room: Option<RoomStamp>,
+}
+
+impl MobileAuthorization {
+    /// Snapshot the grant as it stands now. Taken before the SQLite recheck, so
+    /// a change made after it is visible to [`Self::verify`].
+    fn capture(state: &AppRuntimeState, device_id: &str, room: Option<RoomStamp>) -> Self {
+        Self {
+            device_id: device_id.to_string(),
+            grant: state
+                .mobile
+                .grants
+                .get(device_id)
+                .copied()
+                .unwrap_or_default(),
+            room,
+        }
+    }
+
+    /// The room this command was authorized against, if it acts on one.
+    fn room(&self) -> Option<RoomStamp> {
+        self.room
+    }
+
+    /// The grant and the room are still the ones this command was authorized
+    /// against. Runs with the runtime lock held, immediately before the effect.
+    fn verify(&self, state: &AppRuntimeState) -> Result<(), MobileError> {
+        let current = state
+            .mobile
+            .grants
+            .get(&self.device_id)
+            .copied()
+            .unwrap_or_default();
+        if current.revoked {
+            return Err(MobileError::with_message(
+                ErrorCode::Unauthorized,
+                "This phone's access was revoked before the command was applied.",
+            ));
+        }
+        if current.epoch != self.grant.epoch {
+            return Err(MobileError::with_message(
+                ErrorCode::CapabilityDenied,
+                "The desktop changed this phone's access before the command was applied.",
+            ));
+        }
+        if let Some(room) = self.room {
+            if room.0 != state.session_generation {
+                return Err(MobileError::with_message(
+                    ErrorCode::RoomRefused,
+                    "The room changed before this command was applied.",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -378,11 +531,18 @@ impl AppRuntime {
     /// Take a phone's access away. The row is deleted, so the next request the
     /// phone makes is answered 401 and its stored token is worthless.
     pub fn mobile_revoke_device(&self, device_id: &str) -> Result<MobileStatus, String> {
-        let db = self
-            .lock()
-            .db
-            .clone()
-            .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
+        let db = {
+            let _gate = self.lock_mobile_commit_gate();
+            let mut state = self.lock();
+            let db = state
+                .db
+                .clone()
+                .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
+            // Before the row goes, so a command that has already been
+            // authorized cannot be applied after this point (M16B R-04).
+            bump_device_grant(&mut state, device_id, true);
+            db
+        };
         db.delete_mobile_device(device_id)
             .map_err(|error| format!("MP-STORE-001 {error}"))?;
         Ok(self.mobile_status())
@@ -399,11 +559,18 @@ impl AppRuntime {
         if !capabilities.contains(&Capability::ViewRoom) {
             capabilities.push(Capability::ViewRoom);
         }
-        let db = self
-            .lock()
-            .db
-            .clone()
-            .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
+        let db = {
+            let _gate = self.lock_mobile_commit_gate();
+            let mut state = self.lock();
+            let db = state
+                .db
+                .clone()
+                .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
+            // Same ordering as revocation: the grant moves before the row, so a
+            // command checked against the old mask cannot still be applied.
+            bump_device_grant(&mut state, device_id, false);
+            db
+        };
         db.set_mobile_device_capabilities(device_id, mask(&capabilities))
             .map_err(|error| format!("MP-STORE-001 {error}"))?;
         Ok(self.mobile_status())
@@ -592,6 +759,9 @@ impl AppRuntime {
         if db.upsert_mobile_device(&device).is_err() {
             return mobile_error(MobileError::new(ErrorCode::RoomRefused));
         }
+        // A fresh device starts at its own epoch, so a later change to it is
+        // always visible as a move rather than as a missing entry.
+        bump_device_grant(&mut state, &device.device_id, false);
         drop(state);
 
         http::json(
@@ -663,14 +833,31 @@ impl AppRuntime {
         // the request arrived. Re-read it here, immediately before anything is
         // applied, so a capability narrowed or a device revoked inside that
         // window cannot be spent by the request already in flight.
+        //
+        // The grant is captured first and re-verified under the commit gate, so
+        // a change that lands between that SQLite read and the effect is caught
+        // rather than raced.
+        let authorization = MobileAuthorization::capture(
+            &self.lock(),
+            &device.device_id,
+            action.acts_on_room().then_some(room),
+        );
         self.recheck_mobile_command(
             device,
             action.capability(),
             action.acts_on_room().then_some(room),
         )?;
+        #[cfg(test)]
+        self.run_mobile_commit_hook();
         match action {
-            MobileAction::Play => Ok(self.resume_playback()),
-            MobileAction::Pause => Ok(self.pause_playback()),
+            MobileAction::Play => {
+                let _commit = self.begin_mobile_commit(&authorization)?;
+                Ok(self.resume_playback())
+            }
+            MobileAction::Pause => {
+                let _commit = self.begin_mobile_commit(&authorization)?;
+                Ok(self.pause_playback())
+            }
             MobileAction::Seek => {
                 let delta = command
                     .delta_ms
@@ -681,6 +868,7 @@ impl AppRuntime {
                         "A seek needs a non-zero deltaMs.",
                     ));
                 }
+                let _commit = self.begin_mobile_commit(&authorization)?;
                 Ok(self.seek_relative(delta))
             }
             MobileAction::Chat => {
@@ -691,6 +879,7 @@ impl AppRuntime {
                         "A chat message needs text.",
                     ));
                 }
+                let _commit = self.begin_mobile_commit(&authorization)?;
                 self.send_chat_message(body).map_err(|reason| {
                     MobileError::with_message(ErrorCode::RoomRefused, reason.to_string())
                 })
@@ -703,6 +892,7 @@ impl AppRuntime {
                         "A reaction needs one of the allowed reactions.",
                     ));
                 }
+                let _commit = self.begin_mobile_commit(&authorization)?;
                 self.send_reaction(reaction).map_err(|reason| {
                     MobileError::with_message(ErrorCode::RoomRefused, reason.to_string())
                 })
@@ -714,6 +904,7 @@ impl AppRuntime {
                         "A watchlist change needs an entryId.",
                     ));
                 }
+                let _commit = self.begin_mobile_commit(&authorization)?;
                 self.set_watchlist_watched(command.entry_id.trim(), command.watched)
                     .map(|_| self.snapshot())
                     .map_err(|reason| {
@@ -726,6 +917,68 @@ impl AppRuntime {
     /// The room a command arriving now would be authorized against.
     fn mobile_room_stamp(&self) -> RoomStamp {
         RoomStamp(self.lock().session_generation)
+    }
+
+    /// The commit gate, poisoned or not: a panic elsewhere must not wedge phone
+    /// commands forever.
+    fn lock_mobile_commit_gate(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.mobile_commit_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Take the commit gate and verify the grant under it.
+    ///
+    /// The returned guard is held until the side effect has finished, and every
+    /// path that changes a grant needs it first, so no grant can be withdrawn
+    /// between this check and the commit (M16B R-04). The gate is never taken
+    /// while the runtime lock is held, so it cannot invert that lock's order.
+    fn begin_mobile_commit<'a>(
+        &'a self,
+        authorization: &MobileAuthorization,
+    ) -> Result<MobileCommit<'a>, MobileError> {
+        let gate = self.lock_mobile_commit_gate();
+        {
+            let mut state = self.lock();
+            authorization.verify(&state)?;
+            state.mobile.commit_room = authorization.room();
+        }
+        // The room is not covered by the gate: `leave_party` runs on the
+        // desktop's own command and cannot take it without inverting the lock
+        // order. The effect re-checks the room under the runtime lock instead;
+        // this seam lets a test land a change in exactly that window.
+        #[cfg(test)]
+        self.run_room_hook();
+        Ok(MobileCommit {
+            runtime: self,
+            _gate: gate,
+        })
+    }
+
+    /// Release the room a commit was stamped with.
+    fn finish_mobile_commit(&self) {
+        self.lock().mobile.commit_room = None;
+    }
+
+    /// Test seam: run one desktop action between the recheck and the commit,
+    /// which is the window this batch closes. Never compiled outside tests.
+    #[cfg(test)]
+    fn run_mobile_commit_hook(&self) {
+        let hook = COMMIT_HOOK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook(self);
+        }
+    }
+
+    /// Test seam: run one desktop action with the gate held and the grant
+    /// verified, so a room change can be landed between the check and the
+    /// effect. Never compiled outside tests.
+    #[cfg(test)]
+    fn run_room_hook(&self) {
+        let hook = ROOM_HOOK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook(self);
+        }
     }
 
     /// Re-read the facts the authorization decision rested on, immediately
@@ -789,6 +1042,12 @@ impl AppRuntime {
         // by the purge that runs when the server starts: a desktop left running
         // for a month must still forget a phone that stopped checking in.
         if now.saturating_sub(device.last_seen_at_ms) >= DEVICE_IDLE.as_millis() as i64 {
+            // Same ordering as an explicit revocation: the in-memory grant moves
+            // before the row goes, so a command that was authorized a moment ago
+            // cannot still be applied after the token stopped counting.
+            let gate = self.lock_mobile_commit_gate();
+            bump_device_grant(&mut self.lock(), &device.device_id, true);
+            drop(gate);
             let _ = db.delete_mobile_device(&device.device_id);
             return Err(MobileError::new(ErrorCode::Unauthorized));
         }
@@ -1501,11 +1760,10 @@ mod tests {
     // purpose instead of raced for.
 
     /// A paired phone with no server: a synthetic row and an in-process token.
-    fn paired_phone(runtime: &AppRuntime, capabilities: u8) -> (String, PairedDevice) {
-        let token = "test-token-command-lifecycle";
+    fn phone(runtime: &AppRuntime, id: &str, token: &str, capabilities: u8) -> PairedDevice {
         let now = wall_now_ms();
         let device = PairedDevice {
-            device_id: "dev-lifecycle".to_string(),
+            device_id: id.to_string(),
             name: "Test Phone".to_string(),
             platform: "iOS".to_string(),
             token_hash: crate::mobile::token_hash(token),
@@ -1520,7 +1778,15 @@ mod tests {
             .expect("db")
             .upsert_mobile_device(&device)
             .expect("device stored");
-        (token.to_string(), device)
+        device
+    }
+
+    fn paired_phone(runtime: &AppRuntime, capabilities: u8) -> (String, PairedDevice) {
+        let token = "test-token-command-lifecycle";
+        (
+            token.to_string(),
+            phone(runtime, "dev-lifecycle", token, capabilities),
+        )
     }
 
     fn command_request(token: &str, body: serde_json::Value) -> Request {
@@ -1720,5 +1986,163 @@ mod tests {
         assert_eq!(state.sync.position_ms, 0);
         assert!(state.error.is_none(), "{:?}", state.error);
         assert!(state.pending_operation_id.is_none());
+    }
+
+    // M16B R-04 closure: the interval between the recheck (which reads the
+    // device row from SQLite, outside the runtime lock) and the effect. Each
+    // test lands one desktop change in that interval and asserts the command
+    // applied nothing, then that a phone which is still entitled still works.
+
+    #[test]
+    fn a_revocation_that_lands_after_the_recheck_applies_nothing() {
+        let runtime = runtime_with_db();
+        let (token, device) = paired_phone(&runtime, Capability::default_grant());
+        let request = command_request(&token, json!({ "action": "chat", "text": "one more" }));
+        let authorized = runtime
+            .authenticate_mobile(&request)
+            .expect("authenticated");
+        let room = runtime.mobile_room_stamp();
+
+        let device_id = device.device_id.clone();
+        COMMIT_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |runtime: &AppRuntime| {
+                runtime
+                    .mobile_revoke_device(&device_id)
+                    .expect("revoked in the window");
+            }));
+        });
+
+        let outcome = runtime.dispatch_mobile_command(&authorized, &chat_command("one more"), room);
+        let error = outcome.expect_err("a revocation in the window must refuse");
+        assert_eq!(error.code, ErrorCode::Unauthorized, "{}", error.message);
+        assert!(
+            runtime.snapshot().chat.is_empty(),
+            "the pending message must not reach the room"
+        );
+
+        // A different phone that is still paired is untouched by the gate.
+        let other = "test-token-still-paired";
+        phone(&runtime, "dev-other", other, Capability::default_grant());
+        let response = runtime.command_from_mobile(&command_request(
+            other,
+            json!({ "action": "chat", "text": "still here" }),
+        ));
+        assert_eq!(
+            status_of(&response),
+            200,
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        assert_eq!(runtime.snapshot().chat.len(), 1);
+    }
+
+    #[test]
+    fn a_capability_narrowed_after_the_recheck_applies_nothing() {
+        let runtime = runtime_with_db();
+        let (token, device) = paired_phone(&runtime, Capability::default_grant());
+        let request = command_request(&token, json!({ "action": "chat", "text": "are you there" }));
+        let authorized = runtime
+            .authenticate_mobile(&request)
+            .expect("authenticated");
+        let room = runtime.mobile_room_stamp();
+
+        let device_id = device.device_id.clone();
+        COMMIT_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |runtime: &AppRuntime| {
+                runtime
+                    .mobile_set_device_capabilities(&device_id, vec![Capability::ViewRoom])
+                    .expect("narrowed in the window");
+            }));
+        });
+
+        let outcome =
+            runtime.dispatch_mobile_command(&authorized, &chat_command("are you there"), room);
+        let error = outcome.expect_err("a narrowed capability in the window must refuse");
+        assert_eq!(error.code, ErrorCode::CapabilityDenied, "{}", error.message);
+        assert!(runtime.snapshot().chat.is_empty());
+
+        // Grant it back: the same request now lands, so the empty room above is
+        // the refusal and not a broken command.
+        runtime
+            .mobile_set_device_capabilities(
+                &device.device_id,
+                vec![Capability::ViewRoom, Capability::SendChat],
+            )
+            .expect("granted");
+        let response = runtime.command_from_mobile(&request);
+        assert_eq!(
+            status_of(&response),
+            200,
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        assert_eq!(runtime.snapshot().chat.len(), 1);
+    }
+
+    #[test]
+    fn a_room_that_ends_after_the_authorization_check_refuses_the_effect() {
+        let runtime = runtime_with_db();
+        let (token, _) = paired_phone(&runtime, Capability::default_grant());
+        let request = command_request(&token, json!({ "action": "chat", "text": "wait for me" }));
+
+        // The party ends after the grant was verified and while the command
+        // still holds the commit gate: the window the effect-level room check
+        // exists for (`leave_party` cannot take the gate without inverting the
+        // lock order).
+        ROOM_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(|runtime: &AppRuntime| {
+                runtime.leave_party();
+            }));
+        });
+
+        let response = runtime.command_from_mobile(&request);
+        assert_eq!(
+            status_of(&response),
+            409,
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        assert_eq!(body_of(&response)["error"]["code"], "MP-MOB-009");
+        assert!(
+            runtime.snapshot().chat.is_empty(),
+            "a message must not be written into the room that just ended"
+        );
+
+        // The gate is released with the refused command, so it cannot wedge the
+        // next one.
+        assert!(
+            runtime.mobile_commit_gate.try_lock().is_ok(),
+            "the commit gate must be released after a refused command"
+        );
+    }
+
+    #[test]
+    fn a_watchlist_tick_is_not_refused_because_the_room_ended() {
+        let runtime = runtime_with_db();
+        let (token, _) = paired_phone(&runtime, Capability::default_grant());
+        let request = command_request(
+            &token,
+            json!({ "action": "watchlist.watched", "entryId": "nope", "watched": true }),
+        );
+        let authorized = runtime
+            .authenticate_mobile(&request)
+            .expect("authenticated");
+        let room = runtime.mobile_room_stamp();
+        runtime.leave_party();
+
+        let command = CommandRequest {
+            action: "watchlist.watched".to_string(),
+            delta_ms: 0,
+            text: String::new(),
+            entry_id: "nope".to_string(),
+            watched: true,
+        };
+        let outcome = runtime.dispatch_mobile_command(&authorized, &command, room);
+        let error = outcome.expect_err("an unknown entry is still refused");
+        // Room-exempt by design: the refusal is about the entry, not the room.
+        assert_eq!(
+            error.message, "MP-WATCH-008 unknown entry",
+            "the room half must not gate a watchlist tick"
+        );
     }
 }

@@ -1080,6 +1080,16 @@ impl ProviderCommitTarget {
 #[derive(Debug, Clone)]
 pub struct AppRuntime {
     inner: Arc<RuntimeInner>,
+    /// Serializes a phone command's authorization check with the side effect it
+    /// authorizes (M16B R-04).
+    ///
+    /// The check cannot live under the runtime lock: it reads the device row
+    /// from SQLite, and that lock is held by every other task in the room. This
+    /// gate is the narrow alternative — a command holds it from the check to the
+    /// end of its effect, and every path that changes a grant holds it while it
+    /// bumps that device's epoch. It never wraps the runtime lock, and its only
+    /// disk work is the one bounded local write of a watchlist tick.
+    mobile_commit_gate: Arc<Mutex<()>>,
 }
 
 #[derive(Debug)]
@@ -1176,6 +1186,7 @@ impl AppRuntime {
             .unwrap_or_else(|_| "Host".to_string());
 
         Self {
+            mobile_commit_gate: Arc::new(Mutex::new(())),
             inner: Arc::new(RuntimeInner {
                 room_browser_launcher: RwLock::new(None),
                 issued_invite: Mutex::new(None),
@@ -6092,6 +6103,11 @@ impl AppRuntime {
     pub fn host_play(&self) -> AppSnapshot {
         let snapshot = {
             let mut state = self.lock();
+            // A phone command carries the room it was authorized against; this
+            // is the same critical section that would apply it (M16B R-04).
+            if mobile::take_stale_room(&mut state) {
+                return snapshot_from_state(&state);
+            }
             if state.provider_gesture_required {
                 state.error = Some(
                     "Click to enable playback in managed Chrome before retrying Ready.".into(),
@@ -6353,6 +6369,9 @@ impl AppRuntime {
     pub fn host_pause(&self) -> AppSnapshot {
         let snapshot = {
             let mut state = self.lock();
+            if mobile::take_stale_room(&mut state) {
+                return snapshot_from_state(&state);
+            }
             if state.pending_operation_id.is_some() || state.provider_verifying.is_some() {
                 return snapshot_from_state(&state);
             }
@@ -6401,6 +6420,9 @@ impl AppRuntime {
     pub fn host_seek(&self, target_position_ms: u64, resume_after_seek: bool) -> AppSnapshot {
         let snapshot = {
             let mut state = self.lock();
+            if mobile::take_stale_room(&mut state) {
+                return snapshot_from_state(&state);
+            }
             if state.provider_gesture_required {
                 state.error = Some(
                     "Click to enable playback in managed Chrome before retrying Ready.".into(),
@@ -6531,6 +6553,9 @@ impl AppRuntime {
     pub fn host_send_chat(&self, body: String) -> Result<AppSnapshot, String> {
         let snapshot = {
             let mut state = self.lock();
+            if mobile::take_stale_room(&mut state) {
+                return Ok(snapshot_from_state(&state));
+            }
             let message = ChatMessage {
                 message_id: Uuid::now_v7(),
                 body: body.trim().to_string(),
@@ -6561,6 +6586,9 @@ impl AppRuntime {
     pub fn host_send_reaction(&self, reaction: String) -> Result<AppSnapshot, String> {
         let snapshot = {
             let mut state = self.lock();
+            if mobile::take_stale_room(&mut state) {
+                return Ok(snapshot_from_state(&state));
+            }
             let host_time_us = monotonic_us();
             let message = ReactionMessage {
                 reaction_id: Uuid::now_v7(),
@@ -7086,6 +7114,9 @@ impl AppRuntime {
     fn from_inner(inner: &Arc<RuntimeInner>) -> Self {
         Self {
             inner: inner.clone(),
+            // These transient handles only dispatch provider events; they never
+            // commit a phone command or change a grant.
+            mobile_commit_gate: Arc::new(Mutex::new(())),
         }
     }
 
@@ -7156,6 +7187,7 @@ impl AppRuntime {
                         };
                         let runtime = AppRuntime {
                             inner: sink_inner.clone(),
+                            mobile_commit_gate: Arc::new(Mutex::new(())),
                         };
                         match runtime.companion_queue_command(
                             envelope.id,
@@ -8264,6 +8296,9 @@ impl AppRuntime {
     ) -> AppSnapshot {
         let (request_id, client) = {
             let mut state = self.lock();
+            if mobile::take_stale_room(&mut state) {
+                return snapshot_from_state(&state);
+            }
             if state.pending_guest_request_id.is_some() {
                 return snapshot_from_state(&state);
             }
@@ -8520,6 +8555,9 @@ impl AppRuntime {
             return self.host_send_chat(body);
         }
         let mut state = self.lock();
+        if mobile::take_stale_room(&mut state) {
+            return Ok(snapshot_from_state(&state));
+        }
         let message = ChatMessage {
             message_id: Uuid::now_v7(),
             body: body.trim().to_string(),
@@ -8558,6 +8596,9 @@ impl AppRuntime {
             return self.host_send_reaction(reaction);
         }
         let mut state = self.lock();
+        if mobile::take_stale_room(&mut state) {
+            return Ok(snapshot_from_state(&state));
+        }
         let host_time_us = self.host_time_us();
         let message = ReactionMessage {
             reaction_id: Uuid::now_v7(),
