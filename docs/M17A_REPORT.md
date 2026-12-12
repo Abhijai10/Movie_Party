@@ -32,6 +32,12 @@ the packaged Alt+D diagnostics, and prove it on the real player.
   (`Option<PlayerTracks>`, cleared with the player on leave/reset so a new
   room cannot inherit the old movie's tracks). Pinned by
   `leaving_a_party_forgets_the_previous_movies_track_state`.
+- The advanced playback snapshot (Settings › Playback) dropped its claim on
+  the previous media's subtitles when the room changes: `leave_party`,
+  `create_local_party` and `join_party` now call
+  `PlaybackAdvancedState::forget_media_tracks` (it kept saying "subtitles
+  showing" for a movie that was gone). Pinned by
+  `leaving_a_room_forgets_the_previous_medias_subtitle_claim`.
 - Alt+D diagnostics (`DebugHud`) now shows Build (short SHA), Adapter,
   Player position, Buffer ahead, the active Audio and Subtitles track and the
   full subtitle inventory. No paths, URLs or credentials are added; the
@@ -74,7 +80,15 @@ gitignored); a clean machine gets it by running the updated script.
   SRT fixture appears in the track list and becomes `sid`; `sid=no` clears the
   selection and reports inactive; the file is selectable again; a missing file
   and an unknown property are refused.
-- `cargo test --lib -- --test-threads=1` — 1170 + 1 new test, 0 failed.
+- `cargo test --lib -- --test-threads=1` — 1177 passed, 0 failed, 5 ignored.
+- `a_refused_chunk_write_leaves_the_cache_resumable` covers the disk-full
+  path: a write that fails (read-only cache file, the portable stand-in for
+  ENOSPC) must not claim the chunk, and the cache must resume and complete
+  after the failure. Delayed/interrupted transfers, source replacement and
+  cache integrity were already covered by
+  `loopback_local_perfect_survives_reconnect_and_completes_transfer`,
+  `detects_a_host_file_replaced_during_transfer` and the sparse-cache tests;
+  large-file offsets by `reads_across_the_four_gibibyte_boundary`.
 - `npx vitest run`, `npx tsc --noEmit`, `npx eslint . --max-warnings=0`,
   `npm run build` — see the batch summary in the chat; results reported there.
 

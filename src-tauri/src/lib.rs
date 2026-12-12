@@ -457,6 +457,7 @@ fn request_end_party(
 #[tauri::command]
 async fn create_local_party(
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    advanced: tauri::State<'_, playback::commands::PlaybackAdvancedState>,
     media_path: Option<String>,
     // Optional so an older frontend build keeps working; absent means `false`,
     // which is the original tear-everything-down behaviour.
@@ -464,13 +465,15 @@ async fn create_local_party(
     // M9B: resuming an interrupted party reopens the movie at this position.
     start_position_ms: Option<u64>,
 ) -> Result<app_runtime::AppSnapshot, String> {
-    runtime
+    let snapshot = runtime
         .create_local_party_at(
             media_path,
             keep_provider_session.unwrap_or(false),
             start_position_ms,
         )
-        .await
+        .await?;
+    advanced.forget_media_tracks();
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -481,9 +484,12 @@ fn get_provider_capabilities() -> Vec<crate::providers::sync::ProviderCapability
 #[tauri::command]
 async fn join_party(
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    advanced: tauri::State<'_, playback::commands::PlaybackAdvancedState>,
     invite_code: String,
 ) -> Result<app_runtime::AppSnapshot, String> {
-    runtime.join_party(invite_code).await
+    let snapshot = runtime.join_party(invite_code).await?;
+    advanced.forget_media_tracks();
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -608,8 +614,13 @@ fn handle_failure_event(
 }
 
 #[tauri::command]
-fn leave_party(runtime: tauri::State<'_, app_runtime::AppRuntime>) -> app_runtime::AppSnapshot {
-    runtime.leave_party()
+fn leave_party(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    advanced: tauri::State<'_, playback::commands::PlaybackAdvancedState>,
+) -> app_runtime::AppSnapshot {
+    let snapshot = runtime.leave_party();
+    advanced.forget_media_tracks();
+    snapshot
 }
 
 #[tauri::command]

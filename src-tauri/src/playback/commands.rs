@@ -242,6 +242,14 @@ impl PlaybackAdvancedState {
         Self::snapshot_of(&surfaces)
     }
 
+    /// M17A: the media this snapshot described is gone (the party was left or
+    /// a different one opened), so no track of it may stay claimed as showing.
+    pub fn forget_media_tracks(&self) -> PlaybackAdvancedSnapshot {
+        let mut surfaces = self.lock();
+        surfaces.playback.note_subtitle_tracks(false, None, None);
+        Self::snapshot_of(&surfaces)
+    }
+
     /// Enter or leave picture-in-picture for the playing surface.
     pub fn set_picture_in_picture(
         &self,
@@ -718,5 +726,28 @@ mod tests {
             snapshot.subtitles.style,
         );
         assert!(showing.zone_fraction() >= 0.08);
+    }
+
+    #[test]
+    fn leaving_a_room_forgets_the_previous_medias_subtitle_claim() {
+        let state = state();
+        let tracks = crate::media::player::PlayerTracks {
+            audio: Vec::new(),
+            subtitles: vec![crate::media::player::PlayerTrack {
+                id: 2,
+                kind: crate::media::player::TrackKind::Subtitle,
+                language: Some("en".to_string()),
+                title: None,
+                codec: Some("subrip".to_string()),
+            }],
+            selected_audio: None,
+            selected_subtitle: Some(2),
+        };
+        assert!(state.note_subtitle_selection(&tracks).subtitles.active);
+
+        let gone = state.forget_media_tracks();
+        assert!(!gone.subtitles.active);
+        assert_eq!(gone.subtitles.format, None);
+        assert_eq!(gone.subtitles.language, None);
     }
 }
