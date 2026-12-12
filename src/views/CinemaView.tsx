@@ -159,6 +159,12 @@ export function CinemaView({
   // M16: the live track list from libmpv. `selectedSubtitle` is what decides
   // whether chat bubbles step aside for a subtitle, replacing a hardcoded false.
   const [localTracks, setLocalTracks] = useState<PlaybackTracks | null>(null);
+  // M17A: the chat stack reserves exactly the band libass draws the chosen
+  // subtitle size into, instead of a fixed 15 % of the frame.
+  const [subtitleFontScale] = useState(() => loadPersonalization().subtitleStyle.fontScale);
+  const [subtitlePosition] = useState(
+    () => loadPersonalization().subtitleStyle.positionPercent,
+  );
   // M16: the subtitle style is a stored preference, and libmpv only exists once
   // the picture starts. Apply it exactly once per session when playback begins.
   const subtitleStyleApplied = useRef(false);
@@ -1127,6 +1133,8 @@ export function CinemaView({
           // bubble zone steps aside for the real selection instead of a
           // hardcoded `false`.
           subtitlesActive={localTracks?.selectedSubtitle != null}
+          subtitleFontScale={subtitleFontScale}
+          subtitlePosition={subtitlePosition}
           onQueueChange={setBubbleQueue}
         />
         {isComposing ? (

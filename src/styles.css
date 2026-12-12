@@ -8593,6 +8593,31 @@ main.lobby-board > section {
   cursor: pointer;
 }
 
+/* M17A: explicit subtitle file selection, below the track groups. */
+.track-menu__load {
+  margin-top: 0.75rem;
+  width: 100%;
+  height: 44px;
+  padding: 0 1rem;
+  border: 1px solid var(--mp-violet);
+  border-radius: 0.5rem;
+  background: transparent;
+  color: var(--mp-text-1);
+  font-size: 0.75rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.track-menu__load:focus-visible {
+  outline: 2px solid var(--mp-violet);
+  outline-offset: 2px;
+}
+
+.track-menu__load:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
 .track-menu__skeletons {
   display: flex;
   flex-direction: column;

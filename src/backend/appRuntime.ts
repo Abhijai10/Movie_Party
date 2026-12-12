@@ -311,6 +311,11 @@ export type AppSnapshot = {
       message: string;
     };
   };
+  /** M17A: the track list libmpv last reported, including runtime-added
+   * subtitle files. Null until a local movie loads. */
+  playerTracks?: PlaybackTracks | null;
+  /** M17A: short commit SHA this binary was built from ("unknown" outside git). */
+  buildSha?: string;
   /**
    * M3A: normalized playback contract view (see
    * docs/architecture/adr/ADR-0006-unified-playback-engine.md). Today it is a
@@ -2296,6 +2301,23 @@ export async function selectPlaybackTrack(
   id: number | null,
 ): Promise<PlaybackTracks> {
   return invoke<PlaybackTracks>("select_playback_track", { kind, id });
+}
+
+/** M17A: pick a subtitle file on this device; null when the dialog was closed. */
+export async function pickSubtitleFile(): Promise<string | null> {
+  try {
+    return await invoke<string>("pick_subtitle_file");
+  } catch {
+    return null;
+  }
+}
+
+/** M17A: load a chosen subtitle file into the live player on this device. */
+export async function addExternalSubtitle(
+  path: string,
+  select = true,
+): Promise<PlaybackTracks> {
+  return invoke<PlaybackTracks>("add_external_subtitle", { path, select });
 }
 
 /** M15: enter or leave picture-in-picture for the playing surface. */

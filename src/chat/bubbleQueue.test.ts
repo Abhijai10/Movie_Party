@@ -104,4 +104,17 @@ describe("chat bubble queue (ADR-0003 / UI_UX_SPEC §35)", () => {
     expect(bubbleMotion(true)).toBe("fade");
     expect(bubbleMotion(false)).toBe("float");
   });
+
+  it("M17A: the reserved band grows with the chosen subtitle size (§66)", () => {
+    // 0.15 of the frame at the default scale...
+    expect(bubbleStackOffsetPx(1_000, true, 1)).toBe(150);
+    // ...and the shared zone rule keeps a 2x subtitle fully clear.
+    expect(bubbleStackOffsetPx(1_000, true, 2)).toBeGreaterThan(150);
+    // A malformed scale falls back to the default band instead of NaN.
+    expect(bubbleStackOffsetPx(1_000, true, Number.NaN)).toBe(150);
+    // A subtitle lifted toward the middle (sub-pos 70) pushes the stack higher.
+    expect(bubbleStackOffsetPx(1_000, true, 1, 70)).toBe(450);
+    // No subtitle track: the stack uses the whole frame whatever the scale.
+    expect(bubbleStackOffsetPx(1_000, false, 2)).toBe(0);
+  });
 });

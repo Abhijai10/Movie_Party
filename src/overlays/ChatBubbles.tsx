@@ -13,6 +13,10 @@ type ChatBubblesProps = {
   /** Movie height in px — drives the §66 subtitle-zone offset. */
   movieHeightPx: number;
   subtitlesActive: boolean;
+  /** The chosen (or default) subtitle size, so the band matches libass. */
+  subtitleFontScale?: number;
+  /** The chosen `sub-pos`; a higher position lifts the reserved band. */
+  subtitlePosition?: number;
   onQueueChange: (next: ChatBubbleQueue) => void;
 };
 
@@ -27,6 +31,8 @@ export function ChatBubbles({
   queue,
   movieHeightPx,
   subtitlesActive,
+  subtitleFontScale = 1,
+  subtitlePosition,
   onQueueChange,
 }: ChatBubblesProps) {
   const prefersReducedMotion = useReducedMotion();
@@ -52,7 +58,12 @@ export function ChatBubbles({
     };
   }, [queue.bubbles.length, onQueueChange]);
 
-  const offsetPx = bubbleStackOffsetPx(movieHeightPx, subtitlesActive);
+  const offsetPx = bubbleStackOffsetPx(
+    movieHeightPx,
+    subtitlesActive,
+    subtitleFontScale,
+    subtitlePosition,
+  );
 
   return (
     <div

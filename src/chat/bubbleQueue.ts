@@ -9,15 +9,16 @@
  *   remaining lifetime is shortened so the cap is never visually
  *   exceeded (§35: "Older messages fade sooner if necessary");
  * - subtitle-zone avoidance: when subtitles are active the bubble stack
- *   is offset above the bottom 15 % of movie height (§66);
+ *   is offset above the band libass draws into, which grows with the
+ *   chosen subtitle size (§66);
  * - reduced motion: no float/translate — the model carries the flag so
  *   the view renders a plain fade.
  */
 
+import { subtitleZoneFraction } from "../playback/personalization";
+
 export const CHAT_BUBBLE_LIFETIME_MS = 5_000;
 export const CHAT_BUBBLE_MAX_VISIBLE = 3;
-/** §66 subtitle-sensitive zone: bottom 15 % of movie height. */
-export const SUBTITLE_ZONE_FRACTION = 0.15;
 /** Shortened lifetime for a bubble displaced by the cap (fades sooner). */
 export const DISPLACED_BUBBLE_LIFETIME_MS = 1_800;
 
@@ -113,15 +114,23 @@ export function pruneChatBubbles(queue: ChatBubbleQueue, nowMs: number): ChatBub
 
 /**
  * §35/§66: the vertical offset (px) for the bubble stack, given the movie
- * height and whether subtitles are active. Without subtitles the stack
- * sits in the lower third; with subtitles it clears the bottom 15 %
- * subtitle-sensitive zone.
+ * height, whether subtitles are active and the subtitle size on screen.
+ * Without subtitles the stack sits in the lower third; with subtitles it
+ * clears the band libass actually draws into, which grows with font scale.
  */
-export function bubbleStackOffsetPx(movieHeightPx: number, subtitlesActive: boolean): number {
+export function bubbleStackOffsetPx(
+  movieHeightPx: number,
+  subtitlesActive: boolean,
+  fontScale = 1,
+  positionPercent?: number,
+): number {
   if (!Number.isFinite(movieHeightPx) || movieHeightPx <= 0) {
     return 0;
   }
-  return subtitlesActive ? Math.round(movieHeightPx * SUBTITLE_ZONE_FRACTION) : 0;
+  const scale = Number.isFinite(fontScale) ? fontScale : 1;
+  return Math.round(
+    movieHeightPx * subtitleZoneFraction(subtitlesActive, scale, positionPercent),
+  );
 }
 
 /** §35 reduced-motion: plain fade, no float/translate. */

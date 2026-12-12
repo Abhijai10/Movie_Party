@@ -66,11 +66,22 @@ export function clampSubtitleStyle(style: SubtitleStyle): SubtitleStyle {
 
 /**
  * The fraction of the frame height a showing subtitle track covers at this
- * scale. Zero when no track is showing, so the chat stack uses the whole frame.
+ * scale and vertical position. Zero when no track is showing, so the chat
+ * stack uses the whole frame.
+ *
+ * `positionPercent` is libmpv `sub-pos` (100 = bottom). Moving subtitles up
+ * moves the top of their band up with them, so the chat stack has to clear
+ * the space they actually occupy, not a fixed strip at the bottom.
  */
-export function subtitleZoneFraction(active: boolean, fontScale: number): number {
+export function subtitleZoneFraction(
+  active: boolean,
+  fontScale: number,
+  positionPercent: number = DEFAULT_SUBTITLE_STYLE.positionPercent,
+): number {
   if (!active) return 0;
-  return clamp(BASE_SUBTITLE_ZONE * clamp(fontScale, 0.6, 2), 0.08, 0.3);
+  const height = clamp(BASE_SUBTITLE_ZONE * clamp(fontScale, 0.6, 2), 0.08, 0.3);
+  const lifted = Math.max(0, 100 - clamp(positionPercent, 0, 100)) / 100;
+  return clamp(height + lifted, 0.08, 0.75);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

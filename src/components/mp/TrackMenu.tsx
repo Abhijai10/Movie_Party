@@ -2,7 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Subtitles, AudioLines, X } from "lucide-react";
 
 import {
+  addExternalSubtitle,
   getPlaybackTracks,
+  pickSubtitleFile,
   selectPlaybackTrack,
   type PlaybackTrack,
   type PlaybackTracks,
@@ -126,6 +128,33 @@ export function TrackMenu({ visible, onTracksChange }: TrackMenuProps) {
   const tracks = state.status === "ready" ? state.tracks : null;
   const hasTracks = Boolean(tracks && (tracks.audio.length > 0 || tracks.subtitles.length > 0));
 
+  const loadSubtitleFile = useCallback(() => {
+    if (pending) {
+      return;
+    }
+    setPending(true);
+    setNotice(null);
+    void pickSubtitleFile()
+      .then((path) => (path ? addExternalSubtitle(path) : null))
+      .then((result) => {
+        if (!result) {
+          return;
+        }
+        setState({ status: "ready", tracks: result });
+        onTracksChange?.(result);
+      })
+      .catch((error: unknown) => {
+        setNotice(
+          error instanceof Error
+            ? error.message
+            : "Movie Party could not load that subtitle file.",
+        );
+      })
+      .finally(() => {
+        setPending(false);
+      });
+  }, [onTracksChange, pending]);
+
   return (
     <div
       className="track-menu"
@@ -226,6 +255,16 @@ export function TrackMenu({ visible, onTracksChange }: TrackMenuProps) {
               {notice}
             </p>
           ) : null}
+
+          <button
+            type="button"
+            onClick={loadSubtitleFile}
+            disabled={pending}
+            className="track-menu__load"
+            data-testid="track-menu-load-subtitle"
+          >
+            Load subtitle file…
+          </button>
         </div>
       ) : null}
     </div>

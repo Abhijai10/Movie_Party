@@ -247,3 +247,18 @@ describe("M16 — CinemaView track selection wiring", () => {
     expect(TRACK_MENU).toContain('data-testid="track-menu-empty"');
   });
 });
+
+describe("M17A — external subtitle selection wiring", () => {
+  it("the menu loads a subtitle file through the two IPC commands", () => {
+    expect(TRACK_MENU).toContain("pickSubtitleFile()");
+    expect(TRACK_MENU).toContain("addExternalSubtitle(path)");
+    expect(TRACK_MENU).toContain('data-testid="track-menu-load-subtitle"');
+    expect(TRACK_MENU).toContain("Load subtitle file");
+  });
+
+  it("the chat stack reserves the band the chosen style actually occupies", () => {
+    expect(CINEMA).toContain("subtitleFontScale={subtitleFontScale}");
+    expect(CINEMA).toContain("subtitlePosition={subtitlePosition}");
+    expect(CINEMA).toContain("loadPersonalization().subtitleStyle.fontScale");
+  });
+});

@@ -29,11 +29,46 @@ function formatClock(valueMs: number): string {
   return `${pad(hours)}:${pad(minutes)}:${pad(seconds)}.${pad(frac, 3)}`;
 }
 
+type HudTrack = {
+  id: number;
+  language: string | null;
+  title: string | null;
+  codec: string | null;
+};
+
+/** The chosen track by description, or "off"; never a guess. */
+function activeTrack(list: HudTrack[] | undefined, id: number | null): string {
+  if (id == null) return "off";
+  const found = list?.find((track) => track.id === id);
+  if (!found) return `#${String(id)}`;
+  return [found.language, found.title].filter(Boolean).join(" ") || `#${String(found.id)}`;
+}
+
+/** Every subtitle track libmpv reported, for the "which file loaded?" check. */
+function subtitleInventory(list: HudTrack[] | undefined): string {
+  if (!list || list.length === 0) return "none";
+  return list
+    .map(
+      (track) =>
+        [track.language, track.title, track.codec].filter(Boolean).join(" ") ||
+        `#${String(track.id)}`,
+    )
+    .join(", ");
+}
+
 export function debugHudRows(snapshot: AppSnapshot): Array<[string, string]> {
+  const tracks = snapshot.playerTracks ?? null;
   return [
+    ["Build", snapshot.buildSha ? snapshot.buildSha.slice(0, 12) : "unknown"],
+    ["Adapter", snapshot.playback.adapter],
     ["Room", snapshot.sync.roomState],
     ["Media", snapshot.media != null ? "LOCAL" : (snapshot.provider.providerId ?? "—")],
     ["Position", formatClock(snapshot.sync.positionMs)],
+    ["Player", formatClock(snapshot.player.positionMs)],
+    ["Buffer", ms(snapshot.player.bufferedAheadMs)],
+    ["Audio", activeTrack(tracks?.audio, tracks?.selectedAudio ?? null)],
+    ["Subtitles", activeTrack(tracks?.subtitles, tracks?.selectedSubtitle ?? null)],
+    ["Sub tracks", subtitleInventory(tracks?.subtitles)],
     ["RTT", ms(snapshot.network.rttMs)],
     ["Path", snapshot.network.path],
     ["Goodput", `${(snapshot.network.goodputBps / 1_000_000).toFixed(1)} Mbps`],

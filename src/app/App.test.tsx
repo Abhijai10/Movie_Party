@@ -36,6 +36,26 @@ describe("M2B sync diagnostics panel", () => {
       ],
       pendingOperation: null,
     },
+    playback: { adapter: "nativeLibmpv" },
+    player: {
+      state: "PLAYING",
+      positionMs: 65_000,
+      durationMs: 90_000,
+      volume: 1,
+      playbackRate: 1,
+      bufferedAheadMs: null,
+      errorMessage: null,
+      presentation: {
+        mode: "EMBEDDED_NATIVE",
+        platform: "macOS",
+        bridge: "CALayer",
+        resizeManaged: true,
+        ipcManaged: true,
+        lifecycleManaged: true,
+        message: "",
+      },
+    },
+    playerTracks: null,
   } as unknown as AppSnapshot;
 
   it("exposes position, drift, RTT, buffer, corrections and sync state", () => {
@@ -63,5 +83,49 @@ describe("M2B sync diagnostics panel", () => {
   it("never includes media paths, urls or credentials in the rows", () => {
     const text = JSON.stringify(debugHudRows(snapshot));
     expect(text).not.toMatch(/file:|\/Users\/|mp4|key|token|password/i);
+  });
+
+  it("M17A: shows the build, adapter and the tracks libmpv actually reports", () => {
+    const live = {
+      ...snapshot,
+      buildSha: "abc123def4567890",
+      playback: { adapter: "nativeLibmpv" },
+      player: {
+        state: "PLAYING",
+        positionMs: 12_000,
+        bufferedAheadMs: 4_000,
+      },
+      playerTracks: {
+        audio: [
+          { id: 1, kind: "audio", language: "eng", title: null, codec: "aac" },
+          { id: 2, kind: "audio", language: "hin", title: null, codec: "aac" },
+        ],
+        subtitles: [
+          { id: 3, kind: "subtitle", language: "eng", title: null, codec: "subrip" },
+        ],
+        selectedAudio: 2,
+        selectedSubtitle: 3,
+      },
+    } as unknown as AppSnapshot;
+
+    const values = Object.fromEntries(debugHudRows(live));
+    expect(values["Build"]).toBe("abc123def456");
+    expect(values["Adapter"]).toBe("nativeLibmpv");
+    expect(values["Player"]).toContain("00:00:12");
+    expect(values["Buffer"]).toBe("4000 ms");
+    expect(values["Audio"]).toBe("hin");
+    expect(values["Subtitles"]).toBe("eng");
+    expect(values["Sub tracks"]).toBe("eng subrip");
+  });
+
+  it("M17A: subtitles off and no loaded media are reported as such, not guessed", () => {
+    const idle = {
+      ...snapshot,
+      sync: { ...snapshot.sync, roomState: "IDLE" },
+    };
+    const values = Object.fromEntries(debugHudRows(idle));
+    expect(values["Subtitles"]).toBe("off");
+    expect(values["Sub tracks"]).toBe("none");
+    expect(values["Build"]).toBe("unknown");
   });
 });
