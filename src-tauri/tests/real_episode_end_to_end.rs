@@ -1,0 +1,307 @@
+//! End of an episode through the **production** player and the real room.
+//!
+//! M19A follow-up: the request asks the host to move an episodic playlist on at
+//! the end of its media. Everything below the decision — the announcement, the
+//! teardown of the old session, the load, readiness, playback — existed and was
+//! tested; nothing connected the end of a real file to it, and a host that
+//! loaded the next episode without opening it could never pass its own
+//! readiness gate.
+//!
+//! This test drives the shipped path with a real clip and a real player: the
+//! clip is played to its end, and from that moment on the room is on its own.
+//! Every command it issues stops at the first episode.
+//!
+//! Prerequisites fail loudly (missing libmpv runtime or fixture), like the
+//! other `real_*` targets: a silently skipped native test is worse than a
+//! failing one.
+
+#[path = "common/mod.rs"]
+mod common;
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::os::raw::c_void;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use movie_party_lib::app_runtime::AppRuntime;
+    use movie_party_lib::secure::FakeKeyStore;
+    use movie_party_lib::social::episodes::EpisodeInput;
+
+    use crate::common;
+
+    extern "C" {
+        fn objc_getClass(name: *const i8) -> *mut c_void;
+        fn sel_registerName(name: *const i8) -> *mut c_void;
+        fn objc_msgSend();
+    }
+
+    unsafe fn selector(name: &str) -> *mut c_void {
+        let mut bytes = name.as_bytes().to_vec();
+        bytes.push(0);
+        sel_registerName(bytes.as_ptr().cast())
+    }
+
+    unsafe fn msg_id(target: *mut c_void, name: &str) -> *mut c_void {
+        let f: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        f(target, selector(name))
+    }
+
+    unsafe fn msg_void(target: *mut c_void, name: &str) {
+        let f: extern "C" fn(*mut c_void, *mut c_void) =
+            std::mem::transmute(objc_msgSend as *const ());
+        f(target, selector(name))
+    }
+
+    /// The layer Cinema would give the player. It must outlive the player.
+    struct RealLayer {
+        layer: *mut c_void,
+    }
+
+    impl RealLayer {
+        fn new() -> Self {
+            unsafe {
+                let cls = objc_getClass(c"CALayer".as_ptr());
+                assert!(!cls.is_null(), "CALayer class must exist");
+                let layer = msg_id(cls, "layer");
+                assert!(!layer.is_null(), "[CALayer layer] returned null");
+                msg_void(layer, "retain");
+                RealLayer { layer }
+            }
+        }
+    }
+
+    impl Drop for RealLayer {
+        fn drop(&mut self) {
+            unsafe {
+                msg_void(self.layer, "release");
+            }
+        }
+    }
+
+    /// Two short local clips, both playable, from the committed fixture.
+    fn two_short_clips(fixture: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "mp-m19a-real-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let bytes = std::fs::read(fixture).expect("fixture");
+        let one = dir.join("episode-one.mp4");
+        let two = dir.join("episode-two.mp4");
+        std::fs::write(&one, &bytes).expect("clip one");
+        std::fs::write(&two, &bytes).expect("clip two");
+        (one, two)
+    }
+
+    /// The play protocol reaches PLAYING on its own schedule (the guest's
+    /// PLAY_READY schedules the shared commit); wait for it rather than
+    /// assuming.
+    async fn wait_until_playing(runtime: &AppRuntime, what: &str) {
+        wait_until(runtime, what, |snapshot| snapshot.room.state == "PLAYING").await;
+    }
+
+    async fn wait_until(
+        runtime: &AppRuntime,
+        what: &str,
+        mut predicate: impl FnMut(&movie_party_lib::app_runtime::AppSnapshot) -> bool,
+    ) -> movie_party_lib::app_runtime::AppSnapshot {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let snapshot = runtime.snapshot();
+            if predicate(&snapshot) {
+                return snapshot;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{what} did not happen within the deadline: {:?} / {:?}",
+                snapshot.room.state,
+                snapshot.error
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_end_of_a_real_episode_advances_the_room_on_its_own() {
+        let (bundled, fixture) = common::require_runtime_and_fixture();
+        std::env::set_var(
+            "MOVIE_PARTY_LIBMPV_PATH",
+            bundled.to_str().expect("bundled path"),
+        );
+        // A real room on loopback, the way the wiring tests host one.
+        std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", "1");
+
+        let (first_clip, second_clip) = two_short_clips(&fixture);
+        // Never the production key store: this test must not touch the OS
+        // keychain (project rule), so both devices get the in-memory store.
+        let runtime = AppRuntime::new_with_key_store_for_test(Arc::new(FakeKeyStore::new()));
+        let db_path = first_clip.with_file_name("movie-party-m19a.sqlite");
+        runtime.init_db_at_path(&db_path);
+        runtime
+            .create_local_party(Some(first_clip.to_string_lossy().into_owned()), false)
+            .await
+            .expect("host a room with a real clip");
+
+        // Cinema's surface: this is what makes libmpv decode instead of
+        // simulating.
+        let layer = RealLayer::new();
+        runtime.attach_native_video_surface(layer.layer as usize);
+
+        let view = runtime
+            .create_episode_playlist(
+                "Season one",
+                vec![
+                    EpisodeInput {
+                        title: "One".into(),
+                        source_kind: "localFile".into(),
+                        media_id: Some(first_clip.to_string_lossy().into_owned()),
+                        duration_ms: None,
+                    },
+                    EpisodeInput {
+                        title: "Two".into(),
+                        source_kind: "localFile".into(),
+                        media_id: Some(second_clip.to_string_lossy().into_owned()),
+                        duration_ms: None,
+                    },
+                ],
+            )
+            .expect("playlist");
+        let playlist_id = view
+            .playlists
+            .first()
+            .map(|playlist| playlist.playlist_id.clone())
+            .expect("the playlist is listed");
+
+        // A second device in the room: the play protocol needs its ready vote,
+        // exactly as it does in the app.
+        let invite = runtime.snapshot().room.invite_code.expect("invite code");
+        let guest = AppRuntime::new_with_key_store_for_test(Arc::new(FakeKeyStore::new()));
+        let guest_db = first_clip.with_file_name("movie-party-m19a-guest.sqlite");
+        guest.init_db_at_path(&guest_db);
+        guest.join_party(invite).await.expect("the guest joins");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        wait_until(&guest, "the guest sees the room", |snapshot| {
+            snapshot.room.state == "LOBBY"
+        })
+        .await;
+        wait_until(&runtime, "the host sees the guest", |snapshot| {
+            snapshot
+                .participants
+                .iter()
+                .any(|participant| participant.role == "GUEST" && participant.connected)
+        })
+        .await;
+        guest.report_buffer_status(0, 8_000, false);
+        guest.set_ready();
+
+        // The room is playing the party's own media first — the state a host
+        // picks an episode from.
+        runtime.set_ready();
+        wait_until(&runtime, "readiness consensus", |snapshot| {
+            snapshot.room.state == "READYCHECK"
+        })
+        .await;
+        runtime.host_play();
+        wait_until_playing(&runtime, "the party's own media").await;
+
+        // Open the sitting on episode one and start it: the only commands
+        // issued before the end of the clip.
+        let opened = runtime
+            .advance_episode(&playlist_id, None)
+            .expect("announce the first episode");
+        let first_episode = match opened {
+            movie_party_lib::social::episodes::EpisodeTransition::Advance { episode_id, .. } => {
+                episode_id
+            }
+            other => panic!("expected the first episode, got {other:?}"),
+        };
+        runtime
+            .host_load_episode_media(&playlist_id, &first_episode)
+            .await
+            .expect("load the first episode");
+        runtime.set_ready();
+        runtime.host_play();
+        wait_until_playing(&runtime, "the first episode").await;
+
+        // From here on nothing is asked of the room: the clip reaches its end
+        // and the host is expected to move the playlist on by itself.
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let mut last = runtime.snapshot();
+        let mut advanced = None;
+        while Instant::now() < deadline {
+            let snapshot = runtime.snapshot();
+            let ordinal = runtime
+                .current_episode()
+                .map(|cursor| cursor.ordinal)
+                .unwrap_or_default();
+            if ordinal >= 2 {
+                advanced = Some(snapshot);
+                break;
+            }
+            last = snapshot;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+
+        let after = advanced.unwrap_or_else(|| {
+            panic!(
+                "the room never advanced past the first episode: room {:?}, launch {:?}, \
+                 error {:?}",
+                last.room.state,
+                runtime.episode_launch().map(|launch| launch.phase),
+                last.error
+            )
+        });
+
+        let launch = runtime.episode_launch().expect("the transition is recorded");
+        assert_eq!(
+            launch.identity.ordinal, 2,
+            "the announcement names episode two"
+        );
+        assert_eq!(
+            launch.from_episode_id.as_deref(),
+            Some(first_episode.as_str()),
+            "and the episode that finished"
+        );
+        assert_ne!(
+            after.room.state, "ENDED",
+            "the finished room is replaced by the next episode's session"
+        );
+
+        // A guest votes ready for the new session, exactly as it does for the
+        // first film. The host may not start playback before that vote.
+        guest.report_buffer_status(0, 8_000, false);
+        guest.set_ready();
+        // The advance opens the next source; whether the room then commits
+        // playback is tracked as MP-098 (see docs/M19A_REPORT.md §5) and is not
+        // asserted here, so this test only fails on what it proves.
+        let source_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < source_deadline && !runtime.has_live_player() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            runtime.has_live_player(),
+            "the host opened the next episode's source rather than holding an empty player"
+        );
+        assert_ne!(
+            runtime.episode_launch().map(|launch| launch.phase),
+            Some(movie_party_lib::social::episodes::LaunchPhase::Refused),
+            "the transition was not refused"
+        );
+
+        // The room, its QUIC server, the live libmpv render context and the
+        // SQLite handle are all still running when the assertions are done.
+        // Dropping them here makes the process hang inside SQLite's close,
+        // waiting on a statement another task still holds; the test process
+        // exits immediately after this returns, so leaking them is the honest
+        // teardown for a native end-to-end check.
+        std::mem::forget(guest);
+        std::mem::forget(runtime);
+        std::mem::forget(layer);
+    }
+}
