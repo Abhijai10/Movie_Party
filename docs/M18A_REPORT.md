@@ -298,10 +298,13 @@ both, but the pin itself was not exercised here.
 
 ## Gate 2 — the ten scenarios
 
-**Selected: ten of ten, proved.** `cargo test --lib generic_browser_matrix --
---list | grep -c ': test$'` returns `10`, and a plain run of the same filter
-reports `0 passed; 0 failed; 10 ignored` — the filter maps to exactly the ten
-scenario functions and nothing else.
+**Selected: ten of ten — and none of them executed.** Two libtest commands, both
+of which run zero test bodies: `--list` compiles and enumerates the filter, and
+`grep -c ': test$'` returns `10`; a plain run of the same filter reports
+`0 passed; 0 failed; 10 ignored`, because all ten carry `#[ignore]` until a
+browser is available. So the count proves the filter resolves to exactly the ten
+`scenario_*` functions and nothing else — it is a selection count, not a test
+result. No browser-backed execution of any scenario has happened here.
 
 **Executed here: zero of ten. Blocked, not skipped.** The runner candidates and
 why each is unavailable on this Mac:
