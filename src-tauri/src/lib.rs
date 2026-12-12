@@ -706,8 +706,9 @@ fn set_call_ducking(
 fn submit_call_signal(
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
     signal: call::CallSignal,
+    to_device_id: Option<String>,
 ) -> Result<app_runtime::AppSnapshot, String> {
-    runtime.submit_call_signal(signal)
+    runtime.submit_call_signal(signal, to_device_id)
 }
 
 #[tauri::command]

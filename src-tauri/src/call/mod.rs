@@ -70,11 +70,24 @@ pub struct CallSignal {
     pub data: String,
 }
 
+/// One pair's exchange state.
+///
+/// M19C: the exchange is per PAIR, not per device. A single global
+/// `offer_pending` let the first guest's offer make the host accept only the
+/// first answer (the second hit MP-CALL-004) and folded two guests' ICE
+/// candidates into one set. Keying by the peer device id keeps each
+/// connection's state independent, which is what "never apply one peer's SDP
+/// to another peer's connection" needs underneath the UI.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct CallSignalLedger {
+struct PeerSignalState {
     offer_pending: bool,
     answer_seen: bool,
     ice_candidates: std::collections::HashSet<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CallSignalLedger {
+    peers: std::collections::HashMap<String, PeerSignalState>,
 }
 
 impl Default for CallState {
@@ -202,13 +215,28 @@ fn upgrade(tier: CameraTier) -> CameraTier {
 
 impl CallSignalLedger {
     pub fn reset(&mut self) {
-        self.offer_pending = false;
-        self.answer_seen = false;
-        self.ice_candidates.clear();
+        self.peers.clear();
+    }
+
+    /// Drop one pair's state — a member removed or disconnected must not leave
+    /// a half-open exchange that blocks that id's next session.
+    pub fn reset_peer(&mut self, peer_key: &str) {
+        self.peers.remove(peer_key);
     }
 }
 
+/// Validate a signal against the two-person (unaddressed) exchange. Kept for
+/// callers that really have one peer; group code must pass the pair's device
+/// id through [`validate_signal_for_peer`].
 pub fn validate_signal(signal: &CallSignal, ledger: &mut CallSignalLedger) -> Result<(), String> {
+    validate_signal_for_peer(signal, ledger, "")
+}
+
+pub fn validate_signal_for_peer(
+    signal: &CallSignal,
+    ledger: &mut CallSignalLedger,
+    peer_key: &str,
+) -> Result<(), String> {
     // PROTOCOL_SPEC §52: CALL_SIGNAL payload max 64 KiB.
     const MAX_SIGNAL_BYTES: usize = 64 * 1024;
 
@@ -217,6 +245,7 @@ pub fn validate_signal(signal: &CallSignal, ledger: &mut CallSignalLedger) -> Re
         return Err("MP-CALL-001 invalid call signal".to_string());
     }
 
+    let ledger = ledger.peers.entry(peer_key.to_owned()).or_default();
     match signal.signal_type {
         CallSignalType::Offer => {
             validate_session_description(data, "offer")?;
@@ -268,7 +297,8 @@ pub fn validate_signal(signal: &CallSignal, ledger: &mut CallSignalLedger) -> Re
                 return Err("MP-CALL-001 invalid call signal".to_string());
             }
             if ledger.offer_pending && !ledger.answer_seen {
-                ledger.reset();
+                ledger.offer_pending = false;
+                ledger.ice_candidates.clear();
             }
             Ok(())
         }
@@ -467,6 +497,65 @@ mod tests {
         let mut ledger = CallSignalLedger::default();
 
         assert!(validate_signal(&signal, &mut ledger).is_err());
+    }
+
+    #[test]
+    fn each_pair_keeps_its_own_offer_answer_state() {
+        // The group case that a single global exchange slot broke: offers go
+        // to two guests, and BOTH answers must validate. The old ledger marked
+        // the first answer seen and rejected the second as MP-CALL-004.
+        let mut ledger = CallSignalLedger::default();
+        let a = "device-a";
+        let b = "device-b";
+
+        assert!(validate_signal_for_peer(&offer_signal(), &mut ledger, a).is_ok());
+        assert!(validate_signal_for_peer(&offer_signal(), &mut ledger, b).is_ok());
+        assert!(validate_signal_for_peer(&answer_signal(), &mut ledger, a).is_ok());
+        assert!(
+            validate_signal_for_peer(&answer_signal(), &mut ledger, b).is_ok(),
+            "the second guest's answer belongs to its own exchange"
+        );
+        // A duplicate answer to the same pair is still a duplicate.
+        assert!(validate_signal_for_peer(&answer_signal(), &mut ledger, a).is_err());
+    }
+
+    #[test]
+    fn ice_candidates_are_deduplicated_per_pair() {
+        let candidate = CallSignal {
+            signal_type: CallSignalType::Ice,
+            data: r#"{"candidate":"candidate:1 1 udp 2130706431 192.168.1.4 5000 typ host"}"#
+                .to_owned(),
+        };
+        let mut ledger = CallSignalLedger::default();
+        for pair in ["device-a", "device-b"] {
+            assert!(validate_signal_for_peer(&offer_signal(), &mut ledger, pair).is_ok());
+            assert!(validate_signal_for_peer(&candidate, &mut ledger, pair).is_ok());
+        }
+        assert!(
+            validate_signal_for_peer(&candidate, &mut ledger, "device-b").is_err(),
+            "a repeat inside one pair is still a duplicate"
+        );
+        // The same candidate text arriving on another pair was accepted above:
+        // per-pair dedupe is what keeps the second guest's route from being
+        // mistaken for a duplicate of the first guest's.
+    }
+
+    #[test]
+    fn removing_a_member_clears_only_that_pairs_exchange() {
+        let mut ledger = CallSignalLedger::default();
+        assert!(validate_signal_for_peer(&offer_signal(), &mut ledger, "device-a").is_ok());
+        assert!(validate_signal_for_peer(&offer_signal(), &mut ledger, "device-b").is_ok());
+
+        ledger.reset_peer("device-a");
+
+        assert!(
+            validate_signal_for_peer(&offer_signal(), &mut ledger, "device-a").is_ok(),
+            "the removed member can be offered to again"
+        );
+        assert!(
+            validate_signal_for_peer(&offer_signal(), &mut ledger, "device-b").is_err(),
+            "the remaining pair's pending offer is untouched"
+        );
     }
 
     // ── Renegotiate marker semantics (§52) ─────────────────────

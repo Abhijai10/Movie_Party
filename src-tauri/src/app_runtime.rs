@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use crate::{
     call::{
-        recommend_camera_state, validate_signal, CallMode, CallRuntimeStatus, CallSignal,
+        recommend_camera_state, validate_signal_for_peer, CallMode, CallRuntimeStatus, CallSignal,
         CallSignalLedger, CallSignalType, CameraFeedback, CameraState, MicState,
     },
     chat::{
@@ -465,6 +465,11 @@ pub struct ProviderSnapshot {
 pub struct CallSignalSnapshot {
     pub signal_type: String,
     pub data: String,
+    /// M19C: which member produced this signal. The frontend routes each
+    /// OFFER/ANSWER/ICE to the connection for exactly this device.
+    pub from_device_id: String,
+    /// M19C: which member it is for. `None` only for the two-person wire shape.
+    pub to_device_id: Option<String>,
     pub created_host_time_us: u64,
 }
 
@@ -3428,6 +3433,12 @@ impl AppRuntime {
     /// ghost readiness cannot hold (or wrongly allow) the next start.
     fn forget_member(state: &mut AppRuntimeState, device_id: &str) {
         state.peers.remove(device_id);
+        // M19C: a removed member's half-open call exchange must not block the
+        // next session with that id, and its queued SDP must not linger.
+        state.call_signal_ledger.reset_peer(device_id);
+        state
+            .call_signals
+            .retain(|signal| signal.from_device_id != device_id);
         Self::refresh_group_consensus(state);
         if state.peers.is_empty() {
             state.room_state = RoomState::WaitingForGuest;
@@ -5970,6 +5981,11 @@ impl AppRuntime {
                     {
                         return;
                     }
+                    // M19C: the pair is the sender. Two members' exchanges run
+                    // independent offer/answer/ICE state, and the queue entry
+                    // carries the sender so the frontend can only ever apply
+                    // this SDP to that member's connection.
+                    let from_device_id = sender.clone();
                     // M5: Forward received call signal to the frontend
                     match Self::call_signal_type_from_wire(&signal_type) {
                         Some(parsed_type) => {
@@ -5977,7 +5993,11 @@ impl AppRuntime {
                                 signal_type: parsed_type,
                                 data: data.clone(),
                             };
-                            match validate_signal(&signal, &mut state.call_signal_ledger) {
+                            match validate_signal_for_peer(
+                                &signal,
+                                &mut state.call_signal_ledger,
+                                &from_device_id,
+                            ) {
                                 Ok(()) => {
                                     state.call.status = match parsed_type {
                                         CallSignalType::Answer => CallRuntimeStatus::Connected,
@@ -5998,6 +6018,8 @@ impl AppRuntime {
                                     state.call_signals.push(CallSignalSnapshot {
                                         signal_type,
                                         data,
+                                        from_device_id,
+                                        to_device_id,
                                         created_host_time_us: crate::network::quic::monotonic_us(),
                                     });
                                 }
@@ -9095,9 +9117,21 @@ impl AppRuntime {
         snapshot_from_state(&state)
     }
 
-    pub fn submit_call_signal(&self, signal: CallSignal) -> Result<AppSnapshot, String> {
+    pub fn submit_call_signal(
+        &self,
+        signal: CallSignal,
+        to_device_id: Option<String>,
+    ) -> Result<AppSnapshot, String> {
         let signal_type_str = format!("{:?}", signal.signal_type).to_ascii_uppercase();
         let data = signal.data.clone();
+        // M19C: every signal belongs to exactly one pair. Resolve the pair
+        // BEFORE validating, so the ledger and the queue entry are keyed by the
+        // member the SDP is for, and an unaddressed offer in a group is refused
+        // instead of being guessed onto one member's connection.
+        let (pair_id, wire_target) = {
+            let state = self.lock();
+            Self::resolve_call_pair(&state, to_device_id.as_deref())?
+        };
         let snapshot = {
             let mut state = self.lock();
             if state.call.mode == CallMode::Off || state.privacy_mode {
@@ -9105,7 +9139,11 @@ impl AppRuntime {
                 state.call.connected = false;
                 return Err("MP-CALL-009 call unavailable".to_string());
             }
-            validate_signal(&signal, &mut state.call_signal_ledger)?;
+            validate_signal_for_peer(
+                &signal,
+                &mut state.call_signal_ledger,
+                pair_id.as_deref().unwrap_or(""),
+            )?;
             state.call.status = match signal.signal_type {
                 CallSignalType::Answer => CallRuntimeStatus::Connected,
                 CallSignalType::Ice if state.call.connected => CallRuntimeStatus::Connected,
@@ -9119,9 +9157,12 @@ impl AppRuntime {
                 CallSignalType::Ice => CallRuntimeStatus::Connecting,
             };
             state.call.connected = state.call.status == CallRuntimeStatus::Connected;
+            let from_device_id = state.local_participant.id.clone();
             state.call_signals.push(CallSignalSnapshot {
                 signal_type: signal_type_str.clone(),
                 data: data.clone(),
+                from_device_id,
+                to_device_id: pair_id.clone(),
                 created_host_time_us: self.host_time_us(),
             });
             // Connected/reconnecting changes whether a conversation is audible.
@@ -9129,38 +9170,57 @@ impl AppRuntime {
             snapshot_from_state(&state)
         };
 
-        // M5: Send call signal over QUIC to the peer. M13: the host addresses a
-        // specific guest when the party has more than one, so one pair's SDP
-        // cannot be applied by a third member.
+        // M5: Send call signal over QUIC to the peer. M19C: the host addresses
+        // the exact guest the pair belongs to; a two-person room keeps the V1
+        // unaddressed wire shape so nothing about it changes.
         if Self::is_host_role(&self.lock()) {
-            let target = {
-                let state = self.lock();
-                if state.peers.len() == 1 {
-                    None
-                } else {
-                    state
-                        .peers
-                        .iter()
-                        .find(|peer| peer.connected)
-                        .map(|peer| peer.id.clone())
-                }
-            };
             Self::send_host_event(
                 &mut self.lock(),
                 QuicServerEvent::CallSignal {
                     signal_type: signal_type_str,
                     data,
-                    to_device_id: target,
+                    to_device_id: wire_target,
                 },
             );
         } else if let Some(client) = self.lock().client.clone() {
             let st = signal_type_str;
+            let target = wire_target;
             tokio::spawn(async move {
-                let _ = client.send_call_signal(st, data, None).await;
+                let _ = client.send_call_signal(st, data, target).await;
             });
         }
 
         Ok(snapshot)
+    }
+
+    /// Which member a locally produced call signal belongs to.
+    ///
+    /// Returns the pair's device id (used to key the ledger and the snapshot
+    /// queue) and the id as it should travel on the wire (`None` preserves the
+    /// two-person shape, where the one guest is the only possible recipient).
+    /// Host with several guests and no target is refused: broadcasting one
+    /// pair's SDP to everyone is exactly the cross-wiring this must prevent.
+    fn resolve_call_pair(
+        state: &AppRuntimeState,
+        requested: Option<&str>,
+    ) -> Result<(Option<String>, Option<String>), String> {
+        let local_id = state.local_participant.id.as_str();
+        if let Some(id) = requested {
+            let known = id != local_id && state.peers.get(id).is_some();
+            if !known {
+                return Err("MP-CALL-016 unknown call target".to_string());
+            }
+            let wire = if state.peers.len() == 1 { None } else { Some(id.to_owned()) };
+            return Ok((Some(id.to_owned()), wire));
+        }
+        match state.peers.len() {
+            0 => Ok((None, None)),
+            1 => Ok((
+                state.peers.iter().next().map(|peer| peer.id.clone()),
+                None,
+            )),
+            _ => Err("MP-CALL-016 call signal needs a target in a group".to_string()),
+        }
     }
 
     pub fn set_microphone_enabled(&self, enabled: bool) -> AppSnapshot {
@@ -11436,10 +11496,13 @@ mod tests {
     fn call_signal_updates_backend_call_state() {
         let runtime = AppRuntime::new();
         let snapshot = runtime
-            .submit_call_signal(CallSignal {
-                signal_type: CallSignalType::Offer,
-                data: r#"{"type":"offer","sdp":"v=0\r\n"}"#.to_string(),
-            })
+            .submit_call_signal(
+                CallSignal {
+                    signal_type: CallSignalType::Offer,
+                    data: r#"{"type":"offer","sdp":"v=0\r\n"}"#.to_string(),
+                },
+                None,
+            )
             .expect("signal");
 
         assert_eq!(
@@ -11463,10 +11526,13 @@ mod tests {
             r#"{{"type":"offer","sdp":"v=0\r\n{}"}}"#,
             "x".repeat(64 * 1024)
         );
-        let result = runtime.submit_call_signal(CallSignal {
-            signal_type: CallSignalType::Offer,
-            data: oversized,
-        });
+        let result = runtime.submit_call_signal(
+            CallSignal {
+                signal_type: CallSignalType::Offer,
+                data: oversized,
+            },
+            None,
+        );
 
         assert!(
             matches!(&result, Err(e) if e == "MP-CALL-001 invalid call signal"),
@@ -11496,10 +11562,13 @@ mod tests {
         let runtime = AppRuntime::new();
         // Submitting a valid offer appends exactly one snapshot entry…
         let first = runtime
-            .submit_call_signal(CallSignal {
-                signal_type: CallSignalType::Offer,
-                data: r#"{"type":"offer","sdp":"v=0\r\n"}"#.to_string(),
-            })
+            .submit_call_signal(
+                CallSignal {
+                    signal_type: CallSignalType::Offer,
+                    data: r#"{"type":"offer","sdp":"v=0\r\n"}"#.to_string(),
+                },
+                None,
+            )
             .expect("offer");
         assert_eq!(first.call_signals.len(), 1);
 
@@ -17053,6 +17122,108 @@ mod m13_group_runtime {
             snapshot.call.status,
             crate::call::CallRuntimeStatus::Connecting
         );
+    }
+
+    fn host_with_two_connected_guests() -> AppRuntime {
+        let runtime = AppRuntime::new_without_emitter();
+        {
+            let mut state = runtime.lock();
+            for (id, name) in [("device-b", "Bea"), ("device-c", "Cy")] {
+                state.peers.upsert(ParticipantSnapshot {
+                    id: id.into(),
+                    display_name: name.into(),
+                    role: "Guest".into(),
+                    connected: true,
+                    media_ready: true,
+                    camera_enabled: true,
+                    microphone_enabled: true,
+                    buffer_ahead_ms: 0,
+                });
+            }
+        }
+        runtime
+    }
+
+    #[test]
+    fn the_host_addresses_a_call_signal_to_the_named_guest() {
+        let runtime = host_with_two_connected_guests();
+        let local_id = runtime.lock().local_participant.id.clone();
+
+        let snapshot = runtime
+            .submit_call_signal(
+                CallSignal {
+                    signal_type: CallSignalType::Offer,
+                    data: r#"{"type":"offer","sdp":"v=0\r\n"}"#.into(),
+                },
+                Some("device-c".into()),
+            )
+            .expect("a targeted offer");
+
+        let queued = snapshot.call_signals.last().expect("queued");
+        assert_eq!(
+            queued.to_device_id.as_deref(),
+            Some("device-c"),
+            "the SDP is queued for the guest it is for, not whichever guest is first"
+        );
+        assert_eq!(queued.from_device_id, local_id);
+    }
+
+    #[test]
+    fn an_unaddressed_call_signal_in_a_group_is_refused() {
+        let runtime = host_with_two_connected_guests();
+
+        let error = runtime
+            .submit_call_signal(
+                CallSignal {
+                    signal_type: CallSignalType::Offer,
+                    data: r#"{"type":"offer","sdp":"v=0\r\n"}"#.into(),
+                },
+                None,
+            )
+            .expect_err("guessing a recipient could cross-wire two connections");
+
+        assert!(error.starts_with("MP-CALL-016"), "got: {error}");
+        assert!(
+            runtime.snapshot().call_signals.is_empty(),
+            "a refused signal is never queued"
+        );
+    }
+
+    #[test]
+    fn a_call_signal_for_an_unknown_target_is_refused() {
+        let runtime = host_with_two_connected_guests();
+
+        let error = runtime
+            .submit_call_signal(
+                CallSignal {
+                    signal_type: CallSignalType::Offer,
+                    data: r#"{"type":"offer","sdp":"v=0\r\n"}"#.into(),
+                },
+                Some("device-z".into()),
+            )
+            .expect_err("no such member");
+
+        assert!(error.contains("MP-CALL-016"), "got: {error}");
+    }
+
+    #[test]
+    fn an_applied_call_signal_names_its_sender_and_target() {
+        let runtime = guest_runtime();
+        let local_id = runtime.lock().local_participant.id.clone();
+        let envelope = guest_envelope("host-device", 9, with_target(offer_signal(), &local_id));
+        AppRuntime::apply_peer_event(&runtime.inner, &envelope, envelope.event.clone());
+
+        let signal = runtime
+            .snapshot()
+            .call_signals
+            .last()
+            .cloned()
+            .expect("applied");
+        assert_eq!(
+            signal.from_device_id, "host-device",
+            "the frontend routes this SDP by its sender"
+        );
+        assert_eq!(signal.to_device_id.as_deref(), Some(local_id.as_str()));
     }
 
     #[test]

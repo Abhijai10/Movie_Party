@@ -1224,10 +1224,13 @@ async fn m5_call_signal_offer_arrives_at_guest() {
     drop(_env_guard);
 
     // Host sends an OFFER signal
-    host.submit_call_signal(CallSignal {
-        signal_type: CallSignalType::Offer,
-        data: "fake-sdp-offer".to_string(),
-    })
+    host.submit_call_signal(
+        CallSignal {
+            signal_type: CallSignalType::Offer,
+            data: "fake-sdp-offer".to_string(),
+        },
+        None,
+    )
     .expect("host submit_call_signal");
 
     // Guest should receive the call signal via QUIC
@@ -1262,10 +1265,13 @@ async fn m5_call_signal_answer_arrives_at_host() {
 
     // Guest sends an ANSWER signal
     guest
-        .submit_call_signal(CallSignal {
-            signal_type: CallSignalType::Answer,
-            data: "fake-sdp-answer".to_string(),
-        })
+        .submit_call_signal(
+            CallSignal {
+                signal_type: CallSignalType::Answer,
+                data: "fake-sdp-answer".to_string(),
+            },
+            None,
+        )
         .expect("guest submit_call_signal");
 
     // Host should receive the call signal via its QUIC broadcast listener
@@ -1299,10 +1305,13 @@ async fn m5_call_signal_ice_arrives_bidirectional() {
     drop(_env_guard);
 
     // Host sends ICE candidate
-    host.submit_call_signal(CallSignal {
-        signal_type: CallSignalType::Ice,
-        data: "host-ice-candidate".to_string(),
-    })
+    host.submit_call_signal(
+        CallSignal {
+            signal_type: CallSignalType::Ice,
+            data: "host-ice-candidate".to_string(),
+        },
+        None,
+    )
     .expect("host ICE");
 
     // Guest receives it
@@ -1313,10 +1322,13 @@ async fn m5_call_signal_ice_arrives_bidirectional() {
 
     // Guest sends ICE candidate back
     guest
-        .submit_call_signal(CallSignal {
-            signal_type: CallSignalType::Ice,
-            data: "guest-ice-candidate".to_string(),
-        })
+        .submit_call_signal(
+            CallSignal {
+                signal_type: CallSignalType::Ice,
+                data: "guest-ice-candidate".to_string(),
+            },
+            None,
+        )
         .expect("guest ICE");
 
     // Host receives it
