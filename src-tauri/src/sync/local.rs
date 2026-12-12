@@ -323,6 +323,22 @@ impl LocalSyncCoordinator {
         self.fire_coordinator_cb(RoomState::Ended);
     }
 
+    /// Begin a new session after the previous media ended.
+    ///
+    /// `Ended` is terminal in the room state machine, so a transition that
+    /// replaces one episode with the next has to open a fresh session
+    /// explicitly: the readiness votes belong to the finished media and are
+    /// dropped, and the room waits for a new consensus before it plays again.
+    pub fn begin_new_session(&mut self) {
+        self.host_position_ms = 0;
+        self.guest_position_ms = 0;
+        self.host_ready = ParticipantReadiness::not_ready("new session");
+        self.guest_ready = ParticipantReadiness::not_ready("new session");
+        self.paused_by_strict_sync = false;
+        self.pending_scheduled = None;
+        self.fire_coordinator_cb(RoomState::ReadyCheck);
+    }
+
     pub fn update_position(&mut self, position_ms: u64) {
         self.host_position_ms = position_ms;
         self.guest_position_ms = position_ms;
