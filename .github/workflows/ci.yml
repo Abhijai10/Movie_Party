@@ -162,6 +162,27 @@ jobs:
             echo "EXPLICIT SKIP: the 10 libmpv-dependent tests above did not execute (no libmpv runtime in this job). The committed media fixtures they need ARE present; only the runtime is missing."
           fi
 
+      # ── M18A: the ten generic-website browser scenarios ──────────────────
+      # They drive a real headless Chrome over CDP against a loopback server
+      # that serves synthetic HTML/MP4/HLS. They are #[ignore]d because no run
+      # on the development Mac may launch an installed Chrome (keychain rule),
+      # so this job is where they run: the runner ships Chrome, and the matrix
+      # launches it headless with a throwaway profile and --use-mock-keychain,
+      # which never reads the login keychain or a personal profile.
+      #
+      # The scenarios serve only 127.0.0.1 and open no real site. MP_MATRIX_CHROME
+      # is set so a runner whose Chrome lives elsewhere still resolves it.
+      - name: Generic website browser matrix (10 scenarios)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          export MP_MATRIX_CHROME="${MP_MATRIX_CHROME:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}"
+          if [ ! -x "$MP_MATRIX_CHROME" ]; then
+            echo "::error title=Browser matrix cannot run::No Chrome at $MP_MATRIX_CHROME, so the ten M18A browser scenarios cannot execute. Set MP_MATRIX_CHROME to a Chromium/Chrome binary."
+            exit 1
+          fi
+          cargo test --lib generic_browser_matrix -- --ignored --test-threads=1 --nocapture
+
   # Dependency audits — ADVISORY, non-blocking by design. Failures surface
   # as warnings so a new advisory never blocks feature work; promotion to
   # blocking is a later, deliberate decision.

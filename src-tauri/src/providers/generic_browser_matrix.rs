@@ -12,7 +12,7 @@
 //! reads and the scenario says so.
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::thread;
@@ -211,32 +211,59 @@ mod tempdir {
 }
 
 impl Browser {
+    /// Which browser to launch, without ever touching a personal profile.
+    ///
+    /// `MP_MATRIX_CHROME` names a browser explicitly for a runner or a machine
+    /// where the installed one must not be touched. Without it the usual
+    /// candidates are used: the matrix always launches headless with a
+    /// throwaway profile, so no sign-in, cookie or keychain item is read.
+    fn chrome_path() -> Option<PathBuf> {
+        if let Ok(named) = std::env::var("MP_MATRIX_CHROME") {
+            let named = PathBuf::from(&named);
+            if named.exists() {
+                return Some(named);
+            }
+            // A bare name resolves on PATH, like "chromium" on a CI runner.
+            if let Some(found) = crate::providers::chrome::resolve_on_path(&named) {
+                return Some(found);
+            }
+            eprintln!("MP_MATRIX_CHROME={} does not exist", named.display());
+            return None;
+        }
+        crate::providers::chrome::find_chrome(&crate::providers::chrome::default_chrome_candidates())
+            .ok()
+    }
+
     fn launch(tag: &str) -> Option<Self> {
-        let chrome = crate::providers::chrome::find_chrome(
-            &crate::providers::chrome::default_chrome_candidates(),
-        )
-        .ok()?;
+        let chrome = Self::chrome_path()?;
         let profile = Arc::new(tempdir::TempProfile::new(&format!("mp-m18a-{tag}")));
-        let child = Command::new(chrome)
-            .args([
-                "--headless=new",
-                // The test process already runs inside the OS sandbox, where
-                // Chrome's own nested sandbox cannot initialise a renderer. This
-                // flag only affects this throwaway, loopback-only test browser.
-                "--no-sandbox",
-                "--disable-gpu",
-                "--disable-crashpad",
-                "--disable-breakpad",
-                "--remote-debugging-port=0",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-background-networking",
-                "--disable-sync",
-                "--mute-audio",
-                "--autoplay-policy=no-user-gesture-required",
-                "about:blank",
-            ])
+        let mut command = Command::new(chrome);
+        command.args([
+            "--headless=new",
+            // The test process already runs inside the OS sandbox, where
+            // Chrome's own nested sandbox cannot initialise a renderer. This
+            // flag only affects this throwaway, loopback-only test browser.
+            "--no-sandbox",
+            "--disable-gpu",
+            "--disable-crashpad",
+            "--disable-breakpad",
+            "--remote-debugging-port=0",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-sync",
+            "--mute-audio",
+            "--autoplay-policy=no-user-gesture-required",
+        ]);
+        if cfg!(target_os = "macos") {
+            // Never give this browser the login keychain: with a mock keychain
+            // it has nothing to store "Chrome Safe Storage" in, so no keychain
+            // prompt can appear and no stored secret is reachable.
+            command.arg("--use-mock-keychain");
+        }
+        let child = command
             .arg(format!("--user-data-dir={}", profile.path().display()))
+            .arg("about:blank")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -348,7 +375,7 @@ fn serve() -> Server {
     }
 }
 
-#[ignore = "M18A browser matrix: in this sandboxed run the CDP page socket read times out (EAGAIN) against every launched Chrome instance, so no navigation completes. Run with: cd src-tauri && cargo test --lib generic_browser_matrix -- --ignored --test-threads=1 on an unrestricted host"]
+#[ignore = "M18A browser matrix: these ten scenarios need a real browser over CDP, and this development machine may not launch an installed Chrome. On the M18A attempt a launched Chrome never answered Page.navigate inside the 5 s read window (EAGAIN); the cause was not established, because the browser could not be relaunched here. Runs in CI, whose macos/ubuntu runners ship Chrome, or on any host via MP_MATRIX_CHROME=<path|name>: cd src-tauri && cargo test --lib generic_browser_matrix -- --ignored --test-threads=1"]
 #[test]
 fn scenario_01_real_html_video_plays_pauses_and_seeks() {
     let server = serve();
@@ -417,7 +444,7 @@ fn at_least(value: &serde_json::Value, seconds: f64) -> bool {
     value.as_f64().is_some_and(|position| position >= seconds)
 }
 
-#[ignore = "M18A browser matrix: in this sandboxed run the CDP page socket read times out (EAGAIN) against every launched Chrome instance, so no navigation completes. Run with: cd src-tauri && cargo test --lib generic_browser_matrix -- --ignored --test-threads=1 on an unrestricted host"]
+#[ignore = "M18A browser matrix: these ten scenarios need a real browser over CDP, and this development machine may not launch an installed Chrome. On the M18A attempt a launched Chrome never answered Page.navigate inside the 5 s read window (EAGAIN); the cause was not established, because the browser could not be relaunched here. Runs in CI, whose macos/ubuntu runners ship Chrome, or on any host via MP_MATRIX_CHROME=<path|name>: cd src-tauri && cargo test --lib generic_browser_matrix -- --ignored --test-threads=1"]
 #[test]
 fn scenario_02_multiple_elements_need_an_explicit_choice() {
     let server = serve();
@@ -451,7 +478,7 @@ fn scenario_02_multiple_elements_need_an_explicit_choice() {
     assert_eq!(playing, Some(true));
 }
 
-#[ignore = "M18A browser matrix: in this sandboxed run the CDP page socket read times out (EAGAIN) against every launched Chrome instance, so no navigation completes. Run with: cd src-tauri && cargo test --lib generic_browser_matrix -- --ignored --test-threads=1 on an unrestricted host"]
+#[ignore = "M18A browser matrix: these ten scenarios need a real browser over CDP, and this development machine may not launch an installed Chrome. On the M18A attempt a launched Chrome never answered Page.navigate inside the 5 s read window (EAGAIN); the cause was not established, because the browser could not be relaunched here. Runs in CI, whose macos/ubuntu runners ship Chrome, or on any host via MP_MATRIX_CHROME=<path|name>: cd src-tauri && cargo test --lib generic_browser_matrix -- --ignored --test-threads=1"]
 #[test]
 fn scenario_03_replacement_media_invalidates_the_old_token() {
     let server = serve();
@@ -473,7 +500,7 @@ fn scenario_03_replacement_media_invalidates_the_old_token() {
     );
 }
 
-#[ignore = "M18A browser matrix: in this sandboxed run the CDP page socket read times out (EAGAIN) against every launched Chrome instance, so no navigation completes. Run with: cd src-tauri && cargo test --lib generic_browser_matrix -- --ignored --test-threads=1 on an unrestricted host"]
+#[ignore = "M18A browser matrix: these ten scenarios need a real browser over CDP, and this development machine may not launch an installed Chrome. On the M18A attempt a launched Chrome never answered Page.navigate inside the 5 s read window (EAGAIN); the cause was not established, because the browser could not be relaunched here. Runs in CI, whose macos/ubuntu runners ship Chrome, or on any host via MP_MATRIX_CHROME=<path|name>: cd src-tauri && cargo test --lib generic_browser_matrix -- --ignored --test-threads=1"]
 #[test]
 fn scenario_04_cross_origin_frames_are_not_reached_into() {
     let server = serve();
@@ -533,7 +560,7 @@ fn scenario_04_cross_origin_frames_are_not_reached_into() {
     let _ = server;
 }
 
-#[ignore = "M18A browser matrix: in this sandboxed run the CDP page socket read times out (EAGAIN) against every launched Chrome instance, so no navigation completes. Run with: cd src-tauri && cargo test --lib generic_browser_matrix -- --ignored --test-threads=1 on an unrestricted host"]
+#[ignore = "M18A browser matrix: these ten scenarios need a real browser over CDP, and this development machine may not launch an installed Chrome. On the M18A attempt a launched Chrome never answered Page.navigate inside the 5 s read window (EAGAIN); the cause was not established, because the browser could not be relaunched here. Runs in CI, whose macos/ubuntu runners ship Chrome, or on any host via MP_MATRIX_CHROME=<path|name>: cd src-tauri && cargo test --lib generic_browser_matrix -- --ignored --test-threads=1"]
 #[test]
 fn scenario_05_a_direct_media_url_is_a_player_of_its_own() {
     let server = serve();
@@ -570,7 +597,7 @@ fn scenario_05_a_direct_media_url_is_a_player_of_its_own() {
     );
 }
 
-#[ignore = "M18A browser matrix: in this sandboxed run the CDP page socket read times out (EAGAIN) against every launched Chrome instance, so no navigation completes. Run with: cd src-tauri && cargo test --lib generic_browser_matrix -- --ignored --test-threads=1 on an unrestricted host"]
+#[ignore = "M18A browser matrix: these ten scenarios need a real browser over CDP, and this development machine may not launch an installed Chrome. On the M18A attempt a launched Chrome never answered Page.navigate inside the 5 s read window (EAGAIN); the cause was not established, because the browser could not be relaunched here. Runs in CI, whose macos/ubuntu runners ship Chrome, or on any host via MP_MATRIX_CHROME=<path|name>: cd src-tauri && cargo test --lib generic_browser_matrix -- --ignored --test-threads=1"]
 #[test]
 fn scenario_06_hls_is_reported_by_what_this_browser_can_play() {
     let server = serve();
@@ -605,7 +632,7 @@ fn scenario_06_hls_is_reported_by_what_this_browser_can_play() {
     );
 }
 
-#[ignore = "M18A browser matrix: in this sandboxed run the CDP page socket read times out (EAGAIN) against every launched Chrome instance, so no navigation completes. Run with: cd src-tauri && cargo test --lib generic_browser_matrix -- --ignored --test-threads=1 on an unrestricted host"]
+#[ignore = "M18A browser matrix: these ten scenarios need a real browser over CDP, and this development machine may not launch an installed Chrome. On the M18A attempt a launched Chrome never answered Page.navigate inside the 5 s read window (EAGAIN); the cause was not established, because the browser could not be relaunched here. Runs in CI, whose macos/ubuntu runners ship Chrome, or on any host via MP_MATRIX_CHROME=<path|name>: cd src-tauri && cargo test --lib generic_browser_matrix -- --ignored --test-threads=1"]
 #[test]
 fn scenario_07_an_advert_swap_is_a_new_generation_not_a_seek() {
     let server = serve();
@@ -637,7 +664,7 @@ fn scenario_07_an_advert_swap_is_a_new_generation_not_a_seek() {
     );
 }
 
-#[ignore = "M18A browser matrix: in this sandboxed run the CDP page socket read times out (EAGAIN) against every launched Chrome instance, so no navigation completes. Run with: cd src-tauri && cargo test --lib generic_browser_matrix -- --ignored --test-threads=1 on an unrestricted host"]
+#[ignore = "M18A browser matrix: these ten scenarios need a real browser over CDP, and this development machine may not launch an installed Chrome. On the M18A attempt a launched Chrome never answered Page.navigate inside the 5 s read window (EAGAIN); the cause was not established, because the browser could not be relaunched here. Runs in CI, whose macos/ubuntu runners ship Chrome, or on any host via MP_MATRIX_CHROME=<path|name>: cd src-tauri && cargo test --lib generic_browser_matrix -- --ignored --test-threads=1"]
 #[test]
 fn scenario_08_live_like_content_is_unseekable_and_honest() {
     let server = serve();
@@ -660,7 +687,7 @@ fn scenario_08_live_like_content_is_unseekable_and_honest() {
     assert!(probe.facts.duration_ms.is_none());
 }
 
-#[ignore = "M18A browser matrix: in this sandboxed run the CDP page socket read times out (EAGAIN) against every launched Chrome instance, so no navigation completes. Run with: cd src-tauri && cargo test --lib generic_browser_matrix -- --ignored --test-threads=1 on an unrestricted host"]
+#[ignore = "M18A browser matrix: these ten scenarios need a real browser over CDP, and this development machine may not launch an installed Chrome. On the M18A attempt a launched Chrome never answered Page.navigate inside the 5 s read window (EAGAIN); the cause was not established, because the browser could not be relaunched here. Runs in CI, whose macos/ubuntu runners ship Chrome, or on any host via MP_MATRIX_CHROME=<path|name>: cd src-tauri && cargo test --lib generic_browser_matrix -- --ignored --test-threads=1"]
 #[test]
 fn scenario_09_navigation_leaves_the_old_page_commandless() {
     let server = serve();
@@ -687,7 +714,7 @@ fn scenario_09_navigation_leaves_the_old_page_commandless() {
     );
 }
 
-#[ignore = "M18A browser matrix: in this sandboxed run the CDP page socket read times out (EAGAIN) against every launched Chrome instance, so no navigation completes. Run with: cd src-tauri && cargo test --lib generic_browser_matrix -- --ignored --test-threads=1 on an unrestricted host"]
+#[ignore = "M18A browser matrix: these ten scenarios need a real browser over CDP, and this development machine may not launch an installed Chrome. On the M18A attempt a launched Chrome never answered Page.navigate inside the 5 s read window (EAGAIN); the cause was not established, because the browser could not be relaunched here. Runs in CI, whose macos/ubuntu runners ship Chrome, or on any host via MP_MATRIX_CHROME=<path|name>: cd src-tauri && cargo test --lib generic_browser_matrix -- --ignored --test-threads=1"]
 #[test]
 fn scenario_10_unsupported_players_are_reported_not_guessed() {
     let server = serve();

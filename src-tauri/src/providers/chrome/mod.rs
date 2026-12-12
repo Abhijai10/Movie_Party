@@ -163,15 +163,46 @@ pub fn default_chrome_candidates() -> Vec<PathBuf> {
         }
         candidates
     } else {
-        vec![PathBuf::from("google-chrome"), PathBuf::from("chromium")]
+        vec![
+            PathBuf::from("google-chrome"),
+            PathBuf::from("google-chrome-stable"),
+            PathBuf::from("chromium"),
+            PathBuf::from("chromium-browser"),
+            PathBuf::from("/usr/bin/google-chrome"),
+            PathBuf::from("/usr/bin/chromium"),
+            PathBuf::from("/snap/bin/chromium"),
+        ]
     }
+}
+
+/// Resolve a bare program name on `PATH`.
+///
+/// `Path::exists` is false for every bare name, so a candidate list of program
+/// names found nothing on Linux even when `google-chrome` was installed and on
+/// `PATH` — which is exactly how a CI runner or a Linux desktop has it.
+pub fn resolve_on_path(name: &Path) -> Option<PathBuf> {
+    resolve_in(std::env::var_os("PATH").as_deref(), name)
+}
+
+fn resolve_in(paths: Option<&std::ffi::OsStr>, name: &Path) -> Option<PathBuf> {
+    if name.components().count() > 1 {
+        return name.is_file().then(|| name.to_path_buf());
+    }
+    std::env::split_paths(paths?)
+        .map(|directory| directory.join(name))
+        .find(|candidate| candidate.is_file())
 }
 
 pub fn find_chrome(candidates: &[PathBuf]) -> Result<PathBuf, ManagedChromeError> {
     candidates
         .iter()
-        .find(|candidate| candidate.exists())
-        .cloned()
+        .find_map(|candidate| {
+            if candidate.is_file() {
+                Some(candidate.clone())
+            } else {
+                resolve_on_path(candidate)
+            }
+        })
         .ok_or(ManagedChromeError::ChromeUnavailable)
 }
 
@@ -862,6 +893,40 @@ mod tests {
                 self.path.display()
             );
         }
+    }
+
+    /// A bare program name has to resolve on `PATH`.
+    ///
+    /// `Path::exists` is false for every bare name, so the candidate list of
+    /// program names (`google-chrome`, `chromium`) never matched on Linux even
+    /// when the browser was installed and on `PATH` — a CI runner's exact
+    /// shape. The old code would have reported "no browser" with Chrome right
+    /// there on the runner.
+    #[test]
+    fn a_bare_program_name_resolves_on_path() {
+        let dir = TempProfile::new("movie-party-path");
+        let installed = dir.path().join("synthetic-chromium");
+        fs::write(&installed, b"synthetic").expect("write");
+        let path = std::env::join_paths([dir.path()]).expect("join path");
+
+        assert_eq!(
+            resolve_in(Some(&path), Path::new("synthetic-chromium")).as_deref(),
+            Some(installed.as_path()),
+            "an installed browser on PATH must be found"
+        );
+        assert!(
+            resolve_in(Some(&path), Path::new("not-installed-mp")).is_none(),
+            "a name that is not on PATH must not resolve"
+        );
+        assert!(
+            resolve_in(None, Path::new("synthetic-chromium")).is_none(),
+            "no PATH means nothing resolves"
+        );
+        assert_eq!(
+            resolve_in(Some(&path), &installed).as_deref(),
+            Some(installed.as_path()),
+            "a full path resolves without PATH"
+        );
     }
 
     /// Proves the guard above cleans up on the path that used to leak.

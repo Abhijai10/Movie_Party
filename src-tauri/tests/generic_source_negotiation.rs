@@ -4,8 +4,8 @@
 use movie_party_lib::providers::generic::MediaCapabilities;
 use movie_party_lib::providers::generic_source::{
     negotiate, GenericSourceDescriptor, GenericSourceError, GenericSourceLifecycle,
-    GenericSourcePhase, GuestObservation, SafeDestination, SourceCompatibility, SourceFacts,
-    DURATION_TOLERANCE_MS,
+    GenericSourcePhase, GuestObservation, OpenIntent, SafeDestination, SourceCompatibility,
+    SourceFacts, DURATION_TOLERANCE_MS,
 };
 use movie_party_lib::{
     identity::DeviceIdentity,
@@ -83,7 +83,9 @@ async fn the_guest_receives_the_published_source_and_negotiates_it_itself() {
     let mut lifecycle = GenericSourceLifecycle::new(&credentials.room_id);
     lifecycle.offer(&received).expect("offer");
     assert_eq!(lifecycle.phase, GenericSourcePhase::Offered);
-    lifecycle.approve_open().expect("approve");
+    lifecycle
+        .approve_open(&received, OpenIntent::Local)
+        .expect("approve");
 
     let guest = GuestObservation {
         destination: SafeDestination::parse("https://cinema.example/watch/42?session=guest-own")
@@ -165,7 +167,9 @@ async fn a_guest_on_a_different_movie_is_a_mismatch_over_the_wire() {
 
     let mut lifecycle = GenericSourceLifecycle::new(&credentials.room_id);
     lifecycle.offer(&received).expect("offer");
-    lifecycle.approve_open().expect("approve");
+    lifecycle
+        .approve_open(&received, OpenIntent::Local)
+        .expect("approve");
 
     // Same site, same advertised duration, different stable identifier: a
     // different movie that must not become ready through any click.
@@ -202,7 +206,9 @@ async fn duration_within_tolerance_never_makes_a_missing_identifier_a_match() {
             .expect("descriptor");
     let mut lifecycle = GenericSourceLifecycle::new(&credentials.room_id);
     lifecycle.offer(&descriptor).expect("offer");
-    lifecycle.approve_open().expect("approve");
+    lifecycle
+        .approve_open(&descriptor, OpenIntent::Local)
+        .expect("approve");
     let guest = GuestObservation {
         destination: Some(descriptor.destination.clone()),
         fingerprint: None,
