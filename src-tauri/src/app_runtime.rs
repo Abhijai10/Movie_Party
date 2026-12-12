@@ -10294,6 +10294,49 @@ mod tests {
     }
 
     #[test]
+    fn search_index_drops_a_deleted_recommendation() {
+        use crate::social::recommend::RecommendationInput;
+
+        let runtime = runtime_with_db();
+        let view = runtime
+            .add_recommendation(RecommendationInput {
+                title: "Dune".to_string(),
+                year: Some(2021),
+                tmdb_id: None,
+                source_kind: "localFile".to_string(),
+                media_id: None,
+                note: None,
+            })
+            .expect("add");
+        let id = view.recommendations[0].recommendation_id.clone();
+
+        let hits = runtime
+            .search_social("Dune".to_string(), Vec::new(), None)
+            .expect("search after add");
+        assert!(
+            hits.iter().any(|hit| hit.document_id == id),
+            "a live recommendation is searchable: {hits:?}"
+        );
+
+        runtime.remove_recommendation(&id).expect("remove");
+
+        // The row survives as a tombstone; the search index must not.
+        let db = runtime.lock().db.clone().expect("db");
+        assert!(db
+            .list_recommendations()
+            .expect("rows")
+            .iter()
+            .any(|entry| entry.recommendation_id == id && entry.deleted));
+        let hits = runtime
+            .search_social("Dune".to_string(), Vec::new(), None)
+            .expect("search after remove");
+        assert!(
+            hits.iter().all(|hit| hit.document_id != id),
+            "a deleted record stays out of search: {hits:?}"
+        );
+    }
+
+    #[test]
     fn watchlist_mutations_round_trip_through_storage() {
         let runtime = runtime_with_db();
         let list = runtime

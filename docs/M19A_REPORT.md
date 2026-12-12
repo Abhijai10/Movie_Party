@@ -83,8 +83,8 @@ unprefilled rather than pretending it has a file.
 | Continue-watching resumes the right source and position | Met: the record keeps source kind, position and display name; the resume path never re-opens a stored URL by itself | `continue_watching::tests` |
 | Episodic advancement (host authority, source identity, teardown, readiness, coordinator start) | **Was not met — implemented** (section 2) | nine new tests (section 4) |
 | Missing episode, entitlement difference, load failure, stale transition | Met as explicit refusals that hold the room | `a_missing_episode_and_a_stale_announcement_are_refused`, `record_transition_refusal` paths |
-| Recommendations, voting, search, history and statistics respect consent | Met: history and stats gated by policy, playlists and recommendations now redacted, host relays only sender-owned records | `prepare_for_sharing`, `retain_owned_by`, `a_device_that_shares_nothing_sends_nothing` |
-| Deletion and tombstone propagation, statistics recalculation | Met by the existing tombstone/merge rules; unchanged here | `watchlist`/`social` merge tests |
+| Recommendations, voting, search, history and statistics respect consent | Met: history and stats gated by policy, playlists and recommendations now redacted, host relays only sender-owned records. Search is a local SQLite index over the device's own view, so a peer's search cannot see a row another device never shared | `prepare_for_sharing`, `retain_owned_by`, `a_device_that_shares_nothing_sends_nothing`, `reindex_social` |
+| Deletion and tombstone propagation, statistics recalculation | Met by the existing tombstone/merge rules; the search index follows them (a deleted row is purged on the next rebuild) | `watchlist`/`social` merge tests, `search_index_drops_a_deleted_recommendation` |
 | No sensitive browsing data in what is shared | Met after MP-089: titles, order, votes and lengths travel; paths and provider handles do not | `shared_frames_carry_no_private_source_handles` |
 
 ## 4. Checks run on the final tree
@@ -115,6 +115,13 @@ Note for future tests: `AppRuntime::new()` stores the identity seed in the macOS
 keychain, which blocks forever in a headless run. Loopback tests use
 `new_with_key_store_for_test(FakeKeyStore)`. That was the cause of a "hung" test
 run during this batch, not a deadlock in the new code.
+
+Search is audited, not changed: `social/search.rs` ranks and facets over the
+SQLite term index in `storage/search.rs`, and the runtime rebuilds that index on
+every social view rebuild, so a deleted row is purged. `cargo test --lib search`
+— 19 passed, plus `search_index_drops_a_deleted_recommendation`, which searches
+a live recommendation, removes it and asserts the tombstone survives while the
+hit does not.
 
 ## 5. What is not verified
 
