@@ -197,23 +197,38 @@ never touches the OS keychain): a three-second clip is played to its end in the
 shipped player, with a guest in the room. After the last frame nothing is
 commanded. The test asserts the announcement names episode two and quotes the
 finished episode, the room leaves `Ended`, the host opens the next source, and
-the transition is not refused. Green run: `test result: ok. 1 passed` (18.05 s)
-next to the library suite (`1269 passed; 15 ignored`), `vitest` (664), `tsc`,
-`eslint` and `npm run build` on the same tree.
+the transition is not refused; the M19A follow-up extends it to episode two
+reaching `Playing` on both peers, its position advancing, the launch leaving
+`Loading`, a single advance, and selection not marking the episode watched.
+That extension is currently `#[ignore]`d: the host leg passes, the guest leg
+(see MP-098 below) does not. `cargo test --lib` on this tree: `1269 passed; 15
+ignored`, 0 failed; `cargo clippy --lib --tests -- -D warnings` clean.
 
 ### Open, named honestly
 
-- **MP-098 — playback after the transition is not committed.** With both
-  participants ready (`all_ready` true in the transition loop) the launch stays
-  in `Loading` and the room stays `ReadyCheck`; `host_begin_transition_playback`
-  returns without the room reaching `PLAYING`. The real test therefore stops at
-  "the next source is open and the transition is not refused" and does not
-  claim playback. Next step is inside `host_begin_transition_playback` /
-  `host_play`'s post-transition guard, not in the readiness gate.
-- **Watched flag.** Selection never marks an episode watched:
-  `LaunchPhase::Playing` is the only phase that calls `mark_episode_played`
-  (`host_begin_transition_playback`). That gate is correct but unproven while
-  MP-098 keeps playback from being reached.
+- **MP-098 — playback after the transition: three stalls fixed, the guest leg
+  still open.** (1) The launch and watched flag were completed synchronously
+  after `host_play`, which merely schedules the commit and returns while the
+  room is `ReadyCheck`; they now complete in the scheduled commit
+  (`on_guest_play_ready`), so `LaunchPhase::Playing` lands only when the room
+  really plays, and the watched flag still cannot be earned by selection. (2)
+  `follow_host_episode_transition` judged the guest's reload by the sticky
+  `snapshot.error`: any earlier `MP-MEDIA-001` recorded `MP-EP-018` even though
+  the media and player were genuinely present, so the guest never voted ready
+  for the new session. It now reads `local_participant.media_ready`. (3) The
+  new episode started at the previous episode's end — measured play target
+  3000 ms for the 3 s fixture — because
+  `end_session_for_episode_transition` reset the coordinator but not the
+  runtime position; it now resets `sync.position_ms` and the canonical anchor.
+  The host leg now plays and its launch reaches `Playing`. **Still open:** on
+  the guest leg the reloaded player reports `PLAYING` with `position_ms` 0 and
+  never advances, so the two-peer regression
+  (`the_end_of_a_real_episode_advances_the_room_on_its_own`) is quarantined
+  with `#[ignore]` naming that reason rather than deleted.
+- **Watched flag.** Selection never marks an episode watched. The marker now
+  runs from the commit that starts playback, which is the first moment the
+  room is really `PLAYING`; the end-to-end assertion for it is in the
+  quarantined test (the guest leg above is what is missing).
 - **Native surfaces.** The watchlist → schedule rail, the native schedule
   surface and the guest's episode panel were not rendered in a browser or the
   packaged app (project rule: no keychain, no installed browser). The prefill
