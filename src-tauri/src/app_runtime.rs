@@ -621,6 +621,10 @@ struct RuntimeInner {
     /// Count of preload executions (tests + diagnostics).
     preload_executions: std::sync::atomic::AtomicU64,
     room_browser_launcher: RwLock<Option<Arc<provider_room::RoomBrowserLauncher>>>,
+    /// The link this device last handed out. A screen that mounts again shows the
+    /// same invitation instead of minting a replacement the user never asked for;
+    /// storage decides whether it is still live.
+    issued_invite: Mutex<Option<crate::app_runtime::friendship::SentInvite>>,
     started_at: Instant,
 }
 
@@ -1174,6 +1178,7 @@ impl AppRuntime {
         Self {
             inner: Arc::new(RuntimeInner {
                 room_browser_launcher: RwLock::new(None),
+                issued_invite: Mutex::new(None),
                 state: Mutex::new(AppRuntimeState {
                     screen: "HOME".to_string(),
                     credentials: None,
@@ -14737,13 +14742,24 @@ mod friends_tests {
         )
         .expect("invite");
         let link = crate::friends::encode_invite_link(&invite).expect("link");
+        inviter
+            .lock()
+            .db
+            .as_ref()
+            .expect("inviter db")
+            .record_friend_invite(&invite, "SENT", now_ms)
+            .expect("issuer ledger");
         let preview = verified_runtime
             .preview_friend_invite(&link)
             .expect("preview");
-        let friend = verified_runtime
-            .accept_friend_invitation(preview.nonce)
-            .await
-            .expect("accept");
+        let accepted = crate::app_runtime::friendship::accept_over_loopback_for_tests(
+            &inviter,
+            &verified_runtime,
+            preview.nonce,
+        )
+        .await
+        .expect("accept");
+        let friend = accepted.friend;
 
         assert_eq!(
             friend.last_verified_at_ms,

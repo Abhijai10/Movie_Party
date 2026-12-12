@@ -1,7 +1,28 @@
 use super::*;
+use crate::friends::exchange::ExchangeError;
 use crate::friends::{self, FriendshipState};
 use crate::identity::identity_fingerprint;
-use crate::storage::sqlite::{AcceptOutcome, FriendConnectionState, StoredFriend};
+use crate::storage::sqlite::{PrepareAcceptance, StoredFriend};
+
+/// What accepting an invitation produced.
+///
+/// `status` is the honest part: `ACCEPTED` only after the other device signed an
+/// acknowledgement for this nonce, `PENDING` while that has not happened.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcceptanceResult {
+    pub friend: StoredFriend,
+    pub status: String,
+    /// A stable code explaining a pending result, for the UI to translate.
+    pub detail: Option<String>,
+    pub nonce: String,
+}
+
+impl crate::network::friend_channel::ExchangeHandler for AppRuntime {
+    fn handle_acceptance(&self, frame: &str, peer: std::net::SocketAddr) -> Option<String> {
+        self.answer_friend_acceptance(frame, peer)
+    }
+}
 
 /// An invitation the user is being asked to decide on.
 #[derive(Clone, Debug, Serialize)]
@@ -48,6 +69,33 @@ impl AppRuntime {
     /// Issue a signed invitation. The link is an offer; only the recipient's own
     /// acceptance makes it a friendship.
     pub async fn friend_invite_signed(&self) -> Result<SentInvite, String> {
+        let now_ms = wall_now_ms();
+        // A screen that mounts again hands out the link it already minted instead
+        // of replacing it: the copy the user made stays valid until it is
+        // answered, revoked or expires, and storage is the authority on all three.
+        // This is answered before the Tailscale probe because a signed link that
+        // already exists needs no network to be shown again.
+        let cached = self
+            .inner
+            .issued_invite
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        if let Some(cached) = cached {
+            let still_live = self
+                .lock()
+                .db
+                .as_ref()
+                .and_then(|db| db.invite_exchange(&cached.nonce).ok().flatten())
+                .is_some_and(|row| {
+                    row.direction == "SENT"
+                        && row.outcome == "PENDING"
+                        && row.expires_at_ms > now_ms
+                });
+            if still_live {
+                return Ok(cached);
+            }
+        }
         let status = crate::network::tailscale::detect_status()
             .await
             .map_err(|error| error.to_string())?;
@@ -75,7 +123,6 @@ impl AppRuntime {
         }
         .unwrap_or_else(|| crate::network::tailscale::peer_display_name(&peer_key));
 
-        let now_ms = wall_now_ms();
         let invite = friends::create_invite(
             &identity,
             &display_name,
@@ -89,13 +136,17 @@ impl AppRuntime {
             db.record_friend_invite(&invite, "SENT", now_ms)
                 .map_err(|error| error.to_string())?;
         }
-        Ok(SentInvite {
+        let sent = SentInvite {
             nonce: invite.nonce.clone(),
             fingerprint: identity_fingerprint(&invite.from_public_key)
                 .map_err(|e| e.to_string())?,
             link,
             expires_at_ms: invite.expires_at_ms,
-        })
+        };
+        if let Ok(mut slot) = self.inner.issued_invite.lock() {
+            *slot = Some(sent.clone());
+        }
+        Ok(sent)
     }
 
     /// Read an invitation **without changing anything**. A deep link handed over by
@@ -183,11 +234,17 @@ impl AppRuntime {
             .collect()
     }
 
-    /// Accept an invitation. The row is settled, and the friend row, identity
-    /// binding and trust state are written with it, in one transaction — so a
-    /// double click, a second window or an interrupted process cannot leave an
-    /// accepted invitation without a friend behind it.
-    pub async fn accept_friend_invitation(&self, nonce: String) -> Result<StoredFriend, String> {
+    /// Accept an invitation, and make the acceptance mean something.
+    ///
+    /// A click is a local decision. This writes the contact in
+    /// `AWAITING_CONFIRMATION`, asks the issuer's device over the private network,
+    /// and promotes the contact only when the issuer signs back. An issuer that is
+    /// offline leaves an honest pending state with a retry; a link its issuer
+    /// withdrew is refused even though the link is still on this disk.
+    pub async fn accept_friend_invitation(
+        &self,
+        nonce: String,
+    ) -> Result<AcceptanceResult, String> {
         let now_ms = wall_now_ms();
         let db = self
             .lock()
@@ -204,7 +261,7 @@ impl AppRuntime {
         if invite.direction != "RECEIVED" {
             return Err("MP-FRIEND-005 invite was already used or has been revoked".to_string());
         }
-        if invite.outcome != "PENDING" && invite.outcome != "ACCEPTED" {
+        if invite.outcome != "PENDING" {
             return Err("MP-FRIEND-005 invite was already used or has been revoked".to_string());
         }
         if now_ms >= invite.expires_at_ms {
@@ -222,66 +279,352 @@ impl AppRuntime {
             return Err("MP-FRIEND-008 this identity is blocked".to_string());
         }
 
-        let peer_key = normalised_peer_key(&invite.peer_key);
-        // Network observation stays outside the transaction: it is an await, and a
-        // slow Tailscale CLI must not hold the database write open.
-        let observed = self.observed_peer_ip(&peer_key).await;
-        let existing = self
-            .list_friends()
-            .into_iter()
-            .find(|friend| friend.peer_key == peer_key);
-        let friend = StoredFriend {
-            display_name: existing
-                .as_ref()
-                .map(|saved| saved.display_name.clone())
-                // The name came from a signed field, but it is still only a label:
-                // a name the user chose locally always wins.
-                .unwrap_or(invite.display_name),
-            ip: observed.or_else(|| existing.as_ref().and_then(|saved| saved.ip.clone())),
-            added_at_ms: existing
-                .as_ref()
-                .map(|saved| saved.added_at_ms)
-                .unwrap_or(now_ms),
-            // A link is not a ping. Verification stays `verify_friend`'s job.
-            last_verified_at_ms: existing
-                .as_ref()
-                .and_then(|saved| saved.last_verified_at_ms),
-            last_path: existing.as_ref().and_then(|saved| saved.last_path.clone()),
-            last_latency_ms: existing.as_ref().and_then(|saved| saved.last_latency_ms),
-            connection_state: existing
-                .as_ref()
-                .map(|saved| saved.connection_state)
-                .unwrap_or(FriendConnectionState::Invited),
-            peer_key: peer_key.clone(),
-        };
-
-        let outcome = db
-            .accept_friend_invite(
+        let identity = self.inner.identity();
+        let (own_peer_key, display_name) = self.own_acceptance_identity().await;
+        match db
+            .prepare_friend_acceptance(
                 &nonce,
-                &friend,
-                &invite.device_id,
-                &invite.public_key,
+                &identity.device_id,
+                &identity.public_key_base64(),
+                own_peer_key.as_deref().unwrap_or_default(),
+                &display_name,
+                now_ms,
+            )
+            .map_err(|error| error.to_string())?
+        {
+            PrepareAcceptance::Ready => {}
+            PrepareAcceptance::Settled => {
+                return Err("MP-FRIEND-005 invite was already used or has been revoked".to_string())
+            }
+            PrepareAcceptance::IdentityConflict => {
+                return Err(ExchangeError::IdentityConflict.code())
+            }
+        }
+
+        let Some(own_peer_key) = own_peer_key.filter(|key| !key.is_empty()) else {
+            // No tailnet name means their device has no address to answer from.
+            // The contact stays pending and a later retry can finish it.
+            return self.acceptance_result(
+                &db,
+                &nonce,
+                "PENDING",
+                Some("MP-NET-TS-004 this device has no tailnet name yet".to_string()),
+            );
+        };
+        let Some(address) = self.exchange_address_for(&invite.peer_key).await else {
+            return self.acceptance_result(
+                &db,
+                &nonce,
+                "PENDING",
+                Some(
+                    "MP-FRIEND-015 the sender's device is not on your tailnet right now"
+                        .to_string(),
+                ),
+            );
+        };
+        let target = crate::friends::handshake::AcceptanceTarget {
+            nonce: &nonce,
+            issuer_device_id: &invite.device_id,
+            issuer_public_key: &invite.public_key,
+            expires_at_ms: invite.expires_at_ms,
+        };
+        let outcome = crate::friends::handshake::run_acceptance(
+            &db,
+            &identity,
+            target,
+            &own_peer_key,
+            &display_name,
+            address,
+            now_ms,
+        )
+        .await;
+        self.finish_friend_acceptance(
+            &db,
+            &nonce,
+            invite.issued_at_ms,
+            &invite.device_id,
+            outcome,
+            now_ms,
+        )
+    }
+
+    /// Ask the issuer again about an acceptance that is still unconfirmed.
+    ///
+    /// Safe to call as often as the UI likes: the invitation row carries the
+    /// attempt count, the issuer applies at most one acceptance, and every failure
+    /// leaves the same pending state it found.
+    pub async fn retry_friend_acceptance(&self, nonce: String) -> Result<AcceptanceResult, String> {
+        let now_ms = wall_now_ms();
+        let db = self
+            .lock()
+            .db
+            .clone()
+            .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
+        let row = db
+            .invite_exchange(&nonce)
+            .map_err(|error| error.to_string())?
+            .ok_or("MP-FRIEND-005 invite was already used or has been revoked")?;
+        if row.direction != "RECEIVED"
+            || row.outcome != "PENDING"
+            || row.acceptor_device_id.is_none()
+        {
+            return Err("MP-FRIEND-005 invite was already used or has been revoked".to_string());
+        }
+        if now_ms >= row.expires_at_ms {
+            let _ = db.settle_friend_invite(&nonce, "EXPIRED", now_ms);
+            return Err("MP-FRIEND-004 invite has expired".to_string());
+        }
+        let identity = self.inner.identity();
+        let (own_peer_key, display_name) = self.own_acceptance_identity().await;
+        let Some(own_peer_key) = own_peer_key.filter(|key| !key.is_empty()) else {
+            return self.acceptance_result(
+                &db,
+                &nonce,
+                "PENDING",
+                Some("MP-NET-TS-004 this device has no tailnet name yet".to_string()),
+            );
+        };
+        // Re-preparing updates the attempt count and keeps the stored acceptance
+        // claim; it never settles the row.
+        let _ = db
+            .prepare_friend_acceptance(
+                &nonce,
+                &identity.device_id,
+                &identity.public_key_base64(),
+                &own_peer_key,
+                &display_name,
                 now_ms,
             )
             .map_err(|error| error.to_string())?;
+        let Some(address) = self.exchange_address_for(&row.issuer_peer_key).await else {
+            return self.acceptance_result(
+                &db,
+                &nonce,
+                "PENDING",
+                Some(
+                    "MP-FRIEND-015 the sender's device is not on your tailnet right now"
+                        .to_string(),
+                ),
+            );
+        };
+        let target = crate::friends::handshake::AcceptanceTarget {
+            nonce: &row.nonce,
+            issuer_device_id: &row.issuer_device_id,
+            issuer_public_key: &row.issuer_public_key,
+            expires_at_ms: row.expires_at_ms,
+        };
+        let outcome = crate::friends::handshake::run_acceptance(
+            &db,
+            &identity,
+            target,
+            &own_peer_key,
+            if row
+                .acceptor_display_name
+                .as_deref()
+                .unwrap_or_default()
+                .is_empty()
+            {
+                &display_name
+            } else {
+                row.acceptor_display_name.as_deref().unwrap_or_default()
+            },
+            address,
+            now_ms,
+        )
+        .await;
+        self.finish_friend_acceptance(
+            &db,
+            &nonce,
+            row.issued_at_ms,
+            &row.issuer_device_id,
+            outcome,
+            now_ms,
+        )
+    }
+
+    fn finish_friend_acceptance(
+        &self,
+        db: &crate::storage::sqlite::MoviePartyDb,
+        nonce: &str,
+        issued_at_ms: i64,
+        issuer_device_id: &str,
+        outcome: crate::friends::handshake::RecipientOutcome,
+        now_ms: i64,
+    ) -> Result<AcceptanceResult, String> {
+        use crate::friends::handshake::RecipientOutcome;
         match outcome {
-            AcceptOutcome::Applied | AcceptOutcome::Recovered => {
-                // A newer link from the same person replaces any older pending one:
+            RecipientOutcome::Accepted { .. } => {
+                // A newer link from the same person replaces older pending ones:
                 // two live links must not both be acceptable.
-                let _ = db.supersede_older_invites(
-                    &invite.device_id,
-                    &nonce,
-                    invite.issued_at_ms,
-                    now_ms,
-                );
-                Ok(friend)
+                let _ = db.supersede_older_invites(issuer_device_id, nonce, issued_at_ms, now_ms);
+                self.acceptance_result(db, nonce, "ACCEPTED", None)
             }
-            // Already accepted with the friendship intact, or settled some other
-            // way: a repeat decision reports that it changed nothing.
-            AcceptOutcome::AlreadyAccepted | AcceptOutcome::Settled => {
-                Err("MP-FRIEND-005 invite was already used or has been revoked".to_string())
+            RecipientOutcome::Pending { detail } => {
+                self.acceptance_result(db, nonce, "PENDING", Some(detail))
             }
+            RecipientOutcome::Refused { code } => Err(code),
         }
+    }
+
+    fn acceptance_result(
+        &self,
+        db: &crate::storage::sqlite::MoviePartyDb,
+        nonce: &str,
+        status: &str,
+        detail: Option<String>,
+    ) -> Result<AcceptanceResult, String> {
+        let invite = db
+            .friend_invite_row(nonce)
+            .map_err(|error| error.to_string())?
+            .ok_or("MP-FRIEND-005 invite was already used or has been revoked")?;
+        let peer_key = normalised_peer_key(&invite.peer_key);
+        self.list_friends()
+            .into_iter()
+            .find(|friend| friend.peer_key == peer_key)
+            .map(|friend| AcceptanceResult {
+                friend,
+                status: status.to_string(),
+                detail,
+                nonce: nonce.to_string(),
+            })
+            .ok_or_else(|| "MP-FRIEND-005 invite was already used or has been revoked".to_string())
+    }
+
+    /// This device's tailnet name and the label to put in a signed acceptance.
+    async fn own_acceptance_identity(&self) -> (Option<String>, String) {
+        #[cfg(test)]
+        if let Some(key) = EXCHANGE_TEST_SEAM
+            .lock()
+            .ok()
+            .and_then(|seam| seam.own_peer_key.clone())
+        {
+            return (Some(key), "Recipient".to_string());
+        }
+        let status = crate::network::tailscale::detect_status().await.ok();
+        let own = status
+            .as_ref()
+            .and_then(|status| status.device_name.clone())
+            .filter(|name| name.contains('.'))
+            .map(|name| normalised_peer_key(&name));
+        let display_name = {
+            let state = self.lock();
+            state
+                .db
+                .as_ref()
+                .and_then(|db| db.get_identity().ok().flatten())
+                .map(|record| record.display_name)
+                .filter(|name| !name.trim().is_empty())
+        }
+        .or_else(|| {
+            own.as_ref()
+                .map(|key| crate::network::tailscale::peer_display_name(key))
+        })
+        .unwrap_or_else(|| "This device".to_string());
+        (own, display_name)
+    }
+
+    /// The live address of the friend exchange listener on a peer, resolved from
+    /// the tailnet each time. A changed address is picked up because nothing is
+    /// cached here: the invitation carries a name, not an address.
+    async fn exchange_address_for(&self, peer_key: &str) -> Option<std::net::SocketAddr> {
+        #[cfg(test)]
+        if let Some(address) = EXCHANGE_TEST_SEAM.lock().ok().and_then(|seam| seam.address) {
+            return Some(address);
+        }
+        let wanted = normalised_peer_key(peer_key);
+        let status = crate::network::tailscale::detect_status().await.ok()?;
+        let ip = status
+            .peers
+            .iter()
+            .find(|peer| normalised_peer_key(&peer.dns_name) == wanted)
+            .and_then(|peer| peer.usable_ipv4())?;
+        Some(std::net::SocketAddr::from((
+            ip,
+            crate::friends::exchange::EXCHANGE_PORT,
+        )))
+    }
+
+    /// This device's own tailnet address, for the listener bind.
+    async fn own_tailnet_address(&self) -> Option<std::net::Ipv4Addr> {
+        crate::network::tailscale::detect_status()
+            .await
+            .ok()
+            .and_then(|status| status.local_ipv4)
+    }
+
+    /// Answer one inbound acceptance. Called by the listener; `None` (no reply)
+    /// for anything that does not authenticate.
+    pub fn answer_friend_acceptance(
+        &self,
+        frame: &str,
+        peer: std::net::SocketAddr,
+    ) -> Option<String> {
+        let db = self.lock().db.clone()?;
+        let identity = self.inner.identity();
+        crate::friends::handshake::answer_acceptance(
+            &db,
+            &identity,
+            frame,
+            wall_now_ms(),
+            Some(&peer.ip().to_string()),
+        )
+    }
+
+    /// Serve the friend exchange on `address` until the returned server is
+    /// dropped. Tests bind loopback; the app binds the tailnet address.
+    pub async fn serve_friend_exchanges_at(
+        &self,
+        address: std::net::SocketAddr,
+    ) -> Result<crate::network::friend_channel::FriendExchangeServer, String> {
+        let handler: std::sync::Arc<dyn crate::network::friend_channel::ExchangeHandler> =
+            std::sync::Arc::new(self.clone());
+        crate::network::friend_channel::FriendExchangeServer::bind(address, handler)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// Start the listener the app keeps for its lifetime.
+    ///
+    /// The tailnet may not be up yet at launch, so this retries binding instead of
+    /// giving up once. It is safe to call more than once: the first call wins.
+    pub fn spawn_friend_exchange_listener(&self) -> bool {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        if STARTED.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        let runtime = self.clone();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                match runtime.own_tailnet_address().await {
+                    Some(ip) => {
+                        let address = std::net::SocketAddr::from((
+                            ip,
+                            crate::friends::exchange::EXCHANGE_PORT,
+                        ));
+                        match runtime.serve_friend_exchanges_at(address).await {
+                            Ok(server) => {
+                                tracing::info!(%address, "friend exchange listener is up");
+                                let _server = server;
+                                // The server runs its own accept loop; hold it here
+                                // so it cannot be dropped.
+                                loop {
+                                    tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(%address, %error, "friend exchange listener could not bind");
+                            }
+                        }
+                    }
+                    None => {
+                        tracing::debug!("friend exchange listener waits for a tailnet address");
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            }
+        });
+        true
     }
 
     pub fn decline_friend_invitation(&self, nonce: String) -> Result<(), String> {
@@ -428,20 +771,59 @@ impl AppRuntime {
             .and_then(|db| db.trust_for_identity(device_id, public_key).ok())
             .flatten()
     }
-
-    async fn observed_peer_ip(&self, peer_key: &str) -> Option<String> {
-        let status = crate::network::tailscale::detect_status().await.ok()?;
-        status
-            .peers
-            .iter()
-            .find(|peer| peer.dns_name == peer_key)
-            .and_then(|peer| peer.usable_ipv4())
-            .map(|ip| ip.to_string())
-    }
 }
 
 pub(crate) fn normalised_peer_key(value: &str) -> String {
     format!("{}.", value.trim().trim_end_matches('.'))
+}
+
+/// Test-only seam: the in-process runtime tests cannot resolve a real tailnet, and
+/// a fake resolver in production code would be a lie about how the address is
+/// found. Tests that want the full handshake bind a loopback listener and say
+/// where it is, plus the name this device would have on a tailnet.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ExchangeTestSeam {
+    pub own_peer_key: Option<String>,
+    pub address: Option<std::net::SocketAddr>,
+}
+
+#[cfg(test)]
+pub(crate) static EXCHANGE_TEST_SEAM: std::sync::Mutex<ExchangeTestSeam> =
+    std::sync::Mutex::new(ExchangeTestSeam {
+        own_peer_key: None,
+        address: None,
+    });
+
+/// Bind a loopback listener on `inviter` and run the recipient's acceptance
+/// against it. Shared by the runtime suites, which otherwise cannot reach a
+/// tailnet from a unit test.
+#[cfg(test)]
+pub(crate) async fn accept_over_loopback_for_tests(
+    inviter: &AppRuntime,
+    recipient: &AppRuntime,
+    nonce: String,
+) -> Result<AcceptanceResult, String> {
+    let server = inviter
+        .serve_friend_exchanges_at(std::net::SocketAddr::from((
+            std::net::Ipv4Addr::LOCALHOST,
+            0,
+        )))
+        .await
+        .expect("friend exchange listener");
+    {
+        let mut seam = EXCHANGE_TEST_SEAM.lock().expect("seam");
+        seam.own_peer_key = Some("recipient-mac.tailc930b7.ts.net.".to_string());
+        seam.address = Some(server.local_addr());
+    }
+    let result = recipient.accept_friend_invitation(nonce).await;
+    {
+        let mut seam = EXCHANGE_TEST_SEAM.lock().expect("seam");
+        seam.own_peer_key = None;
+        seam.address = None;
+    }
+    server.shutdown();
+    result
 }
 
 /// What the review card says about a device we already hold a position on. The
@@ -471,9 +853,15 @@ mod tests {
     }
     const PEER: &str = "priya-mac.tailc930b7.ts.net";
 
-    /// A link from `runtime`, built without touching the network.
+    /// A link from `runtime`, built without touching the network. The invitation
+    /// is recorded as SENT when the runtime has a database, because the acceptance
+    /// exchange asks the issuer's own ledger whether the link is still open.
     fn link_from(runtime: &AppRuntime, now_ms: i64) -> String {
-        friends::encode_invite_link(&invite_from(runtime, now_ms)).expect("link")
+        let invite = invite_from(runtime, now_ms);
+        if let Some(db) = runtime.lock().db.clone() {
+            let _ = db.record_friend_invite(&invite, "SENT", now_ms);
+        }
+        friends::encode_invite_link(&invite).expect("link")
     }
 
     fn invite_from(runtime: &AppRuntime, now_ms: i64) -> friends::FriendInvite {
@@ -502,6 +890,18 @@ mod tests {
         dir
     }
 
+    /// Run the real reciprocal exchange between two in-process runtimes over
+    /// loopback: signed acceptance out, signed acknowledgement back, storage
+    /// applied on both sides. The inviter must already hold a database — its
+    /// ledger is what decides whether the invitation is still open.
+    async fn accept_over_loopback(
+        inviter: &AppRuntime,
+        recipient: &AppRuntime,
+        nonce: String,
+    ) -> Result<AcceptanceResult, String> {
+        accept_over_loopback_for_tests(inviter, recipient, nonce).await
+    }
+
     #[test]
     fn previewing_a_link_changes_nothing_at_all() {
         let (inviter, recipient) = runtime_pair();
@@ -526,13 +926,15 @@ mod tests {
     #[tokio::test]
     async fn acceptance_creates_the_friendship_and_binds_the_identity() {
         let (inviter, recipient) = runtime_pair();
+        let inviter_dir = with_db(&inviter);
         let dir = with_db(&recipient);
         let link = link_from(&inviter, now());
         let preview = recipient.preview_friend_invite(&link).expect("preview");
-        let friend = recipient
-            .accept_friend_invitation(preview.nonce.clone())
+        let accepted = accept_over_loopback(&inviter, &recipient, preview.nonce.clone())
             .await
             .expect("accept");
+        assert_eq!(accepted.status, "ACCEPTED");
+        let friend = accepted.friend;
         assert_eq!(friend.peer_key, format!("{PEER}."));
         assert_eq!(friend.display_name, "Priya");
         // A link is not a ping: acceptance claims no verification.
@@ -548,19 +950,25 @@ mod tests {
             .expect("row");
         assert_eq!(row.outcome, "ACCEPTED");
         assert_eq!(row.device_id, inviter.device_identity_for_test().device_id);
+        // The issuer wrote the friendship too: this is mutual, not local.
+        assert_eq!(
+            inviter.friendship_state("recipient-mac.tailc930b7.ts.net."),
+            Some(FriendshipState::Accepted)
+        );
         std::fs::remove_dir_all(dir).ok();
+        std::fs::remove_dir_all(inviter_dir).ok();
     }
 
     #[tokio::test]
     async fn a_decision_can_be_taken_once_and_only_once() {
         let (inviter, recipient) = runtime_pair();
+        let inviter_dir = with_db(&inviter);
         let dir = with_db(&recipient);
         let nonce = recipient
             .preview_friend_invite(&link_from(&inviter, now()))
             .expect("preview")
             .nonce;
-        recipient
-            .accept_friend_invitation(nonce.clone())
+        accept_over_loopback(&inviter, &recipient, nonce.clone())
             .await
             .expect("first");
         for reason in [
@@ -576,6 +984,7 @@ mod tests {
         }
         assert_eq!(recipient.list_friends().len(), 1);
         std::fs::remove_dir_all(dir).ok();
+        std::fs::remove_dir_all(inviter_dir).ok();
     }
 
     #[tokio::test]
@@ -639,12 +1048,12 @@ mod tests {
     #[tokio::test]
     async fn a_block_outranks_a_link_that_arrives_after_it() {
         let (inviter, recipient) = runtime_pair();
+        let inviter_dir = with_db(&inviter);
         let dir = with_db(&recipient);
         let preview = recipient
             .preview_friend_invite(&link_from(&inviter, now()))
             .expect("preview");
-        recipient
-            .accept_friend_invitation(preview.nonce.clone())
+        accept_over_loopback(&inviter, &recipient, preview.nonce.clone())
             .await
             .expect("accept");
         recipient.block_friend(&preview.peer_key).expect("block");
@@ -674,17 +1083,18 @@ mod tests {
             Some(FriendshipState::Removed)
         );
         std::fs::remove_dir_all(dir).ok();
+        std::fs::remove_dir_all(inviter_dir).ok();
     }
 
     #[tokio::test]
     async fn removal_leaves_a_position_a_stale_link_cannot_silently_undo() {
         let (inviter, recipient) = runtime_pair();
+        let inviter_dir = with_db(&inviter);
         let dir = with_db(&recipient);
         let preview = recipient
             .preview_friend_invite(&link_from(&inviter, now()))
             .expect("preview");
-        recipient
-            .accept_friend_invitation(preview.nonce.clone())
+        accept_over_loopback(&inviter, &recipient, preview.nonce.clone())
             .await
             .expect("accept");
         recipient
@@ -701,6 +1111,7 @@ mod tests {
             .expect("preview");
         assert_eq!(again.known_state, Some(FriendshipState::Removed));
         assert!(again.warning.expect("a warning").contains("same device"));
+        std::fs::remove_dir_all(inviter_dir).ok();
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -825,8 +1236,10 @@ mod tests {
         let preview = recipient
             .preview_friend_invite(&link_from(&inviter, now()))
             .expect("preview");
-        // The state a crash between "settle" and "write the friend" used to leave
-        // behind: accepted invitation, no friendship.
+        // A row that says ACCEPTED with no friend used to be repaired by
+        // re-accepting. The acceptance now writes both in one transaction, so this
+        // state can only come from a foreign or damaged database — and the honest
+        // answer is to refuse rather than to invent the missing friendship.
         recipient
             .lock()
             .db
@@ -836,22 +1249,22 @@ mod tests {
             .expect("simulate interruption");
         assert!(recipient.list_friends().is_empty());
 
-        let friend = recipient
+        let reason = recipient
             .accept_friend_invitation(preview.nonce.clone())
             .await
-            .expect("recover");
-        assert_eq!(friend.peer_key, format!("{PEER}."));
-        assert_eq!(
-            recipient.friendship_state(&friend.peer_key),
-            Some(FriendshipState::Accepted)
+            .unwrap_err();
+        assert!(reason.contains("MP-FRIEND-005"), "said: {reason}");
+        assert!(
+            recipient.list_friends().is_empty(),
+            "a settled row must not invent the friendship it never wrote"
         );
-        assert_eq!(recipient.list_friends().len(), 1);
         std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
     async fn a_newer_invitation_supersedes_the_stale_one_from_the_same_device() {
         let (inviter, recipient) = runtime_pair();
+        let _inviter_dir = with_db(&inviter);
         let dir = with_db(&recipient);
         let older = recipient
             .preview_friend_invite(&link_from(&inviter, now()))
@@ -867,11 +1280,50 @@ mod tests {
         assert_eq!(pending[0].nonce, newer);
         let stale = recipient.accept_friend_invitation(older).await.unwrap_err();
         assert!(stale.contains("MP-FRIEND-005"), "said: {stale}");
-        recipient
-            .accept_friend_invitation(newer)
+        let accepted = accept_over_loopback(&inviter, &recipient, newer)
             .await
             .expect("accept newer");
+        assert_eq!(accepted.status, "ACCEPTED");
         assert_eq!(recipient.list_friends().len(), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A screen that mounts again shows the same signed link rather than minting
+    /// a replacement, and revoking that link stops it being handed out again.
+    /// The cached copy is never trusted on its own: the stored row decides.
+    #[tokio::test]
+    async fn a_second_mount_hands_back_the_same_invitation_until_it_is_revoked() {
+        let (inviter, _recipient) = runtime_pair();
+        let dir = with_db(&inviter);
+        let link = link_from(&inviter, now());
+        let parsed = friends::parse_invite_link(&link).expect("parse");
+        let cached = SentInvite {
+            nonce: parsed.nonce.clone(),
+            fingerprint: identity_fingerprint(&parsed.from_public_key).expect("fingerprint"),
+            link: link.clone(),
+            expires_at_ms: parsed.expires_at_ms,
+        };
+        *inviter.inner.issued_invite.lock().expect("cache") = Some(cached);
+
+        let again = inviter.friend_invite_signed().await.expect("reuse");
+        assert_eq!(
+            again.nonce, parsed.nonce,
+            "a remount must not mint a new link"
+        );
+        assert_eq!(again.link, link);
+
+        inviter
+            .revoke_friend_invite(&parsed.nonce)
+            .expect("revoke the cached link");
+        match inviter.friend_invite_signed().await {
+            // With Tailscale the revoked link is replaced by a fresh one.
+            Ok(fresh) => assert_ne!(
+                fresh.nonce, parsed.nonce,
+                "a revoked link must not be reused"
+            ),
+            // Without it the honest answer is that nothing can be minted offline.
+            Err(error) => assert!(error.starts_with("MP-NET-TS-"), "said: {error}"),
+        }
         std::fs::remove_dir_all(dir).ok();
     }
 }

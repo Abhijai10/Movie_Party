@@ -839,10 +839,14 @@ mod tests {
         let (recipient, recipient_dir) = runtime_with_db();
         let link = onboarding_invite_from(&inviter);
         let preview = recipient.preview_friend_invite(&link).expect("preview");
-        let friend = recipient
-            .accept_friend_invitation(preview.nonce.clone())
-            .await
-            .expect("accepted");
+        let accepted = crate::app_runtime::friendship::accept_over_loopback_for_tests(
+            &inviter,
+            &recipient,
+            preview.nonce.clone(),
+        )
+        .await
+        .expect("accepted");
+        let friend = accepted.friend;
         // Acceptance is a trust decision, not a verification: the connection
         // state stays where Batch 8 left it.
         assert_eq!(
@@ -1097,6 +1101,10 @@ mod tests {
             FRIEND_INVITE_TTL_MS,
         )
         .expect("invite");
+        // The issuer's own ledger is what the acceptance is checked against.
+        if let Some(db) = runtime.lock().db.clone() {
+            let _ = db.record_friend_invite(&invite, "SENT", now_ms);
+        }
         crate::friends::encode_invite_link(&invite).expect("link")
     }
 

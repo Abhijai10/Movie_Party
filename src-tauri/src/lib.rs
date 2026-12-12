@@ -103,6 +103,9 @@ pub fn run() {
             runtime.check_overdue_schedules();
             runtime.setup_real_preload_executor();
             runtime.spawn_scheduler_worker();
+            // The reciprocal friend exchange: the listener is what lets another
+            // device's acceptance become a friendship instead of a local claim.
+            runtime.spawn_friend_exchange_listener();
 
             let pending_links = app.state::<PendingDeepLinks>();
             for arg in std::env::args().skip(1) {
@@ -211,6 +214,7 @@ pub fn run() {
             mobile_start, mobile_status, mobile_stop, mobile_new_code,
             mobile_revoke_device, mobile_set_device_capabilities, mobile_pairing_qr,
             friend_invite_signed, preview_friend_invite, accept_friend_invitation,
+            retry_friend_acceptance,
             friendship_states, pending_friend_invites, outgoing_friend_invites,
             revoke_friend_invite,
             decline_friend_invitation, block_friend, unblock_friend, remove_friend_trust,
@@ -1058,8 +1062,17 @@ fn preview_friend_invite(
 async fn accept_friend_invitation(
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
     nonce: String,
-) -> Result<crate::storage::sqlite::StoredFriend, String> {
+) -> Result<app_runtime::friendship::AcceptanceResult, String> {
     runtime.accept_friend_invitation(nonce).await
+}
+
+/// Ask the invitation's issuer again about an acceptance it has not confirmed.
+#[tauri::command]
+async fn retry_friend_acceptance(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    nonce: String,
+) -> Result<app_runtime::friendship::AcceptanceResult, String> {
+    runtime.retry_friend_acceptance(nonce).await
 }
 
 /// Invitations addressed to this device that still await a decision, including
