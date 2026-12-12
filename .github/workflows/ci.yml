@@ -181,7 +181,20 @@ jobs:
             echo "::error title=Browser matrix cannot run::No Chrome at $MP_MATRIX_CHROME, so the ten M18A browser scenarios cannot execute. Set MP_MATRIX_CHROME to a Chromium/Chrome binary."
             exit 1
           fi
-          cargo test --lib generic_browser_matrix -- --ignored --test-threads=1 --nocapture
+          # A filter that matches nothing still exits 0, so a renamed or
+          # un-ignored scenario would turn this step into a silent pass. Both
+          # counts below are required: ten selected, then ten actually run.
+          selected="$(cargo test --lib generic_browser_matrix -- --list | grep -c ': test$')"
+          if [ "$selected" != "10" ]; then
+            echo "::error title=Browser matrix selection drifted::$selected of 10 M18A scenarios match the filter 'generic_browser_matrix'; expected exactly 10."
+            exit 1
+          fi
+          set -o pipefail
+          cargo test --lib generic_browser_matrix -- --ignored --test-threads=1 --nocapture | tee browser-matrix.log
+          if ! grep -Eq '^test result: ok\. 10 passed; 0 failed' browser-matrix.log; then
+            echo "::error title=Browser matrix did not run::expected ten executed scenarios, got \"$(grep -E '^test result' browser-matrix.log || echo 'no result line')\"."
+            exit 1
+          fi
 
   # Dependency audits — ADVISORY, non-blocking by design. Failures surface
   # as warnings so a new advisory never blocks feature work; promotion to
