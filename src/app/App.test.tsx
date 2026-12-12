@@ -101,9 +101,7 @@ describe("M2B sync diagnostics panel", () => {
           { id: 1, kind: "audio", language: "eng", title: null, codec: "aac" },
           { id: 2, kind: "audio", language: "hin", title: null, codec: "aac" },
         ],
-        subtitles: [
-          { id: 3, kind: "subtitle", language: "eng", title: null, codec: "subrip" },
-        ],
+        subtitles: [{ id: 3, kind: "subtitle", language: "eng", title: null, codec: "subrip" }],
         selectedAudio: 2,
         selectedSubtitle: 3,
       },
