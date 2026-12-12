@@ -142,7 +142,9 @@ contrast.
 
 ## Assumptions
 
-- A live invitation is reused for 24 h or until answered, revoked or expired.
+- A live invitation is reused until it is answered, revoked or expires at its own
+  `FRIEND_INVITE_TTL_MS` (7 days), so a remount never replaces the link by
+  accident.
 - The exchange port is a fixed ALPN/port pair, one exchange per connection.
 - `EXCHANGE_DEADLINE` 5 s and 4 concurrent exchanges, sized for a human-paced
   accept action, not a fleet.
