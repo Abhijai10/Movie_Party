@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { App } from "./App";
 import { debugHudRows, lastCorrectionSummary } from "../components/DebugHud";
@@ -128,5 +129,32 @@ describe("M2B sync diagnostics panel", () => {
     expect(values["Subtitles"]).toBe("off");
     expect(values["Sub tracks"]).toBe("none");
     expect(values["Build"]).toBe("unknown");
+  });
+});
+
+/**
+ * Opened as a plain web page (no Tauri bridge), `/` renders only the
+ * runtime gate: a status region with the web-build message and nothing to
+ * focus. A browser step that presses Tab without a target looks up the body
+ * element, and there is no focusable control here for a keyboard step to
+ * land on — keyboard journeys belong to a page that has controls.
+ */
+describe("web-preview runtime gate", () => {
+  const main = readFileSync("src/main.tsx", "utf8");
+  const gateStart = main.indexOf('className="runtime-required"');
+  const gate = main.slice(gateStart, main.indexOf("</div>", gateStart));
+
+  it("is chosen only when the Tauri bridge is absent", () => {
+    expect(gateStart).toBeGreaterThan(-1);
+    expect(main).toContain('"__TAURI_INTERNALS__" in window');
+    expect(main.indexOf('"__TAURI_INTERNALS__" in window')).toBeLessThan(gateStart);
+  });
+
+  it("announces the web build as a status region and offers no focusable control", () => {
+    expect(gate).toContain('role="status"');
+    expect(gate).toContain("This preview is the web build");
+    expect(gate).toMatch(/<h1>Movie Party<\/h1>/);
+    expect(gate).not.toMatch(/<(button|a|input|select|textarea)\b/i);
+    expect(gate).not.toMatch(/\btabindex\b/i);
   });
 });
