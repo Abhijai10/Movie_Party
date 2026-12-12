@@ -3,11 +3,13 @@ import {
   approveGenericSource,
   confirmGenericSource,
   discoverGenericMedia,
+  openGenericSourceLocally,
   publishGenericSource,
   type AppSnapshot,
   type GenericSourceNegotiation,
 } from "../backend/appRuntime";
 import { CinemaButton } from "../components/mp/CinemaButton";
+import { shareableAddress } from "./genericOpening";
 
 /**
  * M18A: the guest's own view of the source the host published.
@@ -29,11 +31,13 @@ export function GenericSourcePanel({
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [local, setLocal] = useState("");
   if (snapshot.provider.mode !== "GENERIC_LINK") return null;
 
   const media = snapshot.provider.genericMedia ?? null;
   const source = media?.source ?? null;
   const negotiation = media?.negotiation ?? null;
+  const shareable = shareableAddress(source);
 
   if (!source) {
     return isHost ? (
@@ -109,18 +113,84 @@ export function GenericSourcePanel({
 
       {negotiation?.phase === "offered" && (
         <>
+          {shareable ? (
+            <>
+              <p className="text-white/60">
+                The other participant shared this page&apos;s address. Movie Party opens it in your
+                browser only when you press the button below, and a shared address never carries a
+                sign-in, a token or a query.
+              </p>
+              <p className="break-all text-xs text-white/50">{shareable}</p>
+              <CinemaButton
+                variant="primary"
+                className="px-6 py-2 text-xs"
+                disabled={busy}
+                onClick={() =>
+                  void run(() => approveGenericSource(negotiation.generation, "shared"))
+                }
+              >
+                {busy ? "Opening the page…" : "Open the page the host shared"}
+              </CinemaButton>
+            </>
+          ) : (
+            <p className="text-white/60">
+              The other participant&apos;s link cannot be shared safely — it is signed, private to
+              their session, or on their own network. Open the same movie yourself and use the page
+              you have; Movie Party never receives your sign-in or a link containing one.
+            </p>
+          )}
           <p className="text-white/60">
-            Open the same movie in your own browser first. Movie Party will only look at the page you
-            already have open — it never receives your sign-in or a link containing one.
+            {shareable
+              ? "Or use a page you already have open."
+              : "Use the address you have on this device, or the page already open in your browser."}
           </p>
+          <form
+            className="flex flex-wrap items-center gap-2"
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (!local.trim()) return;
+              void run(() => openGenericSourceLocally(local.trim()));
+            }}
+          >
+            <label className="flex-1 text-xs text-white/60" htmlFor="generic-local-address">
+              Address on this device
+              <input
+                id="generic-local-address"
+                className="mt-1 w-full rounded border border-white/15 bg-black/40 px-3 py-2 text-sm text-white/90"
+                value={local}
+                onChange={(event) => {
+                  setLocal(event.target.value);
+                }}
+                placeholder="https://…"
+                autoComplete="off"
+                spellCheck={false}
+              />
+            </label>
+            <CinemaButton
+              variant={shareable ? "ghost" : "primary"}
+              className="px-6 py-2 text-xs"
+              disabled={busy || local.trim().length === 0}
+              onClick={() =>
+                void run(() => openGenericSourceLocally(local.trim()))
+              }
+            >
+              {busy ? "Opening…" : "Open this address"}
+            </CinemaButton>
+          </form>
           <CinemaButton
-            variant="primary"
+            variant="ghost"
             className="px-6 py-2 text-xs"
             disabled={busy}
-            onClick={() => void run(() => approveGenericSource(negotiation.generation))}
+            onClick={() =>
+              void run(() => approveGenericSource(negotiation.generation, "local"))
+            }
           >
             {busy ? "Checking the page…" : "Use the page I have open"}
           </CinemaButton>
+          <p className="text-xs text-white/40">
+            An address you type stays on this device: it is never stored, sent to the other
+            participant or included in the shared description.
+          </p>
         </>
       )}
 

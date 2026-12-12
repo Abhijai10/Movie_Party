@@ -134,6 +134,12 @@ export type GenericSourceDescriptor = {
     host: string;
     port?: number | null;
     pathDigest: string;
+    /**
+     * M18A follow-up: the page's own address, present only when handing it to
+     * another participant leaks nothing. Absent means the guest opens the page
+     * itself and supplies its own address.
+     */
+    shareable?: string | null;
   };
   generation: number;
   fingerprint?: string | null;
@@ -865,11 +871,34 @@ export async function selectGenericMedia(token: string): Promise<AppSnapshot> {
   return invokeSnapshot("select_generic_media", { token });
 }
 
-/** M18A: the guest agrees to inspect its own page and follow the host. */
+/** M18A: how the guest agreed to reach the host's page. */
+export type GenericOpenIntent = "shared" | "local";
+
+/**
+ * M18A: the guest explicitly agrees to open the host's page.
+ *
+ * `shared` opens the address the host was able to share; `local` covers a page
+ * the guest already has open. Nothing on the guest's browser is driven before
+ * this call returns.
+ */
 export async function approveGenericSource(
   generation: number,
+  intent: GenericOpenIntent,
 ): Promise<AppSnapshot> {
-  return invokeSnapshot("approve_generic_source", { generation });
+  return invokeSnapshot("approve_generic_source", { generation, intent });
+}
+
+/**
+ * M18A: the guest opens a page using an address supplied on this device.
+ *
+ * The address is validated on the guest's machine and never stored, sent or
+ * included in any descriptor — it is the path for a page whose link cannot be
+ * shared (a signed URL, a private network, a page only the guest can reach).
+ */
+export async function openGenericSourceLocally(
+  url: string,
+): Promise<AppSnapshot> {
+  return invokeSnapshot("open_generic_source_locally", { url });
 }
 
 /** M18A: the guest answers a metadata-match prompt. */
