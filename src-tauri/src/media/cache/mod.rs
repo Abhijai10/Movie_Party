@@ -414,4 +414,35 @@ mod tests {
 
         fs::remove_dir_all(&root).expect("cleanup");
     }
+
+    #[test]
+    fn a_refused_chunk_write_leaves_the_cache_resumable() {
+        // A full disk makes write_all fail with ENOSPC; a read-only data file
+        // is the portable way to fail the same call. The chunk must not be
+        // claimed, or a resumed transfer would serve zeros from a hole.
+        let root = std::env::temp_dir().join(Uuid::now_v7().to_string());
+        let manifest = manifest();
+        let mut cache = SparseCache::open(&root, manifest.clone()).expect("open");
+        let data = cache.data_path();
+        let writable = fs::metadata(&data).expect("stat").permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&data, read_only).expect("read-only");
+
+        assert!(cache.write_chunk(0, b"aaaa").is_err());
+        assert_eq!(cache.bytes_available(), 0);
+        assert!(!cache.chunk_map().is_available(0));
+
+        drop(cache);
+        fs::set_permissions(&data, writable).expect("restore");
+
+        let mut resumed = SparseCache::open(&root, manifest).expect("reopen");
+        assert_eq!(resumed.bytes_available(), 0);
+        assert_eq!(resumed.missing_chunks(), vec![0, 1, 2]);
+        resumed
+            .write_chunk(0, b"aaaa")
+            .expect("write after recovery");
+        assert_eq!(resumed.bytes_available(), 4);
+        fs::remove_dir_all(&root).expect("cleanup");
+    }
 }
