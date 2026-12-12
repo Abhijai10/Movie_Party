@@ -1503,6 +1503,185 @@ mod tests {
         assert!(!snapshot.provider.manual_sync);
     }
 
+    /// MP-097: the half above cannot prove suppression or restoration because
+    /// it never attaches a playback session — `provider_drift_decision` then
+    /// returns `None` at the route guard for *every* drift, manual or not.
+    /// This drives the real coordinator with a live attached provider session
+    /// on a guest that learned the host's flag from the room payload, and
+    /// checks that a suppressed correction becomes a delivered command that
+    /// settles through the contract once manual mode ends.
+    #[test]
+    fn manual_mode_gates_a_live_guest_session_and_exiting_it_restores_correction() {
+        use crate::playback::contract::{CommandOutcome, PlaybackEventKind};
+        use crate::playback::runtime::PlaybackRoute;
+        use crate::sync::policy::SyncAction;
+        use std::sync::{Arc, Mutex};
+
+        let host = host();
+        let host_descriptor = host.lock().provider_room.lock().unwrap().descriptor.clone();
+        // The room payload crosses the wire as bytes; the guest must accept
+        // exactly the versioned descriptor the host published.
+        let wire = serde_json::to_vec(&host_descriptor).unwrap();
+        let received: crate::providers::selection::ProviderRoomDescriptor =
+            serde_json::from_slice(&wire).unwrap();
+        assert_eq!(received.manual_sync, host_descriptor.manual_sync);
+
+        let guest = AppRuntime::new();
+        {
+            let mut state = guest.lock();
+            state.local_participant.role = "Guest".into();
+            state.credentials = Some(host.lock().credentials.clone().expect("host credentials"));
+        }
+        assert!(guest.receive_provider_descriptor(received).unwrap());
+        let selection = guest
+            .lock()
+            .guest_provider
+            .selection()
+            .cloned()
+            .expect("the guest learned the room's selection");
+        {
+            let mut state = guest.lock();
+            state.invite = Some(crate::room::MoviePartyInvite {
+                v: 1,
+                protocol_major: crate::protocol::ENVELOPE_V_MAJOR,
+                protocol_minor: crate::protocol::ENVELOPE_V_MINOR,
+                room_id: selection.room_id.clone(),
+                join_secret: "test-join-secret".into(),
+                host_device_id: "host-device".into(),
+                host_ip: "127.0.0.1".into(),
+                host_port: 1,
+                server_certificate_fingerprint: "fingerprint".into(),
+                expires_at_ms: i64::MAX,
+            });
+        }
+
+        // The host marks the room manual before the guest reaches playing.
+        host.set_provider_manual_sync(true).unwrap();
+        let mut seq = 10u64;
+        let mut apply_manual = |manual_sync: bool| {
+            let event = QuicServerEvent::ProviderSelection {
+                selection: selection.clone(),
+                manual_sync,
+            };
+            let envelope = EventEnvelope {
+                v_major: crate::protocol::ENVELOPE_V_MAJOR,
+                v_minor: crate::protocol::ENVELOPE_V_MINOR,
+                room_id: selection.room_id.clone(),
+                seq,
+                sender: "host-device".into(),
+                sent_mono_us: 0,
+                event: event.clone(),
+            };
+            seq += 1;
+            AppRuntime::apply_peer_event(&guest.inner, &envelope, event);
+        };
+        apply_manual(
+            host.lock()
+                .provider_room
+                .lock()
+                .unwrap()
+                .descriptor
+                .manual_sync,
+        );
+        assert!(guest.lock().provider.manual_sync);
+
+        // Establish the playing session the coordinator's ready-check
+        // transition produces, then attach the live provider transport on the
+        // real playback contract.
+        {
+            let mut state = guest.lock();
+            state.room_state = RoomState::Playing;
+            state.sync.strict_sync_paused = false;
+            state.sync.position_ms = 40_000;
+            state.clock_calibrated = true;
+        }
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        {
+            let sink = delivered.clone();
+            guest
+                .lock()
+                .playback
+                .install_remote(PlaybackRoute::YoutubeEmbed, move |envelope| {
+                    sink.lock()
+                        .unwrap()
+                        .push((envelope.id, envelope.command.clone()));
+                    CommandOutcome::Accepted
+                });
+        }
+        assert_eq!(
+            guest.lock().playback.route(),
+            Some(PlaybackRoute::YoutubeEmbed)
+        );
+
+        // 4 s ahead of the canonical position: a resync-sized drift.
+        let drift_position = 44_000u64;
+        let during_manual = {
+            let mut state = guest.lock();
+            AppRuntime::provider_drift_decision(&mut state, drift_position, guest.host_time_us())
+        };
+        assert!(
+            during_manual.is_none(),
+            "manual mode must suppress a correction the session would otherwise issue"
+        );
+        assert!(delivered.lock().unwrap().is_empty());
+        assert_eq!(guest.lock().playback.pending_len(), 0);
+
+        // Leaving the mode permits the same legitimate correction.
+        host.set_provider_manual_sync(false).unwrap();
+        apply_manual(
+            host.lock()
+                .provider_room
+                .lock()
+                .unwrap()
+                .descriptor
+                .manual_sync,
+        );
+        assert!(!guest.lock().provider.manual_sync);
+
+        let decision = {
+            let mut state = guest.lock();
+            AppRuntime::provider_drift_decision(&mut state, drift_position, guest.host_time_us())
+                .expect("an attached session with drift must decide")
+        };
+        assert_eq!(
+            decision.action,
+            SyncAction::Seek {
+                position_ms: 40_000
+            }
+        );
+        {
+            let mut state = guest.lock();
+            AppRuntime::dispatch_provider_correction(&mut state.playback, decision);
+        }
+        let sent = delivered.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "exactly one correction command is delivered");
+        assert_eq!(
+            sent[0].1,
+            crate::playback::contract::PlaybackCommand::Seek {
+                position_ms: 40_000
+            }
+        );
+        let command = sent[0].0;
+        assert_eq!(guest.lock().playback.pending_len(), 1);
+
+        // The transport's real result settles the canonical command.
+        assert!(guest
+            .lock()
+            .playback
+            .finish(command, CommandOutcome::Applied));
+        assert_eq!(guest.lock().playback.pending_len(), 0);
+        assert!(guest
+            .lock()
+            .playback
+            .recorded_events()
+            .iter()
+            .any(|event| event.kind
+                == PlaybackEventKind::CommandFinished {
+                    command,
+                    outcome: CommandOutcome::Applied,
+                }));
+    }
+
     #[test]
     fn manual_sync_is_host_only() {
         let runtime = host();
