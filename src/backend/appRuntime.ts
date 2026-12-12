@@ -93,6 +93,72 @@ export type GenericMediaCapabilities = {
 
 export type GenericMediaPhase = "SEARCHING" | "READY" | "AMBIGUOUS" | "EMPTY" | "UNAVAILABLE";
 
+/** M18A: the six compatibility verdicts the guest may reach. */
+export type GenericSourceCompatibility =
+  | "verified"
+  | "metadataMatchNeedsConfirmation"
+  | "mismatch"
+  | "liveUnseekable"
+  | "missingPlayer"
+  | "unsupportedControl";
+
+/** M18A: where the guest is in the negotiated source lifecycle. */
+export type GenericSourcePhase =
+  | "idle"
+  | "offered"
+  | "opened"
+  | "comparing"
+  | "needsConfirmation"
+  | "ready"
+  | "limited"
+  | "mismatch"
+  | "unavailable";
+
+export type GenericTimeline =
+  | "comparable"
+  | "unverifiable"
+  | { differs: { hostMs: number; guestMs: number } };
+
+export type GenericWebsiteSupport =
+  | "directMedia"
+  | "nativeHls"
+  | "hlsUnsupported"
+  | "playerUnsupported";
+
+/** M18A: the versioned descriptor a host publishes for its generic page. */
+export type GenericSourceDescriptor = {
+  version: number;
+  roomId: string;
+  destination: {
+    scheme: string;
+    host: string;
+    port?: number | null;
+    pathDigest: string;
+  };
+  generation: number;
+  fingerprint?: string | null;
+  title?: string | null;
+  durationMs?: number | null;
+  live: boolean;
+  capabilities: GenericMediaCapabilities;
+  player?: { hasSource: boolean } | null;
+  manualSync: boolean;
+};
+
+export type GenericSourceNegotiation = {
+  phase: GenericSourcePhase;
+  generation: number;
+  compatibility?: GenericSourceCompatibility | null;
+  timeline?: GenericTimeline | null;
+  automatic?: "full" | "limited" | null;
+  missingOperations: string[];
+  destination?: string | null;
+  title?: string | null;
+  needsReinspection: boolean;
+  code?: string | null;
+  message?: string | null;
+};
+
 /** M6A: what the runtime knows about a GENERIC_LINK room's page media. */
 export type GenericRoomMedia = {
   phase: GenericMediaPhase;
@@ -101,6 +167,9 @@ export type GenericRoomMedia = {
   candidates: GenericMediaCandidate[];
   selected: string | null;
   capabilities: GenericMediaCapabilities | null;
+  source?: GenericSourceDescriptor | null;
+  negotiation?: GenericSourceNegotiation | null;
+  website?: GenericWebsiteSupport | null;
 };
 
 export type TailscaleState =
@@ -794,6 +863,25 @@ export async function discoverGenericMedia(): Promise<AppSnapshot> {
 /** M6A: commit one discovered element as the room's player. */
 export async function selectGenericMedia(token: string): Promise<AppSnapshot> {
   return invokeSnapshot("select_generic_media", { token });
+}
+
+/** M18A: the guest agrees to inspect its own page and follow the host. */
+export async function approveGenericSource(
+  generation: number,
+): Promise<AppSnapshot> {
+  return invokeSnapshot("approve_generic_source", { generation });
+}
+
+/** M18A: the guest answers a metadata-match prompt. */
+export async function confirmGenericSource(
+  generation: number,
+): Promise<AppSnapshot> {
+  return invokeSnapshot("confirm_generic_source", { generation });
+}
+
+/** M18A: the host republishes its page descriptor with a new generation. */
+export async function publishGenericSource(): Promise<AppSnapshot> {
+  return invokeSnapshot("publish_generic_source", {});
 }
 
 export async function joinParty(inviteCode: string): Promise<AppSnapshot> {

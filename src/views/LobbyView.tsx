@@ -1,6 +1,7 @@
 import { YoutubeSlot, YoutubePanel } from "../youtube/YoutubePanel";
 import { ProviderRoomStatus } from "../providers/ProviderRoomStatus";
 import { GenericMediaChooser } from "../providers/GenericMediaChooser";
+import { GenericSourcePanel } from "../providers/GenericSourcePanel";
 import { motion } from "framer-motion";
 import { ArrowLeft, ArrowRight, Film, MessageCircle, Users, Video } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type SyntheticEvent } from "react";
@@ -294,6 +295,7 @@ export function LobbyView({
             <ProviderRoomStatus snapshot={snapshot} onSnapshot={onSnapshot} />
           )}
           <GenericMediaChooser snapshot={snapshot} onSnapshot={onSnapshot} />
+          <GenericSourcePanel snapshot={snapshot} onSnapshot={onSnapshot} isHost={isHost} />
           <InviteCard inviteCode={inviteCode} />
           {isHost ? (
             <PartyInviteFriends
