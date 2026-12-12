@@ -93,6 +93,59 @@ struct CommandRequest {
     watched: bool,
 }
 
+/// The room a phone command was authorized against.
+///
+/// `session_generation` is the room's lifecycle identity: it is bumped when a
+/// room starts and when one ends, so a command that outlives its generation
+/// belongs to a room that is no longer current.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RoomStamp(u64);
+
+/// What a phone asked for, parsed once so the authorization recheck and the
+/// side effect cannot disagree about which capability the action needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MobileAction {
+    Play,
+    Pause,
+    Seek,
+    Chat,
+    React,
+    WatchlistWatched,
+}
+
+impl MobileAction {
+    fn parse(action: &str) -> Result<Self, MobileError> {
+        match action {
+            "play" => Ok(Self::Play),
+            "pause" => Ok(Self::Pause),
+            "seek" => Ok(Self::Seek),
+            "chat" => Ok(Self::Chat),
+            "react" => Ok(Self::React),
+            "watchlist.watched" => Ok(Self::WatchlistWatched),
+            other => Err(MobileError::with_message(
+                ErrorCode::BadRequest,
+                format!("Unknown action \"{other}\"."),
+            )),
+        }
+    }
+
+    fn capability(self) -> Capability {
+        match self {
+            Self::Play | Self::Pause | Self::Seek => Capability::ControlPlayback,
+            Self::Chat => Capability::SendChat,
+            Self::React => Capability::React,
+            Self::WatchlistWatched => Capability::Watchlist,
+        }
+    }
+
+    /// Whether the command changes the current room, and so belongs to the
+    /// session generation it was authorized against. A watchlist tick does not:
+    /// that list is the desktop's own, and it outlives any one room.
+    fn acts_on_room(self) -> bool {
+        !matches!(self, Self::WatchlistWatched)
+    }
+}
+
 fn mobile_error(error: MobileError) -> Vec<u8> {
     http::error(error.code.status(), error.code.as_str(), &error.message)
 }
@@ -573,12 +626,16 @@ impl AppRuntime {
             Ok(device) => device,
             Err(error) => return mobile_error(error),
         };
+        // M16B R-04: the room this request is authorized against, captured at
+        // the same moment as the device, so the side effect can tell whether
+        // that room is still the one it would change.
+        let room = self.mobile_room_stamp();
         let command: CommandRequest = match serde_json::from_slice(&request.body) {
             Ok(command) => command,
             Err(_) => return bad_request("A command needs an action."),
         };
 
-        let outcome = self.dispatch_mobile_command(&device, &command);
+        let outcome = self.dispatch_mobile_command(&device, &command, room);
         let snapshot = match outcome {
             Ok(snapshot) => snapshot,
             Err(error) => return mobile_error(error),
@@ -598,19 +655,23 @@ impl AppRuntime {
         &self,
         device: &PairedDevice,
         command: &CommandRequest,
+        room: RoomStamp,
     ) -> Result<AppSnapshot, MobileError> {
-        let capabilities = device.capabilities;
-        match command.action.as_str() {
-            "play" => {
-                require(capabilities, Capability::ControlPlayback)?;
-                Ok(self.resume_playback())
-            }
-            "pause" => {
-                require(capabilities, Capability::ControlPlayback)?;
-                Ok(self.pause_playback())
-            }
-            "seek" => {
-                require(capabilities, Capability::ControlPlayback)?;
+        let action = MobileAction::parse(&command.action)?;
+        require(device.capabilities, action.capability())?;
+        // M16B R-04 / MP-083: the check above reads the device as it was when
+        // the request arrived. Re-read it here, immediately before anything is
+        // applied, so a capability narrowed or a device revoked inside that
+        // window cannot be spent by the request already in flight.
+        self.recheck_mobile_command(
+            device,
+            action.capability(),
+            action.acts_on_room().then_some(room),
+        )?;
+        match action {
+            MobileAction::Play => Ok(self.resume_playback()),
+            MobileAction::Pause => Ok(self.pause_playback()),
+            MobileAction::Seek => {
                 let delta = command
                     .delta_ms
                     .clamp(-MAX_SEEK_DELTA_MS, MAX_SEEK_DELTA_MS);
@@ -622,8 +683,7 @@ impl AppRuntime {
                 }
                 Ok(self.seek_relative(delta))
             }
-            "chat" => {
-                require(capabilities, Capability::SendChat)?;
+            MobileAction::Chat => {
                 let body = command.text.trim().to_string();
                 if body.is_empty() {
                     return Err(MobileError::with_message(
@@ -635,8 +695,7 @@ impl AppRuntime {
                     MobileError::with_message(ErrorCode::RoomRefused, reason.to_string())
                 })
             }
-            "react" => {
-                require(capabilities, Capability::React)?;
+            MobileAction::React => {
                 let reaction = command.text.trim().to_string();
                 if reaction.is_empty() {
                     return Err(MobileError::with_message(
@@ -648,8 +707,7 @@ impl AppRuntime {
                     MobileError::with_message(ErrorCode::RoomRefused, reason.to_string())
                 })
             }
-            "watchlist.watched" => {
-                require(capabilities, Capability::Watchlist)?;
+            MobileAction::WatchlistWatched => {
                 if command.entry_id.trim().is_empty() {
                     return Err(MobileError::with_message(
                         ErrorCode::BadRequest,
@@ -662,11 +720,52 @@ impl AppRuntime {
                         MobileError::with_message(ErrorCode::RoomRefused, reason.to_string())
                     })
             }
-            other => Err(MobileError::with_message(
-                ErrorCode::BadRequest,
-                format!("Unknown action \"{other}\"."),
-            )),
         }
+    }
+
+    /// The room a command arriving now would be authorized against.
+    fn mobile_room_stamp(&self) -> RoomStamp {
+        RoomStamp(self.lock().session_generation)
+    }
+
+    /// Re-read the facts the authorization decision rested on, immediately
+    /// before the side effect runs.
+    ///
+    /// Authorization is decided when the request arrives — the device row is
+    /// read by [`Self::authenticate_mobile`] and its capabilities checked
+    /// against the action. The side effect runs after the body is parsed. The
+    /// desktop can narrow that device, revoke it, or leave the room in that
+    /// window, and a request that was allowed a moment ago must not act on the
+    /// state it no longer has.
+    fn recheck_mobile_command(
+        &self,
+        device: &PairedDevice,
+        capability: Capability,
+        room: Option<RoomStamp>,
+    ) -> Result<(), MobileError> {
+        // The lock is released before SQLite is touched: the runtime lock is
+        // held by every other task in the room.
+        let (db, generation) = {
+            let state = self.lock();
+            (state.db.clone(), state.session_generation)
+        };
+        let db = db.ok_or_else(|| MobileError::new(ErrorCode::RoomRefused))?;
+        // Revocation deletes the row, so a device that is gone has none. The
+        // list is bounded by MAX_DEVICES, so this stays a small read.
+        let current = db
+            .list_mobile_devices()
+            .map_err(|_| MobileError::new(ErrorCode::RoomRefused))?
+            .into_iter()
+            .find(|row| row.device_id == device.device_id)
+            .ok_or_else(|| MobileError::new(ErrorCode::Unauthorized))?;
+        require(current.capabilities, capability)?;
+        if room.is_some_and(|stamp| stamp.0 != generation) {
+            return Err(MobileError::with_message(
+                ErrorCode::RoomRefused,
+                "The room changed before this command was applied.",
+            ));
+        }
+        Ok(())
     }
 
     /// Turn a bearer token into a device, and keep its `last_seen` fresh so the
@@ -1391,5 +1490,235 @@ mod tests {
             403
         );
         runtime.mobile_stop();
+    }
+
+    // M16B R-04: the lifecycle of one command, driven deterministically.
+    //
+    // These tests never open a socket and never use a real credential: the
+    // device row is written straight into the in-memory database and the
+    // token exists only inside this process, so the window between "the
+    // request was authorized" and "the side effect runs" can be opened on
+    // purpose instead of raced for.
+
+    /// A paired phone with no server: a synthetic row and an in-process token.
+    fn paired_phone(runtime: &AppRuntime, capabilities: u8) -> (String, PairedDevice) {
+        let token = "test-token-command-lifecycle";
+        let now = wall_now_ms();
+        let device = PairedDevice {
+            device_id: "dev-lifecycle".to_string(),
+            name: "Test Phone".to_string(),
+            platform: "iOS".to_string(),
+            token_hash: crate::mobile::token_hash(token),
+            capabilities,
+            created_at_ms: now,
+            last_seen_at_ms: now,
+        };
+        runtime
+            .lock()
+            .db
+            .as_ref()
+            .expect("db")
+            .upsert_mobile_device(&device)
+            .expect("device stored");
+        (token.to_string(), device)
+    }
+
+    fn command_request(token: &str, body: serde_json::Value) -> Request {
+        Request {
+            method: "POST".to_string(),
+            path: "/api/command".to_string(),
+            query: Vec::new(),
+            headers: vec![("authorization".to_string(), format!("Bearer {token}"))],
+            body: body.to_string().into_bytes(),
+        }
+    }
+
+    fn status_of(response: &[u8]) -> u16 {
+        String::from_utf8_lossy(response)
+            .split(' ')
+            .nth(1)
+            .and_then(|value| value.parse::<u16>().ok())
+            .unwrap_or(0)
+    }
+
+    fn body_of(response: &[u8]) -> serde_json::Value {
+        let text = String::from_utf8_lossy(response);
+        let (_, body) = text.split_once("\r\n\r\n").expect("a body");
+        serde_json::from_str(body).expect("json body")
+    }
+
+    fn chat_command(text: &str) -> CommandRequest {
+        CommandRequest {
+            action: "chat".to_string(),
+            delta_ms: 0,
+            text: text.to_string(),
+            entry_id: String::new(),
+            watched: false,
+        }
+    }
+
+    #[test]
+    fn an_authorized_command_still_applies_through_the_real_path() {
+        let runtime = runtime_with_db();
+        let (token, _) = paired_phone(&runtime, Capability::default_grant());
+
+        // The production path end to end, minus the socket: authenticate,
+        // stamp the room, dispatch.
+        let response = runtime.command_from_mobile(&command_request(
+            &token,
+            json!({ "action": "chat", "text": "starting in five" }),
+        ));
+
+        assert_eq!(
+            status_of(&response),
+            200,
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        assert_eq!(body_of(&response)["state"]["device"]["id"], "dev-lifecycle");
+        let chat = runtime.snapshot().chat;
+        assert_eq!(chat.len(), 1);
+        assert_eq!(chat[0].body, "starting in five");
+    }
+
+    #[test]
+    fn a_capability_withdrawn_mid_command_applies_nothing() {
+        let runtime = runtime_with_db();
+        let (token, device) = paired_phone(&runtime, Capability::default_grant());
+        let request = command_request(&token, json!({ "action": "chat", "text": "are you there" }));
+
+        // The request arrives and is authorized against the row as it is now.
+        let authorized = runtime
+            .authenticate_mobile(&request)
+            .expect("authenticated");
+        let room = runtime.mobile_room_stamp();
+        let command = chat_command("are you there");
+
+        // The desktop narrows this phone before the side effect runs.
+        runtime
+            .mobile_set_device_capabilities(&device.device_id, vec![Capability::ViewRoom])
+            .expect("narrowed");
+
+        let outcome = runtime.dispatch_mobile_command(&authorized, &command, room);
+        let error = outcome.expect_err("a withdrawn capability must refuse");
+        assert_eq!(error.code, ErrorCode::CapabilityDenied, "{}", error.message);
+        assert!(
+            runtime.snapshot().chat.is_empty(),
+            "the pending message must not reach the room"
+        );
+
+        // Put the capability back: the same request shape works again, so the
+        // empty room above is the refusal and not a broken command.
+        runtime
+            .mobile_set_device_capabilities(
+                &device.device_id,
+                vec![Capability::ViewRoom, Capability::SendChat],
+            )
+            .expect("granted");
+        let response = runtime.command_from_mobile(&request);
+        assert_eq!(
+            status_of(&response),
+            200,
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        assert_eq!(runtime.snapshot().chat.len(), 1);
+    }
+
+    #[test]
+    fn a_revoked_device_cannot_finish_a_command_it_started() {
+        let runtime = runtime_with_db();
+        let (token, device) = paired_phone(&runtime, Capability::default_grant());
+        let request = command_request(&token, json!({ "action": "chat", "text": "hello" }));
+
+        let authorized = runtime
+            .authenticate_mobile(&request)
+            .expect("authenticated");
+        let room = runtime.mobile_room_stamp();
+        let command = chat_command("hello");
+
+        // Remove access, the way the desktop's Revoke button does.
+        runtime
+            .mobile_revoke_device(&device.device_id)
+            .expect("revoked");
+
+        let outcome = runtime.dispatch_mobile_command(&authorized, &command, room);
+        let error = outcome.expect_err("a revoked device must refuse");
+        assert_eq!(error.code, ErrorCode::Unauthorized, "{}", error.message);
+        assert!(runtime.snapshot().chat.is_empty());
+    }
+
+    #[test]
+    fn a_command_that_outlives_its_room_applies_nothing() {
+        let runtime = runtime_with_db();
+        let (token, _device) = paired_phone(&runtime, Capability::default_grant());
+        let request = command_request(&token, json!({ "action": "chat", "text": "wait for me" }));
+
+        let authorized = runtime
+            .authenticate_mobile(&request)
+            .expect("authenticated");
+        let room = runtime.mobile_room_stamp();
+
+        // The party ends while the command is in flight. `leave_party` is the
+        // real teardown: it bumps the session generation and clears the room.
+        runtime.leave_party();
+        assert_ne!(
+            runtime.mobile_room_stamp(),
+            room,
+            "leaving must move the generation"
+        );
+
+        let outcome =
+            runtime.dispatch_mobile_command(&authorized, &chat_command("wait for me"), room);
+        let error = outcome.expect_err("a finished room must refuse the command");
+        assert_eq!(error.code, ErrorCode::RoomRefused, "{}", error.message);
+        assert_eq!(
+            error.message,
+            "The room changed before this command was applied."
+        );
+        assert!(
+            runtime.snapshot().chat.is_empty(),
+            "a message must not be written into the room that just ended"
+        );
+
+        // A command authorized against the current generation still works.
+        let response = runtime.command_from_mobile(&request);
+        assert_eq!(
+            status_of(&response),
+            200,
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        assert_eq!(runtime.snapshot().chat.len(), 1);
+    }
+
+    #[test]
+    fn a_transport_command_from_a_finished_room_leaves_the_runtime_untouched() {
+        let runtime = runtime_with_db();
+        let (token, _device) = paired_phone(&runtime, Capability::default_grant());
+        let command = CommandRequest {
+            action: "seek".to_string(),
+            delta_ms: 5_000,
+            text: String::new(),
+            entry_id: String::new(),
+            watched: false,
+        };
+        let request = command_request(&token, json!({ "action": "seek", "deltaMs": 5_000 }));
+
+        let authorized = runtime
+            .authenticate_mobile(&request)
+            .expect("authenticated");
+        let room = runtime.mobile_room_stamp();
+        runtime.leave_party();
+
+        let outcome = runtime.dispatch_mobile_command(&authorized, &command, room);
+        let error = outcome.expect_err("a finished room must refuse the command");
+        assert_eq!(error.code, ErrorCode::RoomRefused, "{}", error.message);
+
+        // The runtime never saw the seek: no position, no refusal of its own.
+        let state = runtime.lock();
+        assert_eq!(state.sync.position_ms, 0);
+        assert!(state.error.is_none(), "{:?}", state.error);
+        assert!(state.pending_operation_id.is_none());
     }
 }
