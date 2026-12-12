@@ -94,7 +94,7 @@ point" column names the command or UI control a person actually reaches.
 ## 4. IPC command coverage
 
 159 commands are registered in `src-tauri/src/lib.rs`. Every command the
-frontend invokes is registered (no dangling `invoke` names). Seven registered
+frontend invokes is registered (no dangling `invoke` names). Five registered
 commands have **no frontend caller** and no Rust-internal caller; they are
 reachable only by hand-crafted IPC:
 
@@ -105,12 +105,11 @@ reachable only by hand-crafted IPC:
 | `update_schedule_media` | swap the scheduled film | unreachable |
 | `update_schedule_preload` | change preload policy | unreachable |
 | `delete_schedule` | delete a schedule | **a user cannot delete a scheduled party** |
-| `remove_party_member` | host removes a guest | **group management missing** |
-| `set_party_uplink_bps` | cap host upload | **bandwidth cap missing** |
 
 These are recorded as PARTIALLY IMPLEMENTED in R-031 and as open items in
-`ISSUE_REGISTER.md` (MP-068, MP-069). No frontend control was found whose
-backend behaviour is absent.
+`ISSUE_REGISTER.md` (MP-068). No frontend control was found whose backend
+behaviour is absent. `remove_party_member` and `set_party_uplink_bps` were wired
+in M19B (`ParticipantRoster`, `PartyCapacityPanel`), closing MP-069 and R-184.
 
 ## 5. M19A closure (social, watchlist, history, episodic playback)
 
@@ -136,6 +135,8 @@ run in this repository; nothing here rests on a two-physical-device run.
 | R-181 | Watchlist add, remove, vote, mark watched converge after reconnect and restart | M9B | watchlist screen | signed merge with tombstones and per-voter votes | Offline edits converge; deletions propagate | `social::tests::two_devices_that_edited_offline_converge_after_one_exchange`, `social::history::a_tombstone_still_travels_so_a_deletion_reaches_peers`, `watchlist_mutations_round_trip_through_storage`, `storage::social::recommendations_round_trip_with_their_votes` | none | AUTOMATED-ONLY | — | M19A |
 | R-182 | Continue-watching resumes the right source and position without reopening private URLs | M9B | home resume rail | resume rows store position and a private-ref decision; a credential-bearing link is never auto-reopened | The user re-chooses rather than silently reopening a signed URL | `continue_watching` module tests | none | AUTOMATED-ONLY | — | M19A |
 | R-183 | A schedule can be created from the shared watchlist | M9B/M19A | watchlist row → schedule form | the tapped entry pre-fills the form and beats the active party's film (`MP-091`) | The scheduled movie is the one the user tapped | `watchlistContracts.test.ts` "M19A — a watchlist entry pre-fills the schedule form" (source contract) | none | AUTOMATED-ONLY | the schedule screen needs the Tauri runtime, so the browser check sees the web-build gate | M19A |
+
+| R-184 | A group party seats, shows and controls every participant | M19B | Lobby roster, ready-check roster, cinema roster overlay, capacity panel | `ParticipantRoster`, `PartyCapacityPanel`, `GroupRosterOverlay` over `snapshot.participants`; `remove_party_member`, `set_party_uplink_bps`; the N-ary gate projects the roster onto the coordinator | Every seated device is one row with its own connection, readiness, buffer and role; the host removes one member without ending the party; capacity names measured/configured/conservative provenance and the limiting factor | `m13_group_runtime` group tests (36), `p2Contracts.test.ts` "M19B — the party roster is every seated device" | none | AUTOMATED-ONLY | three-plus devices in one live room, real uplink measurement during a group stream, UI render at 390/1280 | M19B |
 
 ## 6. Physical evidence index
 
