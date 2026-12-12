@@ -12,7 +12,7 @@ working, on a named OS and date, with the failure half also handled.
 | Chrome (user's own profile) | NOT SUPPORTED by design | Managed profiles isolate provider state; sharing a profile would couple sync to the user's logins. |
 | Edge / Brave / Chromium forks | NOT IMPLEMENTED | MV3 extension would likely work, native-messaging host registration is Chrome-specific today. |
 | Firefox | NOT IMPLEMENTED | Different extension model. |
-| **Safari** | **PARTIALLY IMPLEMENTED — never built or loaded** | `safari/` and `scripts/make-safari-extension.sh` exist, but no Safari build has been produced or driven in a session. The owner decision is to support Safari and existing authorized sessions, so this is a target, not a claim: do not advertise Safari control until PV-H records a real build and load. Other browsers stay refused. |
+| **Safari** | **PARTIALLY IMPLEMENTED — sources compile; never built, loaded or paired** | `safari/` and `scripts/make-safari-extension.sh` exist. M18B found and fixed two compile-blocking defects in the bridge (MP-094) and a packaging defect that built the converter's template app without our entitlements (MP-095); both Swift sources now type-check against macOS 27.2 SDK and the packaging logic was exercised against a stubbed converter/`xcodebuild`. No real build, load, enablement, permission prompt or pairing has happened — this machine has Command Line Tools only, and Xcode is the owner action (`docs/M18B_REPORT.md` §2). Do not advertise Safari control until PV-H records a real build and load. |
 
 ## Providers
 

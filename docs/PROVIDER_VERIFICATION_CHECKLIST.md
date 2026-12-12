@@ -102,6 +102,7 @@ Same rows as above, plus:
 | 2026-10-26 | Netflix / Prime Video / JioHotstar rows | Not run — no authorized provider session exists on this machine. Every S row is blocked, not passed. |
 | 2026-12-10 | M5B rows S17–S18 (content replacement, manual sync mode) | Not run — still no authorized provider session. Both behaviours are unit-tested only; they are recorded as `AUTOMATED-ONLY`, never as live evidence. |
 | 2026-12-10 | M5B rows S19–S20 (access restriction, per-participant sessions) | Not run — still no authorized provider session. `cargo test --lib -- providers::` passed 122/0; recorded as `AUTOMATED-ONLY`. |
+| 2026-12-12 | M18B review of S17–S20, Y1–Y3, P1–P6 (no live run; code and automated halves only) | Not run live. No provider account was signed in to, no installed browser was launched on this Mac, and no second device exists. `cargo test --lib` 1266 passed / 0 failed / 15 ignored keeps the automated halves green; every live row stays BLOCKED with its reason. Return-to-automatic sync is now recorded as verified at the flag and policy level only (`MP-097`, `docs/M18B_REPORT.md` §5). |
 | 2026-10-26 | In-app IFrame player (P1–P4) | Not re-run today; see `YOUTUBE_PLAYER_BATCH5_REPORT.md` for the automated coverage and the live runs recorded there. P5 still needs two devices; P6 still needs Windows. |
 
 ## What must never be recorded as a pass
