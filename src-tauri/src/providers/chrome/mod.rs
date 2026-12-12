@@ -476,7 +476,7 @@ impl CdpPageSession {
         }
         Ok(())
     }
-    fn connect(web_socket_url: &str) -> Result<Self, ManagedChromeError> {
+    pub(crate) fn connect(web_socket_url: &str) -> Result<Self, ManagedChromeError> {
         let (host, port, path) = parse_ws_url(web_socket_url)?;
         if host != CDP_BIND_HOST && host != "localhost" {
             return Err(ManagedChromeError::NonLocalCdpBind);
@@ -645,7 +645,7 @@ fn version_matches_endpoint(body: &str, port: u16, browser_path: &str) -> bool {
         })
 }
 
-fn fetch_targets(port: u16) -> Result<Vec<CdpTarget>, ManagedChromeError> {
+pub(crate) fn fetch_targets(port: u16) -> Result<Vec<CdpTarget>, ManagedChromeError> {
     let body = http_get(port, "/json/list")?;
     let value: serde_json::Value =
         serde_json::from_str(&body).map_err(|_| ManagedChromeError::MalformedCdpResponse)?;

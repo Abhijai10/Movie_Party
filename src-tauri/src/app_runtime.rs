@@ -679,6 +679,13 @@ struct AppRuntimeState {
     client: Option<QuicClient>,
     room_state: RoomState,
     sync_coordinator: Arc<Mutex<LocalSyncCoordinator>>,
+    /// M18A: the guest's negotiated view of the host's generic website source.
+    generic_guest: crate::providers::generic_source::GenericSourceLifecycle,
+    /// M18A: bumps whenever the host's generic page, media element or URL
+    /// changes, so a command measured against the old element is refused.
+    generic_source_generation: u64,
+    /// M18A: the element token the published generation was measured against.
+    generic_source_token: Option<String>,
     local_participant: ParticipantSnapshot,
     /// M13: everyone else in the room, in join order. V1 kept a single
     /// `Option<ParticipantSnapshot>` because the transport seated one guest;
@@ -1204,6 +1211,11 @@ impl AppRuntime {
                     share_policy: crate::social::SharePolicy::default(),
                     room_state: RoomState::Created,
                     sync_coordinator: Arc::new(Mutex::new(LocalSyncCoordinator::new())),
+                    generic_guest: crate::providers::generic_source::GenericSourceLifecycle::new(
+                        "",
+                    ),
+                    generic_source_generation: 0,
+                    generic_source_token: None,
                     local_participant: ParticipantSnapshot {
                         id: identity.device_id.clone(),
                         display_name,
@@ -9933,7 +9945,9 @@ fn snapshot_from_state(state: &AppRuntimeState) -> AppSnapshot {
         provider: {
             let mut provider = state.provider.clone();
             if provider.mode == "GENERIC_LINK" {
-                provider.generic_media = Some(state.generic_media.clone());
+                let mut media = state.generic_media.clone();
+                media.negotiation = Some(state.generic_guest.view(media.source.as_ref()));
+                provider.generic_media = Some(media);
             }
             provider
         },

@@ -172,6 +172,11 @@ pub enum MessageType {
     ProviderSelectionGet = 225,
     ProviderSelectionAck = 226,
     ProviderPlayback = 227,
+    /// M18A: the guest asks for the host's generic website source descriptor.
+    GenericSourceGet = 228,
+    /// M18A: the host answers with a versioned descriptor, or nothing when it
+    /// has not published one.
+    GenericSource = 229,
 
     // Errors
     Error = 250,
@@ -248,6 +253,8 @@ impl MessageType {
             225 => Some(Self::ProviderSelectionGet),
             226 => Some(Self::ProviderSelectionAck),
             227 => Some(Self::ProviderPlayback),
+            228 => Some(Self::GenericSourceGet),
+            229 => Some(Self::GenericSource),
             240 => Some(Self::WatchlistSync),
             250 => Some(Self::Error),
             _ => None,
@@ -414,6 +421,8 @@ mod tests {
             MessageType::ProviderSelectionGet,
             MessageType::ProviderSelectionAck,
             MessageType::ProviderPlayback,
+            MessageType::GenericSourceGet,
+            MessageType::GenericSource,
             MessageType::Error,
         ]
     }
@@ -457,7 +466,7 @@ mod tests {
                 *variant as u16
             );
         }
-        assert_eq!(all.len(), 65);
+        assert_eq!(all.len(), 67);
     }
 
     #[test]
@@ -495,7 +504,7 @@ mod tests {
             199,
             205,
             219,
-            228,
+            230,
             249,
             251,
             u16::MAX,

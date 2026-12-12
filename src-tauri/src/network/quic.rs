@@ -194,6 +194,12 @@ pub enum ClientRequest {
         seq: u64,
         sender: String,
     },
+    /// M18A: the guest asks for the host's generic website source descriptor.
+    /// A peer that predates this asks nothing and is simply never sent one.
+    GenericSourceGet {
+        seq: u64,
+        sender: String,
+    },
     ProviderSelectionAck {
         seq: u64,
         sender: String,
@@ -340,6 +346,11 @@ pub enum ClientRequest {
 pub enum ServerResponse {
     ProviderSelectionSnapshot {
         descriptor: ProviderRoomDescriptor,
+    },
+    /// M18A: the host's generic website source, or nothing when it has not
+    /// published one for this room.
+    GenericSourceSnapshot {
+        descriptor: Option<crate::providers::generic_source::GenericSourceDescriptor>,
     },
     ProviderSelectionAckResult {
         accepted: bool,
@@ -1341,6 +1352,22 @@ impl QuicClient {
             _ => Err(QuicError::UnexpectedResponse),
         }
     }
+
+    /// M18A: fetch the host's generic website source descriptor.
+    pub async fn generic_source(
+        &self,
+    ) -> Result<Option<crate::providers::generic_source::GenericSourceDescriptor>, QuicError> {
+        match self
+            .send_control(ClientRequest::GenericSourceGet {
+                seq: self.next_seq(),
+                sender: self.identity.device_id.clone(),
+            })
+            .await?
+        {
+            ServerResponse::GenericSourceSnapshot { descriptor } => Ok(descriptor),
+            _ => Err(QuicError::UnexpectedResponse),
+        }
+    }
     pub async fn acknowledge_provider(
         &self,
         acknowledgement: SelectionAck,
@@ -2309,6 +2336,19 @@ async fn handle_request(
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .descriptor
+                        .clone(),
+                },
+                Err(code) => ServerResponse::AuthReject { code },
+            }
+        }
+        ClientRequest::GenericSourceGet { seq, sender } => {
+            match validate_provider_sequence(&session, &sender, seq) {
+                Ok(()) => ServerResponse::GenericSourceSnapshot {
+                    descriptor: authorization
+                        .provider_room
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .generic_source
                         .clone(),
                 },
                 Err(code) => ServerResponse::AuthReject { code },

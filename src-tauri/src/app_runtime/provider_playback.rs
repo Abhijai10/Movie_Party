@@ -876,6 +876,10 @@ fn play_deadline_valid(deadline: Option<Instant>, now: Instant) -> bool {
 use crate::providers::generic::{
     DiscoveryOutcome, GenericMediaPhase, MediaCandidate, MediaCapabilities,
 };
+use crate::providers::generic_source::{
+    website_support, GenericSourceDescriptor, GenericSourceError, GenericSourcePhase,
+    GuestObservation, Negotiation, SafeDestination, SourceFacts, SourceProbe,
+};
 
 impl AppRuntime {
     /// One discovery pass against the live generic page.
@@ -920,6 +924,7 @@ impl AppRuntime {
             return snapshot_from_state(&state);
         };
 
+        let previous_token = self.lock().generic_media.selected.clone();
         let outcome = {
             let mut state = self.lock();
             state.generic_media.apply_discovery(discovery)
@@ -945,7 +950,28 @@ impl AppRuntime {
             }
         }
 
+        let replaced = previous_token.is_some()
+            && previous_token != self.lock().generic_media.selected
+            && !Self::is_host_role(&self.lock());
+        if replaced {
+            self.guest_source_changed();
+        }
+        self.after_generic_page_changed();
         self.snapshot()
+    }
+
+    /// Keep the negotiated source in step with whichever side just changed:
+    /// the host republishes its descriptor, the guest re-measures its own page.
+    fn after_generic_page_changed(&self) {
+        let is_host = {
+            let state = self.lock();
+            Self::is_host_role(&state)
+        };
+        if is_host {
+            self.publish_generic_source();
+        } else {
+            self.observe_guest_generic_source();
+        }
     }
 
     /// The user's explicit choice among ambiguous candidates.
@@ -978,9 +1004,12 @@ impl AppRuntime {
 
         match self.probe_generic_capabilities(&candidate.token) {
             Some(capabilities) => {
-                let mut state = self.lock();
-                Self::apply_generic_selection(&mut state, candidate, capabilities);
-                snapshot_from_state(&state)
+                {
+                    let mut state = self.lock();
+                    Self::apply_generic_selection(&mut state, candidate, capabilities);
+                }
+                self.after_generic_page_changed();
+                self.snapshot()
             }
             None => {
                 let mut state = self.lock();
@@ -1005,6 +1034,185 @@ impl AppRuntime {
             Some(limitation) => format!("PLAYBACK_READY · {limitation}"),
             None => "PLAYBACK_READY · page media selected".to_string(),
         };
+    }
+
+    // ── M18A: generic website source negotiation ────────────────────────────
+
+    /// Host: describe the page it selected for the guest to compare against.
+    ///
+    /// The descriptor is rebuilt from the live page every time, and its
+    /// generation only advances when the page, its stable identifier or the
+    /// selected element actually changed. It is stored in the room authority the
+    /// authenticated QUIC handler serves, so it can never outlive the room.
+    pub fn publish_generic_source(&self) -> Option<GenericSourceDescriptor> {
+        let (mode, room, token, capabilities) = {
+            let state = self.lock();
+            (
+                state.provider.mode.clone(),
+                state.credentials.as_ref().map(|c| c.room_id.clone()),
+                state.generic_media.selected.clone(),
+                state.generic_media.capabilities.unwrap_or_default(),
+            )
+        };
+        if mode != "GENERIC_LINK" {
+            return None;
+        }
+        let token = token?;
+        let room = room?;
+        let probe = self.probe_generic_source(&token, 0)?;
+        let destination = SafeDestination::parse(&probe.facts.url).ok()?;
+        let fingerprint = probe.facts.fingerprint();
+
+        let mut state = self.lock();
+        if state.provider.mode != "GENERIC_LINK" {
+            return None;
+        }
+        let changed = state.generic_source_token.as_deref() != Some(token.as_str())
+            || state
+                .generic_media
+                .source
+                .as_ref()
+                .map_or(true, |previous| {
+                    previous.fingerprint != fingerprint || previous.destination != destination
+                });
+        if changed {
+            state.generic_source_generation = state.generic_source_generation.saturating_add(1);
+        }
+        let generation = state.generic_source_generation.max(1);
+        state.generic_source_token = Some(token);
+        let manual_sync = !(capabilities.play_pause && capabilities.seekable);
+        let facts = SourceFacts {
+            generation,
+            ..probe.facts.clone()
+        };
+        let descriptor =
+            GenericSourceDescriptor::new(&room, &facts, capabilities, manual_sync).ok()?;
+        state.generic_media.source = Some(descriptor.clone());
+        state.generic_media.website =
+            Some(crate::providers::generic_source::website_support(&probe));
+        {
+            let mut authority = state
+                .provider_room
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            authority.generic_source = Some(descriptor.clone());
+        }
+        Some(descriptor)
+    }
+
+    /// Guest: the host's descriptor arrived over the authenticated room channel.
+    pub fn receive_generic_source(&self, descriptor: GenericSourceDescriptor) -> AppSnapshot {
+        let mut state = self.lock();
+        if state.provider.mode != "GENERIC_LINK" {
+            return snapshot_from_state(&state);
+        }
+        let mut lifecycle = state.generic_guest.clone();
+        lifecycle.bind_room(&descriptor.room_id);
+        if lifecycle.offer(&descriptor).is_ok() {
+            state.generic_guest = lifecycle;
+            state.generic_media.source = Some(descriptor);
+        }
+        snapshot_from_state(&state)
+    }
+
+    /// Guest: explicit approval to inspect the page it already has open and to
+    /// follow the host. Nothing about the guest's page is driven before this.
+    pub fn approve_generic_source(&self, generation: u64) -> AppSnapshot {
+        {
+            let mut state = self.lock();
+            let mut lifecycle = state.generic_guest.clone();
+            lifecycle.bind_room(
+                &state
+                    .generic_media
+                    .source
+                    .as_ref()
+                    .map(|source| source.room_id.clone())
+                    .unwrap_or_default(),
+            );
+            if generation != lifecycle.generation {
+                lifecycle.reason = Some(GenericSourceError::StaleGeneration);
+            } else if let Err(error) = lifecycle.approve_open() {
+                lifecycle.reason = Some(error);
+            }
+            state.generic_guest = lifecycle;
+        }
+        self.observe_guest_generic_source();
+        self.snapshot()
+    }
+
+    /// Guest: answer the metadata-match prompt. A known mismatch is refused by
+    /// the lifecycle, not merely hidden in the UI.
+    pub fn confirm_generic_source(&self, generation: u64) -> AppSnapshot {
+        {
+            let mut state = self.lock();
+            let mut lifecycle = state.generic_guest.clone();
+            if lifecycle.generation != generation {
+                lifecycle.reason = Some(GenericSourceError::StaleGeneration);
+            } else if let Err(error) = lifecycle.confirm_metadata() {
+                lifecycle.reason = Some(error);
+            }
+            state.generic_guest = lifecycle;
+        }
+        self.snapshot()
+    }
+
+    /// Re-measure the guest's own page against the host's descriptor.
+    fn observe_guest_generic_source(&self) -> Option<Negotiation> {
+        let (host, token, approved) = {
+            let state = self.lock();
+            (
+                state.generic_media.source.clone(),
+                state.generic_media.selected.clone(),
+                state.generic_guest.opened_by_guest,
+            )
+        };
+        let host = host?;
+        if !approved {
+            return None;
+        }
+        let probe =
+            self.probe_generic_source(token.as_deref().unwrap_or_default(), host.generation)?;
+        let capabilities = token
+            .as_deref()
+            .and_then(|token| self.probe_generic_capabilities(token))
+            .unwrap_or_default();
+        let observation = GuestObservation {
+            destination: SafeDestination::parse(&probe.facts.url).ok(),
+            fingerprint: probe.facts.fingerprint(),
+            title: probe.facts.title.clone(),
+            duration_ms: probe.facts.duration_ms,
+            live: probe.facts.live,
+            player: Some(capabilities),
+        };
+        let mut state = self.lock();
+        let mut lifecycle = state.generic_guest.clone();
+        let result = lifecycle.observe(&host, &observation).ok();
+        state.generic_guest = lifecycle;
+        state.generic_media.website = Some(website_support(&probe));
+        result
+    }
+
+    /// Notice that the guest's own element changed under us, so the next
+    /// command cannot land on replacement media.
+    fn guest_source_changed(&self) {
+        let mut state = self.lock();
+        if state.generic_guest.phase == GenericSourcePhase::Idle {
+            return;
+        }
+        let mut lifecycle = state.generic_guest.clone();
+        lifecycle.guest_media_changed();
+        state.generic_guest = lifecycle;
+    }
+
+    fn probe_generic_source(&self, token: &str, generation: u64) -> Option<SourceProbe> {
+        let response = self
+            .with_generic_page(|page| {
+                let command = crate::providers::generic::GenericProviderAdapter
+                    .source_facts(page.next_command_id(), token);
+                page.execute(&command)
+            })
+            .ok()?;
+        SourceProbe::from_wire(&response["result"]["value"], generation)
     }
 
     fn probe_generic_capabilities(&self, token: &str) -> Option<MediaCapabilities> {

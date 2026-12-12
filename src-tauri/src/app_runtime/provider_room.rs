@@ -410,6 +410,15 @@ impl AppRuntime {
                     if source_current {
                         runtime.open_guest_provider_if_needed(&room_id).await;
                         runtime.observe_room_provider(&room_id).await;
+                        // M18A: a generic (non-subscription) room has no provider
+                        // selection; the host's versioned page descriptor is the
+                        // whole negotiation, and the guest judges it itself.
+                        if let Ok(Ok(Some(descriptor))) =
+                            tokio::time::timeout(Duration::from_secs(5), client.generic_source())
+                                .await
+                        {
+                            runtime.receive_generic_source(descriptor);
+                        }
                     }
                     let ack = runtime.lock().guest_provider.current_ack();
                     if let Some(ack) = ack {

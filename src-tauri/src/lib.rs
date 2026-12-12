@@ -200,6 +200,9 @@ pub fn run() {
             launch_generic_link,
             discover_generic_media,
             select_generic_media,
+            approve_generic_source,
+            confirm_generic_source,
+            publish_generic_source,
             open_provider_browser,
             check_provider_status,
             navigate_provider_title,
@@ -1592,6 +1595,36 @@ fn select_generic_media(
     token: String,
 ) -> app_runtime::AppSnapshot {
     runtime.select_generic_media(token)
+}
+
+/// M18A: the guest agrees to inspect the page it already has open and to follow
+/// the host. Nothing on the guest's page is driven before this call.
+#[tauri::command]
+fn approve_generic_source(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    generation: u64,
+) -> app_runtime::AppSnapshot {
+    runtime.approve_generic_source(generation)
+}
+
+/// M18A: the guest answers a metadata-match prompt. A known mismatch is refused
+/// in the state machine, not only in the UI.
+#[tauri::command]
+fn confirm_generic_source(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    generation: u64,
+) -> app_runtime::AppSnapshot {
+    runtime.confirm_generic_source(generation)
+}
+
+/// M18A: the host republishes its page descriptor (after a reload, a navigation
+/// or an element swap) with a new generation.
+#[tauri::command]
+fn publish_generic_source(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> app_runtime::AppSnapshot {
+    runtime.publish_generic_source();
+    runtime.snapshot()
 }
 
 #[tauri::command]

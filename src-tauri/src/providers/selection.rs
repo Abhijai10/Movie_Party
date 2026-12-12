@@ -234,6 +234,10 @@ pub struct ProviderRoomAuthority {
     pub acknowledged_at: Option<std::time::Instant>,
     pub peer_version: Option<u16>,
     pub peer_connected: bool,
+    /// M18A: the descriptor this host published for a generic (non-subscription)
+    /// page. Kept in the authority that already carries room-scoped state so a
+    /// descriptor can never outlive the room it was measured in.
+    pub generic_source: Option<super::generic_source::GenericSourceDescriptor>,
 }
 impl Default for ProviderRoomAuthority {
     fn default() -> Self {
@@ -251,6 +255,7 @@ impl Default for ProviderRoomAuthority {
             acknowledged_at: None,
             peer_version: None,
             peer_connected: false,
+            generic_source: None,
         }
     }
 }
