@@ -8198,10 +8198,12 @@ impl AppRuntime {
     pub fn attach_native_video_surface(&self, surface_handle: usize) -> AppSnapshot {
         let mut state = self.lock();
         let Some(player) = state.player.clone() else {
-            Self::set_player_diagnostic_error(
-                &mut state,
-                "MP-MEDIA-008 no local player is available for this room".to_string(),
-            );
+            // The surface belongs to the view, not to one player. Remember it
+            // so a player opened later — the next episode after a transition —
+            // renders into the same place instead of starting headless at 0 ms
+            // (MP-098).
+            state.native_surface_handle = Some(surface_handle);
+            sync_room_snapshot(&mut state);
             return snapshot_from_state(&state);
         };
         let mut player = player
@@ -9284,6 +9286,17 @@ impl AppRuntime {
                         state.local_participant.media_ready = false;
                         Self::set_player_error(&mut state, Self::media_load_error_message(&e));
                     } else {
+                        // Cinema keeps its surface across an episode change; a
+                        // new player without it decodes no frames and stalls at
+                        // 0 ms (MP-098).
+                        if let Some(surface_handle) = state.native_surface_handle {
+                            if let Err(e) = player.attach_native_surface(surface_handle) {
+                                Self::set_player_error(
+                                    &mut state,
+                                    Self::media_command_error_message(&e),
+                                );
+                            }
+                        }
                         state.player_snapshot = PlayerSnapshot::from_player(&player);
                     }
                     state.player = Some(Arc::new(std::sync::Mutex::new(player)));
@@ -9295,6 +9308,17 @@ impl AppRuntime {
                         state.local_participant.media_ready = false;
                         Self::set_player_error(&mut state, Self::media_load_error_message(&e));
                     } else {
+                        // Cinema keeps its surface across an episode change; a
+                        // new player without it decodes no frames and stalls at
+                        // 0 ms (MP-098).
+                        if let Some(surface_handle) = state.native_surface_handle {
+                            if let Err(e) = player.attach_native_surface(surface_handle) {
+                                Self::set_player_error(
+                                    &mut state,
+                                    Self::media_command_error_message(&e),
+                                );
+                            }
+                        }
                         state.player_snapshot = PlayerSnapshot::from_player(&player);
                     }
                     state.player = Some(Arc::new(std::sync::Mutex::new(player)));
