@@ -271,7 +271,27 @@ pub fn merge_one(current: &Recommendation, incoming: &Recommendation) -> Recomme
         current.clone()
     };
     merged.votes = merge_votes(&current.votes, &incoming.votes);
+    // The proposing device's handle is never merged away: peers relay rows
+    // without one, and the proposer still has to be able to open its own file.
+    if merged.media_id.is_none() {
+        merged.media_id = current
+            .media_id
+            .clone()
+            .or_else(|| incoming.media_id.clone());
+    }
     merged
+}
+
+impl Recommendation {
+    /// This recommendation with the proposing device's private handle removed.
+    ///
+    /// Title, year, note and votes travel; a local path or provider handle does
+    /// not, because a peer has no way to use it and every way to misuse it.
+    pub fn redacted_for_peers(&self) -> Recommendation {
+        let mut shared = self.clone();
+        shared.media_id = None;
+        shared
+    }
 }
 
 /// Union of vote registers keyed by voter, newer stamp wins.

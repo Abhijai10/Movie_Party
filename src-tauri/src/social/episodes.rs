@@ -48,6 +48,12 @@ pub struct Episode {
     pub deleted: bool,
     pub updated_at_ms: i64,
     pub updated_by_device_id: String,
+    /// Short hash of `(source_kind, media_id)`, computed where the handle is
+    /// created. It is what a peer compares an announced episode against, so
+    /// the handle itself never has to leave the device that owns it. Older
+    /// rows carry `None` and can only be matched on metadata.
+    #[serde(default)]
+    pub source_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,6 +271,18 @@ impl EpisodePlaylist {
         self.updated_by_device_id = device_id.to_string();
         Ok(())
     }
+
+    /// This playlist as a peer may see it: every host-local handle removed.
+    ///
+    /// Titles, order, durations, watched flags and source fingerprints stay,
+    /// because those are the facts the room needs to play the same episodes.
+    pub fn redacted_for_peers(&self) -> EpisodePlaylist {
+        let mut shared = self.clone();
+        for item in &mut shared.items {
+            item.redact_for_peers();
+        }
+        shared
+    }
 }
 
 impl Episode {
@@ -313,14 +331,193 @@ fn build_episode(
         episode_id: uuid::Uuid::now_v7().to_string(),
         ordinal,
         title,
-        source_kind: input.source_kind,
-        media_id: input.media_id,
+        source_kind: input.source_kind.clone(),
+        media_id: input.media_id.clone(),
         duration_ms: input.duration_ms,
+        source_fingerprint: input
+            .media_id
+            .as_deref()
+            .map(|handle| fingerprint_source(&input.source_kind, handle)),
         watched: false,
         deleted: false,
         updated_at_ms: now_ms.max(1),
         updated_by_device_id: device_id.to_string(),
     })
+}
+
+/// The identity of the episode a host is about to load, as it travels.
+///
+/// The host's `media_id` never appears here: hashing `(source_kind, handle)`
+/// gives each participant something to compare without learning the host's
+/// private path. A peer that holds no fingerprint (an older row) can only
+/// match on metadata, and says so.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpisodeSourceIdentity {
+    pub episode_id: String,
+    pub ordinal: u32,
+    pub title: String,
+    pub source_kind: String,
+    pub duration_ms: Option<i64>,
+    pub fingerprint: Option<String>,
+}
+
+impl Episode {
+    pub fn source_identity(&self) -> EpisodeSourceIdentity {
+        EpisodeSourceIdentity {
+            episode_id: self.episode_id.clone(),
+            ordinal: self.ordinal,
+            title: self.title.clone(),
+            source_kind: self.source_kind.clone(),
+            duration_ms: self.duration_ms,
+            fingerprint: self.source_fingerprint.clone(),
+        }
+    }
+
+    /// Drop the host's private handle before the row leaves the device.
+    ///
+    /// The fingerprint stays: it is what a peer compares an announcement
+    /// against, and it cannot be turned back into a path.
+    pub fn redact_for_peers(&mut self) {
+        self.media_id = None;
+    }
+}
+
+/// What a participant concluded about an announced episode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SourceVerdict {
+    /// The announced source is the episode this device holds, by fingerprint.
+    Verified,
+    /// The episode matches, but no fingerprint could be compared.
+    MetadataOnlyMatch,
+    /// Same slot, different source: the room must not load it silently.
+    Mismatch,
+    /// This device's copy does not contain the episode at all.
+    Missing,
+    /// The announcement is older than what this device already applied.
+    Stale,
+}
+
+impl SourceVerdict {
+    /// Only these two let the receiver follow the host.
+    pub fn follows(self) -> bool {
+        matches!(
+            self,
+            SourceVerdict::Verified | SourceVerdict::MetadataOnlyMatch
+        )
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            SourceVerdict::Verified => "MP-EP-010",
+            SourceVerdict::MetadataOnlyMatch => "MP-EP-011",
+            SourceVerdict::Mismatch => "MP-EP-012",
+            SourceVerdict::Missing => "MP-EP-013",
+            SourceVerdict::Stale => "MP-EP-014",
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            SourceVerdict::Verified => "This device holds the announced episode",
+            SourceVerdict::MetadataOnlyMatch => {
+                "This device matches the announced episode on name and length only"
+            }
+            SourceVerdict::Mismatch => {
+                "This device holds a different copy for that episode; the room holds"
+            }
+            SourceVerdict::Missing => "This device does not have that episode",
+            SourceVerdict::Stale => "That advance is older than the episode already playing",
+        }
+    }
+}
+
+/// Short, stable hash of a source handle. The handle itself never travels.
+pub fn fingerprint_source(source_kind: &str, handle: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(source_kind.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(handle.as_bytes());
+    let digest = hasher.finalize();
+    digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Guest side: compare an announcement against this device's own copy.
+///
+/// Duration can only ever *weaken* the verdict — it never establishes identity
+/// on its own, because two different cuts of the same film share a runtime.
+pub fn verify_source(
+    identity: &EpisodeSourceIdentity,
+    local: Option<&Episode>,
+    current_ordinal: Option<u32>,
+) -> SourceVerdict {
+    if !should_apply_advance(current_ordinal, identity.ordinal) {
+        return SourceVerdict::Stale;
+    }
+    let Some(local) = local else {
+        return SourceVerdict::Missing;
+    };
+    if local.episode_id != identity.episode_id || local.source_kind != identity.source_kind {
+        return SourceVerdict::Mismatch;
+    }
+    let verdict = match (
+        local.source_fingerprint.as_deref(),
+        identity.fingerprint.as_deref(),
+    ) {
+        (Some(held), Some(announced)) if held == announced => SourceVerdict::Verified,
+        (Some(_), Some(_)) => SourceVerdict::Mismatch,
+        _ => SourceVerdict::MetadataOnlyMatch,
+    };
+    if verdict == SourceVerdict::Verified {
+        if let (Some(held), Some(announced)) = (local.duration_ms, identity.duration_ms) {
+            if (held - announced).abs() > DURATION_MATCH_TOLERANCE_MS {
+                return SourceVerdict::MetadataOnlyMatch;
+            }
+        }
+    }
+    verdict
+}
+
+/// Two copies of one episode that differ by more than this are not the same cut.
+pub const DURATION_MATCH_TOLERANCE_MS: i64 = 2_000;
+
+/// Where a host-authorized transition has got to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchPhase {
+    /// Announced to the room; every participant is validating and loading.
+    Announced,
+    /// The host's copy loaded and the room is collecting readiness.
+    Loading,
+    /// Playback began: only now may the episode count as watched.
+    Playing,
+    /// Something refused the transition; the room stays on the old episode.
+    Refused,
+}
+
+/// The host's record of the transition in flight.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpisodeLaunch {
+    pub transition_id: String,
+    pub playlist_id: String,
+    pub identity: EpisodeSourceIdentity,
+    pub from_episode_id: Option<String>,
+    pub announced_at_ms: i64,
+    pub phase: LaunchPhase,
+    /// Set when the transition could not proceed, in words the screen shows.
+    pub refusal: Option<String>,
+}
+
+impl EpisodeLaunch {
+    /// A transition id is unique per announcement, so a replayed frame from an
+    /// earlier episode can never be mistaken for the current one.
+    pub fn mint_id(playlist_id: &str, episode_id: &str, at_ms: i64) -> String {
+        format!("{playlist_id}:{episode_id}:{at_ms}")
+    }
 }
 
 fn build_items(
@@ -440,7 +637,16 @@ pub fn merge_items(left: &[Episode], right: &[Episode]) -> Vec<Episode> {
                     existing.updated_at_ms,
                     &existing.updated_by_device_id,
                 ) {
+                    // A peer's row arrives redacted. Losing the handle it never
+                    // had would make this device unable to play the episode it
+                    // owns, so a known handle always survives a merge.
+                    let held = existing.media_id.clone();
+                    let held_fingerprint = existing.source_fingerprint.clone();
                     *existing = candidate.clone();
+                    if existing.media_id.is_none() {
+                        existing.media_id = held;
+                        existing.source_fingerprint = held_fingerprint;
+                    }
                 }
             }
             None => {
@@ -696,6 +902,95 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error, SocialError::TitleLooksPrivate);
+    }
+
+    #[test]
+    fn a_source_fingerprint_identifies_the_handle_without_shipping_it() {
+        let one = fingerprint_source("localFile", "/Users/host/Pilot.mkv");
+        let same = fingerprint_source("localFile", "/Users/host/Pilot.mkv");
+        let other_path = fingerprint_source("localFile", "/Users/host/Pilot.1080p.mkv");
+        let other_kind = fingerprint_source("youtube", "/Users/host/Pilot.mkv");
+        assert_eq!(one, same);
+        assert_ne!(one, other_path);
+        assert_ne!(one, other_kind);
+        assert_eq!(one.len(), 16);
+        assert!(
+            !one.contains("Users"),
+            "the handle must not leak into the hash"
+        );
+    }
+
+    #[test]
+    fn an_announced_episode_verifies_against_the_copy_this_device_holds() {
+        let playlist = playlist();
+        let second = playlist.ordered()[1].clone();
+        let identity = second.source_identity();
+
+        // The fingerprint is present but is not the host's path.
+        assert!(identity.fingerprint.is_some());
+        assert_eq!(
+            verify_source(&identity, Some(&second), Some(1)),
+            SourceVerdict::Verified
+        );
+
+        // A different file behind the same slot is a mismatch, not a silent load.
+        let mut swapped = second.clone();
+        swapped.source_fingerprint = Some(fingerprint_source(
+            "localFile",
+            "/Users/guest/a_different_cut.mkv",
+        ));
+        assert_eq!(
+            verify_source(&identity, Some(&swapped), Some(1)),
+            SourceVerdict::Mismatch
+        );
+
+        // No copy at all is missing, and nothing is loaded.
+        assert_eq!(
+            verify_source(&identity, None, Some(1)),
+            SourceVerdict::Missing
+        );
+
+        // A replayed, older announcement is stale.
+        assert_eq!(
+            verify_source(&identity, Some(&second), Some(2)),
+            SourceVerdict::Stale
+        );
+    }
+
+    #[test]
+    fn duration_alone_never_establishes_identity() {
+        let playlist = playlist();
+        let second = playlist.ordered()[1].clone();
+        let identity = second.source_identity();
+
+        // No fingerprints on either side: metadata only, which asks the user.
+        let mut anonymous_local = second.clone();
+        anonymous_local.source_fingerprint = None;
+        let mut anonymous_announce = identity.clone();
+        anonymous_announce.fingerprint = None;
+        assert_eq!(
+            verify_source(&anonymous_announce, Some(&anonymous_local), None),
+            SourceVerdict::MetadataOnlyMatch
+        );
+
+        // Matching fingerprints but a different runtime is still metadata-only:
+        // two cuts of one film share a length closely enough to fool a duration
+        // check, so a real difference in length must never upgrade the verdict.
+        let mut shorter = second.clone();
+        shorter.duration_ms = Some(identity.duration_ms.unwrap() - 60_000);
+        assert_eq!(
+            verify_source(&identity, Some(&shorter), None),
+            SourceVerdict::MetadataOnlyMatch
+        );
+    }
+
+    #[test]
+    fn only_a_verified_or_metadata_match_lets_the_receiver_follow() {
+        assert!(SourceVerdict::Verified.follows());
+        assert!(SourceVerdict::MetadataOnlyMatch.follows());
+        assert!(!SourceVerdict::Mismatch.follows());
+        assert!(!SourceVerdict::Missing.follows());
+        assert!(!SourceVerdict::Stale.follows());
     }
 
     #[test]

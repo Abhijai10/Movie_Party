@@ -548,6 +548,13 @@ pub enum ServerEvent {
         episode_id: String,
         ordinal: u32,
         from_episode_id: Option<String>,
+        /// M19A: the announced source every participant verifies against its
+        /// own copy before it tears down the old session.
+        #[serde(default)]
+        source: Option<crate::social::episodes::EpisodeSourceIdentity>,
+        /// M19A: names this transition so a late or replayed frame is refused.
+        #[serde(default)]
+        transition_id: Option<String>,
     },
     Reaction {
         reaction_id: String,
@@ -745,7 +752,9 @@ pub struct QuicServer {
     pub host_display_name: String,
     pub host_device_id: String,
     pub event_callback: Option<std::sync::Arc<dyn Fn(QuicHostEvent) + Send + Sync>>,
-    pub local_media: Option<String>,
+    /// The file this host serves to guests, behind a shared handle so a party
+    /// can move to its next episode without dropping the connection.
+    pub local_media: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     event_tx: Option<std::sync::Arc<broadcast::Sender<EventEnvelope>>>,
     shared_controls: Option<std::sync::Arc<AtomicBool>>,
     /// MP-16: the expiry (epoch ms) of the invite this host issued, if it
@@ -840,7 +849,7 @@ impl QuicServer {
             host_display_name,
             host_device_id,
             event_callback: None,
-            local_media: None,
+            local_media: std::sync::Arc::new(std::sync::Mutex::new(None)),
             event_tx: None,
             shared_controls: None,
             invite_expires_at_ms: None,
@@ -863,9 +872,21 @@ impl QuicServer {
         host_device_id: String,
         media_path: std::path::PathBuf,
     ) -> Result<Self, QuicError> {
-        let mut server = Self::bind(bind_addr, credentials, host_display_name, host_device_id)?;
-        server.local_media = Some(media_path.to_string_lossy().into_owned());
+        let server = Self::bind(bind_addr, credentials, host_display_name, host_device_id)?;
+        *server.local_media.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(media_path.to_string_lossy().into_owned());
         Ok(server)
+    }
+
+    /// The shared handle the party keeps so it can serve a different file
+    /// after an episode transition, without re-binding the listener.
+    pub fn media_handle(&self) -> std::sync::Arc<std::sync::Mutex<Option<String>>> {
+        self.local_media.clone()
+    }
+
+    /// Point the served file at another path (or at nothing).
+    pub fn set_local_media(&self, path: Option<String>) {
+        *self.local_media.lock().unwrap_or_else(|e| e.into_inner()) = path;
     }
 
     pub fn with_event_callback(
@@ -2034,7 +2055,7 @@ async fn handle_connection(
     host_display_name: String,
     authorization: HostAuthorization,
     event_callback: Option<std::sync::Arc<dyn Fn(QuicHostEvent) + Send + Sync>>,
-    local_media: Option<String>,
+    local_media: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     event_tx: Option<std::sync::Arc<broadcast::Sender<EventEnvelope>>>,
     coordinator: std::option::Option<
         std::sync::Arc<std::sync::Mutex<crate::sync::local::LocalSyncCoordinator>>,
@@ -2261,7 +2282,7 @@ async fn handle_request(
     host_display_name: String,
     authorization: HostAuthorization,
     event_callback: Option<std::sync::Arc<dyn Fn(QuicHostEvent) + Send + Sync>>,
-    _local_media: Option<String>,
+    _local_media: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     session: Arc<Mutex<ConnectionSession>>,
     coordinator: std::option::Option<
         std::sync::Arc<std::sync::Mutex<crate::sync::local::LocalSyncCoordinator>>,
@@ -2886,8 +2907,12 @@ async fn handle_request(
         ClientRequest::ManifestRequest { seq, sender } => {
             match validate_authenticated_sequence(&session, &sender, seq) {
                 Ok(()) => {
-                    if let Some(ref media_path) = _local_media {
-                        let path = std::path::Path::new(media_path);
+                    let served = _local_media
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    if let Some(media_path) = served {
+                        let path = std::path::Path::new(&media_path);
                         match crate::media::manifest::build_manifest(path) {
                             Ok(manifest) => ServerResponse::ManifestResponse { manifest },
                             Err(e) => ServerResponse::MediaError {
@@ -2920,8 +2945,12 @@ async fn handle_request(
         } => match validate_authenticated_sequence(&session, &sender, seq) {
             Ok(()) => {
                 let index = u32::try_from(chunk_index).ok();
-                if let (Some(media_path), Some(index)) = (_local_media.as_ref(), index) {
-                    let path = std::path::Path::new(media_path);
+                let served = _local_media
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let (Some(media_path), Some(index)) = (served, index) {
+                    let path = std::path::Path::new(&media_path);
                     match read_chunk_from_file(path, chunk_index) {
                         Ok((hash, payload)) => {
                             let packet = crate::media::transfer::ChunkPacket {
@@ -6014,6 +6043,8 @@ mod provider_handshake_tests {
             episode_id: "episode-2".into(),
             ordinal: 2,
             from_episode_id: Some("episode-1".into()),
+            source: None,
+            transition_id: Some("playlist-1:episode-2:1".into()),
         };
         let encoded = serde_json::to_string(&advance).expect("serializes");
         let decoded: ServerEvent = serde_json::from_str(&encoded).expect("round trip");

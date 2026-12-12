@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::{wall_now_ms, AppRuntime, QuicServerEvent};
+use super::{sync_room_snapshot, wall_now_ms, AppRuntime, AppSnapshot, QuicServerEvent};
 use crate::social::{
     episodes::{EpisodeInput, EpisodePlaylist, EpisodeTransition},
     history::{self, WatchHistoryEntry, WatchHistoryInput},
@@ -432,6 +432,16 @@ impl AppRuntime {
         current_episode_id: Option<&str>,
     ) -> Result<EpisodeTransition, String> {
         let db = self.social_db()?;
+        let is_host = { Self::is_host_role(&self.lock()) };
+        // M19A: the playlist is the host's authority. A guest that asks for an
+        // advance is refused before anything else is even read, so the refusal
+        // never depends on what this device happens to have cached.
+        if !is_host {
+            return Err(
+                "MP-EP-002 only the host can move the playlist on; this device is a guest"
+                    .to_string(),
+            );
+        }
         let playlist = self.load_playlist(&db, playlist_id)?;
         let (party_active, everyone_ready) = {
             let state = self.lock();
@@ -442,6 +452,9 @@ impl AppRuntime {
                     | RoomState::Pausing
                     | RoomState::Seeking
                     | RoomState::Buffering
+                    // After the credits the room is `Ended`; choosing the next
+                    // episode from there is the normal way a sitting continues.
+                    | RoomState::Ended
             );
             let local_ready = state.local_readiness.player_ready && !state.local_readiness.stalled;
             // M13: "everyone" is the whole roster, not one peer slot. A member
@@ -454,6 +467,15 @@ impl AppRuntime {
                 .all(|participant| participant.media_ready);
             (active, local_ready && peers_ready)
         };
+
+        // M19A: the playlist is the host's authority. A guest that asks for an
+        // advance must not move its own cursor and claim the room agreed.
+        if !is_host {
+            return Err(format!(
+                "MP-EP-002 only the host can move the playlist on; this device is a guest ({})",
+                crate::social::episodes::SourceVerdict::Missing.code()
+            ));
+        }
 
         let transition = crate::social::episodes::plan_transition(
             &playlist,
@@ -468,13 +490,35 @@ impl AppRuntime {
             ..
         } = &transition
         {
+            let episode = playlist
+                .episode(episode_id)
+                .ok_or_else(|| crate::social::SocialError::UnknownRecord.to_string())?;
+            let identity = episode.source_identity();
+            let at_ms = wall_now_ms().max(1);
+            let transition_id =
+                crate::social::episodes::EpisodeLaunch::mint_id(playlist_id, episode_id, at_ms);
             {
                 let mut state = self.lock();
+                state.episode_launch = Some(crate::social::episodes::EpisodeLaunch {
+                    transition_id: transition_id.clone(),
+                    playlist_id: playlist_id.to_string(),
+                    identity: identity.clone(),
+                    from_episode_id: from_episode_id.clone(),
+                    announced_at_ms: at_ms,
+                    phase: crate::social::episodes::LaunchPhase::Announced,
+                    refusal: None,
+                });
                 state.current_episode = Some(EpisodeCursor {
                     playlist_id: playlist_id.to_string(),
                     episode_id: episode_id.clone(),
                     ordinal: *ordinal,
                 });
+            }
+            // The old session is over before anything new is announced: no
+            // media from the finished episode may leak into the next one.
+            self.end_session_for_episode_transition();
+            {
+                let mut state = self.lock();
                 Self::send_host_event(
                     &mut state,
                     QuicServerEvent::EpisodeAdvance {
@@ -482,57 +526,333 @@ impl AppRuntime {
                         episode_id: episode_id.clone(),
                         ordinal: *ordinal,
                         from_episode_id: from_episode_id.clone(),
+                        source: Some(identity),
+                        transition_id: Some(transition_id),
                     },
                 );
             }
-            let (device_id, _) = self.social_device();
-            let mut playlist = playlist;
-            if playlist
-                .mark_watched(episode_id, &device_id, wall_now_ms().max(1))
-                .is_ok()
-            {
-                let _ = db.upsert_episode_playlist(&playlist);
-            }
+            // Nothing is marked watched here: an episode that was only chosen
+            // is not an episode that was played. `mark_episode_played` does
+            // that once the room is actually playing it.
         }
         Ok(transition)
     }
 
-    /// Guest: apply an advance the host announced.
+    /// Guest: apply an advance the host announced, after checking the source.
     ///
-    /// Returns the cursor actually in force and whether it changed. A stale
-    /// copy (episode not in this device's playlist) or an out-of-order ordinal
-    /// is ignored: the room must never follow a different episode than the
-    /// host, so doing nothing is the correct answer.
+    /// Returns the cursor actually in force and the verdict reached. A stale
+    /// frame, a missing episode or a different copy behind the same slot is
+    /// refused: the room must never follow a different episode than the host,
+    /// and it must never claim it is ready for one it cannot play.
     pub fn apply_peer_episode_advance(
         &self,
         playlist_id: &str,
         episode_id: &str,
         ordinal: u32,
-    ) -> (Option<EpisodeCursor>, bool) {
+        source: Option<&crate::social::episodes::EpisodeSourceIdentity>,
+        transition_id: Option<&str>,
+    ) -> (
+        Option<EpisodeCursor>,
+        crate::social::episodes::SourceVerdict,
+    ) {
+        use crate::social::episodes::{should_apply_advance, verify_source, SourceVerdict};
         let mut state = self.lock();
+        if Self::is_host_role(&state) {
+            // The host is the authority; it never follows its own echo.
+            return (state.current_episode.clone(), SourceVerdict::Stale);
+        }
         let current_ordinal = state
             .current_episode
             .as_ref()
             .filter(|cursor| cursor.playlist_id == playlist_id)
             .map(|cursor| cursor.ordinal);
-        if !crate::social::episodes::should_apply_advance(current_ordinal, ordinal) {
-            return (state.current_episode.clone(), false);
+        if !should_apply_advance(current_ordinal, ordinal) {
+            return (state.current_episode.clone(), SourceVerdict::Stale);
         }
-        let known = state
+        let local = state
             .episode_playlists
             .iter()
             .find(|playlist| playlist.playlist_id == playlist_id)
             .and_then(|playlist| playlist.episode(episode_id))
-            .is_some();
-        if !known {
-            return (state.current_episode.clone(), false);
+            .cloned();
+        let verdict = match source {
+            Some(identity) => verify_source(identity, local.as_ref(), current_ordinal),
+            // An announcement with no identity can only match on metadata.
+            None => match local {
+                Some(_) => SourceVerdict::MetadataOnlyMatch,
+                None => SourceVerdict::Missing,
+            },
+        };
+        if !verdict.follows() {
+            return (state.current_episode.clone(), verdict);
         }
+        let transition_id = transition_id.map(str::to_string).unwrap_or_else(|| {
+            crate::social::episodes::EpisodeLaunch::mint_id(playlist_id, episode_id, 0)
+        });
+        state.episode_launch = Some(crate::social::episodes::EpisodeLaunch {
+            transition_id,
+            playlist_id: playlist_id.to_string(),
+            identity: local
+                .as_ref()
+                .map(|episode| episode.source_identity())
+                .unwrap_or_else(|| crate::social::episodes::EpisodeSourceIdentity {
+                    episode_id: episode_id.to_string(),
+                    ordinal,
+                    title: episode_id.to_string(),
+                    source_kind: String::new(),
+                    duration_ms: None,
+                    fingerprint: None,
+                }),
+            from_episode_id: state
+                .current_episode
+                .as_ref()
+                .filter(|cursor| cursor.playlist_id == playlist_id)
+                .map(|cursor| cursor.episode_id.clone()),
+            announced_at_ms: wall_now_ms().max(1),
+            phase: crate::social::episodes::LaunchPhase::Announced,
+            refusal: None,
+        });
         state.current_episode = Some(EpisodeCursor {
             playlist_id: playlist_id.to_string(),
             episode_id: episode_id.to_string(),
             ordinal,
         });
-        (state.current_episode.clone(), true)
+        (state.current_episode.clone(), verdict)
+    }
+
+    /// The host marks an episode watched once the room is playing it.
+    ///
+    /// Called from the playback path, never from the moment of selection.
+    pub fn mark_episode_played(&self, transition_id: &str) -> bool {
+        use crate::social::episodes::LaunchPhase;
+        let (playlist_id, episode_id) = {
+            let mut state = self.lock();
+            let Some(launch) = state.episode_launch.clone() else {
+                return false;
+            };
+            if launch.transition_id != transition_id || launch.phase == LaunchPhase::Playing {
+                return false;
+            }
+            if let Some(current) = state.episode_launch.as_mut() {
+                current.phase = LaunchPhase::Playing;
+            }
+            (launch.playlist_id, launch.identity.episode_id)
+        };
+        let Ok(db) = self.social_db() else {
+            return false;
+        };
+        let Ok(mut playlist) = self.load_playlist(&db, &playlist_id) else {
+            return false;
+        };
+        let (device_id, _) = self.social_device();
+        if playlist
+            .mark_watched(&episode_id, &device_id, wall_now_ms().max(1))
+            .is_ok()
+        {
+            let _ = db.upsert_episode_playlist(&playlist);
+        }
+        // The watched flag is part of the playlist peers hold, so it travels
+        // on the same converged frame as every other social edit.
+        self.broadcast_social();
+        true
+    }
+
+    /// The transition in flight, as the screen shows it.
+    pub fn episode_launch(&self) -> Option<crate::social::episodes::EpisodeLaunch> {
+        self.lock().episode_launch.clone()
+    }
+
+    /// Tear the old playback session down before anything new is announced.
+    ///
+    /// Nothing from the finished episode may survive into the next one: the
+    /// transfer worker, the player, the track state and every readiness vote
+    /// are cleared, so the room cannot start the new episode on the old
+    /// buffer or claim readiness it has not earned.
+    fn end_session_for_episode_transition(&self) {
+        let mut state = self.lock();
+        if let Some(task) = state.transfer_task.take() {
+            task.abort();
+            state.old_transfer_task = Some(task);
+        }
+        if let Some(task) = state.player_event_task.take() {
+            task.abort();
+        }
+        if let Some(task) = state.player_render_task.take() {
+            task.abort();
+        }
+        if let Some(range) = state.range_server_handle.take() {
+            range.shutdown();
+        }
+        if let Some(player) = state.player.take() {
+            player
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .close();
+        }
+        state.player_tracks = None;
+        state.guest_cache = None;
+        state.media = None;
+        state.local_readiness = crate::sync::consensus::ParticipantReadiness {
+            player_ready: false,
+            buffer_ahead_ms: 0,
+            stalled: false,
+        };
+        state.local_participant.media_ready = false;
+        state.room_state = RoomState::ReadyCheck;
+        sync_room_snapshot(&mut state);
+    }
+
+    /// The host loads the episode it just announced, then opens the room.
+    ///
+    /// The served file is swapped through the shared handle the QUIC server
+    /// reads, so guests fetch the *new* manifest over the connection they
+    /// already have instead of reconnecting to a new listener.
+    pub async fn host_load_episode_media(
+        &self,
+        playlist_id: &str,
+        episode_id: &str,
+    ) -> Result<(), String> {
+        let (media_id, _transition_id) = {
+            let state = self.lock();
+            let Some(launch) = state.episode_launch.clone() else {
+                return Err("MP-EP-016 no episode transition is in flight".to_string());
+            };
+            if launch.playlist_id != playlist_id || launch.identity.episode_id != episode_id {
+                return Err("MP-EP-016 that announcement is no longer current".to_string());
+            }
+            let media_id = state
+                .episode_playlists
+                .iter()
+                .find(|playlist| playlist.playlist_id == playlist_id)
+                .and_then(|playlist| playlist.episode(episode_id))
+                .and_then(|episode| episode.media_id.clone());
+            (media_id, launch.transition_id)
+        };
+
+        let Some(path) = media_id else {
+            self.record_transition_refusal(
+                "MP-EP-004 this episode has no source on this device; add the file and try again",
+            );
+            return Err(
+                "MP-EP-004 this episode has no source on this device; add the file and try again"
+                    .to_string(),
+            );
+        };
+        let media_path = std::path::PathBuf::from(&path);
+        if !media_path.is_file() {
+            self.record_transition_refusal(
+                "MP-EP-004 the episode file is missing on this device; the room stays put",
+            );
+            return Err(
+                "MP-EP-004 the episode file is missing on this device; the room stays put"
+                    .to_string(),
+            );
+        }
+        let manifest = crate::media::manifest::build_manifest(&media_path)
+            .map_err(|error| format!("MP-EP-017 could not read the episode: {error}"))?;
+
+        {
+            let mut state = self.lock();
+            if let Some(handle) = state.served_media.clone() {
+                *handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.clone());
+            }
+            state.media = Some(manifest);
+            if let Some(launch) = state.episode_launch.as_mut() {
+                launch.phase = crate::social::episodes::LaunchPhase::Loading;
+            }
+            sync_room_snapshot(&mut state);
+        }
+        Ok(())
+    }
+
+    /// Guest side: validate, tear down, load the host's new source, report ready.
+    ///
+    /// Every step is the one the room already uses — `guest_prepare_media`
+    /// aborts the old worker, closes the old player, fetches the manifest the
+    /// host now serves and opens it — so an episode change is the same path as
+    /// joining, not a second implementation of it.
+    pub async fn follow_host_episode_transition(&self) {
+        let launch = self.episode_launch();
+        let Some(launch) = launch else {
+            return;
+        };
+        self.end_session_for_episode_transition();
+        match self.guest_prepare_media(true).await {
+            Ok(_) => {
+                // Readiness is only ever claimed from genuinely usable media;
+                // `set_ready` refuses and says so when it is not.
+                let snapshot = self.set_ready();
+                if snapshot
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.starts_with("MP-MEDIA-001"))
+                {
+                    self.record_transition_refusal(
+                        "MP-EP-018 the new episode did not load on this device; the room holds",
+                    );
+                }
+            }
+            Err(error) => {
+                self.record_transition_refusal(&format!(
+                    "MP-EP-018 the new episode did not load on this device: {error}"
+                ));
+            }
+        }
+        let _ = launch;
+    }
+
+    /// Host: after its own load, collect readiness and start playback.
+    pub fn host_begin_transition_playback(&self) -> Option<AppSnapshot> {
+        let launch = self.episode_launch()?;
+        if launch.phase != crate::social::episodes::LaunchPhase::Loading {
+            return None;
+        }
+        let is_host = { Self::is_host_role(&self.lock()) };
+        if !is_host {
+            return None;
+        }
+        let ready = self.set_ready();
+        if ready
+            .error
+            .as_deref()
+            .is_some_and(|error| error.starts_with("MP-MEDIA-001"))
+        {
+            self.record_transition_refusal(
+                "MP-EP-019 the new episode did not open on the host; the room stays put",
+            );
+            return Some(ready);
+        }
+        let played = self.host_play();
+        if played.room.state == "PLAYING" {
+            // Only now is the episode watched: it is running, not merely chosen.
+            self.mark_episode_played(&launch.transition_id);
+        }
+        Some(played)
+    }
+
+    /// Guest: record why an announced episode was not followed.
+    pub(crate) fn record_episode_verdict(&self, verdict: crate::social::episodes::SourceVerdict) {
+        if verdict.follows() {
+            return;
+        }
+        let mut state = self.lock();
+        state.error = Some(format!("{}: {}", verdict.code(), verdict.message()));
+        if let Some(launch) = state.episode_launch.as_mut() {
+            launch.phase = crate::social::episodes::LaunchPhase::Refused;
+            launch.refusal = Some(verdict.message().to_string());
+        }
+        sync_room_snapshot(&mut state);
+    }
+
+    /// Record why a transition stopped, without pretending it succeeded.
+    pub(crate) fn record_transition_refusal(&self, message: &str) {
+        let mut state = self.lock();
+        if let Some(launch) = state.episode_launch.as_mut() {
+            launch.phase = crate::social::episodes::LaunchPhase::Refused;
+            launch.refusal = Some(message.to_string());
+        }
+        state.error = Some(message.to_string());
+        sync_room_snapshot(&mut state);
     }
 
     // ── Peer sync ──────────────────────────────────────────────────────────
@@ -622,10 +942,26 @@ impl AppRuntime {
     }
 
     /// Push the local frame to the host (guest) or to every guest (host).
+    ///
+    /// A guest owns no downstream listeners: `send_host_event` feeds the
+    /// host's own broadcast channel, which a guest never has. Mirroring the
+    /// watchlist path (`broadcast_watchlist`) means a guest's edit travels up
+    /// the authenticated client→host request channel, and the host fans the
+    /// converged result out from there.
     pub fn broadcast_social(&self) {
         let snapshot = self.social_snapshot_for_peers();
-        let mut state = self.lock();
-        Self::send_host_event(&mut state, QuicServerEvent::SocialSync { snapshot });
+        let client = { self.lock().client.clone() };
+        match client {
+            Some(client) => {
+                tokio::spawn(async move {
+                    let _ = client.send_social_sync(snapshot).await;
+                });
+            }
+            None => {
+                let mut state = self.lock();
+                Self::send_host_event(&mut state, QuicServerEvent::SocialSync { snapshot });
+            }
+        }
     }
 
     /// Called when a room connection comes up: merge what the peer already has

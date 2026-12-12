@@ -196,3 +196,76 @@ async fn guest_rejects_tampered_invite_certificate_fingerprint() {
         "host must not show a Guest peer from a rejected tampered invite"
     );
 }
+
+/// M19A regression: a guest's social edit must reach the host.
+///
+/// `broadcast_social` used to feed only the host's own broadcast channel
+/// (`send_host_event`), which a guest never has, so a recommendation a guest
+/// saved offline-sync never left the device. The guest now sends it up the
+/// authenticated client→host request channel, exactly like the watchlist.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guest_social_edit_reaches_the_host() {
+    std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", "1");
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let profile =
+        std::env::temp_dir().join(format!("mp-m19a-social-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&profile).unwrap();
+    let host_db = profile.join("host.sqlite");
+    let guest_db = profile.join("guest.sqlite");
+
+    let host = AppRuntime::new_with_key_store_for_test(std::sync::Arc::new(
+        movie_party_lib::secure::FakeKeyStore::new(),
+    ));
+    host.init_db_at_path(&host_db);
+    let host_snapshot = host
+        .create_local_party(None, false)
+        .await
+        .expect("host should create party");
+    let invite_code = host_snapshot.room.invite_code.expect("invite code");
+
+    let guest = AppRuntime::new_with_key_store_for_test(std::sync::Arc::new(
+        movie_party_lib::secure::FakeKeyStore::new(),
+    ));
+    guest.init_db_at_path(&guest_db);
+    guest.join_party(invite_code).await.expect("guest joins");
+
+    // Distinct profiles: nothing reaches the host unless it crossed the wire.
+    assert!(
+        host.get_social_view().recommendations.is_empty(),
+        "host starts with no recommendations"
+    );
+
+    guest
+        .add_recommendation(movie_party_lib::social::RecommendationInput {
+            title: "Heat".to_string(),
+            year: Some(1995),
+            tmdb_id: None,
+            source_kind: "localFile".to_string(),
+            media_id: None,
+            note: None,
+        })
+        .expect("guest stores its own recommendation");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if host
+            .get_social_view()
+            .recommendations
+            .iter()
+            .any(|entry| entry.title == "Heat")
+        {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("guest's recommendation never reached the host");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let _ = std::fs::remove_dir_all(&profile);
+}

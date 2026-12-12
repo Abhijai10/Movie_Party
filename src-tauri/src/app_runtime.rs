@@ -745,6 +745,11 @@ struct AppRuntimeState {
     viewing_stats: Vec<crate::social::ViewingStats>,
     /// M12: episodic playlists, newest first.
     episode_playlists: Vec<crate::social::EpisodePlaylist>,
+    /// M19A: the host-authorized transition in flight, if any.
+    episode_launch: Option<crate::social::episodes::EpisodeLaunch>,
+    /// M19A: the file this host serves, shared with the QUIC server so an
+    /// episode transition can swap it without dropping the connection.
+    served_media: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
     /// M12: the host-authoritative episode cursor for the live party.
     current_episode: Option<crate::app_runtime::social::EpisodeCursor>,
     /// M12: what this device is allowed to share with peers.
@@ -1207,6 +1212,8 @@ impl AppRuntime {
                     watch_history: Vec::new(),
                     viewing_stats: Vec::new(),
                     episode_playlists: Vec::new(),
+                    episode_launch: None,
+                    served_media: None,
                     current_episode: None,
                     share_policy: crate::social::SharePolicy::default(),
                     room_state: RoomState::Created,
@@ -3711,6 +3718,7 @@ impl AppRuntime {
         // M13: take the membership handle before the server is moved into its
         // task, so the host can still remove a member afterwards.
         let member_control = server.member_control();
+        let served_media = server.media_handle();
         let coordinator_for_run = Arc::clone(&coordinator);
         let server_handle = tokio::spawn(server.run(Some(coordinator_for_run)));
 
@@ -3723,6 +3731,7 @@ impl AppRuntime {
             state.invite = Some(invite);
             state.host_event_tx = Some(event_tx_arc.clone());
             state.member_control = Some(member_control);
+            state.served_media = Some(served_media);
             state.host_session = Some(HostSession {
                 server_handle,
                 bound_addr,
@@ -5809,14 +5818,13 @@ impl AppRuntime {
                     playlist_id,
                     episode_id,
                     ordinal,
+                    source,
+                    transition_id,
                     ..
                 } => {
                     // M12: the host names the episode; a guest applies exactly
-                    // that one. An out-of-order ordinal or an episode this
-                    // device has not merged yet is ignored — following our own
-                    // guess is how participants end up on different episodes.
-                    // A guest that sends this frame is not the host and holds no
-                    // control grant, so the advance is dropped instead.
+                    // that one. A guest that sends this frame is not the host
+                    // and holds no control grant, so it is dropped instead.
                     if !state
                         .invite
                         .as_ref()
@@ -5824,25 +5832,33 @@ impl AppRuntime {
                     {
                         return;
                     }
-                    let current_ordinal = state
-                        .current_episode
-                        .as_ref()
-                        .filter(|cursor| cursor.playlist_id == playlist_id)
-                        .map(|cursor| cursor.ordinal);
-                    let known = state
-                        .episode_playlists
-                        .iter()
-                        .find(|playlist| playlist.playlist_id == playlist_id)
-                        .and_then(|playlist| playlist.episode(&episode_id))
-                        .is_some();
-                    if known
-                        && crate::social::episodes::should_apply_advance(current_ordinal, ordinal)
-                    {
-                        state.current_episode = Some(crate::app_runtime::social::EpisodeCursor {
-                            playlist_id: playlist_id.clone(),
-                            episode_id: episode_id.clone(),
+                    drop(state);
+                    let runtime = Self::from_inner(inner);
+                    // M19A: identity is checked before anything is torn down.
+                    // A stale frame, an episode we do not hold, or a different
+                    // copy behind the same slot leaves the current session
+                    // alone and says why.
+                    let verdict = runtime
+                        .apply_peer_episode_advance(
+                            &playlist_id,
+                            &episode_id,
                             ordinal,
-                        });
+                            source.as_ref(),
+                            transition_id.as_deref(),
+                        )
+                        .1;
+                    if verdict.follows() {
+                        // Loading fetches from the host over the connection the
+                        // guest already holds, so it belongs on its own task.
+                        // A caller with no reactor (a unit test driving events
+                        // directly) simply records the launch and moves on.
+                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                            handle.spawn(async move {
+                                runtime.follow_host_episode_transition().await;
+                            });
+                        }
+                    } else {
+                        runtime.record_episode_verdict(verdict);
                     }
                     return;
                 }
@@ -16350,6 +16366,8 @@ mod m13_group_runtime {
                     episode_id: episode_id.clone(),
                     ordinal: 1,
                     from_episode_id: None,
+                    source: None,
+                    transition_id: None,
                 },
             )
         };
@@ -16367,5 +16385,334 @@ mod m13_group_runtime {
             Some(1),
             "the host's own advance still applies"
         );
+    }
+
+    fn host_with_playlist(
+        playlist: crate::social::EpisodePlaylist,
+    ) -> (AppRuntime, String, String) {
+        let runtime = AppRuntime::new();
+        let db = std::sync::Arc::new(
+            crate::storage::sqlite::MoviePartyDb::open_in_memory().expect("in-memory db"),
+        );
+        {
+            let mut state = runtime.lock();
+            state.db = Some(db.clone());
+            state.local_participant.role = "Host".into();
+            state.episode_playlists = vec![playlist.clone()];
+            state.room_state = RoomState::Playing;
+        }
+        db.upsert_episode_playlist(&playlist)
+            .expect("stored playlist");
+        let playlist_id = playlist.playlist_id.clone();
+        let episode_id = playlist.items[0].episode_id.clone();
+        (runtime, playlist_id, episode_id)
+    }
+
+    fn two_episode_playlist() -> crate::social::EpisodePlaylist {
+        crate::social::EpisodePlaylist::new(
+            "Season one",
+            vec![
+                crate::social::episodes::EpisodeInput {
+                    title: "One".into(),
+                    source_kind: "localFile".into(),
+                    media_id: Some("/tv/one.mkv".into()),
+                    duration_ms: Some(1_000),
+                },
+                crate::social::episodes::EpisodeInput {
+                    title: "Two".into(),
+                    source_kind: "localFile".into(),
+                    media_id: Some("/tv/two.mkv".into()),
+                    duration_ms: Some(1_000),
+                },
+            ],
+            "host-device",
+            1,
+        )
+        .expect("playlist")
+    }
+
+    /// M19A: choosing an episode is not watching it. The watched flag moves
+    /// only when the room is actually playing the announced transition.
+    #[test]
+    fn an_episode_is_not_watched_when_it_is_merely_selected() {
+        let playlist = two_episode_playlist();
+        let (runtime, playlist_id, _episode_id) = host_with_playlist(playlist);
+
+        let transition = runtime
+            .advance_episode(&playlist_id, None)
+            .expect("the host advances");
+        let (episode_id, ordinal, from) = match &transition {
+            crate::social::episodes::EpisodeTransition::Advance {
+                episode_id,
+                ordinal,
+                from_episode_id,
+                ..
+            } => (episode_id.clone(), *ordinal, from_episode_id.clone()),
+            other => panic!("expected an advance, got {other:?}"),
+        };
+        assert_eq!(ordinal, 1, "the first advance lands on episode one");
+        assert_eq!(from, None);
+
+        let launch = runtime.episode_launch().expect("a launch was announced");
+        assert_eq!(
+            launch.phase,
+            crate::social::episodes::LaunchPhase::Announced
+        );
+        assert_eq!(launch.identity.episode_id, episode_id);
+        assert!(launch.identity.fingerprint.is_some());
+        assert!(
+            launch.identity.fingerprint.as_deref().unwrap().len() == 16,
+            "the announcement carries a fingerprint, never the host's path"
+        );
+
+        // Nothing is watched yet: the episode was chosen, not played.
+        let playlist_after = runtime
+            .get_social_view()
+            .playlists
+            .into_iter()
+            .find(|item| item.playlist_id == playlist_id)
+            .expect("the playlist is still there");
+        assert!(
+            !playlist_after.items.iter().any(|item| item.watched),
+            "selection must never mark an episode watched"
+        );
+
+        // The transition id names this launch; replaying it cannot double-count.
+        assert!(runtime.mark_episode_played(&launch.transition_id));
+        assert!(!runtime.mark_episode_played(&launch.transition_id));
+        let playlist_after = runtime
+            .get_social_view()
+            .playlists
+            .into_iter()
+            .find(|item| item.playlist_id == playlist_id)
+            .expect("playlist");
+        assert_eq!(
+            playlist_after
+                .items
+                .iter()
+                .filter(|item| item.watched)
+                .count(),
+            1,
+            "exactly one episode is watched after the room played it"
+        );
+    }
+
+    /// M19A: a guest's own command must not move the authoritative playlist.
+    #[test]
+    fn a_guest_command_cannot_move_the_playlist_on() {
+        let playlist = two_episode_playlist();
+        let runtime = AppRuntime::new();
+        let db = std::sync::Arc::new(
+            crate::storage::sqlite::MoviePartyDb::open_in_memory().expect("in-memory db"),
+        );
+        {
+            let mut state = runtime.lock();
+            state.db = Some(db);
+            state.local_participant.role = "Guest".into();
+            state.episode_playlists = vec![playlist];
+        }
+        let playlist_id = two_episode_playlist().playlist_id.clone();
+
+        let error = runtime
+            .advance_episode(&playlist_id, None)
+            .expect_err("a guest must not advance");
+        assert!(
+            error.contains("MP-EP-002"),
+            "the refusal names the rule: {error}"
+        );
+        assert!(
+            runtime.lock().current_episode.is_none(),
+            "the guest's cursor never moved"
+        );
+        assert!(runtime.episode_launch().is_none());
+    }
+
+    /// M19A: an announcement naming a different copy behind the same slot is
+    /// refused before any teardown, and says which rule fired.
+    #[test]
+    fn an_advance_announcing_a_different_copy_is_refused_before_any_teardown() {
+        use crate::network::quic::ServerEvent;
+        use crate::social::episodes::EpisodeSourceIdentity;
+
+        let playlist = two_episode_playlist();
+        let runtime = guest_runtime();
+        {
+            let mut state = runtime.lock();
+            state.episode_playlists = vec![playlist.clone()];
+        }
+        let identity = EpisodeSourceIdentity {
+            episode_id: playlist.items[0].episode_id.clone(),
+            ordinal: 1,
+            title: playlist.items[0].title.clone(),
+            source_kind: "localFile".into(),
+            duration_ms: Some(1_000),
+            // The host announces a file this device does not hold.
+            fingerprint: Some("ab12cd34ef56ab12".into()),
+        };
+        let envelope = guest_envelope(
+            "host-device",
+            1,
+            ServerEvent::EpisodeAdvance {
+                playlist_id: playlist.playlist_id.clone(),
+                episode_id: playlist.items[0].episode_id.clone(),
+                ordinal: 1,
+                from_episode_id: None,
+                source: Some(identity),
+                transition_id: Some("t-1".into()),
+            },
+        );
+        AppRuntime::apply_peer_event(&runtime.inner, &envelope, envelope.event.clone());
+
+        let state = runtime.lock();
+        assert!(
+            state.current_episode.is_none(),
+            "a mismatched copy never becomes the room's episode"
+        );
+        assert!(
+            state
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("MP-EP-012")),
+            "the refusal says the copies differ: {:?}",
+            state.error
+        );
+        assert!(state.episode_launch.is_none(), "no launch was recorded");
+    }
+
+    /// M19A: an episode this device does not hold is reported missing, and a
+    /// late or replayed announcement is stale — neither touches the session.
+    #[test]
+    fn a_missing_episode_and_a_stale_announcement_are_refused() {
+        use crate::network::quic::ServerEvent;
+        use crate::social::episodes::EpisodeSourceIdentity;
+
+        let playlist = two_episode_playlist();
+        let runtime = guest_runtime();
+        {
+            let mut state = runtime.lock();
+            // Only episode two exists here: episode one is missing locally.
+            let mut local = playlist.clone();
+            local.items.retain(|item| item.ordinal == 2);
+            state.episode_playlists = vec![local];
+        }
+        let identity = EpisodeSourceIdentity {
+            episode_id: playlist.items[0].episode_id.clone(),
+            ordinal: 1,
+            title: playlist.items[0].title.clone(),
+            source_kind: "localFile".into(),
+            duration_ms: Some(1_000),
+            fingerprint: Some("ab12cd34ef56ab12".into()),
+        };
+        let envelope = guest_envelope(
+            "host-device",
+            1,
+            ServerEvent::EpisodeAdvance {
+                playlist_id: playlist.playlist_id.clone(),
+                episode_id: playlist.items[0].episode_id.clone(),
+                ordinal: 1,
+                from_episode_id: None,
+                source: Some(identity),
+                transition_id: Some("t-1".into()),
+            },
+        );
+        AppRuntime::apply_peer_event(&runtime.inner, &envelope, envelope.event.clone());
+        assert!(
+            runtime
+                .lock()
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("MP-EP-013")),
+            "a missing episode is refused with its own code: {:?}",
+            runtime.lock().error
+        );
+
+        // A second episode already applied: the same ordinal-1 frame now is
+        // stale, whatever copy it names.
+        {
+            let mut state = runtime.lock();
+            state.error = None;
+            state.current_episode = Some(crate::app_runtime::social::EpisodeCursor {
+                playlist_id: playlist.playlist_id.clone(),
+                episode_id: playlist.items[1].episode_id.clone(),
+                ordinal: 2,
+            });
+        }
+        let stale = guest_envelope("host-device", 2, envelope.event.clone());
+        AppRuntime::apply_peer_event(&runtime.inner, &stale, stale.event.clone());
+        assert!(
+            runtime
+                .lock()
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("MP-EP-014")),
+            "a replayed advance is stale, not an error to retry: {:?}",
+            runtime.lock().error
+        );
+        assert_eq!(
+            runtime.lock().current_episode.as_ref().map(|c| c.ordinal),
+            Some(2),
+            "the room stayed on the episode it was playing"
+        );
+    }
+
+    /// M19A: a frame from a peer that is not the room's host is dropped.
+    #[test]
+    fn an_advance_from_a_member_that_is_not_the_host_is_dropped() {
+        use crate::network::quic::ServerEvent;
+
+        let playlist = two_episode_playlist();
+        let runtime = guest_runtime();
+        runtime.lock().episode_playlists = vec![playlist.clone()];
+        let envelope = guest_envelope(
+            "guest-b",
+            1,
+            ServerEvent::EpisodeAdvance {
+                playlist_id: playlist.playlist_id.clone(),
+                episode_id: playlist.items[0].episode_id.clone(),
+                ordinal: 1,
+                from_episode_id: None,
+                source: None,
+                transition_id: None,
+            },
+        );
+        AppRuntime::apply_peer_event(&runtime.inner, &envelope, envelope.event.clone());
+        let state = runtime.lock();
+        assert!(state.current_episode.is_none());
+        assert!(
+            state.error.is_none(),
+            "another member's frame is noise, not an error: {:?}",
+            state.error
+        );
+    }
+
+    /// M19A: a peer's redacted row must not erase the handle of the device
+    /// that owns the file, or that device could no longer play its episode.
+    #[test]
+    fn a_redacted_peer_row_never_erases_the_owner_s_handle() {
+        use crate::social::episodes::{merge_one, EpisodePlaylist};
+
+        let mine = two_episode_playlist();
+        // Same episodes, seen from a peer: redacted, with a newer edit on top.
+        let theirs = {
+            let mut shared = mine.clone();
+            shared.redacted_for_peers();
+            shared.updated_at_ms += 5_000;
+            for item in &mut shared.items {
+                item.updated_at_ms += 5_000;
+                item.title.push('!');
+            }
+            shared
+        };
+
+        let merged = merge_one(&mine, &theirs);
+        assert!(
+            merged.items.iter().all(|item| item.media_id.is_some()),
+            "the device that holds the files keeps them after a merge"
+        );
+        assert!(
+            merged.items[0].title.ends_with('!'),
+            "the peer's newer text still wins"
+        );
+        let _ = EpisodePlaylist::new; // keep the import honest
     }
 }

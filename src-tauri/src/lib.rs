@@ -2009,14 +2009,28 @@ impl EpisodeTransitionView {
 }
 
 #[tauri::command]
-fn advance_episode(
+async fn advance_episode(
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
     playlist_id: String,
     current_episode_id: Option<String>,
 ) -> Result<EpisodeTransitionView, String> {
-    runtime
-        .advance_episode(&playlist_id, current_episode_id.as_deref())
-        .map(EpisodeTransitionView::from_transition)
+    let transition = runtime.advance_episode(&playlist_id, current_episode_id.as_deref())?;
+    let advance_target = match &transition {
+        crate::social::episodes::EpisodeTransition::Advance { episode_id, .. } => {
+            Some(episode_id.clone())
+        }
+        _ => None,
+    };
+    // M19A: the announcement is not the transition. The host loads the episode
+    // it just named, then the room collects readiness and playback starts
+    // through the same coordinator every other start uses.
+    if let Some(episode_id) = advance_target {
+        runtime
+            .host_load_episode_media(&playlist_id, &episode_id)
+            .await?;
+        runtime.host_begin_transition_playback();
+    }
+    Ok(EpisodeTransitionView::from_transition(transition))
 }
 
 #[tauri::command]

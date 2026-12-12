@@ -209,7 +209,7 @@ impl SocialSnapshot {
             recommendations: recommendations
                 .iter()
                 .take(MAX_SOCIAL_RECORDS)
-                .cloned()
+                .map(Recommendation::redacted_for_peers)
                 .collect(),
             history: if policy.share_history {
                 history
@@ -225,7 +225,11 @@ impl SocialSnapshot {
             } else {
                 Vec::new()
             },
-            playlists: playlists.iter().take(MAX_SOCIAL_RECORDS).cloned().collect(),
+            playlists: playlists
+                .iter()
+                .take(MAX_SOCIAL_RECORDS)
+                .map(EpisodePlaylist::redacted_for_peers)
+                .collect(),
         }
     }
 
@@ -557,5 +561,76 @@ mod tests {
         assert_eq!(second.rejected, 0);
         assert_eq!(local.recommendations.len(), 1);
         assert_eq!(local.recommendations[0].votes.len(), 1);
+    }
+
+    /// M19A: the proposing device's handle never leaves it, and the episode
+    /// playlists keep only what a peer can actually use.
+    #[test]
+    fn shared_frames_carry_no_private_source_handles() {
+        let rec = Recommendation::new(
+            RecommendationInput {
+                title: "Heat".into(),
+                year: Some(1995),
+                tmdb_id: None,
+                source_kind: "localFile".into(),
+                media_id: Some("/Users/host/Movies/Heat.mkv".into()),
+                note: None,
+            },
+            "device-a",
+            "Ayush",
+            1,
+        )
+        .expect("recommendation");
+        let playlist = EpisodePlaylist::new(
+            "Season one",
+            vec![crate::social::episodes::EpisodeInput {
+                title: "Pilot".into(),
+                source_kind: "localFile".into(),
+                media_id: Some("/Users/host/TV/pilot.mkv".into()),
+                duration_ms: Some(2_400_000),
+            }],
+            "device-a",
+            1,
+        )
+        .expect("playlist");
+
+        let shared = SocialSnapshot::prepare_for_sharing(
+            std::slice::from_ref(&rec),
+            &[],
+            &[],
+            std::slice::from_ref(&playlist),
+            SharePolicy {
+                share_history: false,
+                share_stats: false,
+            },
+        );
+
+        assert_eq!(shared.recommendations[0].media_id, None);
+        assert_eq!(shared.playlists[0].items[0].media_id, None);
+        assert!(
+            shared.playlists[0].items[0].source_fingerprint.is_some(),
+            "the fingerprint travels so peers can still verify an announcement"
+        );
+        // The local copies are untouched: this device can still play them.
+        assert!(rec.media_id.is_some());
+        assert!(playlist.items[0].media_id.is_some());
+    }
+
+    /// M19A: consent is per owner. A device that shares nothing sends nothing,
+    /// however much it holds locally.
+    #[test]
+    fn a_device_that_shares_nothing_sends_nothing() {
+        let shared = SocialSnapshot::prepare_for_sharing(
+            &[],
+            &[],
+            &[],
+            &[],
+            SharePolicy {
+                share_history: false,
+                share_stats: false,
+            },
+        );
+        assert!(shared.history.is_empty());
+        assert!(shared.stats.is_empty());
     }
 }
