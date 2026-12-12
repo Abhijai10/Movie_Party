@@ -58,7 +58,7 @@ fixed, and what remains accepted.
 | MP-074 | High | The phone token never expired at authentication; idle devices were purged only when the server started, so a lost phone kept access while the desktop ran | `app_runtime::mobile::tests::a_phone_idle_past_the_window_is_refused_and_forgotten` |
 | MP-075 | Medium | The phone server answered serially and each socket read restarted its timeout: one silent or trickling client held the listener indefinitely | `a_silent_client_does_not_hold_the_listener`, `a_trickling_client_is_cut_off_at_the_deadline` |
 | MP-076 | Medium | The phone server answered any `Host`/`Origin`: after a DNS rebind a foreign page could act same-origin, and any site on the phone could post pairing attempts | `a_rebound_host_or_foreign_origin_is_refused` |
-| MP-083 | Low | A phone command was authorized once, from the device row read when the request arrived, and applied after the body was parsed: a capability narrowed, a device revoked or a room ended in that window was still charged by the request already in flight | `a_capability_withdrawn_mid_command_applies_nothing`, `a_revoked_device_cannot_finish_a_command_it_started`, `a_command_that_outlives_its_room_applies_nothing`, `a_transport_command_from_a_finished_room_leaves_the_runtime_untouched` |
+| MP-083 | Low | A phone command was authorized once, from the device row read when the request arrived, and applied after the body was parsed: a capability narrowed, a device revoked or a room ended in that window was still charged by the request already in flight | `a_capability_withdrawn_mid_command_applies_nothing`, `a_revoked_device_cannot_finish_a_command_it_started`, `a_command_that_outlives_its_room_applies_nothing`, `a_transport_command_from_a_finished_room_leaves_the_runtime_untouched`, `a_revocation_that_lands_after_the_recheck_applies_nothing`, `a_capability_narrowed_after_the_recheck_applies_nothing`, `a_room_that_ends_after_the_authorization_check_refuses_the_effect`, `a_watchlist_tick_is_not_refused_because_the_room_ended` |
 | MP-051a | Low | `curve25519-dalek 4.1.3` (RUSTSEC-2026-0620, AVX-512 backend) | `cargo audit` clean after `ed25519-dalek 3.0.0` → `curve25519-dalek 5.1.0` |
 
 ## Residual-risk register
@@ -70,7 +70,8 @@ Accepted, with the reason and what would reopen it.
 | R-01 | Low | The companion listener is still serial with per-read timeouts; a local process could hold it | Loopback only, one consumer (the extension), and the same-user attacker model already owns the database | the bridge must serve more than one client |
 | R-02 | Low | Watchlist entries still merge with a peer-supplied `added_by_device_id` | Response list is room-scoped and carries no private history; impact is a wrong attribution on a shared list | watchlists become private or leave the room |
 | R-03 | Low | The phone page keeps its bearer token in `localStorage` and shows the room invite code | Phone is the owner's paired device; token is bounded by tailnet address, regenerable, and now expires after 30 idle days | phone page is exposed beyond the tailnet |
-| R-04 | Low | The recheck runs immediately before the side effect, so a revocation or a room end landing in the interval between the two still applies one pending command | The interval is now the few instructions between releasing the runtime lock in the recheck and taking it in the effect, not the whole body parse; the effect is one bounded step (one chat line, one transport step) and every later request is refused | commands grow into multi-step or long-running effects, or the phone gains an action that changes more than the current room |
+| R-04 | Low | **Closed.** The recheck and the side effect took the runtime lock separately, so a revocation or a room end landing in the interval still applied one pending command | Closed by the commit gate: a command now holds `AppRuntime::mobile_commit_gate` from the grant check to the end of its effect, and every path that changes a grant (`mobile_revoke_device`, `mobile_set_device_capabilities`, the idle-expiry delete, `accept_pairing`) holds the same gate while it bumps that device's epoch. A command whose epoch moved refuses with `MP-MOB-006`/`MP-MOB-007`; the room half is re-checked inside the effect's own lock (`take_stale_room`), so a room that ended between the gate and the effect applies nothing (`MP-MOB-009`). The gate is never held while the runtime lock is held, so it cannot invert that order, and it is not held over IO, so a revoke's SQLite delete runs after the gate is released | a phone action grows into a multi-step effect that must be atomic with a grant change across more than one critical section, or the gate is ever taken while the runtime lock is held |
+| R-08 | Low | A grant is bumped in memory before its durable write, so a command that completes while a revoke or a narrowing is still mid-flight may still apply | The linearization point is the desktop action's return: once `mobile_revoke_device` or `mobile_set_device_capabilities` has returned, nothing further can apply. Holding the gate across that SQLite write would close the last milliseconds at the cost of holding a lock over IO, which the design forbids | the revoke UI shows completion before the function returns, or the durable write becomes slow enough to matter |
 | R-05 | Low | Guest↔guest call-signal addressing is allowed within the room | Both ends are authenticated room members; no bypass of host authority was found | signalling gains privileged actions |
 | R-06 | Low | `MP-052` history blobs (an old session transcript with an expired invite link) remain in Git history | Rewriting history needs the owner's decision and is not done unilaterally | owner approves a rewrite |
 | R-07 | Low | `pnpm audit`/`cargo audit` reflect the advisory DB at audit time | Advice is point-in-time; locks are pinned | release cut |
@@ -102,8 +103,33 @@ changed" is a value comparison rather than a race.
 
 The four lifecycle tests fail when the recheck is removed (checked by disabling
 it for one run and restoring it), so they pin the behaviour instead of the happy
-path. `R-04` above is what remains after this: the recheck and the mutation take
-the runtime lock separately.
+path. They cover a change that lands *before* dispatch.
+
+## Acceptance evidence — the commit window (closes R-04)
+
+The interval these tests target is the one after the recheck has read the device
+row from SQLite and before the effect runs. Two `#[cfg(test)]` seams land a
+desktop action in it: `COMMIT_HOOK` runs after the recheck and before the commit
+gate, and `ROOM_HOOK` runs with the gate held and the grant verified, before the
+effect. Neither exists outside a test build.
+
+- `a_revocation_that_lands_after_the_recheck_applies_nothing` — revoked in the
+  window: `MP-MOB-006`, nothing in the room; a different phone that is still
+  paired sends through `command_from_mobile` and lands.
+- `a_capability_narrowed_after_the_recheck_applies_nothing` —
+  `MP-MOB-007`, room empty; re-granting makes the same request succeed.
+- `a_room_that_ends_after_the_authorization_check_refuses_the_effect` —
+  `leave_party()` after the grant was verified: `MP-MOB-009` and nothing written;
+  the gate is released afterwards, so the refusal does not wedge the next command.
+- `a_watchlist_tick_is_not_refused_because_the_room_ended` — the room-exempt
+  action still reaches its own validation (`MP-WATCH-008 unknown entry`), so the
+  room half does not gate it.
+
+With `authorization.verify` and `take_stale_room` both disabled for one run, the
+three gate tests fail and the watchlist test still passes; both guards were then
+restored. What remains is `R-08`: a grant is bumped in memory before its durable
+write, so a command completing while a revoke is still mid-flight can apply —
+bounded by the revoke's own return, which is the point after which nothing does.
 
 ## Verification for this audit
 
