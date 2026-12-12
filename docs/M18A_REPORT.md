@@ -153,3 +153,114 @@ Nothing about the product's behaviour is claimed from them.
 ## Checks run on the final tree
 
 Recorded in the batch commits; see `ISSUE_REGISTER.md` for MP-084..MP-086.
+
+---
+
+# M18A follow-up — the guest-approved opening, and the two open gaps
+
+Follow-up batch on `integration/m0a-baseline`, 2026-12-12. No M18B report or
+branch exists in this repository, so there was no M18B evidence to reuse; the
+HLS findings come from M18A itself and their rows stay as they were (MP-085
+decision, MP-086 unbuilt surface).
+
+## What was wrong
+
+The original M18A request says: "Allow the guest to explicitly approve opening
+the page, discover its player and select a corresponding media element." The
+implementation never did the first half. The descriptor carried an origin and a
+path digest, `approve_open()` took no arguments, and the guest's panel told the
+user to open the same movie themselves. A page whose address *could* safely be
+shared still had to be found by hand (recorded as R-13).
+
+## What changed
+
+- **A shareable address, only when sharing it leaks nothing**
+  (`src-tauri/src/providers/generic_source.rs`). `SafeDestination` now carries
+  `shareable: Option<String>`: the page's own URL, present only when it has no
+  query, no fragment, no inline credentials, a public host (never loopback,
+  link-local, RFC1918, `.local` or `.internal`) and no opaque path segment —
+  a UUID, hex id, signature or 9+ digit run. A signed media URL therefore
+  offers no address at all.
+- **Consent is typed and recorded.** `approve_open(&descriptor, OpenIntent)`
+  replaces the argument-less version. `Shared` refuses with `MP-GEN-011` when
+  there is no shareable address; `Local` covers a page the guest opened itself.
+  The phase only reaches `Opened` through this call, and the runtime commits an
+  approval only after the guest's managed browser actually opened the page: a
+  browser that never opens leaves the guest at the offer with `PageNotOpened`.
+- **A locally supplied address** — `open_generic_source_locally` validates an
+  address on this device (loopback and private networks included, which is the
+  point), drives the guest's browser to it, and stores nothing: no descriptor,
+  no snapshot and no room message ever contains it. Credentials in an address
+  are refused before anything is driven.
+- **A peer cannot inject an address.** `validate()` re-parses a shareable
+  address, requires the same origin and requires it to round-trip to itself, so
+  a hostile descriptor cannot point a guest at another site.
+- **The panel offers what the guest can actually do**
+  (`src/providers/GenericSourcePanel.tsx`): the shared address is shown and one
+  button opens it; when there is no shareable address the panel says why and
+  offers the typed address or the page already open. Nothing runs on mount —
+  every command sits behind a control the guest pressed. Player selection is
+  untouched: the lobby's `GenericMediaChooser` already lets a guest pick its own
+  element, and the negotiation compares the guest's selection.
+- **`find_chrome` resolves bare names on `PATH`** (`providers/chrome/mod.rs`,
+  MP-093). `Path::exists` is false for `google-chrome`, so a runner or Linux
+  desktop with Chrome installed looked like "no browser".
+
+## The ten browser scenarios
+
+The launcher (`generic_browser_matrix.rs`) now takes `MP_MATRIX_CHROME=<path|name>`
+and always launches headless with a throwaway profile and, on macOS,
+`--use-mock-keychain` — a mock keychain means the process has nowhere to read or
+store "Chrome Safe Storage", so no keychain prompt can appear and no personal
+profile is involved.
+
+`.github/workflows/ci.yml` gained a blocking step, "Generic website browser
+matrix (10 scenarios)", which runs on the macOS runner (Chrome is preinstalled
+there) and fails loudly if no browser is found:
+
+```
+cargo test --lib generic_browser_matrix -- --ignored --test-threads=1 --nocapture
+```
+
+**Status here: not run.** This Mac may not launch an installed Chrome (the
+standing keychain rule), and no other Chromium exists on it — no Playwright or
+Puppeteer cache, no headless shell, no Homebrew package. That is MP-084, and it
+stays open as an environment limitation; the CI step is where the ten cases
+execute. Nothing about their outcome is claimed from this machine.
+
+## The native guest panel
+
+QA previously saw only the web-build gate. The panel cannot be reached in this
+repo's browser build at all (`src/main.tsx` renders the web-build gate without
+`__TAURI_INTERNALS__`), and this machine has no Screen Recording grant, so the
+evidence is at the command layer and in the panel's contract:
+
+- runtime tests in `src-tauri/src/app_runtime.rs`: a guest is not approved for
+  a page that cannot be shared (`MP-GEN-011`, phase stays `Offered`, no browser
+  session created); an approval whose page never opened does not commit; a
+  locally supplied address never appears in a snapshot or the lifecycle state,
+  and `javascript:`/credential URLs are refused before anything is driven.
+- panel contract tests (`src/providers/genericSourcePanelContracts.test.ts`):
+  no effect on mount, both approvals name their address, the shared address is
+  shown before consent, the unshareable case is explained, and the typed
+  address is the only input the local command receives.
+- IPC payload tests (`src/backend/genericSourceCommands.test.ts`): the approval
+  carries the intent, and the local address goes only to
+  `open_generic_source_locally`.
+
+Not visually verified: no browser or window was rendered for this batch.
+
+## Residual limitations
+
+- R-10 (unchanged): the ten-scenario matrix does not run on this machine; it
+  runs in CI. MP-084.
+- R-12, R-11 (unchanged): HLS stays manual on Chromium (no library added,
+  approval needed) and Safari native HLS stays unverified.
+- R-13 is **closed** for any page whose address can be shared, and for any
+  address the guest supplies itself.
+- The two-device, physical verification is still not performed.
+
+## Checks run on the final tree
+
+Recorded in the batch commits below; exact SHAs are in the commit log for
+`integration/m0a-baseline`.
