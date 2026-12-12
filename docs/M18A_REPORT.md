@@ -126,12 +126,19 @@ run every scenario failed at the same point:
 navigate: Io("Resource temporarily unavailable (os error 35)")
 ```
 
-The CDP page socket's five-second read times out against every launched Chrome
-instance (Chrome starts, `DevToolsActivePort` appears, the page target exists,
-then `Page.navigate` never answers). This is the same macOS
-`O_NONBLOCK`-on-accepted-sockets behaviour recorded in `.mlai/CONVENTIONS.md`,
-now on the client side of a loopback websocket. The scenarios are marked
-`#[ignore]` with that reason so the suite stays truthful; run them with:
+The CDP page socket's five-second read window expires against every launched
+Chrome instance (Chrome starts, `DevToolsActivePort` appears, the page target
+exists, then `Page.navigate` never answers). An earlier draft of this section
+called that the macOS `O_NONBLOCK`-on-accepted-sockets behaviour recorded in
+`.mlai/CONVENTIONS.md`. **That attribution was wrong and is withdrawn.**
+`CdpPageSession::connect` sets `set_read_timeout(Some(Duration::from_secs(5)))`
+(`src-tauri/src/providers/chrome/mod.rs:519`) and refuses anything but an
+`HTTP/1.1 101` handshake (`:532`), so the session was established and the
+websocket was live; macOS reports an *expired* receive timeout as the same
+`EAGAIN`/os-35 the flake produced, five seconds later, not on the first read.
+Established: the handshake completed, the command was written, Chrome sent
+nothing back for the whole window. Not established: why. The scenarios are
+marked `#[ignore]` with that reason so the suite stays truthful; run them with:
 
 ```
 cd src-tauri && cargo test --lib generic_browser_matrix -- --ignored --test-threads=1
@@ -264,3 +271,102 @@ Not visually verified: no browser or window was rendered for this batch.
 
 Recorded in the batch commits below; exact SHAs are in the commit log for
 `integration/m0a-baseline`.
+
+---
+
+# M18A acceptance follow-up — the two gates, audited
+
+2026-12-12, `integration/m0a-baseline`. Code under test: `a13fb91` (CI guard)
+with `21841d8` (Clippy). The recorded baseline for `cb7d4d7` (1,261 Rust library
+tests, 664 frontend tests, four QUIC integration tests) was reused rather than
+re-derived; this batch re-ran the library suite (1,266 passed, 15 ignored), the
+frontend suite (664 passed) and the negotiation contract suite (4 passed) on the
+new commits.
+
+## Gate 1 — the strict Clippy findings
+
+`cargo clippy --all-targets --all-features -- -D warnings` failed on the M18A
+path with `unnecessary_map_or` (`app_runtime/provider_playback.rs`),
+`nonminimal_bool` (`app_runtime.rs`, the invite-sender check) and thirteen
+`needless_borrow` sites in `providers/generic_browser_matrix.rs`. Each is now
+spelled as the lint asks — `is_none_or`, and `&token` where the adapter takes
+`&str`. No `#[allow]`, no `-A` flag, no renamed lint, and no comparison operand
+changed. The strict command is clean afterwards, as is `cargo fmt --check`.
+
+Toolchain note: CI pins 1.98.0; this machine has 1.96.0. All three lints exist in
+both, but the pin itself was not exercised here.
+
+## Gate 2 — the ten scenarios
+
+**Selected: ten of ten, proved.** `cargo test --lib generic_browser_matrix --
+--list | grep -c ': test$'` returns `10`, and a plain run of the same filter
+reports `0 passed; 0 failed; 10 ignored` — the filter maps to exactly the ten
+scenario functions and nothing else.
+
+**Executed here: zero of ten. Blocked, not skipped.** The runner candidates and
+why each is unavailable on this Mac:
+
+| Runner | State |
+|---|---|
+| CI (`ci.yml`, macOS job) | Step present and gated on `runner.os == 'macOS'`; `GITHUB_TOKEN` is unset here, so it cannot be dispatched |
+| Installed Chrome with `MP_MATRIX_CHROME` | Chrome is installed; the owner's standing rule forbids launching it on this Mac (it raises a macOS keychain prompt for its own item) |
+| Built-in browser checker | Forbidden by the same rule |
+| Docker (`docker info`) | No daemon — `dial unix /var/run/docker.sock: no such file or directory`; no local image, and no registry reachable to pull one |
+
+The matrix was not run. Nothing in this section claims a scenario passes.
+
+**Wiring alone is no longer a pass.** The step used to run the filtered
+`--ignored` suite, which exits 0 when zero tests match, and would equally have
+passed a run that executed none of them. It now fails when the selection is not
+exactly ten (`::error title=Browser matrix selection drifted::`) and when the
+summary is not `test result: ok. 10 passed; 0 failed`
+(`::error title=Browser matrix did not run::`), with `set -o pipefail` so a
+failing scenario is not swallowed by `tee`. Both branches were exercised locally
+against the real filter and against both summary shapes; the file still parses as
+YAML and keeps its step name, condition and job defaults.
+
+Owner command, once a credential-free machine with Chrome is available:
+
+```
+cd src-tauri && MP_MATRIX_CHROME="/path/to/Chrome" \
+  cargo test --lib generic_browser_matrix -- --ignored --test-threads=1 --nocapture
+```
+
+## Native guest flow
+
+Still contract-level only. The Tauri window cannot be launched here for the same
+keychain reason, so guest approval, local player selection and readiness
+consensus were re-verified at the protocol level instead:
+`src-tauri/tests/generic_source_negotiation.rs` — 4 tests, all passing on
+`a13fb91` (the guest fetches the descriptor, negotiates `Verified`, approves and
+authorizes; an empty room serves `None`; a different fingerprint is a `Mismatch`
+that cannot be confirmed or authorized; equal durations without an identifier
+stay `NeedsConfirmation`). The room panel's own wiring is pinned by the contract
+tests listed above. That is not a rendered native guest panel; that check stays
+blocked.
+
+## Findings from auditing the ten scenarios (not changed, not run)
+
+- `scenario_02` calls discovery straight after `open()`, which returns as soon as
+  `Page.navigate` answers and does not wait for the document, while its siblings
+  call `wait_ready`. A fast runner could discover zero elements. Left alone:
+  changing it would alter what the test asserts and cannot be verified here.
+- `scenario_04` builds its cross-origin frame page with
+  `http://127.0.0.1:{server.other}/page/video` and then replaces the literal
+  `127.0.0.1:0`, which never matches a real port — dead substitution. The page
+  still resolves, to the second loopback server (a different port, therefore a
+  different origin), so the scenario keeps its meaning.
+- The fixture server answers a bounded request (`Range: bytes=0-1`) with the
+  whole remainder of the file. Chrome's media stack asks open-ended first, so
+  this is untested rather than known-bad.
+
+## Checks run on the final tree
+
+- `cargo test --lib` — 1266 passed, 0 failed, 15 ignored.
+- `cargo test --test generic_source_negotiation` — 4 passed.
+- `cargo clippy --all-targets --all-features -- -D warnings` — clean.
+- `cargo fmt --check` — clean.
+- `npx vitest run` — 664 passed (57 files).
+- `npx tsc --noEmit`, `npx eslint . --max-warnings=0`, `npm run build` — clean.
+- Not run: the ten browser scenarios (blocked above), the native window, the
+  Windows job.
