@@ -153,3 +153,35 @@ describe("MP-066 — TMDB attribution", () => {
     expect(source.includes("Now-trending titles &amp; art from")).toBe(false);
   });
 });
+
+/**
+ * M19A — "Schedule" on a shared watchlist entry must schedule THAT movie.
+ *
+ * M9B shipped the button and the shell discarded the entry it passed, so the
+ * form opened on the active party's film (or an empty picker) and the user
+ * scheduled a different movie than the one they tapped.
+ */
+describe("M19A — a watchlist entry pre-fills the schedule form", () => {
+  it("the shell carries the tapped entry into the schedule form", () => {
+    const shell = read("../components/AppShell.tsx");
+    expect(shell).toContain("const [schedulePrefill, setSchedulePrefill] = useState<{");
+    expect(shell).toContain("onSchedule={(entry) => {");
+    expect(shell).toContain("entry.mediaId ? { ref: entry.mediaId, label: entry.title } : null");
+    expect(shell).toContain("initialMedia={schedulePrefill}");
+    // The plain "Schedule" button still opens an empty form, not a stale pick.
+    expect(shell).toContain("onOpenSchedule={() => {");
+    expect(shell).toContain("setSchedulePrefill(prefill);");
+  });
+
+  it("the form prefers the watchlist pick over the active party's movie", () => {
+    const view = read("./ScheduleView.tsx");
+    expect(view).toContain("initialMedia?: { ref: string; label: string } | null;");
+    const picked = view.indexOf("pickedPath != null");
+    const watchlist = view.indexOf("initialMedia != null");
+    const party = view.indexOf("activeMedia != null");
+    expect(picked).toBeGreaterThan(-1);
+    // An explicit file pick still wins, but the watchlist entry beats the party.
+    expect(picked).toBeLessThan(watchlist);
+    expect(watchlist).toBeLessThan(party);
+  });
+});

@@ -150,6 +150,12 @@ function AppShellContent({
   setIsCreating: (next: boolean) => void;
 }) {
   const [localScreen, setLocalScreen] = useState<LocalScreen>(null);
+  // M19A: a watchlist entry the user tapped "Schedule" on, carried into the
+  // schedule form. Cleared by every other way into that screen.
+  const [schedulePrefill, setSchedulePrefill] = useState<{
+    ref: string;
+    label: string;
+  } | null>(null);
   const [isJoining, setIsJoining] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   // M9A: the home starter that opened this screen preselects the source, so
@@ -621,10 +627,11 @@ function AppShellContent({
     setLocalScreen("SETTINGS");
   };
 
-  const goSchedule = () => {
+  const goSchedule = (prefill: { ref: string; label: string } | null = null) => {
     abandonFlows();
     setCommandError(null);
     setDevScreen(null);
+    setSchedulePrefill(prefill);
     setLocalScreen("SCHEDULE");
   };
 
@@ -1112,7 +1119,9 @@ function AppShellContent({
           preloadProgress={preloadProgress}
           mediaNameById={mediaNameFor}
           onOpenSettings={goSettings}
-          onOpenSchedule={goSchedule}
+          onOpenSchedule={() => {
+            goSchedule();
+          }}
           onOpenFriends={goFriends}
           onOpenWatchlist={goWatchlist}
           onOpenDiscover={goDiscover}
@@ -1148,12 +1157,17 @@ function AppShellContent({
       <>
         <ScheduleView
           snapshot={snapshot}
-          onBack={goHome}
+          onBack={() => {
+            setSchedulePrefill(null);
+            goHome();
+          }}
           onScheduled={() => {
+            setSchedulePrefill(null);
             setLocalScreen(null);
             void refreshUpcoming();
           }}
           friends={friends}
+          initialMedia={schedulePrefill}
         />
         {debugHudEnabled ? <DebugHud snapshot={snapshot} /> : null}
       </>
@@ -1199,8 +1213,13 @@ function AppShellContent({
       <>
         <WatchlistView
           onBack={goHome}
-          onSchedule={() => {
-            goSchedule();
+          onSchedule={(entry) => {
+            // M19A: carry the entry the user tapped into the schedule form.
+            // Only a local media id is a usable movie reference; an online
+            // entry has none, so it opens the form unprefilled as before.
+            goSchedule(
+              entry.mediaId ? { ref: entry.mediaId, label: entry.title } : null,
+            );
           }}
         />
         {debugHudEnabled ? <DebugHud snapshot={snapshot} /> : null}
@@ -1419,7 +1438,9 @@ function AppShellContent({
         preloadProgress={preloadProgress}
         mediaNameById={mediaNameFor}
         onOpenSettings={goSettings}
-        onOpenSchedule={goSchedule}
+        onOpenSchedule={() => {
+          goSchedule();
+        }}
         onOpenFriends={goFriends}
         onOpenWatchlist={goWatchlist}
         onOpenDiscover={goDiscover}

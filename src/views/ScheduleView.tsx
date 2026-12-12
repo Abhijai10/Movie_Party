@@ -46,6 +46,12 @@ type ScheduleViewProps = {
   onScheduled: () => void;
   /** Saved friends (Friends page) for the guest picker. */
   friends: StoredFriend[];
+  /**
+   * M19A: the shared-watchlist entry the user chose to schedule. The tap named
+   * this movie, so it wins over the active party's media — but a file the user
+   * picks on this screen still wins over both.
+   */
+  initialMedia?: { ref: string; label: string } | null;
 };
 
 const CALL_MODES: Array<{ id: CallMode; label: string }> = [
@@ -109,7 +115,13 @@ function summarizeFriendWhen(friend: StoredFriend): string {
   return `${String(Math.round(hours / 24))} d ago`;
 }
 
-export function ScheduleView({ snapshot, onBack, onScheduled, friends }: ScheduleViewProps) {
+export function ScheduleView({
+  snapshot,
+  onBack,
+  onScheduled,
+  friends,
+  initialMedia = null,
+}: ScheduleViewProps) {
   const activeMedia = snapshot.media;
   const guest = snapshot.participants.find((participant) => participant.role !== snapshot.room.role);
   const roomId = snapshot.room.roomId ?? "";
@@ -167,9 +179,11 @@ export function ScheduleView({ snapshot, onBack, onScheduled, friends }: Schedul
           label: recent.find((entry) => entry.path === pickedPath)?.name ?? pickedPath,
           fromActiveParty: false,
         }
-      : activeMedia != null
-        ? { ref: activeMedia.mediaId, label: activeMedia.filename, fromActiveParty: true }
-        : null;
+      : initialMedia != null
+        ? { ref: initialMedia.ref, label: initialMedia.label, fromActiveParty: false }
+        : activeMedia != null
+          ? { ref: activeMedia.mediaId, label: activeMedia.filename, fromActiveParty: true }
+          : null;
   const movieRef = movieSource?.ref ?? "";
   const movieLabel = movieSource?.label ?? "";
 
