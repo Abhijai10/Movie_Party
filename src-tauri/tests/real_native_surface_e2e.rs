@@ -20,7 +20,7 @@ use std::os::raw::c_void;
 use std::time::{Duration, Instant};
 
 use movie_party_lib::media::player::mpv_backend::MpvPlayer;
-use movie_party_lib::media::player::LocalPlayer;
+use movie_party_lib::media::player::{LocalPlayer, PlayerError};
 
 // ── Minimal Objective-C bridge to create a real CALayer ──────────────────────
 
@@ -418,4 +418,362 @@ fn bundled_libmpv_reports_and_switches_real_tracks_through_production_player() {
 
     player.close();
     eprintln!("PASS: production MpvPlayer enumerates and switches real libmpv tracks");
+}
+
+// ── M17A follow-up: captions measured in pixels, not in a property map ───────
+
+/// One rendered frame exactly as `render_next_frame` handed it over.
+struct Frame {
+    width: usize,
+    height: usize,
+    stride: usize,
+    pixels: Vec<u8>,
+}
+
+impl Frame {
+    /// BGR0 (the SW render API's bgra format), 4 bytes per pixel.
+    fn bgr(&self, x: usize, y: usize) -> (u8, u8, u8) {
+        let offset = y * self.stride + x * 4;
+        (
+            self.pixels[offset],
+            self.pixels[offset + 1],
+            self.pixels[offset + 2],
+        )
+    }
+}
+
+/// Wait for libmpv to offer a frame, bounded so a stall fails instead of hangs.
+fn next_frame(player: &mut MpvPlayer, wait: Duration) -> Option<Frame> {
+    let deadline = Instant::now() + wait;
+    loop {
+        if let Some((_surface, pixels, width, height, stride)) = player.render_next_frame() {
+            if width > 0 && height > 0 && !pixels.is_empty() {
+                return Some(Frame {
+                    width,
+                    height,
+                    stride,
+                    pixels,
+                });
+            }
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Rows (0 = top) where two renders of the same paused frame differ.
+///
+/// Both renders decode the same frame, so the pixel data is identical except
+/// for the subtitle composite. A threshold above one antialiasing step keeps
+/// video noise out; anything above it is a glyph or the backing box.
+fn changed_rows(shown: &Frame, hidden: &Frame) -> Vec<usize> {
+    assert_eq!(
+        (shown.width, shown.height, shown.stride),
+        (hidden.width, hidden.height, hidden.stride),
+        "both renders must have the same geometry"
+    );
+    (0..shown.height)
+        .filter(|&y| {
+            (0..shown.width).any(|x| {
+                let (b1, g1, r1) = shown.bgr(x, y);
+                let (b2, g2, r2) = hidden.bgr(x, y);
+                b1.abs_diff(b2) > 24 || g1.abs_diff(g2) > 24 || r1.abs_diff(r2) > 24
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn bundled_libmpv_draws_real_captions_clear_of_the_chat_band() {
+    let (bundled, fixture) = common::require_runtime_and_fixture();
+    let srt = common::require_external_subtitle();
+    std::env::set_var(
+        "MOVIE_PARTY_LIBMPV_PATH",
+        bundled.to_str().expect("bundled path"),
+    );
+
+    let layer = RealLayer::new();
+    let mut player = MpvPlayer::new();
+    player.open(&fixture).expect("open");
+    player
+        .attach_native_surface(layer.layer as usize)
+        .expect("attach_native_surface");
+
+    // The committed SRT shows "External subtitle checkpoint" for 0.2–1.8 s.
+    // Start playback, wait until a caption is on screen, then pause: the
+    // paused frame is what both renders below decode, so the only difference
+    // left between them is the subtitle composite itself.
+    player.play().expect("play");
+    let start = Instant::now();
+    while player.snapshot().position_ms < 700 && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        player.snapshot().position_ms >= 700,
+        "playback must reach the caption window within 5s"
+    );
+    player
+        .add_subtitle_file(&srt, true)
+        .expect("libmpv must accept the committed srt");
+    player.pause().expect("pause");
+    std::thread::sleep(Duration::from_millis(150));
+
+    let subtitle_id = player
+        .tracks()
+        .expect("tracks")
+        .selected_subtitle
+        .expect("the added file must be selected");
+
+    // The chat stack clears `18 % of the movie element + the subtitle zone`
+    // (src/overlays/ChatBubbles.tsx, src/chat/bubbleQueue.ts). Those two
+    // numbers are what the drawn band has to stay below.
+    const CHAT_BASE_BAND: f64 = 0.18;
+    const BASE_SUBTITLE_ZONE: f64 = 0.15;
+
+    // The desktop window cannot go below 900×600 (tauri.conf.json minWidth /
+    // minHeight) and a maximised 16:9 window is the wide case.
+    const SUPPORTED_WINDOW_HEIGHTS: [usize; 2] = [600, 1080];
+
+    let cases: [(&str, f32, f32, bool); 3] = [
+        ("default 1.0x at 100 %", 1.0, 100.0, false),
+        ("largest 2.0x at 100 %", 2.0, 100.0, false),
+        ("M15 1.75x raised to 60 %", 1.75, 60.0, true),
+    ];
+
+    let mut measured: Vec<(String, f64)> = Vec::new();
+
+    for (label, font_scale, position_percent, raised) in cases {
+        let style = movie_party_lib::playback::subtitles::SubtitleStyle {
+            font_scale,
+            position_percent,
+            background_opacity: 0.45,
+            outline: 2.5,
+            bold: false,
+        };
+        player
+            .set_properties(
+                &style.mpv_properties(movie_party_lib::playback::subtitles::SubtitleFormat::Plain),
+            )
+            .expect("apply the style to libmpv");
+        player
+            .set_properties(&[("sid".to_string(), subtitle_id.to_string())])
+            .expect("select the external subtitle");
+        let shown = next_frame(&mut player, Duration::from_secs(5))
+            .expect("libmpv must render a frame with captions selected");
+
+        player
+            .set_properties(&[("sid".to_string(), "no".to_string())])
+            .expect("disable subtitles");
+        let hidden = next_frame(&mut player, Duration::from_secs(5))
+            .expect("libmpv must render a frame with subtitles disabled");
+
+        let rows = changed_rows(&shown, &hidden);
+        assert!(
+            !rows.is_empty(),
+            "no pixels changed between subtitles on and off ({label}): the \
+             external track is selected but libmpv drew nothing — a runtime \
+             built without libass or without a font provider looks exactly \
+             like this"
+        );
+        // With the backing box at 45 % opacity the whole band changes, not
+        // just the glyph stems, so the topmost changed row is the top of the
+        // band the chat stack has to clear.
+        let top = rows[0];
+        let bottom = *rows.last().expect("rows is non-empty");
+        let band = (hidden.height - top) as f64 / hidden.height as f64;
+        assert!(
+            bottom < hidden.height,
+            "the caption band must stay inside the frame"
+        );
+        assert!(
+            band > 0.02 && band < 0.6,
+            "a one-line caption occupies a lower band, not the whole frame \
+             ({label}: top row {top} of {}, {band:.3} of the height)",
+            hidden.height
+        );
+
+        // The frontend's own rule, mirrored here so the assertion is on the
+        // number the UI uses rather than on a fudge factor.
+        let zone = (BASE_SUBTITLE_ZONE * font_scale as f64).clamp(0.08, 0.30);
+        let lift = (100.0 - position_percent as f64) / 100.0;
+        let reserved = CHAT_BASE_BAND + (zone + lift).clamp(0.08, 0.75);
+        assert!(
+            band <= reserved,
+            "{label}: captions reach {band:.3} of the picture height but the \
+             chat stack only clears {reserved:.3} — a chat bubble would sit on \
+             the text"
+        );
+        for window_height in SUPPORTED_WINDOW_HEIGHTS {
+            let caption_top_px = band * window_height as f64;
+            let chat_bottom_px = reserved * window_height as f64;
+            assert!(
+                caption_top_px < chat_bottom_px,
+                "{label} at {}x{window_height}: caption top at {caption_top_px:.1}px \
+                 is not below the chat stack bottom at {chat_bottom_px:.1}px",
+                window_height * 16 / 9
+            );
+        }
+        eprintln!(
+            "PASS: {label}: band {band:.3} of {}px picture (rows {top}..{bottom}), \
+             chat clears {reserved:.3}",
+            hidden.height
+        );
+        measured.push((label.to_string(), band));
+
+        if raised {
+            player
+                .set_properties(&[("sub-pos".to_string(), "100".to_string())])
+                .expect("restore sub-pos");
+        }
+    }
+
+    // The raised case must actually draw higher: if `sub-pos` never reached
+    // the renderer, both bands would be identical and the style write would be
+    // a property-map round trip again.
+    let default_band = measured[0].1;
+    let raised_band = measured[2].1;
+    assert!(
+        raised_band > default_band + 0.10,
+        "sub-pos=60 must move the drawn band up (default {default_band:.3}, \
+         raised {raised_band:.3})"
+    );
+
+    player.close();
+    eprintln!("PASS: libmpv drew real captions clear of the chat band");
+}
+
+#[test]
+fn bundled_libmpv_accepts_every_documented_subtitle_container() {
+    let (bundled, fixture) = common::require_runtime_and_fixture();
+    std::env::set_var(
+        "MOVIE_PARTY_LIBMPV_PATH",
+        bundled.to_str().expect("bundled path"),
+    );
+
+    // EXTERNAL_SUBTITLE_EXTENSIONS claims to be "containers the bundled libmpv
+    // can actually demux", so every entry is exercised against the real
+    // runtime here rather than trusted from the configure line.
+    let ass_body = "[Script Info]\nScriptType: v4.00+\nPlayResX: 320\nPlayResY: 240\n\n\
+         [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, \
+         OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, \
+         Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, \
+         MarginV, Encoding\nStyle: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,\
+         &H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n\n[Events]\nFormat: Layer, \
+         Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: \
+         0,0:00:00.20,0:00:01.80,Default,,0,0,0,,External subtitle checkpoint\n";
+    let files: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "srt",
+            b"1\n00:00:00,200 --> 00:00:01,800\nExternal subtitle checkpoint\n".to_vec(),
+        ),
+        ("ass", ass_body.as_bytes().to_vec()),
+        ("ssa", ass_body.as_bytes().to_vec()),
+        (
+            "vtt",
+            b"WEBVTT\n\n00:00:00.200 --> 00:00:01.800\nExternal subtitle checkpoint\n".to_vec(),
+        ),
+    ];
+
+    let dir = std::env::temp_dir().join(format!("mp-sub-containers-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+
+    let mut player = MpvPlayer::new();
+    player.open(&fixture).expect("open");
+    // libmpv only runs its clock once something consumes frames; without a
+    // surface the position stays at zero and `sub-add` is meaningless.
+    let layer = RealLayer::new();
+    player
+        .attach_native_surface(layer.layer as usize)
+        .expect("attach_native_surface");
+    player.play().expect("play");
+    let start = Instant::now();
+    while player.snapshot().position_ms < 300 && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        player.snapshot().position_ms >= 300,
+        "playback must start before sub-add is meaningful"
+    );
+
+    // A selection has to exist before `cached` can be shown not to steal it:
+    // with no subtitle selected, libmpv selects the first `sub-add` track
+    // whatever the flags say (measured, not assumed).
+    let first = dir.join("selection.srt");
+    std::fs::write(
+        &first,
+        b"1\n00:00:00,200 --> 00:00:01,800\nExternal subtitle checkpoint\n",
+    )
+    .expect("write fixture");
+    player
+        .add_subtitle_file(&first, true)
+        .expect("select the first subtitle");
+    let selected = player
+        .tracks()
+        .expect("tracks")
+        .selected_subtitle
+        .expect("the first add must be selected");
+
+    for (extension, bytes) in files {
+        let path = dir.join(format!("checkpoint.{extension}"));
+        std::fs::write(&path, &bytes).expect("write fixture");
+        movie_party_lib::media::player::tracks::validate_external_subtitle(&path)
+            .unwrap_or_else(|error| panic!(".{extension} rejected by validation: {error:?}"));
+
+        let before = player.tracks().expect("tracks");
+        player
+            .add_subtitle_file(&path, false)
+            .unwrap_or_else(|error| {
+                panic!(
+                    ".{extension} is in EXTERNAL_SUBTITLE_EXTENSIONS but libmpv \
+                     refused it: {error:?}"
+                )
+            });
+        let after = player.tracks().expect("tracks");
+        assert_eq!(
+            after.subtitles.len(),
+            before.subtitles.len() + 1,
+            ".{extension} must add exactly one track"
+        );
+        // `external_subtitle_flags(false)` is documented as "cached": the file
+        // is loaded without stealing the current selection.
+        assert_eq!(
+            after.selected_subtitle,
+            Some(selected),
+            ".{extension} added with select=false must not change the selection"
+        );
+        eprintln!("PASS: libmpv accepted .{extension} as an external subtitle");
+    }
+
+    // Recorded gap, measured on this runtime: a MicroDVD file is refused even
+    // with its frame-rate header, and giving libmpv `sub-fps` does not rescue
+    // it. The extension stays in the whitelist (a `.sub` holding SubViewer
+    // text does load), but the docstring must not promise every `.sub` works.
+    // If a later runtime starts accepting MicroDVD, this assertion fails and
+    // the docs get corrected deliberately.
+    let microdvd = dir.join("checkpoint.sub");
+    std::fs::write(
+        &microdvd,
+        b"{0}{0}23.976\n{5}{43}External subtitle checkpoint\n",
+    )
+    .expect("write MicroDVD fixture");
+    movie_party_lib::media::player::tracks::validate_external_subtitle(&microdvd)
+        .expect(".sub is still whitelisted");
+    match player.add_subtitle_file(&microdvd, false) {
+        Err(PlayerError::ExternalSubtitle { .. }) => {
+            eprintln!("RECORDED: bundled libmpv refuses MicroDVD (.sub) content")
+        }
+        other => panic!(
+            "the MicroDVD gap changed: {other:?} — update \
+             EXTERNAL_SUBTITLE_EXTENSIONS' docstring and M17A_REPORT.md"
+        ),
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+    player.close();
+    eprintln!(
+        "PASS: srt/ass/ssa/vtt load and leave the selection alone; \
+         MicroDVD .sub is refused by this runtime"
+    );
 }
