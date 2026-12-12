@@ -306,6 +306,10 @@ export type AppSnapshot = {
   callSignals: Array<{
     signalType: string;
     data: string;
+    /** M19C: the member that produced it; SDP is applied only to this pair. */
+    fromDeviceId?: string;
+    /** M19C: the member it is for; absent on the two-person wire shape. */
+    toDeviceId?: string | null;
     createdHostTimeUs: number;
   }>;
   providerContent?: {
@@ -1140,11 +1144,14 @@ export async function setCallMode(mode: CallMode): Promise<AppSnapshot> {
   return invokeSnapshot("set_call_mode", { mode });
 }
 
-export async function submitCallSignal(signal: {
-  signalType: "OFFER" | "ANSWER" | "ICE" | "RENEGOTIATE";
-  data: string;
-}): Promise<AppSnapshot> {
-  return invokeSnapshot("submit_call_signal", { signal });
+export async function submitCallSignal(
+  signal: {
+    signalType: "OFFER" | "ANSWER" | "ICE" | "RENEGOTIATE";
+    data: string;
+  },
+  toDeviceId?: string,
+): Promise<AppSnapshot> {
+  return invokeSnapshot("submit_call_signal", { signal, toDeviceId: toDeviceId ?? null });
 }
 
 export async function setMicrophoneEnabled(enabled: boolean): Promise<AppSnapshot> {
