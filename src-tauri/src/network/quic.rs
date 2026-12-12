@@ -1983,7 +1983,7 @@ fn make_client_endpoint(server_certificate_fingerprint: String) -> Result<Endpoi
     Ok(endpoint)
 }
 
-fn ensure_crypto_provider() {
+pub(crate) fn ensure_crypto_provider() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
@@ -1991,7 +1991,7 @@ fn ensure_crypto_provider() {
 /// use. Read back from the installed default so the client verifier and the
 /// endpoint are guaranteed to agree on schemes, even if another provider
 /// was installed before Movie Party had a chance to.
-fn installed_signature_algorithms() -> rustls::crypto::WebPkiSupportedAlgorithms {
+pub(crate) fn installed_signature_algorithms() -> rustls::crypto::WebPkiSupportedAlgorithms {
     rustls::crypto::CryptoProvider::get_default()
         .map(|provider| provider.signature_verification_algorithms)
         .unwrap_or_else(|| {

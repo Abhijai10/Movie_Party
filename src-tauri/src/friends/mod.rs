@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 use crate::identity::{identity_fingerprint, DeviceIdentity, IdentityError};
 use crate::network::quic::{is_base64url_128bit, is_base64url_256bit};
 
+pub mod exchange;
+pub mod handshake;
+
 /// Deep-link path already registered with the OS for friend invites.
 pub const FRIEND_INVITE_PATH: &str = "friend";
 pub const FRIEND_INVITE_VERSION: u8 = 2;
@@ -31,6 +34,10 @@ pub enum FriendshipState {
     Invited,
     /// They invited us; nothing is true until we accept.
     PendingAcceptance,
+    /// We accepted, and their device has not confirmed it yet. A local decision,
+    /// not a friendship: the issuer signs the acknowledgement that moves this to
+    /// `Accepted`, so a revoked or expired link cannot land here.
+    AwaitingConfirmation,
     Accepted,
     Blocked,
     Removed,
@@ -44,6 +51,7 @@ impl FriendshipState {
             Self::NotFriends => "NOT_FRIENDS",
             Self::Invited => "INVITED",
             Self::PendingAcceptance => "PENDING_ACCEPTANCE",
+            Self::AwaitingConfirmation => "AWAITING_CONFIRMATION",
             Self::Accepted => "ACCEPTED",
             Self::Blocked => "BLOCKED",
             Self::Removed => "REMOVED",
@@ -59,6 +67,7 @@ impl FriendshipState {
             Self::NotFriends,
             Self::Invited,
             Self::PendingAcceptance,
+            Self::AwaitingConfirmation,
             Self::Accepted,
             Self::Blocked,
             Self::Removed,
@@ -86,6 +95,7 @@ impl FriendshipState {
             Self::NotFriends => "Not friends",
             Self::Invited => "Invite sent · waiting for them to accept",
             Self::PendingAcceptance => "Invited you · needs your decision",
+            Self::AwaitingConfirmation => "You accepted · waiting for their device to confirm",
             Self::Accepted => "Friends",
             Self::Blocked => "Blocked",
             Self::Removed => "Removed",
@@ -157,11 +167,11 @@ fn canonical_invite_message(invite: &FriendInvite) -> String {
 /// Names are shown, never trusted. The limit matches what the room layer already
 /// accepts, and control characters are refused rather than silently stripped so a
 /// name cannot end a row or hide a suffix.
-fn display_name_is_valid(name: &str) -> bool {
+pub(crate) fn display_name_is_valid(name: &str) -> bool {
     !name.trim().is_empty() && name.chars().count() <= 48 && !name.chars().any(char::is_control)
 }
 
-fn peer_key_is_valid(peer_key: &str) -> bool {
+pub(crate) fn peer_key_is_valid(peer_key: &str) -> bool {
     let trimmed = peer_key.trim();
     !trimmed.is_empty()
         && trimmed.len() <= 253
