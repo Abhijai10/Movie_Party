@@ -5825,10 +5825,10 @@ impl AppRuntime {
                     // M12: the host names the episode; a guest applies exactly
                     // that one. A guest that sends this frame is not the host
                     // and holds no control grant, so it is dropped instead.
-                    if !state
+                    if state
                         .invite
                         .as_ref()
-                        .is_some_and(|invite| invite.host_device_id == envelope.sender)
+                        .is_none_or(|invite| invite.host_device_id != envelope.sender)
                     {
                         return;
                     }

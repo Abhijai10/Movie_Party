@@ -1068,13 +1068,9 @@ impl AppRuntime {
             return None;
         }
         let changed = state.generic_source_token.as_deref() != Some(token.as_str())
-            || state
-                .generic_media
-                .source
-                .as_ref()
-                .map_or(true, |previous| {
-                    previous.fingerprint != fingerprint || previous.destination != destination
-                });
+            || state.generic_media.source.as_ref().is_none_or(|previous| {
+                previous.fingerprint != fingerprint || previous.destination != destination
+            });
         if changed {
             state.generic_source_generation = state.generic_source_generation.saturating_add(1);
         }

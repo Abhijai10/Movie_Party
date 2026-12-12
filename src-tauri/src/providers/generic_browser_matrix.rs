@@ -393,31 +393,31 @@ fn scenario_01_real_html_video_plays_pauses_and_seeks() {
     let token = first_token(&found);
     let adapter = crate::providers::generic::GenericProviderAdapter;
 
-    let before = send(&mut page, |id| adapter.get_position_for(id, &&token));
+    let before = send(&mut page, |id| adapter.get_position_for(id, &token));
     assert_eq!(
         with_timeout(&mut page, |page| send(page, |id| adapter
-            .play_for(id, &&token))),
+            .play_for(id, &token))),
         true,
         "play() through the adapter must start the real element"
     );
     thread::sleep(Duration::from_millis(600));
-    let after = send(&mut page, |id| adapter.get_position_for(id, &&token));
+    let after = send(&mut page, |id| adapter.get_position_for(id, &token));
     assert!(
         at_least(&after, 0.2),
         "position must advance on a playing element, got {after:?} (before {before:?})"
     );
     assert_eq!(
         with_timeout(&mut page, |page| send(page, |id| adapter
-            .pause_for(id, &&token))),
+            .pause_for(id, &token))),
         true,
     );
     assert_eq!(
         with_timeout(&mut page, |page| send(page, |id| adapter
-            .seek_for(id, &&token, 2.0))),
+            .seek_for(id, &token, 2.0))),
         true,
     );
     thread::sleep(Duration::from_millis(200));
-    let seeked = send(&mut page, |id| adapter.get_position_for(id, &&token));
+    let seeked = send(&mut page, |id| adapter.get_position_for(id, &token));
     assert!(
         at_least(&seeked, 1.5),
         "seek must move the element: {seeked:?}"
@@ -467,7 +467,7 @@ fn scenario_02_multiple_elements_need_an_explicit_choice() {
     let adapter = crate::providers::generic::GenericProviderAdapter;
     assert_eq!(
         with_timeout(&mut page, |page| send(page, |id| adapter
-            .play_for(id, &&second))),
+            .play_for(id, &second))),
         true,
         "the user's chosen element must be the one that plays"
     );
@@ -494,7 +494,7 @@ fn scenario_03_replacement_media_invalidates_the_old_token() {
     assert_ne!(first, second, "a replaced element is a new media token");
     let adapter = crate::providers::generic::GenericProviderAdapter;
     assert_eq!(
-        send(&mut page, |id| adapter.pause_for(id, &&first)),
+        send(&mut page, |id| adapter.pause_for(id, &first)),
         serde_json::Value::Bool(false),
         "a command for the replaced element must fail closed"
     );
@@ -583,7 +583,7 @@ fn scenario_05_a_direct_media_url_is_a_player_of_its_own() {
     }
     let token = first_token(&found);
     let adapter = crate::providers::generic::GenericProviderAdapter;
-    let probe = send(&mut page, |id| adapter.source_facts(id, &&token));
+    let probe = send(&mut page, |id| adapter.source_facts(id, &token));
     let probe = crate::providers::generic_source::SourceProbe::from_wire(&probe, 1).expect("probe");
     assert!(
         probe
@@ -644,7 +644,7 @@ fn scenario_07_an_advert_swap_is_a_new_generation_not_a_seek() {
     assert!(wait_ready(&mut page));
     let adapter = crate::providers::generic::GenericProviderAdapter;
     let ad_token = first_token(&discovery(&mut page));
-    let ad = send(&mut page, |id| adapter.source_facts(id, &&ad_token));
+    let ad = send(&mut page, |id| adapter.source_facts(id, &ad_token));
     let ad_probe = crate::providers::generic_source::SourceProbe::from_wire(&ad, 1).expect("probe");
     thread::sleep(Duration::from_millis(900));
     let movie_token = first_token(&discovery(&mut page));
@@ -658,7 +658,7 @@ fn scenario_07_an_advert_swap_is_a_new_generation_not_a_seek() {
         "an advert and the film must not share a fingerprint"
     );
     assert_eq!(
-        send(&mut page, |id| adapter.play_for(id, &&ad_token)),
+        send(&mut page, |id| adapter.play_for(id, &ad_token)),
         serde_json::Value::Bool(false),
         "the advert token must not drive the film"
     );
@@ -677,7 +677,7 @@ fn scenario_08_live_like_content_is_unseekable_and_honest() {
     let adapter = crate::providers::generic::GenericProviderAdapter;
     // The page patches `duration` to Infinity: the adapter's own read path sees a
     // live-like element, which is exactly what it must report.
-    let probe_value = send(&mut page, |id| adapter.source_facts(id, &&token));
+    let probe_value = send(&mut page, |id| adapter.source_facts(id, &token));
     let probe =
         crate::providers::generic_source::SourceProbe::from_wire(&probe_value, 1).expect("probe");
     assert!(
@@ -702,7 +702,7 @@ fn scenario_09_navigation_leaves_the_old_page_commandless() {
         .expect("navigate");
     let adapter = crate::providers::generic::GenericProviderAdapter;
     assert_eq!(
-        send(&mut page, |id| adapter.pause_for(id, &&old_token)),
+        send(&mut page, |id| adapter.pause_for(id, &old_token)),
         serde_json::Value::Bool(false),
         "a token from the previous document must not control the new one"
     );
