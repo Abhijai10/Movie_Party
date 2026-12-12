@@ -4430,14 +4430,28 @@ impl AppRuntime {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .room_state;
             state.room_state = room_state;
+            // MP-098: the scheduled commit is the first moment the room really
+            // plays. `host_play` returns while it is still READYCHECK, so a
+            // transition that was loading is completed here, not there.
+            let completes_launch = state
+                .episode_launch
+                .as_ref()
+                .filter(|launch| {
+                    launch.phase == crate::social::episodes::LaunchPhase::Loading
+                })
+                .map(|launch| launch.transition_id.clone());
             // M3: dispatch to live player
             Self::dispatch_player_play(&mut state);
             sync_room_snapshot(&mut state);
-            let snapshot = snapshot_from_state(&state);
             drop(state);
+            if let Some(transition_id) = completes_launch {
+                // Only now is the episode watched: it is running, not merely
+                // chosen.
+                runtime.mark_episode_played(&transition_id);
+            }
             // PROVIDER_SYNC rooms drive the provider browser.
             runtime.dispatch_provider_commit("PLAY", target);
-            runtime.inner.emit(snapshot);
+            runtime.inner.emit(runtime.snapshot());
         });
     }
 
