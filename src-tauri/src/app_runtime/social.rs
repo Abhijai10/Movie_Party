@@ -720,6 +720,12 @@ impl AppRuntime {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .begin_new_session();
         state.room_state = RoomState::ReadyCheck;
+        // A new episode starts at the top of its own source. The finished
+        // session's position and canonical anchor would otherwise become the
+        // next episode's start (MP-098: episode two began at 3000 ms, the end
+        // of episode one's three-second clip).
+        state.sync.position_ms = 0;
+        state.committed_playback = None;
         sync_room_snapshot(&mut state);
     }
 
@@ -894,17 +900,27 @@ impl AppRuntime {
         self.end_session_for_episode_transition();
         match self.guest_prepare_media(true).await {
             Ok(_) => {
-                // Readiness is only ever claimed from genuinely usable media;
-                // `set_ready` refuses and says so when it is not.
-                let snapshot = self.set_ready();
-                if snapshot
-                    .error
-                    .as_deref()
-                    .is_some_and(|error| error.starts_with("MP-MEDIA-001"))
-                {
-                    self.record_transition_refusal(
-                        "MP-EP-018 the new episode did not load on this device; the room holds",
-                    );
+                // Readiness is only ever claimed from genuinely usable media:
+                // `set_ready` recomputes it from the live player and manifest
+                // and refuses when it is not there. The returned snapshot's
+                // `error` field is sticky, so a load that has just succeeded
+                // must not be judged by an `MP-MEDIA-001` left over from the
+                // previous session (MP-098).
+                self.set_ready();
+                let ready = self.lock().local_participant.media_ready;
+                if !ready {
+                    let detail = {
+                        let state = self.lock();
+                        state
+                            .player_snapshot
+                            .error_message
+                            .clone()
+                            .unwrap_or_else(|| "no live player".to_string())
+                    };
+                    self.record_transition_refusal(&format!(
+                        "MP-EP-018 the new episode did not load on this device; the room holds \
+                         ({detail})"
+                    ));
                 }
             }
             Err(error) => {
@@ -937,12 +953,10 @@ impl AppRuntime {
             );
             return Some(ready);
         }
-        let played = self.host_play();
-        if played.room.state == "PLAYING" {
-            // Only now is the episode watched: it is running, not merely chosen.
-            self.mark_episode_played(&launch.transition_id);
-        }
-        Some(played)
+        // A play request only schedules the commit; the launch leaves Loading
+        // when that commit lands (MP-098, `on_guest_play_ready`). Marking it
+        // watched here would race the room and read a stale READYCHECK.
+        Some(self.host_play())
     }
 
     /// Guest: record why an announced episode was not followed.
