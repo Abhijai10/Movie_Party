@@ -15782,7 +15782,8 @@ mod m3b_playback_integration_tests {
             "https://cinema.example/watch?token=synthetic".to_string(),
             "synthetic".to_string(),
         );
-        let descriptor = synthetic_generic_descriptor("https://cinema.example/watch?token=synthetic");
+        let descriptor =
+            synthetic_generic_descriptor("https://cinema.example/watch?token=synthetic");
         assert_eq!(descriptor.destination.shareable_address(), None);
         runtime.receive_generic_source(descriptor.clone());
         let generation = descriptor.generation;
@@ -15819,8 +15820,7 @@ mod m3b_playback_integration_tests {
             "https://cinema.example/film/the-long-night".to_string(),
             "synthetic".to_string(),
         );
-        let descriptor =
-            synthetic_generic_descriptor("https://cinema.example/film/the-long-night");
+        let descriptor = synthetic_generic_descriptor("https://cinema.example/film/the-long-night");
         assert_eq!(
             descriptor.destination.shareable_address(),
             Some("https://cinema.example/film/the-long-night")

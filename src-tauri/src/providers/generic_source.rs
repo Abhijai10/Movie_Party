@@ -258,9 +258,7 @@ fn looks_opaque(segment: &str) -> bool {
     if segment.len() < 16 {
         return false;
     }
-    let hex_or_dash = segment
-        .chars()
-        .all(|c| c.is_ascii_hexdigit() || c == '-')
+    let hex_or_dash = segment.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
         && segment.chars().any(|c| c.is_ascii_digit());
     if hex_or_dash {
         return true;
@@ -398,8 +396,11 @@ impl GenericSourceDescriptor {
             return Err(GenericSourceError::NotAWebPage);
         }
         if let Some(raw) = &self.destination.shareable {
-            let checked = SafeDestination::parse(raw).map_err(|_| GenericSourceError::UnsafeDestination)?;
-            if !checked.same_origin(&self.destination) || checked.shareable.as_deref() != Some(raw.as_str()) {
+            let checked =
+                SafeDestination::parse(raw).map_err(|_| GenericSourceError::UnsafeDestination)?;
+            if !checked.same_origin(&self.destination)
+                || checked.shareable.as_deref() != Some(raw.as_str())
+            {
                 return Err(GenericSourceError::UnsafeDestination);
             }
         }
@@ -1203,8 +1204,8 @@ mod tests {
 
     #[test]
     fn a_plain_public_page_shares_its_own_address() {
-        let destination =
-            SafeDestination::parse("https://cinema.example/film/the-long-night").expect("destination");
+        let destination = SafeDestination::parse("https://cinema.example/film/the-long-night")
+            .expect("destination");
         assert_eq!(
             destination.shareable_address(),
             Some("https://cinema.example/film/the-long-night")
@@ -1306,8 +1307,8 @@ mod tests {
             duration_ms: Some(5_400_000),
             ..Default::default()
         };
-        let descriptor =
-            GenericSourceDescriptor::new("room-a", &facts, caps(true, true), false).expect("descriptor");
+        let descriptor = GenericSourceDescriptor::new("room-a", &facts, caps(true, true), false)
+            .expect("descriptor");
         assert_eq!(
             descriptor.destination.shareable_address(),
             Some("https://cinema.example/film/the-long-night")
@@ -1668,7 +1669,9 @@ mod tests {
         };
         let mut lifecycle = GenericSourceLifecycle::new("room-a");
         lifecycle.offer(&host).expect("offer");
-        lifecycle.approve_open(&host, OpenIntent::Local).expect("approve");
+        lifecycle
+            .approve_open(&host, OpenIntent::Local)
+            .expect("approve");
         lifecycle.observe(&host, &guest).expect("observe");
         assert_eq!(lifecycle.phase, GenericSourcePhase::NeedsConfirmation);
         lifecycle.confirm_metadata().expect("confirm");

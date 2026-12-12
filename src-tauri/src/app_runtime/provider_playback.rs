@@ -1125,7 +1125,10 @@ impl AppRuntime {
     pub fn approve_generic_source(&self, generation: u64, intent: OpenIntent) -> AppSnapshot {
         let (host, lifecycle) = {
             let state = self.lock();
-            (state.generic_media.source.clone(), state.generic_guest.clone())
+            (
+                state.generic_media.source.clone(),
+                state.generic_guest.clone(),
+            )
         };
         let Some(host) = host else {
             return self.record_generic_guest_reason(Some(GenericSourceError::NotConfirmable));
@@ -1189,10 +1192,10 @@ impl AppRuntime {
             let host = state.generic_media.source.clone();
             if let Some(host) = host.as_ref() {
                 let mut lifecycle = state.generic_guest.clone();
-                if lifecycle.phase == GenericSourcePhase::Offered {
-                    if lifecycle.approve_open(host, OpenIntent::Local).is_ok() {
-                        state.generic_guest = lifecycle;
-                    }
+                if lifecycle.phase == GenericSourcePhase::Offered
+                    && lifecycle.approve_open(host, OpenIntent::Local).is_ok()
+                {
+                    state.generic_guest = lifecycle;
                 }
             }
         }
