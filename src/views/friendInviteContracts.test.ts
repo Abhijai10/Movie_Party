@@ -41,7 +41,7 @@ describe("friend invitation integrity", () => {
     }
     // The consent-correct pair is what remains.
     expect(bridge).toContain('invoke<IncomingInvite>("preview_friend_invite"');
-    expect(bridge).toContain('invoke<StoredFriend>("accept_friend_invitation"');
+    expect(bridge).toContain('invoke<AcceptanceResult>("accept_friend_invitation"');
   });
 });
 
@@ -52,7 +52,7 @@ describe("friend invitation integrity", () => {
  * "That decision didn't go through." even though nothing had failed.
  */
 describe("friends fixture acceptance", () => {
-  it("answers the accept command with the friend it saved, not the fallback", () => {
+  it("answers the accept command with the signed result, not a bare friend or the fallback", () => {
     const fixture = code(readFileSync("src/test-ui/friends.fixture.tsx", "utf8"));
     const handler =
       fixture.match(
@@ -61,14 +61,22 @@ describe("friends fixture acceptance", () => {
     expect(handler, "the harness must answer acceptance, not fall through to null").not.toBe("");
     expect(handler).toContain('displayName: "Rohan"');
     expect(handler).toContain('peerKey: "rohan.tailc930b7.ts.net."');
+    expect(handler).toContain('status: "ACCEPTED"');
+    expect(handler).toContain('status: "PENDING"');
     // The answered invitation leaves the waiting queue, so the card cannot be
     // accepted twice.
     expect(handler).toContain("settled.add");
   });
 
-  it("names the new friend from the record the acceptance returned", () => {
+  it("only calls it a friendship once the issuer's signed answer arrived", () => {
     const view = code(readFileSync("src/views/FriendsView.tsx", "utf8"));
-    expect(view).toContain("${friend.displayName} is now a friend on this device.");
+    // The friend is named from the result, but only on the ACCEPTED branch.
+    expect(view).toContain('if (result.status === "ACCEPTED")');
+    expect(view).toContain("${result.friend.displayName} signed back: you are friends on both devices.");
+    // A pending claim is shown as doubt with a retry, never as a friend.
+    expect(view).toContain("setPendingAccept(");
+    expect(view).toContain("retryFriendAcceptance(");
+    expect(view).toContain('data-testid="friends-accept-retry"');
   });
 });
 

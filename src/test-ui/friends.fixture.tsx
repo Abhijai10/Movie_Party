@@ -190,9 +190,9 @@ mockIPC((command, payload) => {
     }
     case "preview_friend_invite":
       throw new Error("MP-FRIEND-004: that invitation has expired");
-    // Acceptance is the one path that writes a friend, so the harness answers it
-    // with the same StoredFriend shape the real command returns: the review card
-    // then resolves into the list instead of the fixture's generic fallback.
+    // Acceptance is answered with the real result shape: the review card either
+    // resolves into the list (ACCEPTED) or becomes the honest pending card, and
+    // `?pending=1` is how the unanswered case is rendered for a visual check.
     case "accept_friend_invitation": {
       const args = payload as { nonce?: string } | undefined;
       if (args?.nonce != null) settled.add(args.nonce);
@@ -209,8 +209,27 @@ mockIPC((command, payload) => {
       if (!friends.some((row) => row.peerKey === accepted.peerKey)) {
         friends.push(accepted);
       }
+      // `?pending=1` renders the honest "signed, sent, unanswered" state the
+      // real command reports when the issuer's device cannot be reached.
+      if (window.location.search.includes("pending=1")) {
+        return {
+          friend: accepted,
+          status: "PENDING",
+          detail: "MP-FRIEND-015 the sender's device could not be reached",
+          nonce: args?.nonce ?? "rohan-link",
+        };
+      }
       added.add(accepted.peerKey);
-      return accepted;
+      return { friend: accepted, status: "ACCEPTED", detail: null, nonce: args?.nonce ?? "rohan-link" };
+    }
+    case "retry_friend_acceptance": {
+      const args = payload as { nonce?: string } | undefined;
+      return {
+        friend: friends.find((row) => row.peerKey === "rohan.tailc930b7.ts.net.") ?? friends[0],
+        status: "PENDING",
+        detail: "MP-FRIEND-015 the sender's device could not be reached",
+        nonce: args?.nonce ?? "rohan-link",
+      };
     }
     case "decline_friend_invitation": {
       const args = payload as { nonce?: string } | undefined;

@@ -126,9 +126,11 @@ describe("friendStatusCopy", () => {
   it("explains the pending state for an INVITED friend honestly", () => {
     const friend = savedFriend({ connectionState: "INVITED" });
     const copy = friendStatusCopy(friend, "TAILSCALE_PENDING");
-    // The pending copy says Tailscale joining is a separate required step.
+    // Two different things can be outstanding now: their signed acceptance, or
+    // their device joining the tailnet. The copy must not claim one is the other.
+    expect(copy).toContain("signed confirmation");
+    expect(copy).toContain("Tailscale network");
     expect(copy).toContain("separate step");
-    expect(copy).toContain("join your network in the Tailscale app");
     // The pending copy never claims a connection exists.
     expect(copy).not.toContain("Connection verified");
     expect(copy).not.toContain("Online");
@@ -174,6 +176,11 @@ describe("friendErrorCopy", () => {
       ["MP-NET-TS-008 not in network", /isn't in your Tailscale network/],
       ["MP-STORE-001 db locked", /couldn't save/],
       ["MP-FRIEND-001 bad invite", /link|invite/i],
+      ["MP-FRIEND-013 wrong invitation", /different invitation/i],
+      ["MP-FRIEND-014 revoked", /revoked that link/i],
+      ["MP-FRIEND-015 unreachable", /couldn't be reached/i],
+      ["MP-FRIEND-016 already linked", /already linked/i],
+      ["MP-FRIEND-018 expired", /expired/i],
     ];
     for (const [detail, pattern] of cases) {
       expect(friendErrorCopy(detail, "fallback")).toMatch(pattern);

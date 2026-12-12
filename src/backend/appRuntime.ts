@@ -514,7 +514,7 @@ export function friendStatusCopy(friend: StoredFriend, status: FriendFlowStatus)
     return `Connection verified${via}${ms}`;
   }
   if (status === "TAILSCALE_PENDING") {
-    return "No acceptance confirmed. If they accepted your link, they still need to join your network in the Tailscale app (separate step)";
+    return "No signed confirmation from their device yet. Either they haven't accepted, or their device still needs to join your Tailscale network (separate step).";
   }
   if (status === "ONLINE") return "Online — not verified yet";
   return "Offline";
@@ -615,6 +615,33 @@ export function friendErrorCopy(error: unknown, fallback: string): string {
   }
   if (detail.includes("MP-FRIEND-010")) {
     return "That invitation's display name isn't usable. Ask them to set a different name and resend.";
+  }
+  if (detail.includes("MP-FRIEND-011")) {
+    return "The acceptance that arrived wasn't signed by the device it claims to be, so it was refused.";
+  }
+  if (detail.includes("MP-FRIEND-012")) {
+    return "The answer wasn't signed by the device that issued the link, so it was refused.";
+  }
+  if (detail.includes("MP-FRIEND-013")) {
+    return "That answer was signed for a different invitation, so it was refused. Ask them for a new link.";
+  }
+  if (detail.includes("MP-FRIEND-014")) {
+    return "They revoked that link, so it can no longer make a friendship. Ask them for a new one.";
+  }
+  if (detail.includes("MP-FRIEND-015")) {
+    return "They couldn't be reached to confirm. Check that their device is on and in your Tailscale network, then retry.";
+  }
+  if (detail.includes("MP-FRIEND-016")) {
+    return "That device is already linked to a different friend on their side. One device, one identity — ask them for a new link after they clear the old one.";
+  }
+  if (detail.includes("MP-FRIEND-017")) {
+    return "Movie Party couldn't read the exchange with that device. Try again, then ask them for a new link.";
+  }
+  if (detail.includes("MP-FRIEND-018")) {
+    return "That invitation expired before it could be confirmed. Ask them for a new one.";
+  }
+  if (detail.includes("MP-FRIEND-019")) {
+    return "That acceptance was addressed to another device, so it was refused.";
   }
   return fallback;
 }
@@ -1522,8 +1549,10 @@ export async function outgoingFriendInvites(): Promise<OutgoingInvite[]> {
 
 /**
  * Withdraw an invitation link. Links are bearer tokens delivered through the
- * user's own messaging app, so this closes the local record (and refuses local
- * reuse); it cannot recall a link somebody already has.
+ * user's own messaging app, so this cannot delete somebody's copy; instead the
+ * issuer refuses any acceptance that arrives for a revoked nonce, even one that
+ * was pasted from a chat days later. It does not revoke Tailscale device
+ * sharing — that is Tailscale's own admin console, not this app.
  */
 export async function revokeFriendInvite(nonce: string): Promise<void> {
   await invoke("revoke_friend_invite", { nonce });
@@ -1539,8 +1568,28 @@ export async function previewFriendInvite(link: string): Promise<IncomingInvite>
   return invoke<IncomingInvite>("preview_friend_invite", { link });
 }
 
-export async function acceptFriendInvitation(nonce: string): Promise<StoredFriend> {
-  return invoke<StoredFriend>("accept_friend_invitation", { nonce });
+/**
+ * The answer to an acceptance. `ACCEPTED` means the other side's signed
+ * acknowledgement arrived in this run: the friendship now exists on both
+ * devices. `PENDING` is honest doubt — the invitation is still valid here and
+ * the claim was sent, but no signed answer came back, so nothing is claimed and
+ * the screen offers a retry.
+ */
+export type AcceptanceResult = {
+  friend: StoredFriend;
+  status: "ACCEPTED" | "PENDING";
+  /** Why it is still pending (a stable code such as MP-FRIEND-015). */
+  detail: string | null;
+  nonce: string;
+};
+
+export async function acceptFriendInvitation(nonce: string): Promise<AcceptanceResult> {
+  return invoke<AcceptanceResult>("accept_friend_invitation", { nonce });
+}
+
+/** Re-send the identical signed acceptance to the issuer, now that they can be reached. */
+export async function retryFriendAcceptance(nonce: string): Promise<AcceptanceResult> {
+  return invoke<AcceptanceResult>("retry_friend_acceptance", { nonce });
 }
 
 export async function declineFriendInvitation(nonce: string): Promise<void> {

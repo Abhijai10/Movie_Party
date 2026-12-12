@@ -28,6 +28,7 @@ import {
   outgoingFriendInvites,
   pendingFriendInvites,
   requestSignedFriendInvite,
+  retryFriendAcceptance,
   revokeFriendInvite,
   friendStatusCopy,
   friendStatusFor,
@@ -135,6 +136,16 @@ export function FriendsView({
     action: "remove" | "block";
   } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  /**
+   * An acceptance we signed and sent whose answer never came back. Kept apart
+   * from `notice` because it is not finished business: the card stays until the
+   * issuer's signed acknowledgement arrives or the user gives up on that link.
+   */
+  const [pendingAccept, setPendingAccept] = useState<{
+    nonce: string;
+    displayName: string;
+    reason: string;
+  } | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<
     "verify" | "remove" | "rename" | "add" | "decide" | null
@@ -284,15 +295,32 @@ export function FriendsView({
     async (accept: boolean) => {
       if (!incoming) return;
       setBusyAction("decide");
+      setPasteError(null);
       try {
         if (accept) {
-          const friend = await acceptFriendInvitation(incoming.nonce);
-          setNotice(
-            `${friend.displayName} is now a friend on this device. Join their private network in the Tailscale app, then come back and verify.`,
-          );
+          const result = await acceptFriendInvitation(incoming.nonce);
+          if (result.status === "ACCEPTED") {
+            setPendingAccept(null);
+            setNotice(
+              `${result.friend.displayName} signed back: you are friends on both devices. Verify the tunnel before hosting together.`,
+            );
+          } else {
+            // The claim went out; no signed answer came back. Saying "friends"
+            // here would be a local claim dressed up as a mutual one.
+            setPendingAccept({
+              nonce: result.nonce,
+              displayName: result.friend.displayName,
+              reason: friendErrorCopy(
+                result.detail ?? "",
+                "Their device hasn't confirmed yet. Your acceptance is signed and ready to send again.",
+              ),
+            });
+            setNotice(null);
+          }
         } else {
           await declineFriendInvitation(incoming.nonce);
           setNotice("Invitation declined. Nothing was added.");
+          setPendingAccept(null);
         }
         setIncoming(null);
         await refresh();
@@ -305,6 +333,40 @@ export function FriendsView({
     },
     [incoming, refresh],
   );
+
+  /**
+   * Send the same signed acceptance again. The nonce and the signature are
+   * unchanged, so the issuer treats a second delivery as the same claim: it
+   * cannot open a second friendship or replace the first answer.
+   */
+  const retryAccept = useCallback(async () => {
+    if (!pendingAccept) return;
+    setBusyAction("decide");
+    setActionError(null);
+    try {
+      const result = await retryFriendAcceptance(pendingAccept.nonce);
+      if (result.status === "ACCEPTED") {
+        setNotice(
+          `${result.friend.displayName} signed back: you are friends on both devices. Verify the tunnel before hosting together.`,
+        );
+        setPendingAccept(null);
+      } else {
+        setPendingAccept({
+          nonce: result.nonce,
+          displayName: result.friend.displayName,
+          reason: friendErrorCopy(
+            result.detail ?? "",
+            "Still no answer. Their device may be off or outside your Tailscale network.",
+          ),
+        });
+      }
+      await refresh();
+    } catch (error) {
+      setActionError(friendErrorCopy(error, "Movie Party couldn't send that acceptance again."));
+    } finally {
+      setBusyAction(null);
+    }
+  }, [pendingAccept, refresh]);
 
   /**
    * Withdraw an invitation link. This closes our own record; the copy already in
@@ -577,6 +639,50 @@ export function FriendsView({
                   {actionError}
                 </p>
               ) : null}
+              {pendingAccept != null ? (
+                <div
+                  className="qi-card"
+                  role="status"
+                  data-testid="friends-awaiting-confirmation"
+                >
+                  <span className="qi-card__title">
+                    <Loader2 className="w-3.5 h-3.5 shrink-0" /> Waiting for{" "}
+                    {pendingAccept.displayName} to confirm
+                  </span>
+                  <p className="qi-text qi-flush">
+                    Your acceptance is signed and was sent, but their device hasn&rsquo;t answered
+                    yet. This is not a friendship on both sides until their signed reply arrives,
+                    so Movie Party claims nothing in the meantime.
+                  </p>
+                  <p className="qi-fine">{pendingAccept.reason}</p>
+                  <div className="qi-stack__row">
+                    <button
+                      type="button"
+                      className="qi-btn"
+                      disabled={busyAction === "decide"}
+                      onClick={() => void retryAccept()}
+                      data-testid="friends-accept-retry"
+                    >
+                      {busyAction === "decide" ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <RefreshCw className="w-3 h-3" />
+                      )}
+                      Retry now
+                    </button>
+                    <button
+                      type="button"
+                      className="qi-btn qi-btn--quiet"
+                      onClick={() => {
+                        setTroubleshooting(true);
+                      }}
+                      data-testid="friends-accept-tailscale"
+                    >
+                      <Wifi className="w-3 h-3" /> Check Tailscale sharing
+                    </button>
+                  </div>
+                </div>
+              ) : null}
 
               <div className="qi-queues">
                 {outgoing.filter((row) => row.nonce !== invite?.nonce).length > 0 ? (
@@ -749,7 +855,7 @@ export function FriendsView({
                         ) : (
                           <Check className="w-4 h-4" />
                         )}
-                        {busyAction === "decide" ? "Saving…" : "Accept invitation"}
+                        {busyAction === "decide" ? "Confirming…" : "Accept invitation"}
                       </button>
                       <button
                         type="button"
