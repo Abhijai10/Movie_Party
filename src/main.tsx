@@ -1,4 +1,5 @@
 import { StrictMode } from "react";
+import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { App } from "./app/App";
 import { ErrorBoundary } from "./components/ErrorBoundary";
@@ -15,42 +16,31 @@ if (!rootElement) {
 // snapshot, event or deep-link call. Say what is missing instead.
 const hasDesktopRuntime = "__TAURI_INTERNALS__" in window;
 
-createRoot(rootElement).render(
-  <StrictMode>
-    <ErrorBoundary>
-      {hasDesktopRuntime ? (
-        <App />
-      ) : (
-        <div className="runtime-required" role="status">
-          <h1>Movie Party</h1>
-          <p>
-            This preview is the web build. Open the Movie Party desktop app on this computer to
-            reach your cinema.
-          </p>
-        </div>
-      )}
-    </ErrorBoundary>
-  </StrictMode>,
-);
+// The boot splash (index.html) painted instantly while the bundle loaded.
+// Commit the first frame synchronously and drop the splash in the same turn:
+// fading it instead left the app's own content sitting under a fixed overlay
+// for a quarter of a second, and for four seconds whenever the transition
+// never fired.
+const root = createRoot(rootElement);
 
-// The boot splash (index.html) painted instantly while the bundle loaded;
-// this file running means React is mounted. Fade the splash away and let
-// the app's own loading state take over. The safety timeout guarantees the
-// splash can never stick around even if the fade transition never fires.
-const bootSplash = document.getElementById("boot-splash");
-if (bootSplash) {
-  window.setTimeout(() => {
-    bootSplash.style.transition = "opacity 220ms ease-out";
-    bootSplash.style.opacity = "0";
-    bootSplash.addEventListener(
-      "transitionend",
-      () => {
-        bootSplash.remove();
-      },
-      { once: true },
-    );
-  }, 60);
-  window.setTimeout(() => {
-    bootSplash.remove();
-  }, 4000);
-}
+flushSync(() => {
+  root.render(
+    <StrictMode>
+      <ErrorBoundary>
+        {hasDesktopRuntime ? (
+          <App />
+        ) : (
+          <div className="runtime-required" role="status">
+            <h1>Movie Party</h1>
+            <p>
+              This preview is the web build. Open the Movie Party desktop app on this computer to
+              reach your cinema.
+            </p>
+          </div>
+        )}
+      </ErrorBoundary>
+    </StrictMode>,
+  );
+});
+
+document.getElementById("boot-splash")?.remove();
