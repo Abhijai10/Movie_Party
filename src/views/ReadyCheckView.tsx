@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import type { AppSnapshot } from "../backend/appRuntime";
 import { countdownDisplayFrom, countdownHandoff } from "../sync/countdownModel";
 import { CinemaButton } from "../components/mp/CinemaButton";
+import { ParticipantRoster } from "../components/mp/ParticipantRoster";
 import { SilkBackground } from "../components/mp/SilkBackground";
 import { StatusIndicator } from "../components/mp/StatusIndicator";
 import { useReducedMotion } from "../hooks/useReducedMotion";
@@ -98,10 +99,9 @@ export function ReadyCheckView({
     onRequestCountdown();
   };
 
-  const host = snapshot.participants.find((p) => p.role === "HOST");
-  const guest = snapshot.participants.find((p) => p.role === "GUEST");
   const peer = snapshot.participants.find((p) => p.role !== snapshot.room.role);
   const peerName = peer?.displayName ?? "Movie partner";
+  const isHost = snapshot.room.role === "HOST";
 
   return (
     <div
@@ -178,16 +178,16 @@ export function ReadyCheckView({
           initial={{ opacity: 0, y: 15 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.8, delay: 0.7 }}
-          className="mt-12 flex items-center gap-10"
+          className="mt-12"
         >
-          <ReadyPill name={host?.displayName} role="Host" ready={host?.mediaReady} />
-          <div
-            className="w-24 h-px"
-            style={{
-              background: "linear-gradient(90deg, transparent, rgba(159,122,234,0.5), transparent)",
-            }}
+          <ParticipantRoster
+            participants={snapshot.participants}
+            isHost={isHost}
+            buffering={snapshot.buffer.bufferingParticipants ?? []}
+            sharedControls={snapshot.room.sharedControls}
+            variant="row"
+            testId="ready-roster"
           />
-          <ReadyPill name={guest?.displayName ?? "Guest"} role="Guest" ready={guest?.mediaReady} />
         </motion.div>
 
         <motion.div
@@ -281,36 +281,6 @@ export function ReadyCheckView({
           </motion.div>
         </motion.div>
       )}
-    </div>
-  );
-}
-
-function ReadyPill({ name, role, ready }: { name?: string; role: string; ready?: boolean }) {
-  const initials = name
-    ?.split(" ")
-    .map((s) => s[0])
-    .join("")
-    .slice(0, 2)
-    .toUpperCase();
-  return (
-    <div className="flex flex-col items-center gap-3">
-      <div
-        className="relative w-20 h-20 rounded-full flex items-center justify-center font-serif-display text-2xl text-white"
-        style={{
-          background: "linear-gradient(135deg, #4A2B85, #201142)",
-          border: "1px solid rgba(159,122,234,0.4)",
-          boxShadow: "0 10px 40px -10px rgba(107,70,193,0.6), 0 0 0 6px rgba(52,211,153,0.08)",
-        }}
-      >
-        {initials || "?"}
-        {ready && (
-          <span className="absolute -bottom-1 -right-1 w-4 h-4 rounded-full bg-[#34D399] border-2 border-[#05050B] status-dot" />
-        )}
-      </div>
-      <div className="text-center">
-        <p className="text-white text-sm">{name}</p>
-        <p className="text-[10px] tracking-[0.28em] uppercase text-white/45 mt-1">{role}</p>
-      </div>
     </div>
   );
 }

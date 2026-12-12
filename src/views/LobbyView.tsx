@@ -6,13 +6,14 @@ import { motion } from "framer-motion";
 import { ArrowLeft, ArrowRight, Film, MessageCircle, Users, Video } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type SyntheticEvent } from "react";
 import type { AppSnapshot, StoredFriend } from "../backend/appRuntime";
-import { sendChatMessage } from "../backend/appRuntime";
+import { sendChatMessage, removePartyMember, setPartyUplinkBps } from "../backend/appRuntime";
 import { enqueueChatBubble, emptyBubbleQueue, type ChatBubbleQueue } from "../chat/bubbleQueue";
 import { InviteCard } from "../components/mp/InviteCard";
 import { PartyInviteFriends } from "../components/mp/PartyInviteFriends";
+import { PartyCapacityPanel } from "../components/mp/PartyCapacityPanel";
+import { ParticipantRoster } from "../components/mp/ParticipantRoster";
 import { ChatCompose } from "../components/mp/ChatOverlay";
 import { CinemaButton } from "../components/mp/CinemaButton";
-import { ParticipantCard } from "../components/mp/ParticipantCard";
 import { SilkBackground } from "../components/mp/SilkBackground";
 import { StatusIndicator } from "../components/mp/StatusIndicator";
 import { CallTile } from "../overlays/CallTile";
@@ -66,6 +67,8 @@ export function LobbyView({
 }: LobbyViewProps) {
   const [draft, setDraft] = useState("");
   const [isChatOpen, setIsChatOpen] = useState(false);
+  const [removingDeviceId, setRemovingDeviceId] = useState<string | null>(null);
+  const [partyCommandError, setPartyCommandError] = useState<string | null>(null);
   const encodedDraftLength = useMemo(() => new TextEncoder().encode(draft).length, [draft]);
   const isDraftTooLong = encodedDraftLength > 2_000;
 
@@ -93,9 +96,8 @@ export function LobbyView({
   const isHost = snapshot.room.role === "HOST";
   const sharedControls = snapshot.room.sharedControls;
   const host = snapshot.participants.find((participant) => participant.role === "HOST");
-  const guest = snapshot.participants.find((participant) => participant.role === "GUEST");
   const peer = snapshot.participants.find((participant) => participant.role !== snapshot.room.role);
-  const peerName = peer?.displayName ?? guest?.displayName ?? host?.displayName ?? "Movie partner";
+  const peerName = peer?.displayName ?? host?.displayName ?? "Movie partner";
   const inviteCode = snapshot.room.inviteCode ?? "••••••";
   const everyoneReady =
     snapshot.participants.length > 0 &&
@@ -141,6 +143,40 @@ export function LobbyView({
       .catch((error: unknown) => {
         console.error("send_chat_message failed", error);
       });
+  };
+
+  // M19B: host-only removal through the runtime command. The snapshot is the
+  // source of truth; a refusal (for example a member already gone) surfaces
+  // here instead of looking like the click did nothing.
+  const handleRemoveMember = (deviceId: string) => {
+    setPartyCommandError(null);
+    setRemovingDeviceId(deviceId);
+    void removePartyMember(deviceId)
+      .then((next) => {
+        onSnapshot(next);
+      })
+      .catch((removeError: unknown) => {
+        console.error("remove_party_member failed", removeError);
+        setPartyCommandError(
+          removeError instanceof Error ? removeError.message : "That person could not be removed.",
+        );
+      })
+      .finally(() => {
+        setRemovingDeviceId(null);
+      });
+  };
+
+  const handleSetUplink = async (bitsPerSecond: number | null) => {
+    setPartyCommandError(null);
+    try {
+      const next = await setPartyUplinkBps(bitsPerSecond);
+      onSnapshot(next);
+    } catch (uplinkError) {
+      console.error("set_party_uplink_bps failed", uplinkError);
+      throw uplinkError instanceof Error
+        ? uplinkError
+        : new Error("The uplink setting could not be saved.");
+    }
   };
 
   return (
@@ -272,23 +308,33 @@ export function LobbyView({
             <span className="text-[11px] tracking-[0.28em] uppercase text-white/50">
               People in room
             </span>
-            <div className="mt-4 space-y-3">
-              <ParticipantCard
-                name={host?.displayName}
-                role={isHost ? "Host · You" : "Host"}
-                ready={host?.mediaReady}
-                isYou={isHost}
-                testId="participant-host"
+            <div className="mt-4">
+              <ParticipantRoster
+                participants={snapshot.participants}
+                isHost={isHost}
+                buffering={snapshot.buffer.bufferingParticipants ?? []}
+                sharedControls={sharedControls}
+                onRemove={isHost ? handleRemoveMember : undefined}
+                removingDeviceId={removingDeviceId}
+                testId="lobby-roster"
               />
-              <ParticipantCard
-                name={guest?.displayName}
-                role={isHost ? "Guest" : "Guest · You"}
-                isYou={!isHost}
-                ready={guest?.mediaReady}
-                testId="participant-guest"
-              />
+              {partyCommandError ? (
+                <p
+                  role="alert"
+                  className="mt-3 text-xs text-[#FCA5A5]"
+                  data-testid="lobby-party-error"
+                >
+                  {partyCommandError}
+                </p>
+              ) : null}
             </div>
           </div>
+
+          <PartyCapacityPanel
+            capacity={snapshot.room.partyCapacity}
+            isHost={isHost}
+            onSetUplink={isHost ? handleSetUplink : undefined}
+          />
 
           <YoutubePanel snapshot={snapshot} onSnapshot={onSnapshot} />
           {!snapshot.youtube?.enabled && (

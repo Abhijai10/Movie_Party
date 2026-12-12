@@ -216,7 +216,7 @@ const TRACK_MENU = cinemaSource("src/components/mp/TrackMenu.tsx");
 describe("M16 — CinemaView track selection wiring", () => {
   it("renders the track menu for a local movie and not for a YouTube embed", () => {
     expect(CINEMA).toContain('import { TrackMenu } from "../components/mp/TrackMenu"');
-    expect(CINEMA).toMatch(/\{!youtube \? \(\s*<TrackMenu/);
+    expect(CINEMA).toMatch(/\{!youtube \?\s*(?:\(\s*)?<TrackMenu/);
   });
 
   it("derives subtitlesActive from the live track list, never a constant", () => {

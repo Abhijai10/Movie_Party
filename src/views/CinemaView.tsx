@@ -29,6 +29,7 @@ import {
   setPrivacyMode,
   setSharedControls,
   submitCallSignal,
+  removePartyMember,
   type AppSnapshot,
 } from "../backend/appRuntime";
 import { CallTile } from "../overlays/CallTile";
@@ -37,6 +38,7 @@ import { BufferingOverlay } from "../overlays/BufferingOverlay";
 import { MovieFinishedOverlay } from "../overlays/MovieFinishedOverlay";
 import { ProviderStatusOverlay } from "../overlays/ProviderStatusOverlay";
 import { FloatingReactions, ReactionTray } from "../overlays/ReactionTray";
+import { GroupRosterOverlay } from "../components/mp/GroupRosterOverlay";
 import { ReconnectOverlay, reconnectLatchAfter } from "../overlays/ReconnectOverlay";
 import {
   backToLobby,
@@ -162,9 +164,7 @@ export function CinemaView({
   // M17A: the chat stack reserves exactly the band libass draws the chosen
   // subtitle size into, instead of a fixed 15 % of the frame.
   const [subtitleFontScale] = useState(() => loadPersonalization().subtitleStyle.fontScale);
-  const [subtitlePosition] = useState(
-    () => loadPersonalization().subtitleStyle.positionPercent,
-  );
+  const [subtitlePosition] = useState(() => loadPersonalization().subtitleStyle.positionPercent);
   // M16: the subtitle style is a stored preference, and libmpv only exists once
   // the picture starts. Apply it exactly once per session when playback begins.
   const subtitleStyleApplied = useRef(false);
@@ -176,6 +176,9 @@ export function CinemaView({
   const [movieHeightPx, setMovieHeightPx] = useState(0);
   // §40: Keep Waiting dismissal for the disconnect decision buttons.
   const [reconnectDismissed, setReconnectDismissed] = useState(false);
+  // M19B: host-only removal from the cinema roster overlay.
+  const [groupRosterError, setGroupRosterError] = useState<string | null>(null);
+  const [removingDeviceId, setRemovingDeviceId] = useState<string | null>(null);
   const [cameraManuallyEnabled, setCameraManuallyEnabled] = useState(false);
   const [microphoneManuallyEnabled, setMicrophoneManuallyEnabled] = useState(false);
   const [callLocalStream, setCallLocalStream] = useState<MediaStream | null>(null);
@@ -571,7 +574,9 @@ export function CinemaView({
           // The stored device outlived its hardware: say which device is
           // actually capturing instead of showing the vanished one as chosen.
           writeCallDevicePreferences(window.localStorage, session.devicePreferences());
-          setPrivacyNotice("Your saved call device is not connected. Using the system default device.");
+          setPrivacyNotice(
+            "Your saved call device is not connected. Using the system default device.",
+          );
         }
       })
       .catch((error: unknown) => {
@@ -1043,6 +1048,24 @@ export function CinemaView({
       onLeave={onLeave}
     />
   );
+  const handleRemoveMember = (deviceId: string) => {
+    setGroupRosterError(null);
+    setRemovingDeviceId(deviceId);
+    void removePartyMember(deviceId)
+      .then((next) => {
+        onSnapshot(next);
+      })
+      .catch((removeError: unknown) => {
+        console.error("remove_party_member failed", removeError);
+        setGroupRosterError(
+          removeError instanceof Error ? removeError.message : "That person could not be removed.",
+        );
+      })
+      .finally(() => {
+        setRemovingDeviceId(null);
+      });
+  };
+
   return (
     <main className={`cinema-shell ${youtube ? "youtube-cinema" : ""}`} aria-label="Cinema mode">
       <SilkBackground variant="dim" />
@@ -1255,6 +1278,15 @@ export function CinemaView({
           }}
         />
         <ProviderStatusOverlay snapshot={snapshot} />
+        <GroupRosterOverlay
+          participants={snapshot.participants}
+          isHost={isHost}
+          buffering={snapshot.buffer.bufferingParticipants ?? []}
+          capacity={snapshot.room.partyCapacity}
+          onRemove={isHost ? handleRemoveMember : undefined}
+          removingDeviceId={removingDeviceId}
+          error={groupRosterError}
+        />
         {privacyNotice ? (
           <div className="privacy-toast" role="status" aria-live="polite">
             {privacyNotice}
@@ -1264,12 +1296,7 @@ export function CinemaView({
           <ReactionTray warning={reactionWarning} onSendReaction={sendReaction} />
         ) : null}
         {!youtube && controls}
-        {!youtube ? (
-          <TrackMenu
-            visible={controlsVisible}
-            onTracksChange={setLocalTracks}
-          />
-        ) : null}
+        {!youtube ? <TrackMenu visible={controlsVisible} onTracksChange={setLocalTracks} /> : null}
       </section>
       {youtube && <footer className="youtube-controls">{controls}</footer>}
     </main>

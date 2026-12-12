@@ -29,7 +29,7 @@ export function endPartyConfirmCopy(isHost: boolean): {
   if (isHost) {
     return {
       title: "End Movie Party for everyone?",
-      body: "The movie will stop for both participants and the cached file choice will be shown next.",
+      body: "The movie will stop for everyone in the party and the cached file choice will be shown next.",
       confirmLabel: "End Party",
     };
   }

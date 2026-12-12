@@ -115,15 +115,10 @@ export type GenericSourcePhase =
   | "unavailable";
 
 export type GenericTimeline =
-  | "comparable"
-  | "unverifiable"
-  | { differs: { hostMs: number; guestMs: number } };
+  "comparable" | "unverifiable" | { differs: { hostMs: number; guestMs: number } };
 
 export type GenericWebsiteSupport =
-  | "directMedia"
-  | "nativeHls"
-  | "hlsUnsupported"
-  | "playerUnsupported";
+  "directMedia" | "nativeHls" | "hlsUnsupported" | "playerUnsupported";
 
 /** M18A: the versioned descriptor a host publishes for its generic page. */
 export type GenericSourceDescriptor = {
@@ -218,6 +213,15 @@ export type ProviderCapability = {
   actions: ProviderAction[];
 };
 
+export type PartyCapacity = {
+  guests: number;
+  perGuestBps: number;
+  uplinkBps: number;
+  measured: boolean;
+  source: "measured" | "hostConfigured" | "conservativeDefault";
+  seatCeiling: number;
+};
+
 export type AppSnapshot = {
   youtube?: import("../youtube/types").YoutubeSnapshot | null;
   screen: string;
@@ -229,6 +233,8 @@ export type AppSnapshot = {
     hostOnlyControls: boolean;
     sharedControls: boolean;
     strictSync: boolean;
+    /** M13/M19B: how many guests this host can carry, and why. */
+    partyCapacity?: PartyCapacity | null;
   };
   participants: ParticipantSnapshot[];
   media: MediaManifest | null;
@@ -237,6 +243,8 @@ export type AppSnapshot = {
     guestBufferAheadMs: number;
     percent: number;
     bufferingParticipant: string | null;
+    /** M19B: every member short of buffer, in roster order (display names). */
+    bufferingParticipants?: string[];
   };
   sync: {
     roomState: string;
@@ -613,8 +621,6 @@ export async function tailnetPeersOrThrow(): Promise<TailnetPeersView> {
   return invoke<TailnetPeersView>("tailnet_peers");
 }
 
-
-
 /** Refresh saved friends against the live tailnet status: INVITED
  * friends whose device has since joined the tailnet are promoted to
  * TAILSCALE_JOINED; MOVIE_PARTY_VERIFIED is never demoted. */
@@ -776,9 +782,7 @@ export async function createLocalParty(
   startPositionMs?: number | null,
 ): Promise<AppSnapshot> {
   const startPosition =
-    typeof startPositionMs === "number" && startPositionMs > 0
-      ? Math.round(startPositionMs)
-      : null;
+    typeof startPositionMs === "number" && startPositionMs > 0 ? Math.round(startPositionMs) : null;
   return invokeSnapshot("create_local_party", {
     mediaPath: mediaPath && mediaPath.trim().length > 0 ? mediaPath : null,
     keepProviderSession,
@@ -895,16 +899,12 @@ export async function approveGenericSource(
  * included in any descriptor — it is the path for a page whose link cannot be
  * shared (a signed URL, a private network, a page only the guest can reach).
  */
-export async function openGenericSourceLocally(
-  url: string,
-): Promise<AppSnapshot> {
+export async function openGenericSourceLocally(url: string): Promise<AppSnapshot> {
   return invokeSnapshot("open_generic_source_locally", { url });
 }
 
 /** M18A: the guest answers a metadata-match prompt. */
-export async function confirmGenericSource(
-  generation: number,
-): Promise<AppSnapshot> {
+export async function confirmGenericSource(generation: number): Promise<AppSnapshot> {
   return invokeSnapshot("confirm_generic_source", { generation });
 }
 
@@ -1011,6 +1011,17 @@ export async function requestPlayCountdown(): Promise<AppSnapshot> {
  *  the strict-sync guest gate. */
 export async function continueWithoutGuest(): Promise<AppSnapshot> {
   return invokeSnapshot("continue_without_guest");
+}
+
+/** M13/M19B: the host's explicit uplink figure. `null` returns to the
+ *  measured-or-conservative default. */
+export async function setPartyUplinkBps(bitsPerSecond: number | null): Promise<AppSnapshot> {
+  return invokeSnapshot("set_party_uplink_bps", { bitsPerSecond });
+}
+
+/** M13/M19B: host-only removal. The rest of the party stays seated. */
+export async function removePartyMember(deviceId: string): Promise<AppSnapshot> {
+  return invokeSnapshot("remove_party_member", { deviceId });
 }
 
 /** the persisted per-provider Shared diagnostic record. */
@@ -1302,9 +1313,7 @@ function resumeCommandError(command: string, error: unknown): BackendCommandErro
   return commandError;
 }
 
-export async function recordContinueWatching(
-  input: ContinueRecordInput,
-): Promise<ResumeView[]> {
+export async function recordContinueWatching(input: ContinueRecordInput): Promise<ResumeView[]> {
   try {
     return await invoke<ResumeView[]>("record_continue_watching", { input });
   } catch (error) {
@@ -1358,7 +1367,10 @@ export async function addWatchlistEntry(input: WatchlistInput): Promise<Watchlis
   }
 }
 
-export async function setWatchlistPriority(entryId: string, priority: number): Promise<WatchlistEntry[]> {
+export async function setWatchlistPriority(
+  entryId: string,
+  priority: number,
+): Promise<WatchlistEntry[]> {
   try {
     return await invoke<WatchlistEntry[]>("set_watchlist_priority", { entryId, priority });
   } catch (error) {
@@ -1366,7 +1378,10 @@ export async function setWatchlistPriority(entryId: string, priority: number): P
   }
 }
 
-export async function moveWatchlistEntry(entryId: string, delta: number): Promise<WatchlistEntry[]> {
+export async function moveWatchlistEntry(
+  entryId: string,
+  delta: number,
+): Promise<WatchlistEntry[]> {
   try {
     return await invoke<WatchlistEntry[]>("move_watchlist_entry", { entryId, delta });
   } catch (error) {
@@ -1374,7 +1389,10 @@ export async function moveWatchlistEntry(entryId: string, delta: number): Promis
   }
 }
 
-export async function setWatchlistWatched(entryId: string, watched: boolean): Promise<WatchlistEntry[]> {
+export async function setWatchlistWatched(
+  entryId: string,
+  watched: boolean,
+): Promise<WatchlistEntry[]> {
   try {
     return await invoke<WatchlistEntry[]>("set_watchlist_watched", { entryId, watched });
   } catch (error) {
@@ -1512,12 +1530,7 @@ export async function focusProviderPlayback(): Promise<AppSnapshot> {
 }
 
 /** M14: the optional phone remote. The desktop is the server and the authority. */
-export type MobileCapability =
-  | "viewRoom"
-  | "controlPlayback"
-  | "sendChat"
-  | "react"
-  | "watchlist";
+export type MobileCapability = "viewRoom" | "controlPlayback" | "sendChat" | "react" | "watchlist";
 
 export type MobileDeviceView = {
   deviceId: string;
@@ -1929,15 +1942,10 @@ export type AccessOperation =
   | "REMOVE_TAILNET_MEMBER"
   | "CREATE_AUTH_KEY";
 export type AutomationVerdict =
-  | "AUTOMATABLE"
-  | "DOCUMENTED_BUT_UNSCOPED"
-  | "CONSOLE_ONLY"
-  | "FORBIDDEN_BY_POLICY";
+  "AUTOMATABLE" | "DOCUMENTED_BUT_UNSCOPED" | "CONSOLE_ONLY" | "FORBIDDEN_BY_POLICY";
 export type ShareRoleVerdict = "ALLOWED" | "NOT_ALLOWED" | "UNKNOWN";
 export type DestructiveActionId =
-  | "REMOVE_MOVIE_PARTY_FRIEND"
-  | "REVOKE_TAILSCALE_DEVICE_SHARE"
-  | "REMOVE_TAILNET_MEMBER";
+  "REMOVE_MOVIE_PARTY_FRIEND" | "REVOKE_TAILSCALE_DEVICE_SHARE" | "REMOVE_TAILNET_MEMBER";
 export type RevocationState = "NO_LONGER_VISIBLE" | "STILL_SHARED" | "UNKNOWN";
 
 export type CapabilityRow = {
@@ -2154,10 +2162,7 @@ export type SocialView = {
 };
 
 export type TransitionHoldReason =
-  | "notEveryoneReady"
-  | "partyInactive"
-  | "currentEpisodeUnknown"
-  | "noFurtherEpisodes";
+  "notEveryoneReady" | "partyInactive" | "currentEpisodeUnknown" | "noFurtherEpisodes";
 
 /** M12: the answer to "may the room move to the next episode?". */
 export type EpisodeTransition =
@@ -2479,10 +2484,7 @@ export async function pickSubtitleFile(): Promise<string | null> {
 }
 
 /** M17A: load a chosen subtitle file into the live player on this device. */
-export async function addExternalSubtitle(
-  path: string,
-  select = true,
-): Promise<PlaybackTracks> {
+export async function addExternalSubtitle(path: string, select = true): Promise<PlaybackTracks> {
   return invoke<PlaybackTracks>("add_external_subtitle", { path, select });
 }
 

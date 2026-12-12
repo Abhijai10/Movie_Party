@@ -7,6 +7,9 @@ import { reconnectLatchAfter } from "../overlays/ReconnectOverlay";
 import { endPartyConfirmCopy } from "./EndPartyConfirmView";
 import { canCancelSchedule, formatResumeClock, resumeBlockedCopy } from "./HomeView";
 import { PROVIDER_RECHECK_LABEL } from "./SettingsView";
+import { rosterRows } from "../components/mp/ParticipantRoster";
+import { limitingLine, provenanceLine } from "../components/mp/PartyCapacityPanel";
+import type { ParticipantSnapshot, PartyCapacity } from "../backend/appRuntime";
 
 /**
  * Contracts behind the v0.9.8 P2 remediation. Each of these encodes a rule the
@@ -29,7 +32,10 @@ describe("F6 — leave/end confirmation wording matches the role", () => {
   it("tells a host the movie stops for both", () => {
     const host = endPartyConfirmCopy(true);
     expect(host.title).toMatch(/everyone/i);
-    expect(host.body).toMatch(/both participants/i);
+    // M19B: a room may seat more than two, so the old "both participants"
+    // claim was false for group parties.
+    expect(host.body).toMatch(/everyone in the party/i);
+    expect(host.body).not.toMatch(/both participants/i);
     expect(host.confirmLabel).toBe("End Party");
   });
 
@@ -111,8 +117,7 @@ describe("F10 — the provider control does not promise a logout", () => {
  * contracts, the same pattern the other *Contracts tests use.
  */
 describe("M9A — home organizes the four primary workflows", () => {
-  const homeSource = (): string =>
-    readFileSync(resolve(__dirname, "HomeView.tsx"), "utf8");
+  const homeSource = (): string => readFileSync(resolve(__dirname, "HomeView.tsx"), "utf8");
 
   it("exposes all four starters with stable test ids", () => {
     const source = homeSource();
@@ -131,7 +136,7 @@ describe("M9A — home organizes the four primary workflows", () => {
     expect(source).not.toContain("home-start-option`");
     const optionButtons = source.match(/className=\{`home-start-option/g) ?? [];
     expect(optionButtons.length).toBe(1);
-    expect(source).toContain("<button\n                    type=\"button\"");
+    expect(source).toContain('<button\n                    type="button"');
   });
 
   it("hands the chosen source to the create screen instead of re-asking", () => {
@@ -198,7 +203,7 @@ describe("M9B — Home offers interrupted parties to continue", () => {
       expect(home).toContain(`${prop}?`);
     }
     expect(home).toContain('data-testid="home-resume"');
-    expect(home).toContain('data-testid={`resume-continue-${candidate.sessionId}`}');
+    expect(home).toContain("data-testid={`resume-continue-${candidate.sessionId}`}");
   });
 
   it("formats the recorded position compactly and honestly", () => {
@@ -214,5 +219,131 @@ describe("M9B — Home offers interrupted parties to continue", () => {
     expect(resumeBlockedCopy("mediaMissing")).toMatch(/no longer on this device/);
     // An unrecognised reason must not invent a cause.
     expect(resumeBlockedCopy(null)).toMatch(/can't be reopened/);
+  });
+});
+
+describe("M19B — the party roster is every seated device", () => {
+  const member = (
+    id: string,
+    displayName: string,
+    role: string,
+    overrides: Partial<ParticipantSnapshot> = {},
+  ): ParticipantSnapshot => ({
+    id,
+    displayName,
+    role,
+    connected: true,
+    mediaReady: false,
+    cameraEnabled: false,
+    microphoneEnabled: false,
+    bufferAheadMs: 0,
+    ...overrides,
+  });
+
+  const threeSeats = () => [
+    member("host-device", "Ava", "HOST", { mediaReady: true, bufferAheadMs: 8_000 }),
+    member("device-b", "Bo", "GUEST", { mediaReady: true, bufferAheadMs: 7_000 }),
+    member("device-c", "Cy", "GUEST"),
+  ];
+
+  it("derives one row per device, not a fixed host/guest pair", () => {
+    const rows = rosterRows(threeSeats(), [], true);
+    expect(rows.map((row) => row.id)).toEqual(["host-device", "device-b", "device-c"]);
+    expect(rows[0]).toMatchObject({ role: "HOST", isYou: true, label: "Ready · 8s buffer" });
+    expect(rows[1]).toMatchObject({ role: "GUEST", isYou: false, label: "Ready · 7s buffer" });
+    expect(rows[2]).toMatchObject({ role: "GUEST", label: "Getting ready" });
+  });
+
+  it("updates the same row as the runtime reports a member's state", () => {
+    const before = rosterRows(threeSeats(), [], false);
+    expect(before[2]?.tone).toBe("waiting");
+
+    const ready = threeSeats().map((entry) =>
+      entry.id === "device-c" ? { ...entry, mediaReady: true, bufferAheadMs: 6_000 } : entry,
+    );
+    expect(rosterRows(ready, [], false)[2]?.label).toBe("Ready · 6s buffer");
+
+    // A stall is named for the member who is short of buffer.
+    const bufferingRows = rosterRows(ready, ["Cy"], false);
+    expect(bufferingRows[2]).toMatchObject({ tone: "waiting", label: "Buffering" });
+
+    // Leaving is a connection state, not a removal of the row from the model.
+    const gone = threeSeats().map((entry) =>
+      entry.id === "device-b" ? { ...entry, connected: false, mediaReady: false } : entry,
+    );
+    expect(rosterRows(gone, [], false)[1]).toMatchObject({ tone: "offline", label: "Offline" });
+  });
+
+  it("leaves the two-person party exactly as it was", () => {
+    const rows = rosterRows(
+      [
+        member("host-device", "Ava", "HOST", { mediaReady: true }),
+        member("device-b", "Bo", "GUEST", { mediaReady: true }),
+      ],
+      [],
+      false,
+    );
+    expect(rows).toHaveLength(2);
+    expect(rows.map((row) => row.testId)).toEqual(["participant-host", "participant-guest"]);
+    expect(rows[1]?.canControl).toBe(false);
+  });
+
+  it("never calls a default or host-typed uplink measured", () => {
+    const base: PartyCapacity = {
+      guests: 2,
+      perGuestBps: 5_064_000,
+      uplinkBps: 8_000_000,
+      measured: false,
+      source: "conservativeDefault",
+      seatCeiling: 5,
+    };
+    expect(provenanceLine(base)).toMatch(/safe default/i);
+    expect(provenanceLine(base)).not.toMatch(/measured from/i);
+
+    const typed = { ...base, source: "hostConfigured" as const, uplinkBps: 20_000_000 };
+    expect(provenanceLine(typed)).toMatch(/your uplink setting/i);
+
+    const observed = {
+      ...base,
+      source: "measured" as const,
+      uplinkBps: 24_000_000,
+      measured: true,
+    };
+    expect(provenanceLine(observed)).toMatch(/measured from this party/i);
+  });
+
+  it("names whether the uplink or the seat ceiling is the limit", () => {
+    const uplinkBound: PartyCapacity = {
+      guests: 2,
+      perGuestBps: 5_064_000,
+      uplinkBps: 8_000_000,
+      measured: false,
+      source: "conservativeDefault",
+      seatCeiling: 5,
+    };
+    expect(limitingLine(uplinkBound)).toMatch(/your uplink is the limit/i);
+    expect(limitingLine({ ...uplinkBound, guests: 5 })).toMatch(/caps a private party at 5/i);
+  });
+
+  it("wires every group surface and IPC binding to the snapshot roster", () => {
+    const read = (path: string) => readFileSync(resolve(__dirname, "..", path), "utf8");
+    const lobby = read("views/LobbyView.tsx");
+    const ready = read("views/ReadyCheckView.tsx");
+    const cinema = read("views/CinemaView.tsx");
+    for (const surface of [lobby, ready]) {
+      expect(surface).toContain("<ParticipantRoster");
+      expect(surface).toContain("snapshot.participants");
+      expect(surface).not.toMatch(/const guest = snapshot\.participants\.find/);
+    }
+    // Cinema mounts the overlay, which renders the same roster.
+    expect(cinema).toContain("<GroupRosterOverlay");
+    expect(cinema).toContain("participants={snapshot.participants}");
+    expect(lobby).toContain("<PartyCapacityPanel");
+    expect(lobby).toContain("removePartyMember");
+    expect(lobby).toContain("setPartyUplinkBps");
+
+    const backend = read("backend/appRuntime.ts");
+    expect(backend).toContain('invokeSnapshot("remove_party_member"');
+    expect(backend).toContain('invokeSnapshot("set_party_uplink_bps"');
   });
 });
