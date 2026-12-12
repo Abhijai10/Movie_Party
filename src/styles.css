@@ -8672,3 +8672,176 @@ main.lobby-board > section {
 .tmdb-attribution a:hover {
   text-decoration-color: rgba(255, 255, 255, 0.6);
 }
+
+/* ── M19C: multi-participant call strip ─────────────────────────────────
+   Movie-first: small docked thumbnails with real state, never a video wall.
+   The large draggable surface stays the existing CallTile. */
+.group-call-strip {
+  position: absolute;
+  left: 16px;
+  bottom: calc(96px + env(safe-area-inset-bottom, 0px));
+  z-index: 24;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: min(460px, calc(100vw - 32px));
+  padding: 10px 12px;
+  border: 1px solid var(--mp-border);
+  border-radius: 16px;
+  background: var(--mp-surface-glass);
+  backdrop-filter: blur(14px);
+  color: var(--mp-text);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.42);
+}
+
+.group-call-strip-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 0.6875rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--mp-text-2);
+}
+
+.group-call-strip-toggle {
+  border: 1px solid var(--mp-border);
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  padding: 3px 9px;
+  cursor: pointer;
+}
+
+.group-call-strip-toggle:hover,
+.group-call-strip-toggle:focus-visible {
+  border-color: rgba(159, 122, 234, 0.6);
+  color: var(--mp-text);
+}
+
+.group-call-strip-tiles {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.group-call-tile {
+  position: relative;
+  width: 104px;
+  aspect-ratio: 4 / 3;
+  padding: 0;
+  border: 1px solid var(--mp-border);
+  border-radius: 12px;
+  overflow: hidden;
+  background: #141019;
+  color: var(--mp-text);
+  cursor: pointer;
+  text-align: left;
+}
+
+.group-call-tile[data-focused="true"] {
+  border-color: rgba(159, 122, 234, 0.8);
+  box-shadow: 0 0 0 1px rgba(159, 122, 234, 0.5);
+}
+
+.group-call-tile[data-state="failed"] {
+  border-color: rgba(248, 113, 113, 0.65);
+}
+
+.group-call-tile-self {
+  cursor: default;
+}
+
+.group-call-video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  background: #0a0810;
+  display: block;
+}
+
+.group-call-tile-name {
+  position: absolute;
+  left: 6px;
+  bottom: 6px;
+  max-width: calc(100% - 12px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.8);
+}
+
+.group-call-tile-state {
+  position: absolute;
+  left: 6px;
+  top: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.62);
+  font-size: 0.5625rem;
+  letter-spacing: 0.03em;
+  color: var(--mp-text-2);
+}
+
+.group-call-tile-rate {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  font-size: 0.5625rem;
+  color: var(--mp-text-2);
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.8);
+}
+
+.group-call-badge {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 13px;
+  height: 13px;
+  padding: 2px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.62);
+  color: #fca5a5;
+}
+
+.group-call-badge-camera {
+  top: auto;
+  bottom: 22px;
+  color: var(--mp-text-2);
+}
+
+.group-call-more {
+  align-self: center;
+  font-size: 0.6875rem;
+  color: var(--mp-text-2);
+  padding: 0 4px;
+}
+
+.group-call-note {
+  margin: 0;
+  font-size: 0.6875rem;
+  line-height: 1.5;
+  color: var(--mp-text-2);
+}
+
+@media (max-width: 520px) {
+  .group-call-strip {
+    left: 10px;
+    right: 10px;
+    max-width: none;
+  }
+
+  .group-call-tile {
+    width: 84px;
+  }
+}

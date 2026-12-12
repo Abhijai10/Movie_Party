@@ -97,6 +97,8 @@ export type PeerMesh = {
   applySignal(signal: MeshSignal & { fromDeviceId: string; createdHostTimeUs: number }): void;
   setCameraEnabled(enabled: boolean): void;
   setMicrophoneEnabled(enabled: boolean): void;
+  /** Apply both local toggles at once (what the Cinema controls do). */
+  setLocalTracksEnabled(cameraEnabled: boolean, microphoneEnabled: boolean): void;
   setPreferences(preferences: CallDevicePreferences): Promise<void>;
   applyCameraTier(camera: CameraTierState): Promise<void>;
   /** Sample every pair's byte counters; resolves once all reports are read. */
@@ -266,7 +268,7 @@ class PeerLink {
   }
 
   private marker(): string {
-    return `${this.deviceId}:${this.generation}`;
+    return `${this.deviceId}:${String(this.generation)}`;
   }
 
   private enqueue(work: () => Promise<void>): void {
@@ -313,7 +315,7 @@ class PeerLink {
         if (this.connection.signalingState === "have-local-offer") {
           // Glare safety net: the answerer never offers, so this is a restore
           // path — roll our own offer back and answer theirs.
-          await this.connection.setLocalDescription({ type: "rollback" } as RTCSessionDescriptionInit);
+          await this.connection.setLocalDescription({ type: "rollback" });
         }
         await this.connection.setRemoteDescription(JSON.parse(signal.data) as RTCSessionDescriptionInit);
         const answer = await this.connection.createAnswer();
@@ -582,7 +584,7 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
           ),
           localStream,
           now: () => performance.now(),
-          onSignal: (signal) => options.onSignal(deviceId, signal),
+          onSignal: (signal) => { options.onSignal(deviceId, signal); },
           onChange: notifyPeers,
         });
         links.set(deviceId, link);
@@ -611,6 +613,15 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
     setMicrophoneEnabled(enabled: boolean) {
       for (const track of localStream.getAudioTracks()) {
         track.enabled = enabled;
+      }
+      notifyPeers();
+    },
+    setLocalTracksEnabled(cameraEnabled: boolean, microphoneEnabled: boolean) {
+      for (const track of localStream.getVideoTracks()) {
+        track.enabled = cameraEnabled;
+      }
+      for (const track of localStream.getAudioTracks()) {
+        track.enabled = microphoneEnabled;
       }
       notifyPeers();
     },

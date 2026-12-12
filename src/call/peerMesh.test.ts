@@ -24,7 +24,7 @@ class FakeTrack {
 
   constructor(kind: "audio" | "video") {
     this.kind = kind;
-    this.id = `${kind}-${FakeTrack.nextId++}`;
+    this.id = `${kind}-${String(FakeTrack.nextId++)}`;
   }
 
   stop(): void {
@@ -110,7 +110,7 @@ class FakePeerConnection {
   onconnectionstatechange: (() => void) | null = null;
 
   constructor() {
-    this.id = `pc-${FakePeerConnection.nextId++}`;
+    this.id = `pc-${String(FakePeerConnection.nextId++)}`;
     FakePeerConnection.instances.push(this);
   }
 
@@ -124,7 +124,7 @@ class FakePeerConnection {
 
   createOffer(): Promise<{ type: string; sdp: string }> {
     this.offers += 1;
-    return Promise.resolve({ type: "offer", sdp: `offer:${this.id}:${this.offers}` });
+    return Promise.resolve({ type: "offer", sdp: `offer:${this.id}:${String(this.offers)}` });
   }
 
   createAnswer(): Promise<{ type: string; sdp: string }> {
@@ -206,7 +206,10 @@ vi.mock("./webrtc", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./webrtc")>();
   return {
     ...actual,
-    acquireRealCallMedia: (...args: unknown[]) => acquireMedia(...args),
+    acquireRealCallMedia: (...args: unknown[]) => {
+      const result: unknown = acquireMedia(...args);
+      return result as Awaited<ReturnType<typeof actual.acquireRealCallMedia>>;
+    },
     createMoviePartyPeerConnection: () => createConnection(),
     stopCallStream: (stream: MediaStream) => {
       stopStream(stream);
@@ -265,11 +268,15 @@ async function startCall(
       mode,
       cameraEnabled: true,
       microphoneEnabled: true,
-      onSignal: (to, signal) => deliver(to, member.id, signal),
+      onSignal: (to, signal) => { deliver(to, member.id, signal); },
     });
     meshes.set(member.id, mesh);
     for (let index = pending.length - 1; index >= 0; index -= 1) {
-      const [from, to, signal] = pending[index];
+      const entry = pending[index];
+      if (!entry) {
+        continue;
+      }
+      const [from, to, signal] = entry;
       if (to !== member.id) {
         continue;
       }
@@ -298,6 +305,13 @@ function connectionCount(): number {
   return FakePeerConnection.instances.length;
 }
 
+function required<T>(value: T | undefined | null, what: string): T {
+  if (value === undefined || value === null) {
+    throw new Error(`missing ${what}`);
+  }
+  return value;
+}
+
 describe("M19C group call mesh", () => {
   beforeEach(() => {
     FakePeerConnection.instances = [];
@@ -308,12 +322,14 @@ describe("M19C group call mesh", () => {
     stopStream.mockClear();
     clock = 1;
     vi.stubGlobal("MediaStream", FakeStream);
-    acquireMedia.mockImplementation(async () => ({
-      stream: localStream("both") as unknown as MediaStream,
-      usedRealMedia: true,
-      errorCode: null,
-      deviceFallback: false,
-    }));
+    acquireMedia.mockImplementation(() =>
+      Promise.resolve({
+        stream: localStream("both") as unknown as MediaStream,
+        usedRealMedia: true,
+        errorCode: null,
+        deviceFallback: false,
+      }),
+    );
   });
 
   afterEach(() => {
@@ -353,18 +369,20 @@ describe("M19C group call mesh", () => {
     ]);
     const host = call.meshes.get("device-host");
     const guest = call.meshes.get("device-a");
+    const hostPeer = host?.peers()[0];
+    const guestPeer = guest?.peers()[0];
     expect(host?.peers()).toHaveLength(1);
     expect(guest?.peers()).toHaveLength(1);
-    expect(host?.peers()[0].state).toBe("connected");
-    expect(guest?.peers()[0].state).toBe("connected");
-    expect(host?.peers()[0].stream.getTracks()).toHaveLength(2);
-    expect(guest?.peers()[0].stream.getTracks()).toHaveLength(2);
-    expect(host?.peers()[0].offerer).toBe(true);
-    expect(guest?.peers()[0].offerer).toBe(false);
+    expect(hostPeer?.state).toBe("connected");
+    expect(guestPeer?.state).toBe("connected");
+    expect(hostPeer?.stream.getTracks()).toHaveLength(2);
+    expect(guestPeer?.stream.getTracks()).toHaveLength(2);
+    expect(hostPeer?.offerer).toBe(true);
+    expect(guestPeer?.offerer).toBe(false);
   });
 
   it("routes each member's answer to its own connection and no other", async () => {
-    const call = await startCall([
+    await startCall([
       { id: "device-host", role: "HOST" },
       { id: "device-a", role: "GUEST" },
       { id: "device-b", role: "GUEST" },
@@ -413,7 +431,7 @@ describe("M19C group call mesh", () => {
       ([from, , signal]) => from === "device-host" && signal.signalType === "OFFER",
     );
     expect(offer).toBeTruthy();
-    const [, to, signal] = offer!;
+    const [, to, signal] = required(offer, "host offer");
     guest?.applySignal({ ...signal, fromDeviceId: "device-host", createdHostTimeUs: clock++ });
     guest?.applySignal({ ...signal, fromDeviceId: "device-host", createdHostTimeUs: clock++ });
     await settle();
@@ -452,12 +470,13 @@ describe("M19C group call mesh", () => {
     const hostConnections = FakePeerConnection.instances.filter((pc) =>
       pc.appliedDescriptions.includes("local:offer"),
     );
-    hostConnections[0].setConnectionState("failed");
+    const firstPair = required(hostConnections[0], "first host pair");
+    firstPair.setConnectionState("failed");
     await settle();
     // The pair's offerer spends exactly one ICE restart on the failure; the
     // pair stays "reconnecting" while that is in flight.
     expect(host?.peers().filter((peer) => peer.state === "reconnecting")).toHaveLength(1);
-    hostConnections[0].setConnectionState("failed");
+    firstPair.setConnectionState("failed");
     await settle();
     const failed = host?.peers().find((peer) => peer.state === "failed");
     expect(failed?.errorCode).toBe("MP-CALL-013");
@@ -493,7 +512,9 @@ describe("M19C group call mesh", () => {
     const hostConnections = FakePeerConnection.instances.filter((pc) =>
       pc.appliedDescriptions.includes("local:offer"),
     );
-    const tracks = [...host!.localStream.getTracks()];
+    const tracks = [
+      ...(required(host, "host mesh").localStream.getTracks() as unknown as FakeTrack[]),
+    ];
     host?.close();
     expect(hostConnections.every((pc) => pc.closed)).toBe(true);
     expect(stopStream).toHaveBeenCalledTimes(1);
@@ -529,7 +550,9 @@ describe("M19C group call mesh", () => {
     const hostConnections = FakePeerConnection.instances.filter((pc) =>
       pc.appliedDescriptions.includes("local:offer"),
     );
-    const offersBefore = hostConnections[0].offers;
+    const firstPair = required(hostConnections[0], "first host pair");
+    const secondPair = required(hostConnections[1], "second host pair");
+    const offersBefore = firstPair.offers;
     const signalsBefore = call.signals.length;
     // Guest B restarted its session and pokes; only B's pair re-offers.
     call.meshes.get("device-host")?.applySignal({
@@ -539,8 +562,8 @@ describe("M19C group call mesh", () => {
       createdHostTimeUs: clock++,
     });
     await settle();
-    expect(hostConnections[1].offers).toBe(offersBefore + 1);
-    expect(hostConnections[0].offers).toBe(offersBefore);
+    expect(secondPair.offers).toBe(offersBefore + 1);
+    expect(firstPair.offers).toBe(offersBefore);
     const fresh = call.signals.slice(signalsBefore);
     expect(fresh.filter(([, , signal]) => signal.signalType === "OFFER")).toHaveLength(1);
   });
@@ -556,7 +579,7 @@ describe("M19C group call mesh", () => {
     });
     mesh.reconcile([{ deviceId: "device-a", role: "GUEST" }]);
     await settle();
-    const pc = FakePeerConnection.instances[0];
+    const pc = required(FakePeerConnection.instances[0], "first peer connection");
     const now = vi.spyOn(performance, "now");
     now.mockReturnValue(1_000);
     pc.stats = {

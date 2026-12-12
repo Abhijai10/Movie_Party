@@ -1,11 +1,8 @@
 import { YoutubeSlot, YoutubePanel } from "../youtube/YoutubePanel";
 import { useCallback, useEffect, useMemo, useRef, useState, type SyntheticEvent } from "react";
 import { runLocalPeerConnectionLoopback } from "../call/webrtc";
-import {
-  nextPendingSignals,
-  startRealCallSession,
-  type LiveCallSession,
-} from "../call/callSession";
+import { startPeerMesh, type PeerCallView, type PeerMesh } from "../call/peerMesh";
+import { callCapacityAdvice, callCapacityNote } from "../call/callCapacity";
 import {
   enumerateCallDevices,
   readCallDevicePreferences,
@@ -33,6 +30,7 @@ import {
   type AppSnapshot,
 } from "../backend/appRuntime";
 import { CallTile } from "../overlays/CallTile";
+import { GroupCallStrip, type GroupCallMemberView } from "../overlays/GroupCallStrip";
 import type { CallTileSessionState } from "../overlays/callTileState";
 import { BufferingOverlay } from "../overlays/BufferingOverlay";
 import { MovieFinishedOverlay } from "../overlays/MovieFinishedOverlay";
@@ -88,8 +86,28 @@ type CinemaViewProps = {
 };
 
 const chatBodyLimitBytes = 2_000;
+/** M19C: the wire vocabulary, narrowed to what the mesh can route. */
+function asCallSignalType(
+  value: string,
+): "OFFER" | "ANSWER" | "ICE" | "RENEGOTIATE" | null {
+  switch (value.toUpperCase()) {
+    case "OFFER":
+      return "OFFER";
+    case "ANSWER":
+      return "ANSWER";
+    case "ICE":
+      return "ICE";
+    case "RENEGOTIATE":
+      return "RENEGOTIATE";
+    default:
+      return null;
+  }
+}
+
 const privacyNoticeMs = 2_200;
 const ghostNoticeMs = 800;
+/** M19C: how often each pair's getStats() counters are read for the overlay. */
+const callStatsSampleMs = 4_000;
 /** camera-degradation notice duration (movie-first policy). */
 const cameraNoticeMs = 3_200;
 /** How long a failed control action's explanation stays on screen. */
@@ -182,17 +200,20 @@ export function CinemaView({
   const [cameraManuallyEnabled, setCameraManuallyEnabled] = useState(false);
   const [microphoneManuallyEnabled, setMicrophoneManuallyEnabled] = useState(false);
   const [callLocalStream, setCallLocalStream] = useState<MediaStream | null>(null);
-  const [callRemoteStream, setCallRemoteStream] = useState<MediaStream | null>(null);
+  // M19C: one entry per authorized member, each with its own pair and stream.
+  const [callPeers, setCallPeers] = useState<PeerCallView[]>([]);
+  const [focusedCallDeviceId, setFocusedCallDeviceId] = useState<string | null>(null);
+  const [callStripCollapsed, setCallStripCollapsed] = useState(false);
   /**
    * Mirrors `callSessionRef.current !== null` as state so the signal-cursor
    * effect re-runs when a held batch (signals that arrived while the
-   * session was still starting) must flush the moment the session goes
+   * mesh was still starting) must flush the moment the session goes
    * live — callSignals alone would not change at that instant.
    */
   const [callSessionLive, setCallSessionLive] = useState(false);
   const prefersReducedMotion = useReducedMotion();
   const callSessionKey = useRef("");
-  const callSessionRef = useRef<LiveCallSession | null>(null);
+  const callSessionRef = useRef<PeerMesh | null>(null);
   const callSignalCursorRef = useRef(0);
   /**
    * While true, the signal-cursor effect holds: a session is starting and
@@ -236,6 +257,70 @@ export function CinemaView({
     snapshot.player.state === "STOPPED";
   const peer = snapshot.participants.find((participant) => participant.role !== snapshot.room.role);
   const peerName = peer?.displayName ?? "Peer";
+  // M19C: participants[0] is this device (the backend lists the local member
+  // first); every other entry is a member this device can hold a pair with.
+  const selfDeviceId = snapshot.participants[0]?.id ?? "";
+  const callRoster = useMemo(
+    () =>
+      snapshot.participants
+        .filter((participant) => participant.connected || participant.id === selfDeviceId)
+        .map((participant) => ({
+          deviceId: participant.id,
+          role: participant.role === "HOST" ? ("HOST" as const) : ("GUEST" as const),
+          displayName: participant.displayName,
+          connected: participant.connected,
+          cameraEnabled: participant.cameraEnabled,
+          microphoneEnabled: participant.microphoneEnabled,
+        })),
+    [snapshot.participants, selfDeviceId],
+  );
+  const callRosterKey = callRoster.map((member) => `${member.deviceId}:${member.role}`).join(",");
+  const remoteCallMemberCount = callRoster.filter(
+    (member) => member.deviceId !== selfDeviceId,
+  ).length;
+  const nameOfDevice = (deviceId: string) =>
+    callRoster.find((member) => member.deviceId === deviceId)?.displayName ?? "a participant";
+  // The tile shows the member the host/guest focused (or the first pair), so a
+  // group keeps exactly one large surface and the movie stays dominant.
+  const focusedCallPeer =
+    callPeers.find((entry) => entry.deviceId === focusedCallDeviceId) ?? callPeers[0] ?? null;
+  const focusedCallMember = focusedCallPeer
+    ? callRoster.find((member) => member.deviceId === focusedCallPeer.deviceId)
+    : null;
+  const groupCallMembers: GroupCallMemberView[] = callPeers.map((entry) => {
+    const member = callRoster.find((candidate) => candidate.deviceId === entry.deviceId);
+    return {
+      deviceId: entry.deviceId,
+      displayName: member?.displayName ?? "Guest",
+      stream: entry.stream,
+      state: entry.state,
+      cameraEnabled: member?.cameraEnabled ?? entry.state === "connected",
+      microphoneEnabled: member?.microphoneEnabled ?? entry.state === "connected",
+      errorCode: entry.errorCode,
+      outboundKbps: entry.stats ? entry.stats.outboundKbps : null,
+    };
+  });
+  const callCapacity = useMemo(() => {
+    const capacity = snapshot.room.partyCapacity ?? null;
+    return callCapacityAdvice({
+      uplinkBps: capacity?.uplinkBps ?? null,
+      perGuestBps: capacity?.perGuestBps ?? 1_500_000,
+      guestCount: callRoster.filter((member) => member.role === "GUEST").length,
+      cameraBps: snapshot.call.camera.targetBitrateBps,
+      measured: capacity?.measured ?? false,
+    });
+  }, [
+    snapshot.room.partyCapacity,
+    snapshot.call.camera.targetBitrateBps,
+    callRoster,
+  ]);
+  const callUplinkMeasured = snapshot.room.partyCapacity?.measured ?? false;
+  // Video is gated only when the party's own capacity model exists and says the
+  // uplink cannot carry it: an older/no-capacity room keeps the call it had.
+  // Voice is never cut by an estimate.
+  const effectiveCameraEnabled =
+    localCameraEnabled &&
+    (snapshot.room.partyCapacity == null || callCapacity.support === "VIDEO_VOICE");
   const isComposing = chatVisibility.manualOpen;
   const isHistoryOpen = isChatOverlayOpen(chatVisibility);
   // The history panel renders unless its 5 s auto-hide has dismissed it
@@ -429,18 +514,14 @@ export function CinemaView({
     }
   };
 
-  // ── real cross-device call session ───────────────────────────
+  // ── real cross-device group call ─────────────────────────────
   //
-  // Lifecycle effect: starts ONE RTCPeerConnection per call configuration.
-  // Host offers; guest answers. The key deliberately EXCLUDES camera/mic
-  // toggles — PRD §41 keeps those local-only (track.enabled, no
-  // renegotiation). Mode change or privacy tears the session down; a
-  // restart asks the offerer for a fresh exchange via a RENEGOTIATE
-  // marker (the guest may restart without the host touching anything,
-  // so "guest always answers" cannot alone cover restarts).
-  //
-  // Media effects after start (acquire, publish OFFER / RENEGOTIATE) go
-  // through the session module; this effect only owns create/teardown.
+  // Lifecycle effect: starts the peer MESH (one RTCPeerConnection per seated
+  // member) for one call configuration. The key excludes camera/mic toggles
+  // (PRD §41 keeps those local-only: track.enabled, no renegotiation) and
+  // excludes the roster itself — membership changes are reconciled into the
+  // live mesh below, so removing one member does not restart everyone's call.
+  // Mode change or privacy tears every pair down.
   useEffect(() => {
     const nextKey = `${callMode}:${isHost ? "HOST" : "GUEST"}:${String(isPrivacyMode)}`;
     // A call session needs someone to call. Solo preview (no peer in the
@@ -449,14 +530,14 @@ export function CinemaView({
     // over a preview that is about the MOVIE, not the call. The CallTile
     // keeps its honest "Peer / Away" placeholder; the real session starts
     // the moment the peer actually joins (participants gains the peer).
-    if (callMode === "OFF" || isPrivacyMode || peer == null) {
+    if (callMode === "OFF" || isPrivacyMode || remoteCallMemberCount === 0) {
       callSessionKey.current = "";
       callSessionRef.current?.close();
       callSessionRef.current = null;
       callSessionStartingRef.current = false;
       setCallSessionLive(false);
       setCallLocalStream(null);
-      setCallRemoteStream(null);
+      setCallPeers([]);
       return;
     }
     if (callSessionKey.current === nextKey) {
@@ -468,7 +549,7 @@ export function CinemaView({
     callSessionRef.current = null;
     setCallSessionLive(false);
     setCallLocalStream(null);
-    setCallRemoteStream(null);
+    setCallPeers([]);
     // Hold the signal cursor from the current list length: everything
     // already in the list belongs to the previous exchange. Signals
     // arriving while THIS session is starting must apply to it, so the
@@ -512,49 +593,64 @@ export function CinemaView({
     let cancelled = false;
     // F30: the single scheduled retry timer, cleared with the effect.
     let retryTimer: number | null = null;
-    void startRealCallSession(
-      isHost ? "HOST" : "GUEST",
-      callMode,
-      localCameraEnabled,
-      localMicrophoneEnabled,
-      {
-        onSignal: async (signal) => {
-          const next = await submitCallSignal(signal);
+    void startPeerMesh({
+      selfId: selfDeviceId,
+      role: isHost ? "HOST" : "GUEST",
+      mode: callMode,
+      cameraEnabled: effectiveCameraEnabled,
+      microphoneEnabled: localMicrophoneEnabled,
+      preferences: readCallDevicePreferences(window.localStorage),
+      onSignal: (toDeviceId, signal) => {
+        void (async () => {
+          const next = await submitCallSignal(signal, toDeviceId);
           onSnapshot(next);
-        },
-        onStatusChange: (status) => {
-          if (status === "degraded") {
-            setPrivacyNotice("Call degraded. Movie playback remains prioritized.");
-          }
-        },
-        // M8A: a track that ends without a local toggle means the OS/browser
-        // revoked the permission or the device was unplugged. Flip that kind
-        // off in the snapshot so the room stops being told the camera or
-        // microphone is live, and say why — never silently claim media.
-        onDeviceLost: (kind) => {
-          if (cancelled) {
-            return;
-          }
-          if (kind === "camera") {
-            void setCameraEnabled(false);
-          } else {
-            void setMicrophoneEnabled(false);
-          }
-          setPrivacyNotice(
-            kind === "camera"
-              ? "Camera disconnected. The camera is off; movie playback is unaffected."
-              : "Microphone disconnected. The microphone is off; movie playback is unaffected.",
-          );
-        },
+        })();
       },
-      { preferences: readCallDevicePreferences(window.localStorage) },
-    )
-      .then((session) => {
-        if (cancelled) {
-          session.close();
+      onPeersChange: () => {
+        const mesh = callSessionRef.current;
+        if (!mesh) {
           return;
         }
-        callSessionRef.current = session;
+        setCallPeers(mesh.peers());
+        const failed = mesh.peers().find((entry) => entry.state === "failed");
+        if (failed && !cancelled) {
+          // Explicit fallback: one pair failed, the party and the movie do not.
+          setPrivacyNotice(
+            `Call with ${nameOfDevice(failed.deviceId)} failed${
+              failed.errorCode ? ` (${failed.errorCode})` : ""
+            }. The rest of the party continues; movie playback is unaffected.`,
+          );
+        }
+      },
+      onLocalCaptureChange: (media) => {
+        if (cancelled) {
+          return;
+        }
+        if (!media.usedRealMedia && media.mediaErrorCode) {
+          setPrivacyNotice(
+            media.mediaErrorCode === "MP-CALL-011"
+              ? "Camera/microphone permission denied. Voice/video call is off; movie playback is unaffected."
+              : `Call unavailable (${media.mediaErrorCode}). Movie playback remains prioritized.`,
+          );
+        } else if (media.deviceFallback) {
+          // The stored device outlived its hardware: say which device is
+          // actually capturing instead of showing the vanished one as chosen.
+          writeCallDevicePreferences(
+            window.localStorage,
+            readCallDevicePreferences(window.localStorage),
+          );
+          setPrivacyNotice(
+            "Your saved call device is not connected. Using the system default device.",
+          );
+        }
+      },
+    })
+      .then((mesh) => {
+        if (cancelled) {
+          mesh.close();
+          return;
+        }
+        callSessionRef.current = mesh;
         // A successful start clears the retry budget, so a later genuine
         // failure (F30) can retry again rather than being refused for good.
         callRetryCountRef.current = 0;
@@ -562,22 +658,14 @@ export function CinemaView({
         // Startup is complete: the next signal-cursor run may advance
         // freely; entries at/before the base were skipped on purpose.
         callSessionStartingRef.current = false;
-        setCallLocalStream(session.localStream);
-        setCallRemoteStream(session.remoteStream);
-        if (!session.usedRealMedia && session.mediaErrorCode) {
-          setPrivacyNotice(
-            session.mediaErrorCode === "MP-CALL-011"
-              ? "Camera/microphone permission denied. Voice/video call is off; movie playback is unaffected."
-              : `Call unavailable (${session.mediaErrorCode}). Movie playback remains prioritized.`,
-          );
-        } else if (session.mediaDeviceFallback) {
-          // The stored device outlived its hardware: say which device is
-          // actually capturing instead of showing the vanished one as chosen.
-          writeCallDevicePreferences(window.localStorage, session.devicePreferences());
-          setPrivacyNotice(
-            "Your saved call device is not connected. Using the system default device.",
-          );
-        }
+        setCallLocalStream(mesh.localStream);
+        mesh.reconcile(
+          callRoster.map((member) => ({
+            deviceId: member.deviceId,
+            role: member.role,
+          })),
+        );
+        setCallPeers(mesh.peers());
       })
       .catch((error: unknown) => {
         if (cancelled) {
@@ -614,11 +702,49 @@ export function CinemaView({
       callSessionRef.current = null;
     };
     // onSnapshot is a stable AppShell callback; the deps are the session
-    // identity. localCameraEnabled/localMicrophoneEnabled are read at
-    // session start (initial track.enabled), then toggles stay local.
-    // callRetryNonce is F30's single scheduled retry.
+    // identity (and whether anyone is left to call). The roster itself is
+    // reconciled in its own effect so membership changes do not restart every
+    // pair. localCameraEnabled/localMicrophoneEnabled are read at start
+    // (initial track.enabled), then toggles stay local. callRetryNonce is
+    // F30's single scheduled retry.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [callMode, isHost, isPrivacyMode, peer != null, callRetryNonce]);
+  }, [callMode, isHost, isPrivacyMode, remoteCallMemberCount > 0, callRetryNonce]);
+
+  // Roster reconciliation: a member joining opens exactly its pair; a member
+  // removed (host-only removal, or one that left) closes exactly its pair and
+  // leaves everyone else connected and in sync.
+  useEffect(() => {
+    const mesh = callSessionRef.current;
+    if (!mesh || !callSessionLive) {
+      return;
+    }
+    mesh.reconcile(
+      callRoster.map((member) => ({ deviceId: member.deviceId, role: member.role })),
+    );
+    setCallPeers(mesh.peers());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [callRosterKey, callSessionLive]);
+
+  // Per-pair measurement: bandwidth, encoder share and loss, so the overlay can
+  // show what an actual connection is doing instead of what it should be.
+  useEffect(() => {
+    if (!callSessionLive) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      void (async () => {
+        const mesh = callSessionRef.current;
+        if (!mesh) {
+          return;
+        }
+        await mesh.sampleStats();
+        setCallPeers(mesh.peers());
+      })();
+    }, callStatsSampleMs);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [callSessionLive]);
 
   // Device changes (M8A): the picker writes the choice and fires a window
   // event; the OS also reports plug/unplug as `devicechange`. Either way the
@@ -628,9 +754,9 @@ export function CinemaView({
   useEffect(() => {
     const applyPreferences = (next: CallDevicePreferences) => {
       writeCallDevicePreferences(window.localStorage, next);
-      const session = callSessionRef.current;
-      if (session) {
-        void session.applyDevicePreferences(next);
+      const mesh = callSessionRef.current;
+      if (mesh) {
+        void mesh.setPreferences(next);
       }
     };
 
@@ -667,24 +793,28 @@ export function CinemaView({
     };
   }, [setPrivacyNotice]);
 
-  // Signal cursor effect: applies peer-originated signals from the
-  // snapshot to the live session. The cursor is snapshot-index-based —
-  // never timestamps (submit uses host_time_us, receive uses
-  // quic::monotonic_us — mixed clock domains) and never string equality
-  // (a renegotiation legitimately repeats a signal type). The host
-  // appends monotonically; a SHRINK means set_call_mode cleared the list
-  // and the cursor resets with it.
+  // Signal cursor effect: routes every peer-originated signal from the
+  // snapshot to the pair that produced it. The cursor is snapshot-index-based
+  // — never timestamps (submit uses host_time_us, receive uses
+  // quic::monotonic_us — mixed clock domains) and never string equality (a
+  // renegotiation legitimately repeats a signal type). A SHRINK means
+  // set_call_mode cleared the list and the cursor resets with it.
+  //
+  // M19C: the sender is what picks the connection. A signal whose sender is
+  // not seated (or cannot be attributed) is never applied — the mesh would
+  // have no connection to put it on, and guessing one is how SDP ends up on
+  // the wrong peer.
   useEffect(() => {
     const cursor = callSignalCursorRef.current;
     const signals = snapshot.callSignals;
-    const session = callSessionRef.current;
+    const mesh = callSessionRef.current;
 
     if (signals.length < cursor) {
       // The backend cleared the list (mode change): start over.
       callSignalCursorRef.current = 0;
       return;
     }
-    if (!session) {
+    if (!mesh) {
       // No live session (off/privacy/still starting): keep the cursor
       // pinned to the list so stale signals never replay into a future
       // session — EXCEPT hold during session startup, when the cursor
@@ -697,24 +827,24 @@ export function CinemaView({
       return;
     }
 
-    const { pending, nextCursor } = nextPendingSignals(signals, cursor, isHost ? "HOST" : "GUEST", {
-      ownMarkerId: session.markerId,
-    });
-    callSignalCursorRef.current = nextCursor;
-    if (pending.length > 0) {
-      // Apply the coalesced batch SEQUENTIALLY: a marker poke must land on
-      // the session before a later OFFER it triggered, and the guest's
-      // answer to an OFFER must not race the ICE batch that follows it.
-      const applySequentially = async () => {
-        for (const signal of pending) {
-          try {
-            await session.applyRemoteSignal(signal);
-          } catch {
-            setPrivacyNotice("Call degraded. Movie playback remains prioritized.");
-          }
-        }
-      };
-      void applySequentially();
+    const fresh = signals.slice(cursor);
+    callSignalCursorRef.current = signals.length;
+    // Two-person compatibility: a signal recorded before the sender was
+    // stamped belongs to the one other member, which is the only member it
+    // could have come from.
+    const solePeerId = callRoster.find((member) => member.deviceId !== selfDeviceId)?.deviceId;
+    for (const signal of fresh) {
+      const fromDeviceId = signal.fromDeviceId ?? solePeerId;
+      const signalType = asCallSignalType(signal.signalType);
+      if (!fromDeviceId || !signalType) {
+        continue;
+      }
+      mesh.applySignal({
+        signalType,
+        data: signal.data,
+        fromDeviceId,
+        createdHostTimeUs: signal.createdHostTimeUs,
+      });
     }
     // callSessionLive re-triggers the held-batch flush the moment a
     // starting session goes live (callSignals alone would not change).
@@ -730,8 +860,11 @@ export function CinemaView({
   // callSessionLive re-runs this at session start so the fresh session
   // immediately reflects any toggle made while it was starting.
   useEffect(() => {
-    callSessionRef.current?.setLocalTracksEnabled(localCameraEnabled, localMicrophoneEnabled);
-  }, [localCameraEnabled, localMicrophoneEnabled, callSessionLive]);
+    callSessionRef.current?.setLocalTracksEnabled(
+      effectiveCameraEnabled,
+      localMicrophoneEnabled,
+    );
+  }, [localCameraEnabled, localMicrophoneEnabled, effectiveCameraEnabled, callSessionLive]);
 
   // (PRD §41 movie-first): the Rust ladder rewrites the camera
   // tier under network pressure; apply it to the LIVE session's sender
@@ -751,8 +884,7 @@ export function CinemaView({
     }
     void (async () => {
       await callSessionRef.current?.applyCameraTier(snapshot.call.camera);
-    })();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    })();    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cameraTierParams, callSessionLive]);
 
   // once-per-event degradation notice from the backend ladder
@@ -1138,17 +1270,45 @@ export function CinemaView({
           </div>
         )}
         <CallTile
-          peerName={peerName}
-          remoteCameraEnabled={peer?.cameraEnabled ?? false}
-          remoteMicrophoneEnabled={peer?.microphoneEnabled ?? false}
-          remoteConnected={peer?.connected ?? false}
-          remoteStream={callRemoteStream}
+          peerName={focusedCallMember?.displayName ?? peerName}
+          remoteCameraEnabled={
+            focusedCallMember?.cameraEnabled ?? peer?.cameraEnabled ?? false
+          }
+          remoteMicrophoneEnabled={
+            focusedCallMember?.microphoneEnabled ?? peer?.microphoneEnabled ?? false
+          }
+          remoteConnected={
+            focusedCallPeer ? focusedCallPeer.state === "connected" : (peer?.connected ?? false)
+          }
+          remoteStream={focusedCallPeer ? focusedCallPeer.stream : null}
           localStream={callLocalStream}
           session={callTileSession}
           onSessionChange={onCallTileSessionChange}
           callMode={callMode}
           reservedBottomPx={CINEMA_DOCK_RESERVED_BOTTOM_PX}
         />
+        {callPeers.length > 1 ? (
+          <GroupCallStrip
+            members={groupCallMembers}
+            localStream={callLocalStream}
+            selfName={
+              callRoster.find((member) => member.deviceId === selfDeviceId)?.displayName ?? "You"
+            }
+            localCameraEnabled={localCameraEnabled}
+            localMicrophoneEnabled={localMicrophoneEnabled}
+            focusedDeviceId={focusedCallPeer?.deviceId ?? null}
+            onFocus={setFocusedCallDeviceId}
+            collapsed={callStripCollapsed}
+            onToggleCollapsed={() => {
+              setCallStripCollapsed((collapsed) => !collapsed);
+            }}
+            capacityNote={
+              snapshot.room.partyCapacity == null
+                ? null
+                : callCapacityNote(callCapacity, callUplinkMeasured)
+            }
+          />
+        ) : null}
         <ChatBubbles
           queue={bubbleQueue}
           movieHeightPx={movieHeightPx}
