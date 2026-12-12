@@ -218,13 +218,23 @@ reports them. None of that is newly verified here.
 `src-tauri/src/app_runtime/provider_playback.rs:27` and `:104`; the existing test
 asserts the flag round-trip and the "MANUAL SYNC" surface
 (`manual_sync_never_commands_the_provider_player`). Band decisions and hysteresis
-are unit-tested in `src-tauri/src/sync/policy.rs`. An attempt to pin *return to
-automatic* end to end through `provider_drift_decision` was abandoned rather than
-faked: in this test harness the function returns `None` for a 4 s drift even with a
-seek-capable route installed, a calibrated clock and a playing room, because the
-controller needs a live sync session it never gets in a unit test. The gap stays
-recorded here: return-to-automatic is verified at the flag and policy level only,
-and is BLOCKED end to end until a real provider session runs.
+are unit-tested in `src-tauri/src/sync/policy.rs`.
+
+The earlier end-to-end attempt was hollow: without an installed playback route,
+`provider_drift_decision` returns `None` for *every* drift at the route guard, so
+the host fixture proved nothing about suppression or restoration. MP-097 is now
+closed with an isolated synthetic host/guest session through the existing
+coordinator (`manual_mode_gates_a_live_guest_session_and_exiting_it_restores_correction`):
+the guest applies the host's descriptor as serialized bytes and receives the
+manual flag through `QuicServerEvent::ProviderSelection`, a
+`PlaybackRoute::YoutubeEmbed` session is attached to the guest's `RoomPlayback`,
+and a 4 s drift (local 44,000 ms against canonical 40,000 ms) is decided in both
+states. During manual mode the decision is `None` and the transport receives no
+command; after exit the decision is `Seek { position_ms: 40_000 }`, delivered
+exactly once, left pending and settled `Applied` through `finish`. The versioned
+payload shape is unchanged. This is a synthetic session (the transport sink
+acknowledges delivery), not a live CDP browser; the provider-device rows remain
+BLOCKED as listed in §5.
 
 ## 6. Commands run for this batch
 
