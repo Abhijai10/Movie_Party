@@ -15748,6 +15748,136 @@ mod m3b_playback_integration_tests {
         );
     }
 
+    use crate::providers::generic_source::{
+        GenericSourceDescriptor, GenericSourceError, GenericSourcePhase,
+    };
+
+    fn synthetic_generic_descriptor(url: &str) -> GenericSourceDescriptor {
+        let facts = super::super::providers::generic_source::SourceFacts {
+            url: url.to_string(),
+            title: Some("Synthetic feature".to_string()),
+            canonical: Some("https://cinema.example/film/42".to_string()),
+            media_path: Some("/media/42.mp4".to_string()),
+            duration_ms: Some(5_400_000),
+            live: false,
+            generation: 1,
+        };
+        let capabilities = super::super::providers::generic::MediaCapabilities {
+            position: true,
+            duration_finite: true,
+            seekable: true,
+            play_pause: true,
+            set_rate: true,
+            buffered: true,
+            ended: true,
+            errors: true,
+        };
+        GenericSourceDescriptor::new("room-1", &facts, capabilities, false).expect("descriptor")
+    }
+
+    #[test]
+    fn a_guest_is_not_approved_for_a_page_that_cannot_be_shared() {
+        let runtime = AppRuntime::new_without_emitter();
+        runtime.generic_link_unavailable(
+            "https://cinema.example/watch?token=synthetic".to_string(),
+            "synthetic".to_string(),
+        );
+        let descriptor = synthetic_generic_descriptor("https://cinema.example/watch?token=synthetic");
+        assert_eq!(descriptor.destination.shareable_address(), None);
+        runtime.receive_generic_source(descriptor.clone());
+        let generation = descriptor.generation;
+
+        let snapshot = runtime.approve_generic_source(
+            generation,
+            super::super::providers::generic_source::OpenIntent::Shared,
+        );
+
+        let state = runtime.lock();
+        assert!(state.chrome_session.is_none(), "no page may be driven");
+        assert_eq!(
+            state.generic_guest.phase,
+            GenericSourcePhase::Offered,
+            "the guest stays at the offer"
+        );
+        assert!(!state.generic_guest.opened_by_guest);
+        assert_eq!(state.generic_guest.open_intent, None);
+        assert_eq!(
+            state.generic_guest.reason,
+            Some(GenericSourceError::DestinationNotShareable)
+        );
+        let media = snapshot.provider.generic_media.expect("negotiation");
+        assert_eq!(
+            media.negotiation.and_then(|negotiation| negotiation.code),
+            Some("MP-GEN-011".to_string())
+        );
+    }
+
+    #[test]
+    fn a_shared_page_that_never_opened_leaves_the_guest_unapproved() {
+        let runtime = AppRuntime::new_without_emitter();
+        runtime.generic_link_unavailable(
+            "https://cinema.example/film/the-long-night".to_string(),
+            "synthetic".to_string(),
+        );
+        let descriptor =
+            synthetic_generic_descriptor("https://cinema.example/film/the-long-night");
+        assert_eq!(
+            descriptor.destination.shareable_address(),
+            Some("https://cinema.example/film/the-long-night")
+        );
+        runtime.receive_generic_source(descriptor.clone());
+
+        runtime.approve_generic_source(
+            descriptor.generation,
+            super::super::providers::generic_source::OpenIntent::Shared,
+        );
+
+        let state = runtime.lock();
+        assert!(
+            state.generic_guest.phase == GenericSourcePhase::Offered
+                || state.generic_guest.phase == GenericSourcePhase::Idle,
+            "an approval whose page never opened must not commit"
+        );
+        assert!(!state.generic_guest.opened_by_guest);
+        assert_eq!(
+            state.generic_guest.reason,
+            Some(GenericSourceError::PageNotOpened)
+        );
+    }
+
+    #[test]
+    fn an_address_supplied_locally_is_never_stored_or_shared() {
+        let runtime = AppRuntime::new_without_emitter();
+        runtime.generic_link_unavailable(
+            "https://cinema.example/film/the-long-night".to_string(),
+            "synthetic".to_string(),
+        );
+        let snapshot = runtime.open_generic_source_locally("http://192.168.1.20:8080/movies/heat");
+        let wire = serde_json::to_string(&snapshot).expect("snapshot");
+        assert!(
+            !wire.contains("192.168.1.20"),
+            "a locally supplied address must not appear in any snapshot"
+        );
+        let state = runtime.lock();
+        assert!(!format!("{:?}", state.generic_guest).contains("192.168.1.20"));
+
+        // Credentials in an address are refused before anything is driven.
+        drop(state);
+        runtime.open_generic_source_locally("https://user:pass@cinema.example/watch");
+        let state = runtime.lock();
+        assert_eq!(
+            state.generic_guest.reason,
+            Some(GenericSourceError::UnsafeDestination)
+        );
+        assert!(state.chrome_session.is_none());
+        drop(state);
+        runtime.open_generic_source_locally("javascript:alert(1)");
+        assert_eq!(
+            runtime.lock().generic_guest.reason,
+            Some(GenericSourceError::NotAWebPage)
+        );
+    }
+
     #[test]
     fn provider_sync_still_resolves_through_its_provider_id() {
         let runtime = AppRuntime::new_without_emitter();

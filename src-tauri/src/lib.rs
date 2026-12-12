@@ -201,6 +201,7 @@ pub fn run() {
             discover_generic_media,
             select_generic_media,
             approve_generic_source,
+            open_generic_source_locally,
             confirm_generic_source,
             publish_generic_source,
             open_provider_browser,
@@ -1597,14 +1598,33 @@ fn select_generic_media(
     runtime.select_generic_media(token)
 }
 
-/// M18A: the guest agrees to inspect the page it already has open and to follow
-/// the host. Nothing on the guest's page is driven before this call.
+/// M18A: the guest agrees to open the host's page and to follow it. Nothing on
+/// the guest's page is driven before this call.
+///
+/// `intent` is `shared` (open the address the host was able to share) or
+/// `local` (the guest already has the page open itself).
 #[tauri::command]
 fn approve_generic_source(
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
     generation: u64,
+    intent: String,
 ) -> app_runtime::AppSnapshot {
-    runtime.approve_generic_source(generation)
+    let intent = match intent.as_str() {
+        "shared" => crate::providers::generic_source::OpenIntent::Shared,
+        "local" => crate::providers::generic_source::OpenIntent::Local,
+        _ => return runtime.snapshot(),
+    };
+    runtime.approve_generic_source(generation, intent)
+}
+
+/// M18A: the guest opens a page whose address it supplied on this device. The
+/// address is never stored and never sent to the other participant.
+#[tauri::command]
+fn open_generic_source_locally(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    url: String,
+) -> app_runtime::AppSnapshot {
+    runtime.open_generic_source_locally(&url)
 }
 
 /// M18A: the guest answers a metadata-match prompt. A known mismatch is refused

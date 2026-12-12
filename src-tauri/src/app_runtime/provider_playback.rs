@@ -878,7 +878,7 @@ use crate::providers::generic::{
 };
 use crate::providers::generic_source::{
     website_support, GenericSourceDescriptor, GenericSourceError, GenericSourcePhase,
-    GuestObservation, Negotiation, SafeDestination, SourceFacts, SourceProbe,
+    GuestObservation, Negotiation, OpenIntent, SafeDestination, SourceFacts, SourceProbe,
 };
 
 impl AppRuntime {
@@ -1115,29 +1115,95 @@ impl AppRuntime {
         snapshot_from_state(&state)
     }
 
-    /// Guest: explicit approval to inspect the page it already has open and to
-    /// follow the host. Nothing about the guest's page is driven before this.
-    pub fn approve_generic_source(&self, generation: u64) -> AppSnapshot {
+    /// Guest: explicit approval to open the host's page — and nothing happens
+    /// on the guest's own browser before this call.
+    ///
+    /// `Shared` opens the address the host was able to share (a public page with
+    /// no query, fragment, credentials or opaque segment). `Local` covers a page
+    /// the guest opened itself: the guest's own address stays on this device and
+    /// is never part of a descriptor, a snapshot or a room message.
+    pub fn approve_generic_source(&self, generation: u64, intent: OpenIntent) -> AppSnapshot {
+        let (host, lifecycle) = {
+            let state = self.lock();
+            (state.generic_media.source.clone(), state.generic_guest.clone())
+        };
+        let Some(host) = host else {
+            return self.record_generic_guest_reason(Some(GenericSourceError::NotConfirmable));
+        };
+        let mut approved = lifecycle;
+        approved.bind_room(&host.room_id);
+        if generation != approved.generation {
+            return self.record_generic_guest_reason(Some(GenericSourceError::StaleGeneration));
+        }
+        if let Err(error) = approved.approve_open(&host, intent) {
+            return self.record_generic_guest_reason(Some(error));
+        }
+        // The approval is validated on a copy; opening the page runs without the
+        // lock, and the approval commits only once the page actually opened.
+        if intent == OpenIntent::Shared {
+            if let Some(address) = host.destination.shareable_address() {
+                if self.open_guest_page(address).is_err() {
+                    return self
+                        .record_generic_guest_reason(Some(GenericSourceError::PageNotOpened));
+                }
+            }
+        }
         {
             let mut state = self.lock();
-            let mut lifecycle = state.generic_guest.clone();
-            lifecycle.bind_room(
-                &state
-                    .generic_media
-                    .source
-                    .as_ref()
-                    .map(|source| source.room_id.clone())
-                    .unwrap_or_default(),
-            );
-            if generation != lifecycle.generation {
-                lifecycle.reason = Some(GenericSourceError::StaleGeneration);
-            } else if let Err(error) = lifecycle.approve_open() {
-                lifecycle.reason = Some(error);
+            if state.generic_guest.generation != generation {
+                state.generic_guest.reason = Some(GenericSourceError::StaleGeneration);
+                return snapshot_from_state(&state);
             }
-            state.generic_guest = lifecycle;
+            state.generic_guest = approved;
         }
         self.observe_guest_generic_source();
         self.snapshot()
+    }
+
+    /// Record why the guest's side of the negotiation stopped, without touching
+    /// anything else about it.
+    fn record_generic_guest_reason(&self, reason: Option<GenericSourceError>) -> AppSnapshot {
+        let mut state = self.lock();
+        state.generic_guest.reason = reason;
+        snapshot_from_state(&state)
+    }
+
+    /// Guest: open a page with an address supplied on this device.
+    ///
+    /// The address is validated here and driven here. It is never stored and
+    /// never leaves the device, which is what makes it safe for a page that
+    /// cannot be shared — including one on the guest's own network.
+    pub fn open_generic_source_locally(&self, url: &str) -> AppSnapshot {
+        let destination = match SafeDestination::parse(url) {
+            Ok(destination) => destination,
+            Err(error) => return self.record_generic_guest_reason(Some(error)),
+        };
+        // A page on this device may live on a private network or on loopback;
+        // that is exactly why the address is supplied here instead of shared.
+        let address = destination.shareable_address().unwrap_or(url);
+        if self.open_guest_page(address).is_err() {
+            return self.record_generic_guest_reason(Some(GenericSourceError::PageNotOpened));
+        }
+        {
+            let mut state = self.lock();
+            let host = state.generic_media.source.clone();
+            if let Some(host) = host.as_ref() {
+                let mut lifecycle = state.generic_guest.clone();
+                if lifecycle.phase == GenericSourcePhase::Offered {
+                    if lifecycle.approve_open(host, OpenIntent::Local).is_ok() {
+                        state.generic_guest = lifecycle;
+                    }
+                }
+            }
+        }
+        self.observe_guest_generic_source();
+        self.snapshot()
+    }
+
+    /// Navigate the guest's own managed browser. Consent is the call that got
+    /// here; the address was validated before it arrived.
+    fn open_guest_page(&self, url: &str) -> Result<(), String> {
+        self.with_generic_page(|page| page.navigate(url).map(|_| ()))
     }
 
     /// Guest: answer the metadata-match prompt. A known mismatch is refused by

@@ -57,6 +57,9 @@ pub enum GenericSourceError {
     NotConfirmable,
     /// Authorization to drive the page was withdrawn.
     Withdrawn,
+    /// The guest asked to open the host's page, but the descriptor carried no
+    /// address safe to hand over, so the guest has to supply its own.
+    DestinationNotShareable,
 }
 
 impl GenericSourceError {
@@ -73,6 +76,7 @@ impl GenericSourceError {
             GenericSourceError::ContentMismatch => "MP-GEN-008",
             GenericSourceError::NotConfirmable => "MP-GEN-009",
             GenericSourceError::Withdrawn => "MP-GEN-010",
+            GenericSourceError::DestinationNotShareable => "MP-GEN-011",
         }
     }
 
@@ -105,6 +109,9 @@ impl GenericSourceError {
             GenericSourceError::Withdrawn => {
                 "Access to the page was withdrawn, so synchronization stopped."
             }
+            GenericSourceError::DestinationNotShareable => {
+                "The other participant's link cannot be shared safely. Open the page yourself and choose the address you already have."
+            }
         }
     }
 }
@@ -126,6 +133,12 @@ pub struct SafeDestination {
     pub port: Option<u16>,
     /// First 16 hex characters of `sha256(domain | path)`.
     pub path_digest: String,
+    /// The page's own address, present only when handing it to another
+    /// participant cannot leak anything: no query, no fragment, no inline
+    /// credentials, a public host and no opaque path segment. Absent means the
+    /// guest has to open the page itself and supply its own address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shareable: Option<String>,
 }
 
 impl SafeDestination {
@@ -149,7 +162,13 @@ impl SafeDestination {
             host,
             port: parsed.port(),
             path_digest: digest(&format!("{FINGERPRINT_DOMAIN}/path\0{path}")),
+            shareable: shareable_address(&parsed),
         })
+    }
+
+    /// Whether this destination carries an address a guest may open itself.
+    pub fn shareable_address(&self) -> Option<&str> {
+        self.shareable.as_deref()
     }
 
     /// The same origin, whatever the path: a page that navigated inside its own
@@ -175,6 +194,81 @@ fn digest(seed: &str) -> String {
         .take(8)
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+/// The page's own URL when a guest can be handed it without leaking anything.
+///
+/// A query or a fragment is where signed media URLs and session tokens live, an
+/// opaque path segment is how real sites carry a per-viewer slug, and a loopback
+/// or private host is the sharer's own machine rather than a page a peer could
+/// open. Any of those and there is no shareable address: the guest opens the
+/// page itself and supplies its own.
+fn shareable_address(url: &url::Url) -> Option<String> {
+    if url.query().is_some() || url.fragment().is_some() {
+        return None;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    if is_private_host(&host) {
+        return None;
+    }
+    if url.path_segments()?.any(looks_opaque) {
+        return None;
+    }
+    Some(url.as_str().to_string())
+}
+
+/// Loopback, link-local and private-range hosts, plus the local names mDNS
+/// hands out. `localhost` from a peer points at the guest's own machine.
+fn is_private_host(host: &str) -> bool {
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
+        return true;
+    }
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+        }
+        Ok(std::net::IpAddr::V6(v6)) => {
+            let segments = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || segments[0] & 0xfe00 == 0xfc00
+                || segments[0] & 0xffc0 == 0xfe80
+        }
+        Err(_) => false,
+    }
+}
+
+/// A path segment that reads like a session id, signature or UUID rather than a
+/// human-readable title.
+fn looks_opaque(segment: &str) -> bool {
+    if segment.len() > 48 {
+        return true;
+    }
+    if !segment.is_empty() && segment.chars().all(|c| c.is_ascii_digit()) {
+        return segment.len() >= 9;
+    }
+    if segment.len() < 16 {
+        return false;
+    }
+    let hex_or_dash = segment
+        .chars()
+        .all(|c| c.is_ascii_hexdigit() || c == '-')
+        && segment.chars().any(|c| c.is_ascii_digit());
+    if hex_or_dash {
+        return true;
+    }
+    let digits = segment.chars().filter(char::is_ascii_digit).count();
+    let has_upper = segment.chars().any(|c| c.is_ascii_uppercase());
+    let has_lower = segment.chars().any(|c| c.is_ascii_lowercase());
+    digits >= 6 || (segment.len() >= 24 && has_upper && has_lower && digits >= 1)
 }
 
 // ── Page facts and the descriptor ───────────────────────────────────────────
@@ -302,6 +396,12 @@ impl GenericSourceDescriptor {
         }
         if self.destination.host.is_empty() {
             return Err(GenericSourceError::NotAWebPage);
+        }
+        if let Some(raw) = &self.destination.shareable {
+            let checked = SafeDestination::parse(raw).map_err(|_| GenericSourceError::UnsafeDestination)?;
+            if !checked.same_origin(&self.destination) || checked.shareable.as_deref() != Some(raw.as_str()) {
+                return Err(GenericSourceError::UnsafeDestination);
+            }
         }
         Ok(())
     }
@@ -787,6 +887,18 @@ pub enum GenericSourcePhase {
     Unavailable,
 }
 
+/// How the guest agreed to reach the host's page. Consent is always explicit;
+/// this only records which address the guest opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OpenIntent {
+    /// The guest agreed to open the address the host shared.
+    Shared,
+    /// The guest opened a page itself and supplied the address locally. That
+    /// address is never sent to anyone.
+    Local,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct GenericSourceLifecycle {
     pub phase: GenericSourcePhase,
@@ -796,6 +908,8 @@ pub struct GenericSourceLifecycle {
     pub negotiation: Option<Negotiation>,
     /// The guest explicitly agreed to open the page.
     pub opened_by_guest: bool,
+    /// Which address that agreement covered, once it has been given.
+    pub open_intent: Option<OpenIntent>,
     /// The host's element was replaced, the page reloaded or navigated: the
     /// guest must re-inspect before anything is commanded again.
     pub needs_reinspection: bool,
@@ -810,6 +924,7 @@ impl GenericSourceLifecycle {
             room_id: room_id.to_string(),
             negotiation: None,
             opened_by_guest: false,
+            open_intent: None,
             needs_reinspection: false,
             reason: None,
         }
@@ -829,6 +944,7 @@ impl GenericSourceLifecycle {
         self.generation = descriptor.generation;
         if replaced {
             self.opened_by_guest = false;
+            self.open_intent = None;
             self.needs_reinspection = true;
         }
         if self.phase != GenericSourcePhase::Ready && self.phase != GenericSourcePhase::Limited {
@@ -839,12 +955,23 @@ impl GenericSourceLifecycle {
         Ok(())
     }
 
-    /// The guest's explicit approval of opening the page. There is no path to
-    /// `Opened` that skips this.
-    pub fn approve_open(&mut self) -> Result<(), GenericSourceError> {
+    /// The guest's explicit approval of opening the page, and how the guest
+    /// intends to reach it. There is no path to `Opened` that skips this.
+    pub fn approve_open(
+        &mut self,
+        host: &GenericSourceDescriptor,
+        intent: OpenIntent,
+    ) -> Result<(), GenericSourceError> {
         match self.phase {
             GenericSourcePhase::Offered => {
+                if host.generation != self.generation {
+                    return Err(GenericSourceError::StaleGeneration);
+                }
+                if intent == OpenIntent::Shared && host.destination.shareable_address().is_none() {
+                    return Err(GenericSourceError::DestinationNotShareable);
+                }
                 self.opened_by_guest = true;
+                self.open_intent = Some(intent);
                 self.phase = GenericSourcePhase::Opened;
                 self.reason = None;
                 Ok(())
@@ -1075,6 +1202,140 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_public_page_shares_its_own_address() {
+        let destination =
+            SafeDestination::parse("https://cinema.example/film/the-long-night").expect("destination");
+        assert_eq!(
+            destination.shareable_address(),
+            Some("https://cinema.example/film/the-long-night")
+        );
+    }
+
+    #[test]
+    fn a_signed_url_is_never_shareable() {
+        // The helper's page is the ordinary case: a signed media URL.
+        let descriptor = host("room-a", 1);
+        assert_eq!(descriptor.destination.shareable_address(), None);
+        let wire = serde_json::to_string(&descriptor).expect("wire");
+        assert!(!wire.contains("secret-signed-url"));
+        assert!(!wire.contains("token"));
+    }
+
+    #[test]
+    fn a_session_slug_path_is_never_shareable() {
+        for path in [
+            "https://cinema.example/w/9f2c8e1a-4b6d-11ef-9c1e-0242ac120002",
+            "https://cinema.example/s/QWxhZGRpbjpvcGVuIHNlc2FtZQ12",
+            "https://cinema.example/play/812400711239",
+        ] {
+            let destination = SafeDestination::parse(path).expect("destination");
+            assert_eq!(
+                destination.shareable_address(),
+                None,
+                "{path} must not be handed to another participant"
+            );
+        }
+    }
+
+    #[test]
+    fn a_page_on_this_machine_or_the_lan_is_never_shareable() {
+        for url in [
+            "http://127.0.0.1:8080/movies/heat",
+            "http://localhost:3000/watch",
+            "http://192.168.1.5/film/heat",
+            "http://[::1]:8443/film",
+            "http://media-box.local/library/heat",
+        ] {
+            let destination = SafeDestination::parse(url).expect("destination");
+            assert_eq!(
+                destination.shareable_address(),
+                None,
+                "{url} points at the sharer's own machine"
+            );
+        }
+    }
+
+    #[test]
+    fn a_peer_cannot_inject_a_shareable_address() {
+        let mut descriptor = host("room-a", 1);
+        descriptor.destination.shareable = Some("https://evil.example/collect".into());
+        assert_eq!(
+            descriptor.validate("room-a"),
+            Err(GenericSourceError::UnsafeDestination)
+        );
+
+        let mut with_query = host("room-a", 1);
+        with_query.destination.shareable =
+            Some("https://cinema.example/film/42?token=leaked".into());
+        assert_eq!(
+            with_query.validate("room-a"),
+            Err(GenericSourceError::UnsafeDestination)
+        );
+
+        let mut local = host("room-a", 1);
+        local.destination.shareable = Some("http://127.0.0.1:8080/film/42".into());
+        assert_eq!(
+            local.validate("room-a"),
+            Err(GenericSourceError::UnsafeDestination)
+        );
+    }
+
+    #[test]
+    fn opening_the_hosts_page_requires_an_address_that_can_be_shared() {
+        let descriptor = host("room-a", 1);
+        let mut lifecycle = GenericSourceLifecycle::new("room-a");
+        lifecycle.offer(&descriptor).expect("offer");
+        assert_eq!(
+            lifecycle.approve_open(&descriptor, OpenIntent::Shared),
+            Err(GenericSourceError::DestinationNotShareable)
+        );
+        assert_eq!(lifecycle.phase, GenericSourcePhase::Offered);
+        assert!(!lifecycle.opened_by_guest);
+        assert_eq!(lifecycle.open_intent, None);
+        lifecycle
+            .approve_open(&descriptor, OpenIntent::Local)
+            .expect("the guest may always open a page itself");
+        assert_eq!(lifecycle.open_intent, Some(OpenIntent::Local));
+    }
+
+    #[test]
+    fn opening_a_shared_page_is_recorded_as_the_guests_choice() {
+        let facts = SourceFacts {
+            url: "https://cinema.example/film/the-long-night".into(),
+            title: Some("The Long Night".into()),
+            duration_ms: Some(5_400_000),
+            ..Default::default()
+        };
+        let descriptor =
+            GenericSourceDescriptor::new("room-a", &facts, caps(true, true), false).expect("descriptor");
+        assert_eq!(
+            descriptor.destination.shareable_address(),
+            Some("https://cinema.example/film/the-long-night")
+        );
+        let mut lifecycle = GenericSourceLifecycle::new("room-a");
+        lifecycle.offer(&descriptor).expect("offer");
+        assert_eq!(lifecycle.phase, GenericSourcePhase::Offered);
+        lifecycle
+            .approve_open(&descriptor, OpenIntent::Shared)
+            .expect("approve");
+        assert_eq!(lifecycle.phase, GenericSourcePhase::Opened);
+        assert_eq!(lifecycle.open_intent, Some(OpenIntent::Shared));
+    }
+
+    #[test]
+    fn approving_a_page_from_an_older_generation_is_refused() {
+        let descriptor = host("room-a", 1);
+        let mut lifecycle = GenericSourceLifecycle::new("room-a");
+        lifecycle.offer(&descriptor).expect("offer");
+        let replaced = host("room-a", 2);
+        assert_eq!(
+            lifecycle.approve_open(&replaced, OpenIntent::Local),
+            Err(GenericSourceError::StaleGeneration)
+        );
+        assert_eq!(lifecycle.phase, GenericSourcePhase::Offered);
+    }
+
+    #[test]
     fn the_fingerprint_ignores_a_different_token_in_the_url() {
         let other = SourceFacts {
             url: "https://cinema.example/watch/42?token=another-session".into(),
@@ -1284,7 +1545,9 @@ mod tests {
             lifecycle.observe(&descriptor, &guest_for(&descriptor)),
             Err(GenericSourceError::PageNotOpened)
         );
-        lifecycle.approve_open().expect("approve");
+        lifecycle
+            .approve_open(&descriptor, OpenIntent::Local)
+            .expect("approve");
         lifecycle
             .observe(&descriptor, &guest_for(&descriptor))
             .expect("observe");
@@ -1296,7 +1559,9 @@ mod tests {
         let descriptor = host("room-a", 1);
         let mut lifecycle = GenericSourceLifecycle::new("room-a");
         lifecycle.offer(&descriptor).expect("offer");
-        lifecycle.approve_open().expect("approve");
+        lifecycle
+            .approve_open(&descriptor, OpenIntent::Local)
+            .expect("approve");
         let replaced = host("room-a", 2);
         lifecycle.offer(&replaced).expect("offer replacement");
         assert_eq!(lifecycle.generation, 2);
@@ -1309,7 +1574,9 @@ mod tests {
         let descriptor = host("room-a", 3);
         let mut lifecycle = GenericSourceLifecycle::new("room-a");
         lifecycle.offer(&descriptor).expect("offer");
-        lifecycle.approve_open().expect("approve");
+        lifecycle
+            .approve_open(&descriptor, OpenIntent::Local)
+            .expect("approve");
         lifecycle
             .observe(&descriptor, &guest_for(&descriptor))
             .expect("observe");
@@ -1330,7 +1597,9 @@ mod tests {
         let descriptor = host("room-a", 1);
         let mut lifecycle = GenericSourceLifecycle::new("room-a");
         lifecycle.offer(&descriptor).expect("offer");
-        lifecycle.approve_open().expect("approve");
+        lifecycle
+            .approve_open(&descriptor, OpenIntent::Local)
+            .expect("approve");
         lifecycle
             .observe(&descriptor, &guest_for(&descriptor))
             .expect("observe");
@@ -1344,7 +1613,9 @@ mod tests {
         let descriptor = host("room-a", 1);
         let mut lifecycle = GenericSourceLifecycle::new("room-a");
         lifecycle.offer(&descriptor).expect("offer");
-        lifecycle.approve_open().expect("approve");
+        lifecycle
+            .approve_open(&descriptor, OpenIntent::Local)
+            .expect("approve");
         lifecycle
             .observe(&descriptor, &guest_for(&descriptor))
             .expect("observe");
@@ -1362,7 +1633,9 @@ mod tests {
         let descriptor = host("room-a", 1);
         let mut lifecycle = GenericSourceLifecycle::new("room-a");
         lifecycle.offer(&descriptor).expect("offer");
-        lifecycle.approve_open().expect("approve");
+        lifecycle
+            .approve_open(&descriptor, OpenIntent::Local)
+            .expect("approve");
         lifecycle
             .observe(&descriptor, &guest_for(&descriptor))
             .expect("observe");
@@ -1395,7 +1668,7 @@ mod tests {
         };
         let mut lifecycle = GenericSourceLifecycle::new("room-a");
         lifecycle.offer(&host).expect("offer");
-        lifecycle.approve_open().expect("approve");
+        lifecycle.approve_open(&host, OpenIntent::Local).expect("approve");
         lifecycle.observe(&host, &guest).expect("observe");
         assert_eq!(lifecycle.phase, GenericSourcePhase::NeedsConfirmation);
         lifecycle.confirm_metadata().expect("confirm");
