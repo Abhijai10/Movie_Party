@@ -187,19 +187,32 @@ fn non_empty(value: Option<&str>) -> Option<String> {
     value.filter(|text| !text.is_empty()).map(str::to_string)
 }
 
-/// Subtitle containers the bundled libmpv can actually demux and libass can
-/// parse. The list is deliberately the intersection of both: a format that
-/// passes this check but fails in libmpv would look like a broken feature.
-/// Keep it in step with the `--enable-demuxer=...` list in
-/// `scripts/build-libmpv-macos.sh`.
+/// Subtitle containers the external-subtitle picker accepts, kept in step with
+/// the `--enable-demuxer=...` list in `scripts/build-libmpv-macos.sh`.
+///
+/// Measured against the bundled runtime in
+/// `real_native_surface_e2e::bundled_libmpv_accepts_every_documented_subtitle_container`:
+/// `.srt`, `.ass`, `.ssa` and `.vtt` load, select and render. Two limits are
+/// real and not papered over:
+///
+/// - `.sub` covers several formats. SubViewer text loads; MicroDVD content is
+///   refused by the bundled libmpv even with its frame-rate header and an
+///   explicit `sub-fps`, and surfaces as an external-subtitle error.
+/// - `.sup` (PGS bitmaps) has its demuxer and decoder compiled in, but a
+///   synthetic minimal PGS stream was refused, so real PGS files are
+///   unproven rather than known-good.
 pub const EXTERNAL_SUBTITLE_EXTENSIONS: &[&str] = &["srt", "ass", "ssa", "vtt", "sub", "sup"];
 
 /// A subtitle file has no business being larger than this; refusing early
 /// keeps a mistaken 4 GiB movie pick from blocking the player.
 pub const MAX_EXTERNAL_SUBTITLE_BYTES: u64 = 16 * 1024 * 1024;
 
-/// `sub-add` flags. `select` makes the new file current; `cached` demuxes it
-/// without touching the current selection.
+/// `sub-add` flags. `select` makes the new file current; `cached` asks libmpv
+/// to demux the file without touching the current selection.
+///
+/// The flags are only a hint: the bundled runtime selects the track it just
+/// added whatever they say, so `MpvPlayer::add_subtitle_file` writes the
+/// previous `sid` back by id on the `select = false` path.
 pub fn external_subtitle_flags(select: bool) -> &'static str {
     if select {
         "select"

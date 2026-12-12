@@ -1025,7 +1025,9 @@ impl LocalPlayer for MpvPlayer {
             reason: "path contains a null byte".to_string(),
         })?;
         let flags = CString::new(external_subtitle_flags(select)).expect("literal");
-        let before: Vec<i64> = unsafe { read_tracks(handle, &fns) }
+        let before_tracks = unsafe { read_tracks(handle, &fns) };
+        let selected_before = before_tracks.selected_subtitle;
+        let before: Vec<i64> = before_tracks
             .subtitles
             .iter()
             .map(|track| track.id)
@@ -1074,6 +1076,19 @@ impl LocalPlayer for MpvPlayer {
                 unsafe { mpv_set_string(handle, &fns, "sid", &added.id.to_string()) }
                     .map_err(|message| PlayerError::ExternalSubtitle { reason: message })?;
             }
+        } else {
+            // `cached` is documented as "load the file without touching the
+            // current selection", but the bundled libmpv still selects the
+            // track it just added (measured in
+            // `real_native_surface_e2e::bundled_libmpv_accepts_every_documented_subtitle_container`
+            // before this write existed). Restore the previous choice by id
+            // so the documented behaviour holds on every libmpv build.
+            let previous = match selected_before {
+                Some(id) => id.to_string(),
+                None => "no".to_string(),
+            };
+            unsafe { mpv_set_string(handle, &fns, "sid", &previous) }
+                .map_err(|message| PlayerError::ExternalSubtitle { reason: message })?;
         }
         Ok(())
     }
