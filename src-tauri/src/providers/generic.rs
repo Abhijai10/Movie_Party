@@ -513,6 +513,15 @@ pub struct GenericRoomMedia {
     pub candidates: Vec<MediaCandidate>,
     pub selected: Option<String>,
     pub capabilities: Option<MediaCapabilities>,
+    /// M18A: the versioned descriptor the host published for this page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<crate::providers::generic_source::GenericSourceDescriptor>,
+    /// M18A: the guest's negotiation of that descriptor against its own page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negotiation: Option<crate::providers::generic_source::SourceNegotiationView>,
+    /// M18A: what kind of website source this browser actually plays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub website: Option<crate::providers::generic_source::WebsiteSupport>,
 }
 
 impl Default for GenericRoomMedia {
@@ -524,6 +533,9 @@ impl Default for GenericRoomMedia {
             candidates: Vec::new(),
             selected: None,
             capabilities: None,
+            source: None,
+            negotiation: None,
+            website: None,
         }
     }
 }
@@ -754,6 +766,36 @@ impl GenericProviderAdapter {
         runtime_command(
             id,
             "(() => { const media = document.querySelector('video,audio'); if (!media) return null; return { title: document.title || '', duration_seconds: Number.isFinite(media.duration) ? media.duration : null }; })()",
+        )
+    }
+
+    /// M18A: the facts a generic source descriptor is built from.
+    ///
+    /// The page's title, its canonical link and the path of the element the
+    /// user selected — never the query string, which is where signed media
+    /// URLs and per-session tokens live. `hlsNative` and `errorCode` feed the
+    /// website/HLS support evaluation rather than the descriptor.
+    pub fn source_facts(&self, id: u64, token: &str) -> CdpCommand {
+        evaluate_command(
+            id,
+            &targeted_expression(
+                token,
+                "const canonical = document.querySelector('link[rel=\"canonical\"]');\n\
+                 const og = document.querySelector('meta[property=\"og:url\"]');\n\
+                 let mediaPath = null;\n\
+                 try { mediaPath = new URL(media.currentSrc || media.src, document.baseURI).pathname; } catch (error) { mediaPath = null; }\n\
+                 return {\n\
+                   url: document.location.href,\n\
+                   title: (document.title || '').trim(),\n\
+                   canonical: (canonical && canonical.href) || (og && og.content) || null,\n\
+                   mediaPath,\n\
+                   durationSeconds: Number.isFinite(media.duration) ? media.duration : null,\n\
+                   live: !Number.isFinite(media.duration),\n\
+                   hlsNative: media.canPlayType('application/vnd.apple.mpegurl') !== '',\n\
+                   errorCode: media.error ? media.error.code : null,\n\
+                   readyState: media.readyState\n\
+                 };",
+            ),
         )
     }
 

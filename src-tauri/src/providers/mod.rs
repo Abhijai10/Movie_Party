@@ -1,6 +1,9 @@
 pub mod chrome;
 pub mod content;
 pub mod generic;
+#[cfg(test)]
+mod generic_browser_matrix;
+pub mod generic_source;
 pub mod hotstar;
 pub mod netflix;
 pub mod prime;
