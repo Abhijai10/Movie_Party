@@ -149,3 +149,75 @@ hit does not.
   need the Tauri runtime; the web build shows the "This preview is the web build"
   gate at every width, so the pre-fill is pinned by a source-contract test and a
   type check, not by rendering it at 390 px and 1280 px.
+
+## 5. Follow-up — the end of an episode now moves the playlist on
+
+The follow-up request was specific: the earlier batch ended episodic playlists
+only by an explicit cursor command; nothing moved to the next episode when a
+file finished. Every piece below the decision existed (announcement, session
+teardown, manifest, readiness, the transition's play step) and was unit-tested;
+nothing connected the end of a real file to it.
+
+Confirmed defects, in the order the real test found them:
+
+1. **No end-of-media hook.** `apply_end_of_media` marked the room `Ended` and
+   stopped; no code path announced or loaded the next episode. The player event
+   loop now captures the finished `(playlist_id, episode_id)` and, after the
+   state lock is released, spawns `advance_episode_after_end_of_media` — the
+   poll loop it replaces is the one that just ended.
+2. **`Ended` is terminal.** The room state machine has `(_, End) => Ended` with
+   no exit, so a correct advance still left the room unable to run anything.
+   `LocalSyncCoordinator::begin_new_session` (`sync/local.rs`) resets the
+   positions and readiness of the new session and emits `ReadyCheck`;
+   `end_session_for_episode_transition` calls it.
+3. **The next source was never opened.** The host "loaded" the episode without
+   creating a player, so it could never honestly report ready and nothing could
+   render. `open_host_source` (`app_runtime.rs`) now creates the player, opens
+   the file, re-attaches the remembered native surface and installs it into the
+   playback runtime.
+4. **Commands kept going to the retired player.** `RoomPlayback::install_native`
+   refuses a second native install while a backend is attached, so after a
+   transition every command still hit the closed player and the first resume
+   wrote a sticky `MP-MEDIA-001 player unavailable`. `end_session_for_episode_transition`
+   now detaches the playback runtime; the next `install_native` binds the new
+   player.
+5. **The transition's readiness gate had no host vote.** The gate waits for
+   every participant; the host never voted after the transition reset its
+   readiness, so the room could never start without a person pressing Start.
+   The host now records the readiness `set_ready` would record, and only when
+   `local_media_genuinely_ready` says its own source really is loaded. The
+   window widened from 20 s to 45 s because a guest's honest vote waits for its
+   own source, not for the host's local open.
+
+### Evidence
+
+`src-tauri/tests/real_episode_end_to_end.rs` (macOS, bundled libmpv, the
+shipped player and the real room; both devices use `FakeKeyStore`, so the test
+never touches the OS keychain): a three-second clip is played to its end in the
+shipped player, with a guest in the room. After the last frame nothing is
+commanded. The test asserts the announcement names episode two and quotes the
+finished episode, the room leaves `Ended`, the host opens the next source, and
+the transition is not refused. Green run: `test result: ok. 1 passed` (18.05 s)
+next to the library suite (`1269 passed; 15 ignored`), `vitest` (664), `tsc`,
+`eslint` and `npm run build` on the same tree.
+
+### Open, named honestly
+
+- **MP-098 — playback after the transition is not committed.** With both
+  participants ready (`all_ready` true in the transition loop) the launch stays
+  in `Loading` and the room stays `ReadyCheck`; `host_begin_transition_playback`
+  returns without the room reaching `PLAYING`. The real test therefore stops at
+  "the next source is open and the transition is not refused" and does not
+  claim playback. Next step is inside `host_begin_transition_playback` /
+  `host_play`'s post-transition guard, not in the readiness gate.
+- **Watched flag.** Selection never marks an episode watched:
+  `LaunchPhase::Playing` is the only phase that calls `mark_episode_played`
+  (`host_begin_transition_playback`). That gate is correct but unproven while
+  MP-098 keeps playback from being reached.
+- **Native surfaces.** The watchlist → schedule rail, the native schedule
+  surface and the guest's episode panel were not rendered in a browser or the
+  packaged app (project rule: no keychain, no installed browser). The prefill
+  and contract are pinned by `src/views/watchlistContracts.test.ts`; the native
+  screens remain unrendered.
+- **Physical devices and providers.** Unchanged from §4: no second physical
+  device, no provider accounts.
