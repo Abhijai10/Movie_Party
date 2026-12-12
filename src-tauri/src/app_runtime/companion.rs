@@ -39,6 +39,11 @@ pub(super) struct PendingCompanionCommand {
 /// moved on (paused again, left the room) and replaying it later would fight them.
 const COMMAND_TTL: std::time::Duration = std::time::Duration::from_secs(4);
 
+/// How long a command handed to the page may go unanswered before its fate is
+/// unknown. The page acks on its next tick, so this only elapses when the ack was
+/// lost: a suspended service worker, a tab closed mid-command, a navigation.
+const ACK_TTL: std::time::Duration = std::time::Duration::from_secs(8);
+
 #[derive(Default)]
 pub(super) struct CompanionState {
     pub listening: bool,
@@ -54,6 +59,10 @@ pub(super) struct CompanionState {
     /// Command channel: one command in flight at a time, newest wins.
     pub next_command_id: u64,
     pub pending_command: Option<PendingCompanionCommand>,
+    /// The command the page was actually handed and has not answered. Kept apart
+    /// from `pending_command` so a newer command queued behind it is not the one
+    /// an older refusal settles, and so a lost ack can expire on its own.
+    pub delivered_command: Option<PendingCompanionCommand>,
     /// Highest command id the page reported applying or refusing.
     pub last_applied: u64,
     /// Why the page refused the last command, in the closed vocabulary.
@@ -96,6 +105,20 @@ pub struct CompanionStatus {
 pub struct RefusedCapability {
     pub capability: String,
     pub reason: String,
+}
+
+/// Nothing can answer a command once the page can no longer reach us: unlinking,
+/// stopping the service or pairing again settles what is outstanding, because the
+/// playback authority would otherwise wait on an answer that cannot arrive.
+fn settle_outstanding(
+    state: &mut AppRuntimeState,
+    outcome: crate::playback::contract::CommandOutcome,
+) {
+    let pending = state.companion.pending_command.take();
+    let delivered = state.companion.delivered_command.take();
+    for command in pending.into_iter().chain(delivered) {
+        state.playback.finish(command.command_id, outcome);
+    }
 }
 
 impl AppRuntime {
@@ -150,34 +173,60 @@ impl AppRuntime {
         }
         state.companion.next_command_id += 1;
         let id = state.companion.next_command_id;
-        state.companion.pending_command = Some(PendingCompanionCommand {
-            id,
-            command_id,
-            tab_id,
-            action: action.to_string(),
-            position_ms,
-            issued_at: std::time::Instant::now(),
-        });
+        // A command replaced before the page saw it is settled where it was
+        // queued: leaving it `Accepted` would make the coordinator wait on an
+        // answer that can never come.
+        if let Some(replaced) = state
+            .companion
+            .pending_command
+            .replace(PendingCompanionCommand {
+                id,
+                command_id,
+                tab_id,
+                action: action.to_string(),
+                position_ms,
+                issued_at: std::time::Instant::now(),
+            })
+        {
+            state.playback.finish(
+                replaced.command_id,
+                crate::playback::contract::CommandOutcome::Superseded,
+            );
+        }
         Ok(id)
     }
 
     /// Hand the pending command to the next report, dropping it when stale or when
-    /// it belongs to a tab other than the one reporting.
+    /// it belongs to a tab other than the one reporting. A dropped command is
+    /// settled with why it was dropped, never left outstanding.
     fn take_companion_command(
         &self,
         tab_id: u64,
     ) -> Option<crate::companion::host::CompanionCommand> {
+        use crate::playback::contract::CommandOutcome;
         let mut state = self.lock();
         let pending = state.companion.pending_command.take()?;
-        if pending.issued_at.elapsed() > COMMAND_TTL || pending.tab_id != tab_id {
-            state.companion.pending_command = None;
+        if pending.issued_at.elapsed() > COMMAND_TTL {
+            state
+                .playback
+                .finish(pending.command_id, CommandOutcome::TimedOut);
             return None;
         }
-        Some(crate::companion::host::CompanionCommand {
+        if pending.tab_id != tab_id {
+            // The user left the tab this command was meant for: firing it on the
+            // tab they are on now would be a different action entirely.
+            state
+                .playback
+                .finish(pending.command_id, CommandOutcome::Cancelled);
+            return None;
+        }
+        let command = crate::companion::host::CompanionCommand {
             id: pending.id,
-            action: pending.action,
+            action: pending.action.clone(),
             position_ms: pending.position_ms,
-        })
+        };
+        state.companion.delivered_command = Some(pending);
+        Some(command)
     }
 
     /// The page's answer to a command: settle the coordinator's canonical command
@@ -186,23 +235,52 @@ impl AppRuntime {
     fn settle_companion_command(&self, applied: Option<u64>, error: Option<&str>) {
         use crate::playback::contract::CommandOutcome;
         let mut state = self.lock();
-        let Some(pending) = state.companion.pending_command.clone() else {
-            if let Some(error) = error {
-                state.companion.last_command_error = Some(error.to_string());
+        // An ack that never arrives — the service worker was suspended, the tab
+        // closed, the page navigated — leaves the command's fate unknown. It is
+        // settled as a timeout rather than left pending for ever.
+        if let Some(delivered) = state.companion.delivered_command.clone() {
+            let answered = applied.is_some_and(|id| id == delivered.id) || error.is_some();
+            if !answered && delivered.issued_at.elapsed() > ACK_TTL {
+                state.companion.delivered_command = None;
+                state
+                    .playback
+                    .finish(delivered.command_id, CommandOutcome::TimedOut);
             }
-            if let Some(id) = applied {
-                state.companion.last_applied = state.companion.last_applied.max(id);
-            }
+        }
+        if let Some(id) = applied {
+            state.companion.last_applied = state.companion.last_applied.max(id);
+        }
+        if let Some(error) = error {
+            state.companion.last_command_error = Some(error.to_string());
+        }
+        // A refusal carries no id: it answers the command the page was actually
+        // handed, never a newer one queued behind it.
+        let settled = match applied {
+            Some(id) => match state.companion.delivered_command.take() {
+                Some(delivered) if delivered.id == id => Some(delivered),
+                other => {
+                    state.companion.delivered_command = other;
+                    match state.companion.pending_command.take() {
+                        Some(pending) if pending.id == id => Some(pending),
+                        other => {
+                            state.companion.pending_command = other;
+                            None
+                        }
+                    }
+                }
+            },
+            None if error.is_some() => state
+                .companion
+                .delivered_command
+                .take()
+                .or_else(|| state.companion.pending_command.take()),
+            None => None,
+        };
+        let Some(settled) = settled else {
             return;
         };
-        let matched = applied.is_some_and(|id| id >= pending.id) || error.is_some();
-        if !matched {
-            return;
-        }
-        state.companion.pending_command = None;
         let outcome = match error {
             Some(error) => {
-                state.companion.last_command_error = Some(error.to_string());
                 // Autoplay and gesture blocks clear on the next click; an
                 // unsupported operation never will.
                 if error == "Unsupported" {
@@ -213,14 +291,10 @@ impl AppRuntime {
             }
             None => {
                 state.companion.last_command_error = None;
-                state.companion.last_applied = state
-                    .companion
-                    .last_applied
-                    .max(applied.unwrap_or(pending.id));
                 CommandOutcome::Applied
             }
         };
-        state.playback.finish(pending.command_id, outcome);
+        state.playback.finish(settled.command_id, outcome);
     }
 
     /// The live tab as the page last described it (for the UI and diagnostics).
@@ -231,7 +305,8 @@ impl AppRuntime {
     /// Has a command been delivered but never acknowledged? The UI says "waiting"
     /// rather than claiming the tab obeyed.
     pub fn companion_command_pending(&self) -> bool {
-        self.lock().companion.pending_command.is_some()
+        let state = self.lock();
+        state.companion.pending_command.is_some() || state.companion.delivered_command.is_some()
     }
 
     /// Feed a report into the one playback authority. The companion is a sink:
@@ -318,6 +393,10 @@ impl AppRuntime {
             state.companion.secret = None;
             state.companion.sequence = None;
             state.companion.browser = None;
+            settle_outstanding(
+                &mut state,
+                crate::playback::contract::CommandOutcome::Cancelled,
+            );
             if let Some(stop) = state.companion.stop.take() {
                 stop.store(true, Ordering::Release);
             }
@@ -352,6 +431,10 @@ impl AppRuntime {
             state.companion.browser = None;
             state.companion.pairing = Some(companion::generate_pairing());
             state.companion.attempts = 0;
+            settle_outstanding(
+                &mut state,
+                crate::playback::contract::CommandOutcome::Cancelled,
+            );
         }
         self.companion_status()
     }
@@ -1507,6 +1590,257 @@ mod tests {
             runtime.companion_report().expect("report").position_ms,
             95_000
         );
+    }
+
+    /// A canonical command the remote transport accepted and has not answered —
+    /// what the coordinator is waiting on when it queues an action for a
+    /// companion-watched tab.
+    fn accepted_remote_command(
+        runtime: &AppRuntime,
+        command: crate::playback::contract::PlaybackCommand,
+    ) -> crate::playback::contract::CommandId {
+        let delivered: std::sync::Arc<std::sync::Mutex<Vec<crate::playback::contract::CommandId>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = delivered.clone();
+        let mut state = runtime.lock();
+        state.playback.install_remote(
+            crate::playback::runtime::PlaybackRoute::GenericWeb,
+            move |envelope| {
+                sink.lock().unwrap().push(envelope.id);
+                crate::playback::contract::CommandOutcome::Accepted
+            },
+        );
+        state
+            .playback
+            .dispatch(command)
+            .expect("the route accepts the command");
+        let id = delivered.lock().unwrap()[0];
+        drop(state);
+        id
+    }
+
+    fn reported_tab(runtime: &AppRuntime, secret: &[u8; 32], sequence: u64, tab_id: u64) {
+        command(
+            runtime,
+            secret,
+            sequence,
+            "reportContent",
+            serde_json::json!({
+                "url": "https://www.netflix.com/watch/80181170",
+                "title": "A Real Series",
+                "tabId": tab_id,
+            }),
+        );
+    }
+
+    /// A command replaced before the page ever saw it used to sit `Accepted` for
+    /// ever: the coordinator waits on an answer that can no longer arrive.
+    #[test]
+    fn a_command_replaced_before_delivery_settles_as_superseded() {
+        let (runtime, code) = companion_ready("netflix");
+        let (secret, sequence) = paired(&runtime, &code);
+        reported_tab(&runtime, &secret, sequence + 1, 12);
+        let first =
+            accepted_remote_command(&runtime, crate::playback::contract::PlaybackCommand::Play);
+        let second =
+            accepted_remote_command(&runtime, crate::playback::contract::PlaybackCommand::Pause);
+
+        runtime
+            .companion_queue_command(first, 12, "play", None)
+            .expect("queued");
+        runtime
+            .companion_queue_command(second, 12, "pause", None)
+            .expect("queued");
+
+        let state = runtime.lock();
+        assert_eq!(
+            state.playback.last_outcome(),
+            Some(crate::playback::contract::CommandOutcome::Superseded),
+            "the replaced command is settled, not forgotten"
+        );
+        assert_eq!(
+            state.playback.pending_len(),
+            1,
+            "only the newer command is still outstanding"
+        );
+    }
+
+    /// The user opened another tab: the command was for the tab they left and must
+    /// neither fire on the new one nor stay pending.
+    #[test]
+    fn a_command_for_a_tab_the_user_left_settles_as_cancelled() {
+        let (runtime, code) = companion_ready("netflix");
+        let (secret, sequence) = paired(&runtime, &code);
+        reported_tab(&runtime, &secret, sequence + 1, 12);
+        let seek =
+            accepted_remote_command(&runtime, crate::playback::contract::PlaybackCommand::Play);
+        runtime
+            .companion_queue_command(seek, 99, "seek", Some(30_000))
+            .expect("queued");
+
+        let report = command(
+            &runtime,
+            &secret,
+            sequence + 2,
+            "reportPlayback",
+            serde_json::json!({ "tabId": 12 }),
+        );
+        assert!(report["command"].is_null(), "{report}");
+        {
+            let state = runtime.lock();
+            assert_eq!(
+                state.playback.last_outcome(),
+                Some(crate::playback::contract::CommandOutcome::Cancelled)
+            );
+            assert_eq!(state.playback.pending_len(), 0);
+        }
+        assert!(!runtime.companion_command_pending());
+    }
+
+    /// A refusal names no command id, so it must settle the command the page was
+    /// actually handed. Attributing it to a newer command queued behind it marked
+    /// a command the page never received as refused.
+    #[test]
+    fn a_refusal_settles_the_delivered_command_not_a_newer_one() {
+        let (runtime, code) = companion_ready("netflix");
+        let (secret, sequence) = paired(&runtime, &code);
+        reported_tab(&runtime, &secret, sequence + 1, 12);
+        let delivered =
+            accepted_remote_command(&runtime, crate::playback::contract::PlaybackCommand::Play);
+        runtime
+            .companion_queue_command(delivered, 12, "play", None)
+            .expect("queued");
+        let report = command(
+            &runtime,
+            &secret,
+            sequence + 2,
+            "reportPlayback",
+            serde_json::json!({ "tabId": 12 }),
+        );
+        assert_eq!(report["command"]["action"], "play", "{report}");
+
+        let newer =
+            accepted_remote_command(&runtime, crate::playback::contract::PlaybackCommand::Pause);
+        runtime
+            .companion_queue_command(newer, 12, "pause", None)
+            .expect("queued");
+
+        command(
+            &runtime,
+            &secret,
+            sequence + 3,
+            "reportPlayback",
+            serde_json::json!({ "tabId": 12, "commandError": "Blocked" }),
+        );
+
+        let state = runtime.lock();
+        assert_eq!(
+            state.playback.last_outcome(),
+            Some(crate::playback::contract::CommandOutcome::Rejected),
+            "the refusal settles the command the page was handed"
+        );
+        let finished: Vec<_> = state
+            .playback
+            .recorded_events()
+            .iter()
+            .filter_map(|event| match &event.kind {
+                crate::playback::contract::PlaybackEventKind::CommandFinished {
+                    command,
+                    outcome,
+                } => Some((*command, *outcome)),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            finished.contains(&(
+                delivered,
+                crate::playback::contract::CommandOutcome::Rejected
+            )),
+            "{finished:?}"
+        );
+        assert!(
+            !finished.iter().any(|(command, outcome)| *command == newer
+                && *outcome != crate::playback::contract::CommandOutcome::Accepted),
+            "the page never received the newer command, so it cannot have answered it: {finished:?}"
+        );
+        assert_eq!(
+            state.playback.pending_len(),
+            1,
+            "the command queued behind it is still outstanding"
+        );
+        drop(state);
+        assert!(runtime.companion_command_pending());
+    }
+
+    /// A suspended worker or a navigation can lose the ack. The command's fate is
+    /// then unknown, and saying so is the only honest answer.
+    #[test]
+    fn a_delivery_whose_ack_never_comes_settles_as_a_timeout() {
+        let (runtime, code) = companion_ready("netflix");
+        let (secret, sequence) = paired(&runtime, &code);
+        reported_tab(&runtime, &secret, sequence + 1, 12);
+        let command_id =
+            accepted_remote_command(&runtime, crate::playback::contract::PlaybackCommand::Play);
+        runtime
+            .companion_queue_command(command_id, 12, "pause", None)
+            .expect("queued");
+        let report = command(
+            &runtime,
+            &secret,
+            sequence + 2,
+            "reportPlayback",
+            serde_json::json!({ "tabId": 12 }),
+        );
+        assert_eq!(report["command"]["action"], "pause", "{report}");
+
+        // Past the ack window the page reports again without answering.
+        runtime
+            .lock()
+            .companion
+            .delivered_command
+            .as_mut()
+            .expect("delivered")
+            .issued_at -= std::time::Duration::from_secs(9);
+        command(
+            &runtime,
+            &secret,
+            sequence + 3,
+            "reportPlayback",
+            serde_json::json!({ "tabId": 12 }),
+        );
+
+        let state = runtime.lock();
+        assert_eq!(
+            state.playback.last_outcome(),
+            Some(crate::playback::contract::CommandOutcome::TimedOut)
+        );
+        assert_eq!(state.playback.pending_len(), 0);
+    }
+
+    /// Unlinking the browser is the end of the conversation: nothing can answer
+    /// afterwards.
+    #[test]
+    fn unlinking_the_browser_settles_what_it_still_owed() {
+        let (runtime, code) = companion_ready("netflix");
+        let (secret, sequence) = paired(&runtime, &code);
+        reported_tab(&runtime, &secret, sequence + 1, 12);
+        let command_id =
+            accepted_remote_command(&runtime, crate::playback::contract::PlaybackCommand::Play);
+        runtime
+            .companion_queue_command(command_id, 12, "play", None)
+            .expect("queued");
+
+        runtime.companion_unlink();
+
+        {
+            let state = runtime.lock();
+            assert_eq!(
+                state.playback.last_outcome(),
+                Some(crate::playback::contract::CommandOutcome::Cancelled)
+            );
+            assert_eq!(state.playback.pending_len(), 0);
+        }
+        assert!(!runtime.companion_command_pending());
     }
 
     #[test]
