@@ -185,3 +185,12 @@ source.
 - **Safari** → out of scope for V1 (see `COMPATIBILITY_MATRIX.md`); managed Chrome is the only sanctioned browser surface.
 - **Provider readiness** → MP-021; `PROVIDER_BASELINE_AUDIT.md`.
 - **Release integrity** → MP-045/046/047/014.
+
+## M18A (generic website negotiation)
+
+| ID | Issue | Status |
+|---|---|---|
+| MP-084 | The ten-scenario generic-website browser matrix (`src-tauri/src/providers/generic_browser_matrix.rs`) cannot complete here: every launched headless Chrome accepts a CDP page socket, then `Page.navigate` never answers and the five-second read times out (`Io("Resource temporarily unavailable (os error 35)")`). Scenarios are `#[ignore]`d with that reason; run `cd src-tauri && cargo test --lib generic_browser_matrix -- --ignored --test-threads=1` on an unrestricted host. | OPEN (environment) |
+| MP-085 | Chromium cannot play HLS without a bundled script player. No dependency was added; pages are reported as `HlsUnsupported` and stay manual. Bundling `hls.js` is an approval decision. | OPEN (decision) |
+| MP-086 | Safari native HLS is modelled (`WebsiteSupport::NativeHls`) but no Safari build exists, so it is unverified. Do not advertise it. | OPEN (unbuilt surface) |
+
