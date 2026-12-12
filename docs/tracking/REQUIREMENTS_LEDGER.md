@@ -64,11 +64,11 @@ point" column names the command or UI control a person actually reaches.
 
 | ID | Requirement | Origin | Production entry point | Runtime implementation | Side effect | Automated evidence | Physical evidence (SHA) | Status | Remaining work / acceptance test | Batch |
 |---|---|---|---|---|---|---|---|---|---|---|
-| R-120 | Friends, watchlist, social view | M12 (friends/social batch) | friends, watchlist, social screens | `friends/`, `watchlist/`, `social/` | Lists persist and sync | `watchlistContracts`, `friends` tests, friendship tests | none | AUTOMATED-ONLY | two-device friend states | M22 |
+| R-120 | Friends, watchlist, social view | M12 (friends/social batch) | friends, watchlist, social screens | `friends/`, `watchlist/`, `social/` | Lists persist and sync | `watchlistContracts`, `friends` tests, friendship tests | none | AUTOMATED-ONLY | two-device friend states; M19A closed guest→host delivery, redaction and the watchlist→schedule wire (R-170, R-178–R-181, R-183) | M19A/M22 |
 | R-124 | Accepting an invitation is a mutual, revocable exchange | M17B | "Accept invitation" in `FriendsView` → `accept_friend_invitation` | `friends/exchange.rs`, `friends/handshake.rs`, `network/friend_channel.rs`, `app_runtime/friendship.rs` | Signed acceptance → issuer applies it in one transaction → signed acknowledgement; the recipient only then holds a friend | `friends::exchange` (8), `friends::handshake` (4), `app_runtime::friendship::tests`, `storage::sqlite::tests` (v11→v12, spent/expired/unknown/collision, 24-round accept-vs-revoke race), `friendInviteContracts.test.ts` | none | AUTOMATED-ONLY | two devices over a real tailnet: accept, then both host a party | M22 |
 | R-125 | A revoked or expired link can never establish friendship | M17B | `revoke_friend_invite` (issuer), acceptance card (recipient) | `storage::apply_incoming_friend_acceptance`, `friends::handshake::run_acceptance` | Revocation outranks acceptance at the moment the claim arrives; the refusal is signed and shown | `a_link_withdrawn_before_the_acceptance_arrives_is_refused_over_the_wire`, `an_expired_link_is_refused_over_the_wire_and_both_sides_record_it`, storage revocation/expiry refusals | none | AUTOMATED-ONLY | physical run with a link revoked before the other side accepts | M22 |
 | R-126 | The friend screen reuses a live invitation instead of minting another | M17B | Friends screen mount → `friend_invite_signed` | `AppRuntime::friend_invite_signed` (cached invite, storage is the authority) | Repeated mounts show the same link; a revoked or expired one is replaced only when a new one can be made | `a_second_mount_hands_back_the_same_invitation_until_it_is_revoked` | none | AUTOMATED-ONLY | none | — |
-| R-121 | Continue watching and episodes | M12 | home rail, episode list | `continue_watching/`, `social/episodes.rs` | Positions advance | unit tests | none | AUTOMATED-ONLY | physical pass | M22 |
+| R-121 | Continue watching and episodes | M12 | home rail, episode list | `continue_watching/`, `social/episodes.rs` | Positions advance | unit tests | none | AUTOMATED-ONLY | physical pass; M19A closed host-authoritative transition and watched-on-play (R-171–R-177, R-182) | M19A/M22 |
 | R-122 | Personalization: subtitle style (real), quality mode (policy only) | M12/M15 | personalization panel | `set_playback_subtitle_style` (applies), `set_playback_quality_mode` (records) | Style changes the picture; quality mode only reports | style: e2e (M16); quality: `playback/commands.rs` tests | style: bundled dylib | PARTIALLY IMPLEMENTED | no consumer of `ModeGateReport` exists in playback, so adaptive quality does not downshift a source; accept when a decision changes what is delivered, or keep it labelled policy-only | M22 |
 | R-123 | Playback sharing grants | M15 | personalization panel → share | `grant_playback_share` / `revoke_playback_share`, `media/sharing.rs` | Share offered and revoked | sharing tests | none | PARTIALLY IMPLEMENTED | share acceptance on a second device | M22 |
 | R-124 | Picture-in-picture | M15 | personalization panel | `playback/pip.rs`, `set_playback_picture_in_picture` | Window floats | pip tests | none | AUTOMATED-ONLY | physical PiP window check | M22 |
@@ -112,7 +112,32 @@ These are recorded as PARTIALLY IMPLEMENTED in R-031 and as open items in
 `ISSUE_REGISTER.md` (MP-068, MP-069). No frontend control was found whose
 backend behaviour is absent.
 
-## 5. Physical evidence index
+## 5. M19A closure (social, watchlist, history, episodic playback)
+
+Audit of the M8B, M9B and M12 surfaces against their original requirements. A
+module existing was not treated as the requirement being met: four defects
+(MP-087–MP-090) and one missing wire (MP-091) were found where the code was
+present but the behaviour was not. Evidence names below are test functions that
+run in this repository; nothing here rests on a two-physical-device run.
+
+| ID | Requirement | Origin | Entry point | Implementation | Side effect | Automated evidence | Physical evidence | Status | Remaining work | Batch |
+|---|---|---|---|---|---|---|---|---|---|---|
+| R-170 | A guest's social edit reaches the host | M8B/M19A | recommendations, votes, watchlist | `broadcast_social` sends the converged snapshot up the authenticated client→host channel (`MP-087`) | Host merges and fans out | `host_guest_wiring::guest_social_edit_reaches_the_host` (loopback QUIC, real command path) | none | AUTOMATED-ONLY | two physical devices | M19A |
+| R-171 | Only the host advances the authoritative playlist | M12/M19A | episode list | `advance_episode` role guard first (`MP-EP-002`) (`MP-088`) | A guest's advance is refused before any state is read | `m13_group_runtime::a_guest_cannot_advance_the_episode`, `::a_guest_command_cannot_move_the_playlist_on` | none | AUTOMATED-ONLY | two physical devices | M19A |
+| R-172 | An episode is watched only once it plays | M12/M19A | episode list | selection leaves `watched` alone; `mark_episode_played(transition_id)` marks it when playback starts, idempotently (`MP-088`) | Watch history and progress stay honest | `m13_group_runtime::an_episode_is_not_watched_when_it_is_merely_selected` | none | AUTOMATED-ONLY | — | M19A |
+| R-173 | A transition carries a source identity | M12/M19A | `EpisodeAdvance` | `EpisodeSourceIdentity` + `fingerprint_source` (16 hex of SHA-256 over kind and handle) | Peers can compare copies without receiving the path | `social::episodes::a_source_fingerprint_identifies_the_handle_without_shipping_it` | none | AUTOMATED-ONLY | the fingerprint identifies the handle, not the bytes | M19A |
+| R-174 | The guest validates the source before teardown | M12/M19A | transition pump | `verify_source` → Verified / MetadataOnlyMatch / Mismatch / Missing / Stale (`MP-EP-010..014`); duration may only weaken a verdict | A refused transition leaves the current session playing | `m13_group_runtime::an_advance_announcing_a_different_copy_is_refused_before_any_teardown` | none | AUTOMATED-ONLY | — | M19A |
+| R-175 | The new episode is served without reconnecting | M12/M19A | `QuicServer` media handler | `local_media` is a shared handle; `set_local_media` swaps the advertised file in place | The room keeps its connection and session generation | `m13_group_runtime` transition tests over the loopback server | none | AUTOMATED-ONLY | — | M19A |
+| R-176 | Readiness consensus then start through the coordinator | M12/M19A | `host_begin_transition_playback` | Play is gated on the room's readiness; the start goes through the unified coordinator | Playback begins only with the room ready | `m13_group_runtime` transition tests | none | AUTOMATED-ONLY | host must press Play when guests are not yet ready | M19A |
+| R-177 | Missing, stale and non-host advances are refused and hold the room | M12/M19A | transition pump | explicit refusal codes; a stale `transition_id` cannot tear down a newer session | Room stays on the current episode | `m13_group_runtime::a_missing_episode_and_a_stale_announcement_are_refused`, `::an_advance_from_a_member_that_is_not_the_host_is_dropped` | none | AUTOMATED-ONLY | — | M19A |
+| R-178 | Shared social frames carry no private handles | M8B/M19A | `prepare_for_sharing` | `media_id` stripped from recommendations and episodes; `source_fingerprint` kept (`MP-089`) | Peers never receive another owner's path | `social::tests::shared_frames_carry_no_private_source_handles` | none | AUTOMATED-ONLY | — | M19A |
+| R-179 | A redacted peer row never erases the owner's handle | M8B/M19A | `merge_items`, `merge_one` | merge keeps a handle the device already holds (`MP-090`) | A round trip cannot blank the owner's own record | `m13_group_runtime::a_redacted_peer_row_never_erases_the_owner_s_handle` | none | AUTOMATED-ONLY | — | M19A |
+| R-180 | A device that shares nothing sends nothing | M8B | `prepare_for_sharing` consent gate | sharing is off by default and gates every outbound row | Nothing leaves the device | `social::tests::a_device_that_shares_nothing_sends_nothing` | none | AUTOMATED-ONLY | — | M19A |
+| R-181 | Watchlist add, remove, vote, mark watched converge after reconnect and restart | M9B | watchlist screen | signed merge with tombstones and per-voter votes | Offline edits converge; deletions propagate | `social::tests::two_devices_that_edited_offline_converge_after_one_exchange`, `social::history::a_tombstone_still_travels_so_a_deletion_reaches_peers`, `watchlist_mutations_round_trip_through_storage`, `storage::social::recommendations_round_trip_with_their_votes` | none | AUTOMATED-ONLY | — | M19A |
+| R-182 | Continue-watching resumes the right source and position without reopening private URLs | M9B | home resume rail | resume rows store position and a private-ref decision; a credential-bearing link is never auto-reopened | The user re-chooses rather than silently reopening a signed URL | `continue_watching` module tests | none | AUTOMATED-ONLY | — | M19A |
+| R-183 | A schedule can be created from the shared watchlist | M9B/M19A | watchlist row → schedule form | the tapped entry pre-fills the form and beats the active party's film (`MP-091`) | The scheduled movie is the one the user tapped | `watchlistContracts.test.ts` "M19A — a watchlist entry pre-fills the schedule form" (source contract) | none | AUTOMATED-ONLY | the schedule screen needs the Tauri runtime, so the browser check sees the web-build gate | M19A |
+
+## 6. Physical evidence index
 
 | Build | Claim | Verdict |
 |---|---|---|
@@ -124,11 +149,13 @@ backend behaviour is absent.
 
 ## 6. Status summary
 
-46 requirements are recorded.
+60 requirements are recorded: 46 from M0–M18 and 14 added by the M19A closure
+audit (R-170–R-183).
 
 - **VERIFIED WITH REAL SINGLE-MACHINE COMPONENTS:** 4 — local playback, track
   selection, subtitle style, and the companion host binary.
-- **AUTOMATED-ONLY:** 23.
+- **AUTOMATED-ONLY:** 37 (23 before M19A, plus all 14 of the M19A rows, which are
+  proven by unit and loopback tests rather than two physical devices).
 - **PARTIALLY IMPLEMENTED:** 12, each with the missing link named.
 - **BLOCKED:** 4 (provider accounts, two devices, notarization, dynamic).
 - **UNSUPPORTED:** 1 (Provider Shared capture, deliberately off).
