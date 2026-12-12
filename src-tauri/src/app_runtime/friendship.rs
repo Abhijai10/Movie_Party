@@ -804,6 +804,11 @@ pub(crate) async fn accept_over_loopback_for_tests(
     recipient: &AppRuntime,
     nonce: String,
 ) -> Result<AcceptanceResult, String> {
+    // The seam is process-global and tokio tests run in parallel. Holding this
+    // for the whole handshake keeps two tests from overwriting each other's
+    // listener address or identity between `seam.address = …` and the dial.
+    static SEAM_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _serial = SEAM_SERIAL.lock().await;
     let server = inviter
         .serve_friend_exchanges_at(std::net::SocketAddr::from((
             std::net::Ipv4Addr::LOCALHOST,
