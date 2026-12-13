@@ -24,6 +24,22 @@ describe("phone remote page", () => {
     expect(page).toContain('lang="en"');
   });
 
+  it("ships one self-consistent asset set with no development cache-buster", () => {
+    // The dev fixture appends ?fixture=<stamp> when it re-reads index.html; that
+    // query must never reach the production page the Rust binary embeds.
+    expect(page).not.toMatch(/(?:styles\.css|app\.js)\?/);
+    expect(page).not.toContain("?fixture=");
+
+    // Every element the page script looks up must exist in the shipped markup,
+    // so an edited id cannot silently disable a control.
+    const ids = new Set([...page.matchAll(/id="([^"]+)"/g)].map((match) => match[1]));
+    const referenced = new Set(
+      [...script.matchAll(/(?:el|text|setHidden)\("([^"]+)"\)/g)].map((match) => match[1]),
+    );
+    expect(referenced.size).toBeGreaterThan(20);
+    expect([...referenced].filter((id) => !ids.has(id))).toEqual([]);
+  });
+
   it("sends the token as a bearer header and never in a URL", () => {
     expect(script).toContain('"Bearer " + state.token');
     expect(script).not.toMatch(/token=/);
@@ -32,10 +48,24 @@ describe("phone remote page", () => {
 
   it("posts every transport change to the command endpoint and renders what returns", () => {
     expect(script).toContain('"/api/command"');
-    for (const action of ["play", "pause", "seek", "chat", "react", "watchlist.watched"]) {
+    for (const action of [
+      "play",
+      "pause",
+      "seek",
+      "chat",
+      "react",
+      "watchlist.watched",
+      "schedule.cancel",
+      "schedule.respond",
+    ]) {
       expect(script).toContain(`"${action}"`);
     }
     expect(script).toContain("renderRoom(result.payload.state)");
+  });
+
+  it("never asks the desktop for the invitation credential or a schedule media id", () => {
+    expect(script).not.toContain("inviteCode");
+    expect(script).not.toContain("schedule.mediaId");
   });
 
   it("treats the desktop as the authority: it polls and renders, never decides", () => {
