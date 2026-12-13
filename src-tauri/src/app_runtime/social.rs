@@ -945,11 +945,14 @@ impl AppRuntime {
             return None;
         }
         let ready = self.set_ready();
-        if ready
-            .error
-            .as_deref()
-            .is_some_and(|error| error.starts_with("MP-MEDIA-001"))
-        {
+        // Judge the *new* source by its own player state, not by the sticky
+        // snapshot error: `state.error` survives from the previous session,
+        // and an MP-MEDIA-001 left there by the old episode must not refuse the
+        // new one (the host-side twin of the MP-098 guest fix). The same
+        // genuine-readiness predicate the transition vote used is the honest
+        // signal; a real failed open still refuses.
+        let genuinely_ready = Self::local_media_genuinely_ready(&self.lock());
+        if !genuinely_ready {
             self.record_transition_refusal(
                 "MP-EP-019 the new episode did not open on the host; the room stays put",
             );

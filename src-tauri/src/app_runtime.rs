@@ -14766,6 +14766,81 @@ mod tests {
         );
         assert_ne!(snapshot.sync.room_state, "PLAYING");
     }
+
+    #[test]
+    fn transition_playback_judges_the_new_source_not_the_sticky_error() {
+        use crate::media::player::{LibMpvPlayer, LocalPlayer};
+        let runtime = AppRuntime::new();
+        let path = std::env::temp_dir().join(format!("mp_ep_sticky_{}", uuid::Uuid::now_v7()));
+        std::fs::write(&path, b"episode-two").expect("write");
+        {
+            let mut state = runtime.lock();
+            state.local_participant.role = "Host".to_string();
+            // The sticky MP-MEDIA-001 the previous session left in the shared
+            // error slot — exactly what a finished episode leaves behind.
+            state.error = Some("MP-MEDIA-001 libmpv is unavailable".to_string());
+            state.media = Some(crate::media::manifest::MediaManifest {
+                media_id: "e2".to_string(),
+                filename: "episode-two.mkv".to_string(),
+                file_size: 11,
+                container: Some("mkv".to_string()),
+                full_hash: "h".to_string(),
+                quick_fingerprint: crate::media::manifest::QuickFingerprint {
+                    file_size: 11,
+                    first_hash: "a".to_string(),
+                    last_hash: "b".to_string(),
+                },
+                chunk_size: 11,
+                chunk_count: 1,
+            });
+            // The new episode's source is genuinely open on a real player.
+            let mut player = LibMpvPlayer::with_availability(true);
+            player.open(&path).expect("open");
+            state.player_snapshot = super::PlayerSnapshot::from_player(&player);
+            state.player = Some(Arc::new(std::sync::Mutex::new(player)));
+            state.episode_launch = Some(crate::social::episodes::EpisodeLaunch {
+                transition_id: "p:e2:1".to_string(),
+                playlist_id: "p".to_string(),
+                identity: crate::social::episodes::EpisodeSourceIdentity {
+                    episode_id: "e2".to_string(),
+                    ordinal: 1,
+                    title: "Episode Two".to_string(),
+                    source_kind: "local".to_string(),
+                    duration_ms: None,
+                    fingerprint: None,
+                },
+                from_episode_id: Some("e1".to_string()),
+                announced_at_ms: 1,
+                phase: crate::social::episodes::LaunchPhase::Loading,
+                refusal: None,
+            });
+        }
+
+        let snapshot = runtime
+            .host_begin_transition_playback()
+            .expect("a host with a loading transition must answer");
+
+        let launch = runtime.episode_launch().expect("launch survives");
+        assert_ne!(
+            launch.phase,
+            crate::social::episodes::LaunchPhase::Refused,
+            "a sticky error from the previous session must not refuse the new episode"
+        );
+        assert!(
+            launch.refusal.is_none(),
+            "no refusal may be recorded: got {:?}",
+            launch.refusal
+        );
+        assert!(
+            !snapshot
+                .error
+                .as_deref()
+                .is_some_and(|error| error.starts_with("MP-EP-019")),
+            "the snapshot must not carry the false MP-EP-019 refusal: {:?}",
+            snapshot.error
+        );
+        let _ = std::fs::remove_file(&path);
+    }
 }
 
 #[test]
