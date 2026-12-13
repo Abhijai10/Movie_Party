@@ -17,6 +17,7 @@ pub mod contract;
 pub mod measure;
 pub mod pip;
 pub mod registry;
+pub mod rendition;
 pub mod runtime;
 pub mod session;
 pub mod subtitles;
