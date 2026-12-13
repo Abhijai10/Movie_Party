@@ -8322,15 +8322,21 @@ impl AppRuntime {
     }
 
     /// M3: Spawn a background task that renders libmpv frames onto the
-    /// attached native surface at ~30 fps. Frames are produced by the real
+    /// attached native surface. Frames are produced by the real
     /// player backend (mpv software renderer); the task only copies the latest
     /// RGBA buffer into the native view's layer. Runs for as long as a player
     /// exists and stops when no frame is available (e.g. paused or headless).
+    ///
+    /// M21B: there is deliberately no fixed sleep before a render. Rendering a
+    /// 1080p software frame already costs ~29 ms here, and sleeping 30 ms on
+    /// top of it delivered ~18 fps for 30 fps media with 38% of frames dropped
+    /// (measured, `tests/performance_certification.rs`). A tick that finds no
+    /// new frame is the idle case — paused, buffering or headless — and only
+    /// that case waits.
     fn spawn_player_render_loop(&self) {
         let inner = Arc::clone(&self.inner);
         let task = tokio::spawn(async move {
             loop {
-                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
                 let player_arc = {
                     let state = inner.lock();
                     state.player.clone()
@@ -8344,10 +8350,15 @@ impl AppRuntime {
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     player.render_next_frame()
                 };
-                if let Some((surface, data, width, height, stride)) = frame {
-                    crate::media::player::native_surface::display_frame(
-                        surface, width, height, stride, data,
-                    );
+                match frame {
+                    Some((surface, data, width, height, stride)) => {
+                        crate::media::player::native_surface::display_frame(
+                            surface, width, height, stride, data,
+                        );
+                    }
+                    None => {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
                 }
             }
         });
@@ -18892,5 +18903,101 @@ mod m20b_room_rendition_tests {
             Some(manifest.media_id.clone()),
             "only the named rendition is withdrawn"
         );
+    }
+
+    // ── M21B: repeated room cycles must leave nothing behind ─────────────
+
+    /// Ten real create → leave cycles through the shipped host path. Each leave
+    /// must clear the room, stop its tasks, and give the operating system back
+    /// the UDP port, so the eleventh room is a genuinely fresh session.
+    #[tokio::test]
+    async fn ten_create_leave_cycles_release_the_room_and_its_socket() {
+        static M21B_LOOPBACK_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        let guard = M21B_LOOPBACK_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+        struct ScopedEnv(&'static str, Option<std::ffi::OsString>);
+        impl Drop for ScopedEnv {
+            fn drop(&mut self) {
+                match &self.1 {
+                    Some(value) => std::env::set_var(self.0, value),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+        let _env = ScopedEnv(
+            "MOVIE_PARTY_DEV_LOOPBACK",
+            std::env::var_os("MOVIE_PARTY_DEV_LOOPBACK"),
+        );
+        std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", "1");
+
+        let runtime = AppRuntime::new();
+        let mut invites = std::collections::HashSet::new();
+        let mut last_addr = None;
+
+        for cycle in 0..10 {
+            let snapshot = runtime
+                .create_local_party(None, false)
+                .await
+                .unwrap_or_else(|error| panic!("cycle {cycle} create failed: {error}"));
+            assert_eq!(snapshot.screen, "LOBBY", "cycle {cycle}");
+            let invite = snapshot.room.invite_code.clone().expect("invite");
+            assert!(
+                invites.insert(invite),
+                "cycle {cycle} reused an earlier room's invite"
+            );
+            let addr = {
+                let state = runtime.lock();
+                let host = state.host_session.as_ref().expect("host session");
+                assert!(!host.server_handle.is_finished(), "cycle {cycle} server");
+                host.bound_addr
+            };
+            last_addr = Some(addr);
+
+            runtime.leave_party();
+            // `JoinHandle::abort()` closes the QUIC socket when the runtime next
+            // polls the task; one tick later the port is actually free. (With
+            // guests seated the app deliberately waits 300 ms first, so the
+            // RoomClosed event can reach them — this cycle has none.)
+            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+            let after = runtime.snapshot();
+            assert!(after.media.is_none(), "cycle {cycle}: media survived leave");
+            assert!(after.chat.is_empty(), "cycle {cycle}: chat survived leave");
+            assert!(
+                after.room.invite_code.is_none(),
+                "cycle {cycle}: invite survived leave"
+            );
+            assert_eq!(after.participants.len(), 1, "cycle {cycle}: roster");
+            {
+                let state = runtime.lock();
+                assert!(state.host_session.is_none(), "cycle {cycle}: host session");
+                assert!(state.invite.is_none(), "cycle {cycle}: invite state");
+                assert!(state.peers.is_empty(), "cycle {cycle}: peers");
+            }
+        }
+
+        // The room's QUIC listener is UDP: binding the same address proves the
+        // socket is closed, not merely that our handle was dropped.
+        let addr = last_addr.expect("a cycle ran");
+        let rebound = std::net::UdpSocket::bind(addr);
+        assert!(
+            rebound.is_ok(),
+            "the UDP port {addr} was still held after ten leave cycles: {:?}",
+            rebound.err()
+        );
+
+        // And the machine can still host an eleventh room.
+        let eleventh = runtime
+            .create_local_party(None, false)
+            .await
+            .expect("an eleventh room after ten cycles");
+        assert_eq!(eleventh.screen, "LOBBY");
+        runtime.leave_party();
+        drop(_env);
+        drop(guard);
     }
 }

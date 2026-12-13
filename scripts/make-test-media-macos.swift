@@ -34,6 +34,12 @@
 // entire point of having it.
 //
 // Usage: swift make-test-media-macos.swift <output.mp4> [seconds] [--with-audio]
+//        [--width N] [--height N] [--fps N] [--bitrate N]
+//
+// The optional size, rate and bitrate flags exist for the M21B performance
+// certification, which needs representative 1080p and 4K media and a
+// bandwidth-shaped stream. Their defaults are the committed fixture's
+// 320x240 @ 30 fps: the artifact the render tests decode is unchanged.
 
 import AVFoundation
 import AudioToolbox
@@ -41,15 +47,32 @@ import CoreMedia
 import CoreVideo
 import Foundation
 
-let width = 320
-let height = 240
+// Kept as a literal because tests/fixture_properties.rs pins this line against
+// the committed 30 fps fixture. `--fps` overrides it for measurement media only.
 let fps: Int32 = 30
 
 let args = CommandLine.arguments
-let outPath = args.count > 1 ? args[1] : "movie_party_test_320x240.mp4"
-let seconds = args.count > 2 ? (Int(args[2]) ?? 3) : 3
+
+func optionInt(_ flag: String) -> Int? {
+    guard let index = args.firstIndex(of: flag), index + 1 < args.count else { return nil }
+    return Int(args[index + 1])
+}
+
+let width = optionInt("--width") ?? 320
+let height = optionInt("--height") ?? 240
+let frameRate = optionInt("--fps").map(Int32.init) ?? fps
+let bitrate = optionInt("--bitrate").map { Int($0) }
+
+let positional = args.dropFirst().enumerated().filter { index, value in
+    if value.hasPrefix("--") { return false }
+    // The value that follows a value-taking flag is not positional.
+    if index > 0, ["--width", "--height", "--fps", "--bitrate"].contains(args[index]) { return false }
+    return true
+}.map(\.element)
+let outPath = positional.count > 0 ? positional[0] : "movie_party_test_320x240.mp4"
+let seconds = positional.count > 1 ? (Int(positional[1]) ?? 3) : 3
 let withAudio = args.contains("--with-audio")
-let totalFrames = Int(fps) * max(seconds, 1)
+let totalFrames = Int(frameRate) * max(seconds, 1)
 
 let url = URL(fileURLWithPath: outPath)
 try? FileManager.default.removeItem(at: url)
@@ -59,11 +82,18 @@ guard let writer = try? AVAssetWriter(outputURL: url, fileType: .mp4) else {
     exit(1)
 }
 
-let settings: [String: Any] = [
+var settings: [String: Any] = [
     AVVideoCodecKey: AVVideoCodecType.h264,
     AVVideoWidthKey: width,
     AVVideoHeightKey: height,
 ]
+if let bitrate = bitrate {
+    settings[AVVideoCompressionPropertiesKey] = [
+        AVVideoAverageBitRateKey: bitrate,
+        AVVideoExpectedSourceFrameRateKey: Int(frameRate),
+        AVVideoMaxKeyFrameIntervalKey: Int(frameRate),
+    ]
+}
 
 let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
 input.expectsMediaDataInRealTime = false
@@ -277,7 +307,7 @@ func makeAudioSampleBuffer(startFrame: Int, frames: Int) -> CMSampleBuffer? {
 var frame = 0
 var audioFrameIndex = 0
 while frame < totalFrames || audioFrameIndex < totalAudioFrames {
-    let videoTime = Double(frame) / Double(fps)
+    let videoTime = Double(frame) / Double(frameRate)
     let audioTime = Double(audioFrameIndex) / audioSampleRate
     let videoIsBehind = audioFrameIndex >= totalAudioFrames || videoTime <= audioTime
 
@@ -286,7 +316,7 @@ while frame < totalFrames || audioFrameIndex < totalAudioFrames {
             FileHandle.standardError.write("FAILED: frame \(frame) buffer\n".data(using: .utf8)!)
             exit(1)
         }
-        let time = CMTime(value: CMTimeValue(frame), timescale: fps)
+        let time = CMTime(value: CMTimeValue(frame), timescale: frameRate)
         if !adaptor.append(buffer, withPresentationTime: time) {
             FileHandle.standardError.write(
                 "FAILED: append frame \(frame): \(String(describing: writer.error))\n".data(using: .utf8)!)
@@ -344,4 +374,4 @@ let attrs = try? FileManager.default.attributesOfItem(atPath: outPath)
 let size = (attrs?[.size] as? Int) ?? 0
 let audioNote = withAudio ? " + 440 Hz mono AAC audio" : " (no audio track)"
 print(
-    "OK wrote \(outPath) (\(size) bytes, \(totalFrames) frames, \(width)x\(height) @ \(fps)fps\(audioNote))")
+    "OK wrote \(outPath) (\(size) bytes, \(totalFrames) frames, \(width)x\(height) @ \(frameRate)fps\(audioNote))")

@@ -646,6 +646,90 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// M21B: what a real 1080p → 720p encode costs, measured on this machine.
+    ///
+    /// The source is `MP_PERF_MEDIA` when set (the certification media), and
+    /// the committed fixture otherwise. The preset is the one the production
+    /// ladder maps `P720` to; the wall time, output size and measured output
+    /// are printed so the report quotes numbers, not a microbenchmark.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_real_encode_of_representative_media_reports_its_cost() {
+        use crate::media::quality::QualityTier;
+        use crate::media::transcode::preset_height;
+
+        let source = std::env::var("MP_PERF_MEDIA")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(fixture);
+        assert!(source.is_file(), "encode source missing: {source:?}");
+        assert_eq!(preset_height(QualityTier::P720), Some(720));
+
+        let source_probe = probe_media(&source).expect("probe the source");
+        let dir = scratch();
+        let _tmp = TempDirOverride::set(&dir);
+        let output = dir.join("rendition-720.mp4");
+        let request = EncodeRequest {
+            source: source.clone(),
+            output: output.clone(),
+            program: PathBuf::from("/usr/bin/avconvert"),
+            arguments: vec![
+                "--preset".to_string(),
+                "Preset1280x720".to_string(),
+                "--source".to_string(),
+                source.display().to_string(),
+                "--output".to_string(),
+                output.display().to_string(),
+                "--progress".to_string(),
+            ],
+            expected_quick_fingerprint: quick_fingerprint(&source).unwrap(),
+            source_height: source_probe.height,
+            expected_height: 720.min(source_probe.height),
+            timeout: Duration::from_secs(600),
+            min_free_bytes: Some(0),
+        };
+
+        let started = Instant::now();
+        let run = EncodeRun::start(&request, Arc::new(AtomicBool::new(false))).unwrap();
+        let encoded = run.wait(|_| {}).unwrap();
+        let wall = started.elapsed().as_secs_f64();
+        let source_size = std::fs::metadata(&source).unwrap().len();
+        let realtime_factor = source_probe.duration_ms as f64 / 1000.0 / wall;
+
+        eprintln!(
+            "ENCODE: source {}x{} {} ms {} bytes -> {}x{} {} ms {} bytes | wall {:.2} s (x{:.2} realtime) | size {:.0}% | audio {} sub {}",
+            source_probe.width,
+            source_probe.height,
+            source_probe.duration_ms,
+            source_size,
+            encoded.width,
+            encoded.height,
+            encoded.duration_ms,
+            encoded.size_bytes,
+            wall,
+            realtime_factor,
+            encoded.size_bytes as f64 / source_size as f64 * 100.0,
+            encoded.audio_tracks,
+            encoded.subtitle_tracks
+        );
+
+        // Cost budgets: an encode must be faster than the film it is encoding
+        // on this hardware, and must preserve the timeline and audio.
+        assert!(
+            realtime_factor >= 1.0,
+            "the encoder ran at x{realtime_factor:.2} realtime; a rendition that takes longer than the film is not a background job"
+        );
+        assert_eq!(encoded.height, 720.min(source_probe.height));
+        let duration_delta = encoded.duration_ms as i64 - source_probe.duration_ms as i64;
+        assert!(
+            duration_delta.abs() <= 200,
+            "the rendition's timeline moved by {duration_delta} ms"
+        );
+        assert_eq!(encoded.audio_tracks, source_probe.audio_tracks);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn a_cancelled_encode_kills_the_child_and_leaves_no_output() {
