@@ -554,18 +554,13 @@ fn summarize_with(label: &str, session: &Session, assert_budgets: bool) {
     // Delivery is acceptance, not a diagnostic: the host must receive 90% of the
     // source rate in steady state, always — on a quiet machine and on one whose
     // ambient load saturates the software renderer alike. The measured render
-    // cost is printed beside a failure for diagnosis, and a render-bound run adds
-    // a ceiling note, but neither relaxes the gate: a loaded machine is a
-    // machine reading, and calling it a pass would hide a real delivery defect.
-    // The MP-116 regression (a fixed 30 ms sleep per frame) fails here.
+    // cost is printed beside the failure for diagnosis; it never relaxes the
+    // gate. The MP-116 regression (a fixed 30 ms sleep per frame) fails here.
     assert!(
         steady_delivered_fps >= expected_fps * 0.9,
-        "the host received {:.1} fps in steady state for {:.0} fps media (render {:.0} us/frame, {:.0}% of the {:.0} us frame period)",
+        "the host received {:.1} fps in steady state for {:.0} fps media",
         steady_delivered_fps,
-        expected_fps,
-        session.frame_render_us,
-        session.frame_render_us / frame_period_us * 100.0,
-        frame_period_us
+        expected_fps
     );
     if session.frame_render_us >= frame_period_us * 0.9 {
         let render_ceiling_fps =

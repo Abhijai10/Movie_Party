@@ -111,7 +111,7 @@ re-run from scratch, and the numbers above are that run's.
 
 The soak ran with `MP_PERF_SOAK_STRICT=0`, and a follow-up asked what strict mode
 changes. It changes nothing in the measurement: `summarize_with`
-(`src-tauri/tests/performance_certification.rs:343`) prints every number first
+(`src-tauri/tests/performance_certification.rs:341`) prints every number first
 and only then returns early when `assert_budgets` is false, so the same
 `run_session` loop, media and player produce the numbers either way. The 22.5 fps
 was therefore a property of that 180-minute window, not of the flag.
