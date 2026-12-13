@@ -1620,61 +1620,230 @@ impl MoviePartyDb {
     /// Recipient side: apply the issuer's signed answer.
     ///
     /// `outcome` is already a verified `ACCEPTED`, `REVOKED`, `EXPIRED` or
-    /// `DECLINED`. A refusal removes the provisional contact row — but only while
-    /// it is still unconfirmed, so a decision can never delete an established
-    /// friend.
+    /// `DECLINED`, and the acceptor identity is this device's own — the one the
+    /// invitation was prepared for. One transaction decides everything: the
+    /// invitation row moves only while it is still the open row this answer
+    /// belongs to, and the contact row moves only while it still carries the
+    /// identity the invitation named. A reply that arrives after a block, a
+    /// removal, an identity change or a newer decision changes nothing and
+    /// reports what it found, so a completed transaction is never mistaken for a
+    /// friendship.
     pub fn record_friend_acceptance_ack(
         &self,
         nonce: &str,
+        acceptor_device_id: &str,
+        acceptor_public_key: &str,
         outcome: &str,
         now_ms: i64,
         observed_ip: Option<&str>,
-    ) -> Result<(), StorageError> {
+    ) -> Result<RecipientAck, StorageError> {
         let conn = lock_mutex(&self.conn)?;
         let tx = conn
             .unchecked_transaction()
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
-        let peer_key = tx
+        let row = tx
             .query_row(
-                "SELECT peer_key FROM friend_invites WHERE nonce = ?1 AND direction = 'RECEIVED'",
+                "SELECT peer_key, peer_device_id, public_key, expires_at_ms, outcome,
+                        acceptor_device_id, acceptor_public_key, issued_at_ms
+                 FROM friend_invites WHERE nonce = ?1 AND direction = 'RECEIVED'",
                 [nonce],
-                |row| row.get::<_, String>(0),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, i64>(7)?,
+                    ))
+                },
             )
             .optional()
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
-        let Some(peer_key) = peer_key else {
-            return Ok(());
+        let Some((
+            peer_key,
+            peer_device_id,
+            public_key,
+            expires_at_ms,
+            stored_outcome,
+            prepared_device_id,
+            prepared_public_key,
+            issued_at_ms,
+        )) = row
+        else {
+            return Ok(RecipientAck::Unknown);
         };
         let peer_key = normalise_peer_key(&peer_key);
-        tx.execute(
-            "UPDATE friend_invites SET outcome = ?2, ack_at_ms = ?3, updated_at_ms = ?3
-             WHERE nonce = ?1 AND direction = 'RECEIVED' AND outcome = 'PENDING'",
-            params![nonce, outcome, now_ms],
-        )
-        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
-        if outcome == "ACCEPTED" {
-            // Trust changes; reachability does not. A friendship is a claim about
-            // who the person is, and `verify_friend` remains the only thing that
-            // can say "reachable right now".
+
+        // The invitation was prepared for one device and one key. An answer that
+        // describes anything else belongs to another pending acceptance, or is a
+        // replay against an identity this device never offered for it.
+        if prepared_device_id.as_deref() != Some(acceptor_device_id)
+            || prepared_public_key.as_deref() != Some(acceptor_public_key)
+        {
+            return Ok(RecipientAck::IdentityMismatch);
+        }
+        if stored_outcome == outcome {
+            // The acknowledgement was lost on the way back and the issuer sent the
+            // same decision again: idempotent, and it must not disturb a contact
+            // that changed since it was applied.
+            return Ok(RecipientAck::AlreadyApplied);
+        }
+        if stored_outcome != "PENDING" {
+            return Ok(RecipientAck::Settled);
+        }
+        // The answer belongs to one invitation. If a later invitation for the
+        // same identity is pending, it is the one the contact row is waiting on
+        // and this older answer must not decide it.
+        let superseded = tx
+            .query_row(
+                "SELECT 1 FROM friend_invites
+                 WHERE direction = 'RECEIVED' AND outcome = 'PENDING' AND nonce != ?1
+                   AND peer_device_id IS ?2 AND issued_at_ms >= ?3
+                 LIMIT 1",
+                params![nonce, peer_device_id, issued_at_ms],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?
+            .is_some();
+        if superseded {
+            return Ok(RecipientAck::Superseded);
+        }
+
+        if now_ms >= expires_at_ms {
             tx.execute(
+                "UPDATE friend_invites SET outcome = 'EXPIRED', ack_at_ms = ?2, updated_at_ms = ?2
+                 WHERE nonce = ?1 AND direction = 'RECEIVED' AND outcome = 'PENDING'",
+                params![nonce, now_ms],
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            // Only the provisional row this invitation created may be removed.
+            tx.execute(
+                "DELETE FROM friends
+                 WHERE peer_key = ?1 AND peer_device_id IS ?2 AND public_key IS ?3
+                   AND trust_state = 'AWAITING_CONFIRMATION'",
+                params![peer_key, peer_device_id, public_key],
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            tx.commit()
+                .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            return Ok(RecipientAck::Expired);
+        }
+
+        if outcome != "ACCEPTED" {
+            let settled = tx
+                .execute(
+                    "UPDATE friend_invites SET outcome = ?2, ack_at_ms = ?3, updated_at_ms = ?3
+                     WHERE nonce = ?1 AND direction = 'RECEIVED' AND outcome = 'PENDING'",
+                    params![nonce, outcome, now_ms],
+                )
+                .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            if settled != 1 {
+                return Ok(RecipientAck::Settled);
+            }
+            tx.execute(
+                "DELETE FROM friends
+                 WHERE peer_key = ?1 AND peer_device_id IS ?2 AND public_key IS ?3
+                   AND trust_state = 'AWAITING_CONFIRMATION'",
+                params![peer_key, peer_device_id, public_key],
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            tx.commit()
+                .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            return Ok(RecipientAck::Refused);
+        }
+
+        let contact = tx
+            .query_row(
+                "SELECT peer_device_id, public_key, trust_state FROM friends WHERE peer_key = ?1",
+                [&peer_key],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let Some((device_id, contact_key, trust_state)) = contact else {
+            // No contact to promote: the person removed it after accepting.
+            // Settle the invitation so it is not retried, and say so.
+            tx.execute(
+                "UPDATE friend_invites SET outcome = 'ACCEPTED', ack_at_ms = ?2, updated_at_ms = ?2
+                 WHERE nonce = ?1 AND direction = 'RECEIVED' AND outcome = 'PENDING'",
+                params![nonce, now_ms],
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            tx.commit()
+                .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            return Ok(RecipientAck::Refused);
+        };
+        if device_id.as_deref() != peer_device_id.as_deref()
+            || contact_key.as_deref() != public_key.as_deref()
+        {
+            // The peer name is now bound to another identity: never silently
+            // replace a pinned key, and never apply a reply written against the
+            // old one.
+            return Ok(RecipientAck::IdentityMismatch);
+        }
+        if matches!(trust_state.as_str(), "BLOCKED" | "REMOVED") {
+            // The user's block or removal is newer than the acknowledgement and
+            // outranks it. The invitation is settled so it is not retried, but no
+            // contact is restored.
+            tx.execute(
+                "UPDATE friend_invites SET outcome = 'ACCEPTED', ack_at_ms = ?2, updated_at_ms = ?2
+                 WHERE nonce = ?1 AND direction = 'RECEIVED' AND outcome = 'PENDING'",
+                params![nonce, now_ms],
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            tx.commit()
+                .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            return Ok(RecipientAck::Refused);
+        }
+        if !matches!(
+            trust_state.as_str(),
+            "AWAITING_CONFIRMATION" | "INVITED" | "ACCEPTED"
+        ) {
+            return Ok(RecipientAck::IdentityMismatch);
+        }
+
+        let settled = tx
+            .execute(
+                "UPDATE friend_invites SET outcome = 'ACCEPTED', ack_at_ms = ?2, updated_at_ms = ?2
+                 WHERE nonce = ?1 AND direction = 'RECEIVED' AND outcome = 'PENDING'",
+                params![nonce, now_ms],
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        if settled != 1 {
+            return Ok(RecipientAck::Settled);
+        }
+        // Trust changes; reachability does not. A friendship is a claim about who
+        // the person is, and `verify_friend` remains the only thing that can say
+        // "reachable right now". The identity columns and the permitted trust
+        // states are the second guard: zero rows means the contact moved on, so
+        // the invitation decision is not reported as a friendship either.
+        let promoted = tx
+            .execute(
                 "UPDATE friends
                  SET trust_state = 'ACCEPTED',
-                     state_changed_at_ms = ?2,
-                     ip = COALESCE(?3, ip)
-                 WHERE peer_key = ?1",
-                params![peer_key, now_ms, observed_ip],
+                     state_changed_at_ms = ?4,
+                     ip = COALESCE(?5, ip)
+                 WHERE peer_key = ?1 AND peer_device_id IS ?2 AND public_key IS ?3
+                   AND trust_state IN ('AWAITING_CONFIRMATION', 'INVITED', 'ACCEPTED')",
+                params![peer_key, peer_device_id, public_key, now_ms, observed_ip],
             )
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
-        } else {
-            tx.execute(
-                "DELETE FROM friends WHERE peer_key = ?1 AND trust_state = 'AWAITING_CONFIRMATION'",
-                [&peer_key],
-            )
-            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        if promoted != 1 {
+            return Ok(RecipientAck::Refused);
         }
         tx.commit()
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
-        Ok(())
+        Ok(RecipientAck::Accepted)
     }
 
     /// Every acceptance this device started and has not had answered, so a retry
@@ -1788,8 +1957,13 @@ impl MoviePartyDb {
                 .map_err(|e| StorageError::Sqlite(e.to_string()))?;
             return Ok(IssuerAcceptance::Expired);
         }
-        // Identity collisions are refused, never "fixed" by rewriting a friend.
+        // An invitation written for one person is for that person: another device
+        // that receives the forwarded link is not the named recipient, and its
+        // acceptance is refused rather than silently re-addressed.
         if let Some(recipient) = recipient_peer_key.as_deref() {
+            if normalise_peer_key(recipient) != acceptor_peer_key {
+                return Ok(IssuerAcceptance::IdentityConflict);
+            }
             let other = tx
                 .query_row(
                     "SELECT peer_key FROM friends
@@ -1805,23 +1979,30 @@ impl MoviePartyDb {
         }
         let existing = tx
             .query_row(
-                "SELECT peer_device_id, trust_state FROM friends WHERE peer_key = ?1",
+                "SELECT peer_device_id, public_key, trust_state FROM friends WHERE peer_key = ?1",
                 [&acceptor_peer_key],
                 |row| {
                     Ok((
                         row.get::<_, Option<String>>(0)?,
                         row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
                     ))
                 },
             )
             .optional()
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
-        if let Some((Some(known), _)) = &existing {
-            if known != acceptor_device_id {
+        if let Some((Some(known), pinned, _)) = &existing {
+            // A peer name already bound to one identity stays bound to it. A new
+            // key claiming the same name is a collision, never an upgrade.
+            if known != acceptor_device_id
+                || pinned
+                    .as_deref()
+                    .is_some_and(|pinned| pinned != acceptor_public_key)
+            {
                 return Ok(IssuerAcceptance::IdentityConflict);
             }
         }
-        if let Some((_, Some(trust))) = &existing {
+        if let Some((_, _, Some(trust))) = &existing {
             if trust == "BLOCKED" {
                 return Ok(IssuerAcceptance::Blocked);
             }
@@ -1837,8 +2018,10 @@ impl MoviePartyDb {
                     WHEN friends.trust_state = 'ACCEPTED' THEN friends.display_name
                     ELSE excluded.display_name END,
                 ip = COALESCE(excluded.ip, friends.ip),
-                peer_device_id = excluded.peer_device_id,
-                public_key = excluded.public_key,
+                -- COALESCE keeps a pinned identity pinned even if a caller ever
+                -- reaches this upsert without the identity guard above.
+                peer_device_id = COALESCE(friends.peer_device_id, excluded.peer_device_id),
+                public_key = COALESCE(friends.public_key, excluded.public_key),
                 trust_state = 'ACCEPTED',
                 state_changed_at_ms = CASE
                     WHEN friends.trust_state = 'ACCEPTED' THEN friends.state_changed_at_ms
@@ -2486,6 +2669,31 @@ pub enum IssuerAcceptance {
     /// The acceptor's device identity contradicts a friendship already on file
     /// for that peer key (identity substitution), so nothing was changed.
     IdentityConflict,
+}
+
+/// What a signed answer changed on the recipient side.
+///
+/// A transaction that ran is not a friendship: only [`RecipientAck::Accepted`]
+/// says the contact row moved, and every other value leaves trust alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecipientAck {
+    /// The answer landed on the open invitation and the contact is now a friend.
+    Accepted,
+    /// The same answer arrived again for the invitation it already settled.
+    AlreadyApplied,
+    /// The invitation was answered by a different decision, or is not open.
+    Settled,
+    /// A newer invitation for the same identity is pending: this answer belongs
+    /// to the one it superseded and may not decide the newer one.
+    Superseded,
+    /// The invitation lapsed before the answer arrived; nothing was promoted.
+    Expired,
+    /// The contact is blocked or gone: no trust state changed.
+    Refused,
+    /// The answer names a device or key this invitation was not prepared for.
+    IdentityMismatch,
+    /// No such invitation was ever received here.
+    Unknown,
 }
 
 /// Facts a retry needs to rebuild the signed acceptance after a restart.
@@ -4418,6 +4626,77 @@ mod tests {
         .expect("apply")
     }
 
+    fn accept_as(
+        db: &MoviePartyDb,
+        nonce: &str,
+        identity: &crate::identity::DeviceIdentity,
+        peer_key: &str,
+        now_ms: i64,
+    ) -> IssuerAcceptance {
+        db.apply_incoming_friend_acceptance(
+            nonce,
+            &identity.device_id,
+            &identity.public_key_base64(),
+            peer_key,
+            "Riya",
+            now_ms,
+            Some("100.64.0.9"),
+        )
+        .expect("apply")
+    }
+
+    /// Record an invitation this device received, the way the exchange path does.
+    fn received_invite(
+        db: &MoviePartyDb,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> crate::friends::FriendInvite {
+        let invite = crate::friends::create_invite(
+            &issuer_identity(),
+            "Abhi",
+            "abhi-mac.tailc930b7.ts.net.",
+            now_ms,
+            ttl_ms,
+        )
+        .expect("invite");
+        db.record_friend_invite(&invite, "RECEIVED", now_ms)
+            .expect("record");
+        invite
+    }
+
+    fn prepare_received(db: &MoviePartyDb, nonce: &str, now_ms: i64) {
+        assert_eq!(
+            db.prepare_friend_acceptance(
+                nonce,
+                &acceptor_identity().device_id,
+                &acceptor_identity().public_key_base64(),
+                "riya-mac.tailc930b7.ts.net.",
+                "Riya",
+                now_ms,
+            )
+            .expect("prepare"),
+            PrepareAcceptance::Ready
+        );
+    }
+
+    fn recipient_ack(
+        db: &MoviePartyDb,
+        nonce: &str,
+        outcome: &str,
+        now_ms: i64,
+        ip: Option<&str>,
+    ) -> RecipientAck {
+        db.record_friend_acceptance_ack(
+            nonce,
+            &acceptor_identity().device_id,
+            &acceptor_identity().public_key_base64(),
+            outcome,
+            now_ms,
+            ip,
+        )
+        .expect("ack")
+    }
+
     #[test]
     fn migration_v12_adds_the_acknowledgement_columns_to_a_v11_database() {
         let dir = std::env::temp_dir().join(format!("mp-ack-mig-{}", std::process::id()));
@@ -4685,8 +4964,18 @@ mod tests {
             1_100,
         )
         .expect("prepare");
-        db.record_friend_acceptance_ack(&accepted.nonce, "ACCEPTED", 1_200, Some("100.64.0.4"))
-            .expect("confirm");
+        assert_eq!(
+            db.record_friend_acceptance_ack(
+                &accepted.nonce,
+                &acceptor_identity().device_id,
+                &acceptor_identity().public_key_base64(),
+                "ACCEPTED",
+                1_200,
+                Some("100.64.0.4")
+            )
+            .expect("confirm"),
+            RecipientAck::Accepted
+        );
         assert_eq!(
             db.friend_trust_state("abhi-mac.tailc930b7.ts.net.")
                 .expect("trust"),
@@ -4715,13 +5004,264 @@ mod tests {
             "a settled invitation cannot be accepted twice"
         );
         // A refusal only removes the provisional row, never an established friend.
-        db.record_friend_acceptance_ack(&accepted.nonce, "REVOKED", 1_500, None)
-            .expect("refuse");
+        db.record_friend_acceptance_ack(
+            &accepted.nonce,
+            &acceptor_identity().device_id,
+            &acceptor_identity().public_key_base64(),
+            "REVOKED",
+            1_500,
+            None,
+        )
+        .expect("refuse");
         assert_eq!(
             db.friend_trust_state("abhi-mac.tailc930b7.ts.net.")
                 .expect("trust"),
             Some(crate::friends::FriendshipState::Accepted),
             "an established friendship must not be deleted by a late refusal"
+        );
+    }
+
+    #[test]
+    fn a_late_acceptance_cannot_overturn_a_newer_block_or_removal() {
+        use crate::friends::FriendshipState;
+        for newer in [FriendshipState::Blocked, FriendshipState::Removed] {
+            let db = MoviePartyDb::open_in_memory().expect("open");
+            let invite = received_invite(&db, 1_000, 60_000);
+            prepare_received(&db, &invite.nonce, 1_050);
+            db.set_friend_trust_state(&invite.from_peer_key, newer, 1_100)
+                .expect("block");
+            assert_eq!(
+                recipient_ack(&db, &invite.nonce, "ACCEPTED", 1_200, Some("100.64.0.4")),
+                RecipientAck::Refused,
+                "a completed transaction is not a friendship"
+            );
+            assert_eq!(
+                db.friend_trust_state(&invite.from_peer_key).expect("trust"),
+                Some(newer),
+                "a late acknowledgement must not resurrect a {newer:?} contact"
+            );
+            assert_eq!(
+                db.list_friends().expect("friends").len(),
+                1,
+                "the block keeps one contact row, not a second provisional one"
+            );
+            assert_eq!(
+                db.invite_exchange(&invite.nonce)
+                    .expect("exchange")
+                    .expect("row")
+                    .outcome,
+                "ACCEPTED",
+                "the decision is settled so the acknowledgement is not retried"
+            );
+            // A retry after a lost answer is safe and does not promote again.
+            assert_eq!(
+                recipient_ack(&db, &invite.nonce, "ACCEPTED", 1_300, None),
+                RecipientAck::AlreadyApplied
+            );
+            assert_eq!(
+                db.friend_trust_state(&invite.from_peer_key).expect("trust"),
+                Some(newer)
+            );
+        }
+    }
+
+    #[test]
+    fn an_acknowledgement_after_the_deadline_grants_nothing() {
+        let db = MoviePartyDb::open_in_memory().expect("open");
+        let invite = received_invite(&db, 1_000, 500);
+        prepare_received(&db, &invite.nonce, 1_050);
+        assert_eq!(
+            recipient_ack(&db, &invite.nonce, "ACCEPTED", 1_500, Some("100.64.0.4")),
+            RecipientAck::Expired
+        );
+        assert_eq!(
+            db.friend_trust_state(&invite.from_peer_key).expect("trust"),
+            None,
+            "an expired invitation leaves no provisional contact behind"
+        );
+        assert_eq!(
+            db.invite_exchange(&invite.nonce)
+                .expect("exchange")
+                .expect("row")
+                .outcome,
+            "EXPIRED"
+        );
+        assert_eq!(
+            recipient_ack(&db, &invite.nonce, "ACCEPTED", 1_600, None),
+            RecipientAck::Settled,
+            "a retry after the deadline is not a success either"
+        );
+    }
+
+    #[test]
+    fn an_acknowledgement_for_another_device_identity_is_refused() {
+        let db = MoviePartyDb::open_in_memory().expect("open");
+        let invite = received_invite(&db, 1_000, 60_000);
+        prepare_received(&db, &invite.nonce, 1_050);
+        let impostor = crate::identity::DeviceIdentity::from_seed_for_tests(
+            "7d1a9c3e-2b4f-7a61-9c3e-0000000000aa",
+            [23u8; 32],
+        );
+        assert_eq!(
+            db.record_friend_acceptance_ack(
+                &invite.nonce,
+                &impostor.device_id,
+                &impostor.public_key_base64(),
+                "ACCEPTED",
+                1_200,
+                Some("100.64.0.4"),
+            )
+            .expect("ack"),
+            RecipientAck::IdentityMismatch,
+            "the answer must name the device and key this invitation was prepared for"
+        );
+        assert_eq!(
+            db.friend_trust_state(&invite.from_peer_key).expect("trust"),
+            Some(crate::friends::FriendshipState::AwaitingConfirmation)
+        );
+        assert_eq!(
+            db.invite_exchange(&invite.nonce)
+                .expect("exchange")
+                .expect("row")
+                .outcome,
+            "PENDING",
+            "a mismatched answer must not settle the invitation either"
+        );
+    }
+
+    #[test]
+    fn an_answer_for_a_superseded_invitation_cannot_decide_the_newer_one() {
+        let db = MoviePartyDb::open_in_memory().expect("open");
+        let old = received_invite(&db, 1_000, 60_000);
+        prepare_received(&db, &old.nonce, 1_050);
+        // The same identity issues a second invitation while the first answer is
+        // still in flight; the second one is the open decision.
+        let newer = received_invite(&db, 1_100, 60_000);
+        prepare_received(&db, &newer.nonce, 1_150);
+        assert_eq!(
+            recipient_ack(&db, &old.nonce, "ACCEPTED", 1_200, Some("100.64.0.4")),
+            RecipientAck::Superseded
+        );
+        assert_eq!(
+            db.invite_exchange(&old.nonce)
+                .expect("exchange")
+                .expect("row")
+                .outcome,
+            "PENDING",
+            "the superseded answer changed nothing"
+        );
+        assert_eq!(
+            db.friend_trust_state(&old.from_peer_key).expect("trust"),
+            Some(crate::friends::FriendshipState::AwaitingConfirmation),
+            "the newer invitation is still waiting for its own answer"
+        );
+        assert_eq!(
+            recipient_ack(&db, &newer.nonce, "ACCEPTED", 1_300, None),
+            RecipientAck::Accepted
+        );
+    }
+
+    #[test]
+    fn an_answer_naming_a_different_pinned_key_is_refused_without_rebinding() {
+        let db = MoviePartyDb::open_in_memory().expect("open");
+        let invite = received_invite(&db, 1_000, 60_000);
+        prepare_received(&db, &invite.nonce, 1_050);
+        let other_key = crate::identity::DeviceIdentity::from_seed_for_tests(
+            &invite.from_device_id,
+            [31u8; 32],
+        )
+        .public_key_base64();
+        assert_ne!(other_key, invite.from_public_key);
+        db.set_friend_identity(&invite.from_peer_key, &invite.from_device_id, &other_key)
+            .expect("repin");
+        assert_eq!(
+            recipient_ack(&db, &invite.nonce, "ACCEPTED", 1_200, None),
+            RecipientAck::IdentityMismatch,
+            "the answer was written against the key the invitation named"
+        );
+        assert_eq!(
+            db.friend_trust_state(&invite.from_peer_key).expect("trust"),
+            Some(crate::friends::FriendshipState::AwaitingConfirmation),
+            "no silent rebind and no silent promotion"
+        );
+    }
+
+    #[test]
+    fn a_recipient_specific_invitation_cannot_be_spent_by_another_device() {
+        let db = MoviePartyDb::open_in_memory().expect("open");
+        let invite = issuer_invite(&db, 1_000, 60_000);
+        db.set_invite_recipient(&invite.nonce, "priya-mac.tailc930b7.ts.net.")
+            .expect("attribute");
+        let stranger = crate::identity::DeviceIdentity::from_seed_for_tests(
+            "7d1a9c3e-2b4f-7a61-9c3e-0000000000ee",
+            [5u8; 32],
+        );
+        assert_eq!(
+            accept_as(
+                &db,
+                &invite.nonce,
+                &stranger,
+                "stranger-mac.tailc930b7.ts.net.",
+                1_100
+            ),
+            IssuerAcceptance::IdentityConflict,
+            "the link was written for one person, and a forwarded link is not that person"
+        );
+        assert_eq!(
+            db.friend_trust_state("priya-mac.tailc930b7.ts.net.")
+                .expect("state"),
+            None
+        );
+        assert_eq!(
+            db.friend_invite_outcome(&invite.nonce).expect("outcome"),
+            Some("PENDING".to_string()),
+            "a refused acceptance leaves the intended recipient able to use it"
+        );
+    }
+
+    #[test]
+    fn a_peer_name_bound_to_one_key_is_never_rebound_by_a_second_key() {
+        let db = MoviePartyDb::open_in_memory().expect("open");
+        let first = issuer_invite(&db, 1_000, 60_000);
+        assert_eq!(
+            accept(&db, &first.nonce, &acceptor_identity(), 1_100),
+            IssuerAcceptance::Accepted
+        );
+        let pinned = db
+            .friend_identity_for_peer("riya-mac.tailc930b7.ts.net.")
+            .expect("identity")
+            .expect("pinned");
+        assert_eq!(pinned.1, acceptor_identity().public_key_base64());
+
+        let second = issuer_invite(&db, 1_200, 60_000);
+        let impostor = crate::identity::DeviceIdentity::from_seed_for_tests(
+            &acceptor_identity().device_id,
+            [9u8; 32],
+        );
+        assert_ne!(impostor.public_key_base64(), pinned.1);
+        assert_eq!(
+            accept_as(
+                &db,
+                &second.nonce,
+                &impostor,
+                "riya-mac.tailc930b7.ts.net.",
+                1_300
+            ),
+            IssuerAcceptance::IdentityConflict,
+            "the same device id with a different key is a collision, not an upgrade"
+        );
+        assert_eq!(
+            db.friend_identity_for_peer("riya-mac.tailc930b7.ts.net.")
+                .expect("identity")
+                .expect("pinned")
+                .1,
+            pinned.1,
+            "the pinned key was not replaced"
+        );
+        assert_eq!(
+            db.friend_trust_state("riya-mac.tailc930b7.ts.net.")
+                .expect("state"),
+            Some(crate::friends::FriendshipState::Accepted)
         );
     }
 

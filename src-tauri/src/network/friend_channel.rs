@@ -23,6 +23,34 @@
 //! trusts only a response signed by the ed25519 key inside the signed invitation
 //! ([`crate::friends::exchange`]). A relay can pass bytes along; it cannot invent
 //! an acknowledgement, and the signature check rejects the attempt.
+//!
+//! ## Why a permissive certificate policy is acceptable here
+//!
+//! This is a deliberate, documented alternative to authenticated TLS, and it is
+//! only safe together with the controls listed with it:
+//!
+//! - **Endpoint authentication moves to the tailnet.** The exchange runs over
+//!   Tailscale, whose WireGuard layer authenticates the peer node before any
+//!   application byte is read; permissive TLS sits *inside* an already
+//!   authenticated, encrypted tunnel. On a hostile link an on-path attacker could
+//!   read or drop frames but still cannot forge either frame.
+//! - **Application-layer authentication is the trust decision.** The acceptance
+//!   is signed by the acceptor's device key and names the invitation nonce and
+//!   the issuer device; the acknowledgement is signed by the issuer's device key
+//!   and names the acceptor device. Both are verified against the key the
+//!   invitation pinned, so the certificate proves nothing that matters and the
+//!   signature proves everything that does.
+//! - **Confidentiality against passive observers** comes from the same TLS
+//!   session; an active attacker who terminates it sees the frames, which carry
+//!   only device ids, public keys and peer names — data the tailnet already
+//!   knows — and can do nothing with them.
+//! - **Replay has a bounded window.** A nonce is one-shot: the first verified
+//!   answer settles it ([`crate::storage::sqlite::RecipientAck`]), a repeat is
+//!   idempotent at best, and expiry is enforced on both sides.
+//!
+//! Anything that needs the certificate to mean something — a protocol version
+//! that has no signed envelope — must change [`FRIEND_ALPN`] and carry a version
+//! marker instead of reusing this one.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};

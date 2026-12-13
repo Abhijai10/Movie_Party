@@ -18,7 +18,7 @@ use crate::friends::exchange::{
 };
 use crate::identity::DeviceIdentity;
 use crate::network::friend_channel::{exchange, EXCHANGE_DEADLINE};
-use crate::storage::sqlite::{IssuerAcceptance, MoviePartyDb};
+use crate::storage::sqlite::{IssuerAcceptance, MoviePartyDb, RecipientAck};
 
 /// What the user's acceptance produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,20 +169,52 @@ pub async fn run_acceptance(
     match outcome {
         AckOutcome::Accepted => {
             let observed_ip = Some(address.ip().to_string());
-            if let Err(error) = db.record_friend_acceptance_ack(
+            let applied = db.record_friend_acceptance_ack(
                 target.nonce,
+                &identity.device_id,
+                &identity.public_key_base64(),
                 "ACCEPTED",
                 now_ms,
                 observed_ip.as_deref(),
-            ) {
-                return RecipientOutcome::Pending {
+            );
+            match applied {
+                // `AlreadyApplied` is a retry of the same decision whose first
+                // answer was lost, and the contact still stands.
+                Ok(RecipientAck::Accepted) | Ok(RecipientAck::AlreadyApplied) => {
+                    RecipientOutcome::Accepted { observed_ip }
+                }
+                Ok(RecipientAck::Expired) => RecipientOutcome::Refused {
+                    code: ExchangeError::Expired.code(),
+                },
+                Ok(RecipientAck::IdentityMismatch) => RecipientOutcome::Refused {
+                    code: ExchangeError::IdentityConflict.code(),
+                },
+                // A block, a removal or a newer decision outranks the answer: the
+                // issuer said yes, this device still says no, and the user is told
+                // the truth rather than shown a friendship that does not exist.
+                Ok(RecipientAck::Refused) => RecipientOutcome::Refused {
+                    code: "MP-FRIEND-008 this identity is blocked or was removed".to_string(),
+                },
+                Ok(RecipientAck::Settled | RecipientAck::Unknown | RecipientAck::Superseded) => {
+                    RecipientOutcome::Refused {
+                        code: "MP-FRIEND-005 invite was already used or has been revoked"
+                            .to_string(),
+                    }
+                }
+                Err(error) => RecipientOutcome::Pending {
                     detail: error.to_string(),
-                };
+                },
             }
-            RecipientOutcome::Accepted { observed_ip }
         }
         AckOutcome::Revoked | AckOutcome::Spent | AckOutcome::Blocked | AckOutcome::Mismatch => {
-            let _ = db.record_friend_acceptance_ack(target.nonce, "DECLINED", now_ms, None);
+            let _ = db.record_friend_acceptance_ack(
+                target.nonce,
+                &identity.device_id,
+                &identity.public_key_base64(),
+                "DECLINED",
+                now_ms,
+                None,
+            );
             RecipientOutcome::Refused {
                 code: match outcome {
                     AckOutcome::Revoked => ExchangeError::Withdrawn.code(),
@@ -193,7 +225,14 @@ pub async fn run_acceptance(
             }
         }
         AckOutcome::Expired => {
-            let _ = db.record_friend_acceptance_ack(target.nonce, "EXPIRED", now_ms, None);
+            let _ = db.record_friend_acceptance_ack(
+                target.nonce,
+                &identity.device_id,
+                &identity.public_key_base64(),
+                "EXPIRED",
+                now_ms,
+                None,
+            );
             RecipientOutcome::Refused {
                 code: ExchangeError::Expired.code(),
             }
