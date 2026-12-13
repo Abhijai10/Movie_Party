@@ -44,7 +44,7 @@ point" column names the command or UI control a person actually reaches.
 | R-022 | Drift guard and resync | M2 | automatic | `sync/` | Position converges | unit + loopback tests | none | AUTOMATED-ONLY | noisy-network run | M21 |
 | R-023 | Tailscale readiness and onboarding copy | M2 | onboarding screens | `tailscale_access.rs`, `src/onboarding/` | User is told what to do | onboarding tests | 30/51 copy rows unverified on humans | PARTIALLY IMPLEMENTED | human walkthrough of the remaining rows | M21 |
 | R-030 | Transfer with integrity check | M3 | automatic | `media/transfer/` | Guest file matches host | `m3_closure`, `host_guest_wiring` | loopback only | AUTOMATED-ONLY | two-device transfer | M21 |
-| R-031 | Scheduling (create, list, accept) | M3 | schedule screen | `scheduling/`, `create_and_broadcast_schedule`, `list_schedules` | Party scheduled and broadcast | schedule tests, source contracts | none | PARTIALLY IMPLEMENTED | edit, delete, media swap and preload exist as commands (`update_and_broadcast_schedule`, `update_schedule_media`, `update_schedule_preload`, `delete_schedule`) but **no frontend caller**; accept when the schedule screen edits and deletes | M21 |
+| R-031 | Scheduling (create, list, accept) | M3 | schedule screen | `scheduling/`, `create_and_broadcast_schedule`, `list_schedules` | Party scheduled and broadcast | schedule tests, source contracts | none | PARTIALLY IMPLEMENTED | edit, delete, media swap and preload exist as commands (`update_and_broadcast_schedule`, `update_schedule_media`, `update_schedule_preload`, `delete_schedule`) but **no frontend caller**; M23A re-check at `77e374e`: 169 registered commands, the same five uncalled (with `create_schedule`), and no edit/delete control in `ScheduleView.tsx`; accept when the schedule screen edits and deletes | M21; M23A |
 | R-032 | Cinema UI with overlays | M3 | cinema view | `src/views/CinemaView.tsx` | Controls shown over the picture | `cinemaEndState.test.ts` | browser-checked at 390/1280 | PARTIALLY IMPLEMENTED | physical pass on a real film | M21 |
 | R-033 | Chat and reactions | M3 | chat panel | `chat/`, `send_chat_message`, `send_reaction` | Messages delivered | chat tests | none | AUTOMATED-ONLY | two-device chat | M21 |
 | R-034 | Privacy, ghost mode, shared controls | M3 | privacy panel | `privacy/`, `set_privacy_mode`, `set_ghost_mode`, `set_shared_controls` | Policy applied | privacy tests | none | AUTOMATED-ONLY | two-device check | M21 |
@@ -65,9 +65,6 @@ point" column names the command or UI control a person actually reaches.
 | ID | Requirement | Origin | Production entry point | Runtime implementation | Side effect | Automated evidence | Physical evidence (SHA) | Status | Remaining work / acceptance test | Batch |
 |---|---|---|---|---|---|---|---|---|---|---|
 | R-120 | Friends, watchlist, social view | M12 (friends/social batch) | friends, watchlist, social screens | `friends/`, `watchlist/`, `social/` | Lists persist and sync | `watchlistContracts`, `friends` tests, friendship tests | none | AUTOMATED-ONLY | two-device friend states; M19A closed guest→host delivery, redaction and the watchlist→schedule wire (R-170, R-178–R-181, R-183) | M19A/M22 |
-| R-124 | Accepting an invitation is a mutual, revocable exchange | M17B | "Accept invitation" in `FriendsView` → `accept_friend_invitation` | `friends/exchange.rs`, `friends/handshake.rs`, `network/friend_channel.rs`, `app_runtime/friendship.rs` | Signed acceptance → issuer applies it in one transaction → signed acknowledgement; the recipient only then holds a friend | `friends::exchange` (8), `friends::handshake` (4), `app_runtime::friendship::tests`, `storage::sqlite::tests` (v11→v12, spent/expired/unknown/collision, 24-round accept-vs-revoke race), `friendInviteContracts.test.ts` | none | AUTOMATED-ONLY | two devices over a real tailnet: accept, then both host a party | M22 |
-| R-125 | A revoked or expired link can never establish friendship | M17B | `revoke_friend_invite` (issuer), acceptance card (recipient) | `storage::apply_incoming_friend_acceptance`, `friends::handshake::run_acceptance` | Revocation outranks acceptance at the moment the claim arrives; the refusal is signed and shown | `a_link_withdrawn_before_the_acceptance_arrives_is_refused_over_the_wire`, `an_expired_link_is_refused_over_the_wire_and_both_sides_record_it`, storage revocation/expiry refusals | none | AUTOMATED-ONLY | physical run with a link revoked before the other side accepts | M22 |
-| R-126 | The friend screen reuses a live invitation instead of minting another | M17B | Friends screen mount → `friend_invite_signed` | `AppRuntime::friend_invite_signed` (cached invite, storage is the authority) | Repeated mounts show the same link; a revoked or expired one is replaced only when a new one can be made | `a_second_mount_hands_back_the_same_invitation_until_it_is_revoked` | none | AUTOMATED-ONLY | none | — |
 | R-121 | Continue watching and episodes | M12 | home rail, episode list | `continue_watching/`, `social/episodes.rs` | Positions advance | unit tests | none | AUTOMATED-ONLY | physical pass; M19A closed host-authoritative transition and watched-on-play (R-171–R-177, R-182) | M19A/M22 |
 | R-122 | Personalization: subtitle style (real), quality mode (policy only) | M12/M15 | personalization panel | `set_playback_subtitle_style` (applies), `set_playback_quality_mode` (records) | Style changes the picture; quality mode only reports | style: e2e (M16); quality: `playback/commands.rs` tests | style: bundled dylib | PARTIALLY IMPLEMENTED | no consumer of `ModeGateReport` exists in playback, so adaptive quality does not downshift a source; accept when a decision changes what is delivered, or keep it labelled policy-only | M22 |
 | R-123 | Playback sharing grants | M15 | personalization panel → share | `grant_playback_share` / `revoke_playback_share`, `media/sharing.rs` | Share offered and revoked | sharing tests | none | PARTIALLY IMPLEMENTED | share acceptance on a second device | M22 |
@@ -90,13 +87,22 @@ point" column names the command or UI control a person actually reaches.
 | R-164 | Documentation reconciled with source | M16A | — | this ledger, roadmap, registers, matrices | Trackers match source | link and ledger checks | — | DONE | keep current as batches land | M16A |
 | R-165 | Two-device physical validation | M10/M21 | — | — | — | — | — | BLOCKED | two machines on one tailnet; accept when R-020/021/033/040 all pass physically | M21 |
 | R-166 | Notarized release | M10/M21 | release workflow | — | — | — | — | BLOCKED | Apple Developer ID ($99/yr) | M21 |
+| R-186 | Accepting an invitation is a mutual, revocable exchange | M17B | "Accept invitation" in `FriendsView` → `accept_friend_invitation` | `friends/exchange.rs`, `friends/handshake.rs`, `network/friend_channel.rs`, `app_runtime/friendship.rs` | Signed acceptance → issuer applies it in one transaction → signed acknowledgement; the recipient only then holds a friend | `friends::exchange` (8), `friends::handshake` (4), `app_runtime::friendship::tests`, `storage::sqlite::tests` (v11→v12, spent/expired/unknown/collision, 24-round accept-vs-revoke race), `friendInviteContracts.test.ts` | none | AUTOMATED-ONLY | two devices over a real tailnet: accept, then both host a party | M22 |
+| R-187 | A revoked or expired link can never establish friendship | M17B | `revoke_friend_invite` (issuer), acceptance card (recipient) | `storage::apply_incoming_friend_acceptance`, `friends::handshake::run_acceptance` | Revocation outranks acceptance at the moment the claim arrives; the refusal is signed and shown | `a_link_withdrawn_before_the_acceptance_arrives_is_refused_over_the_wire`, `an_expired_link_is_refused_over_the_wire_and_both_sides_record_it`, storage revocation/expiry refusals | none | AUTOMATED-ONLY | physical run with a link revoked before the other side accepts | M22 |
+| R-188 | The friend screen reuses a live invitation instead of minting another | M17B | Friends screen mount → `friend_invite_signed` | `AppRuntime::friend_invite_signed` (cached invite, storage is the authority) | Repeated mounts show the same link; a revoked or expired one is replaced only when a new one can be made | `a_second_mount_hands_back_the_same_invitation_until_it_is_revoked` | none | AUTOMATED-ONLY | none | — |
 
 ## 4. IPC command coverage
 
-159 commands are registered in `src-tauri/src/lib.rs`. Every command the
-frontend invokes is registered (no dangling `invoke` names). Five registered
-commands have **no frontend caller** and no Rust-internal caller; they are
-reachable only by hand-crafted IPC:
+169 commands are registered in `src-tauri/src/lib.rs` (M23A recount at
+`77e374e`; M16A counted 159 — ten handlers were added since and none removed).
+Every command the frontend invokes is registered (no dangling
+`invoke` names). That last point was **false between `c8aa172` (M20B) and M23A**:
+`cancel_playback_transcode` and `playback_picture_in_picture_state` were defined
+and invoked from `src/backend/appRuntime.ts` but omitted from
+`generate_handler!`. The playback panel calls the first one, so cancelling a
+rendition reached a missing command; M23A registered both (MP-127). Five
+registered commands have **no frontend caller** and no Rust-internal caller;
+they are reachable only by hand-crafted IPC:
 
 | Command | What it would do | Consequence |
 |---|---|---|
@@ -151,27 +157,34 @@ run in this repository; nothing here rests on a two-physical-device run.
 
 ## 6. Status summary
 
-60 requirements are recorded: 46 from M0–M18 and 14 added by the M19A closure
-audit (R-170–R-183).
+81 requirements are recorded: 66 from M0–M19A (R-001–R-188) and 15 from the
+M20–M22 closure (R-190–R-204). M23A recounted the table rather than trusting the
+previous summary: the three M17B friendship rows had reused R-124–R-126 and are
+renumbered R-186–R-188 in section 3.
 
-- **VERIFIED WITH REAL SINGLE-MACHINE COMPONENTS:** 4 — local playback, track
-  selection, subtitle style, and the companion host binary.
-- **AUTOMATED-ONLY:** 37 (23 before M19A, plus all 14 of the M19A rows, which are
-  proven by unit and loopback tests rather than two physical devices).
-- **PARTIALLY IMPLEMENTED:** 12, each with the missing link named.
-- **BLOCKED:** 4 (provider accounts, two devices, notarization, dynamic).
-- **UNSUPPORTED:** 1 (Provider Shared capture, deliberately off).
-- **NOT IMPLEMENTED:** 1 (post-V1 research).
-- **DONE:** 1 (this reconciliation).
+- **VERIFIED WITH REAL SINGLE-MACHINE COMPONENTS:** 9 — R-010, R-013, R-014,
+  R-015, R-160 (local playback and track work), R-196 (frozen `.app`), R-198,
+  R-199 and R-200 (the macOS candidate and its signed metadata).
+- **AUTOMATED-ONLY:** 48 — proven by unit, loopback or bundled-runner tests, not
+  by two physical devices.
+- **PARTIALLY IMPLEMENTED:** 13 — R-023, R-031, R-032, R-040, R-050, R-061,
+  R-090, R-122, R-123, R-126, R-129, R-130, R-197, each with the missing link
+  named.
+- **BLOCKED:** 8 — R-060 and R-100 (provider accounts), R-165 (two devices),
+  R-166 (notarization), R-201 (CI/RC workflow run), R-202 (two-device and
+  provider acceptance), R-203 (installed-app acceptance), R-204 (final push).
+- **UNSUPPORTED:** 1 (R-070, Provider Shared capture, deliberately off).
+- **NOT IMPLEMENTED:** 1 (R-110, post-V1 research).
+- **DONE:** 1 (R-164, reconciliation — kept current as batches land).
 
 No requirement is marked complete on the strength of a state update, a fixture,
 a policy struct or an uninvoked method.
 
 ## 7. M20–M22 closure rows (added by M22A)
 
-Section 6's counts cover the M0–M19A rows and are unchanged. These rows record the
-later batches; the evidence column names the test or artifact check, and the status
-classes mean exactly what section "How a requirement earns a status" says.
+Section 6 counts these rows with the rest. The evidence column names the test or
+artifact check, and the status classes mean exactly what section "How a
+requirement earns a status" says.
 
 | ID | Requirement | Origin | Production entry point | Runtime implementation | Side effect | Automated evidence | Physical evidence (SHA) | Status | Remaining work / acceptance test | Batch |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |

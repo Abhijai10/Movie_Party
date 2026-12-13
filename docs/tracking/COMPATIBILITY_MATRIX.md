@@ -73,3 +73,9 @@ surface that makes that honest:
 
 No claim of universal website support is made anywhere in the app: the panel
 names the specific limitation for the page the guest actually has open.
+
+## M23A status (2026-12-14)
+
+No row changed. No browser was launched and no provider page was loaded in
+M23A; the release candidate is also 21 commits behind HEAD, so none of these
+rows describe the current tree. Carried evidence stands exactly as written.

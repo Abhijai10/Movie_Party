@@ -24,7 +24,7 @@ this machine. PRD phase references in brackets.
 |---|---|---|---|
 | Tailscale detection/connect | 1 | IMPLEMENTED BUT NOT PHYSICALLY VERIFIED | `tailscale_probe` loopback; no real tailnet run (MP-020) |
 | QUIC transport | 1 | IMPLEMENTED BUT NOT PHYSICALLY VERIFIED | loopback framing tests; authentication gate proven (MP-031) |
-| Sync state machine + consensus | 2, 7 | IMPLEMENTED BUT NOT PHYSICALLY VERIFIED | 763 lib tests; two-device run outstanding |
+| Sync state machine + consensus | 2, 7 | IMPLEMENTED BUT NOT PHYSICALLY VERIFIED | 1341 lib tests (M23A count); two-device run outstanding |
 | Strict local sync / drift guard | 7, 8 | IMPLEMENTED BUT NOT PHYSICALLY VERIFIED | ADV fixes MP-001/002/048; physical proof outstanding |
 | P2P file transfer | 5 | IMPLEMENTED BUT NOT PHYSICALLY VERIFIED | transfer acceptance tests on loopback |
 | Cache-backed streaming | 6 | IMPLEMENTED AND VERIFIED (loopback) | range-server tests |
@@ -39,7 +39,7 @@ this machine. PRD phase references in brackets.
 | Feature | PRD phase | Status | Evidence |
 |---|---|---|---|
 | Managed Chrome launcher/profiles | 16 | IMPLEMENTED AND VERIFIED (macOS, automated) | chrome suites; Y1 live-verified |
-| Browser extension (MV3) + companion host | 16 | IMPLEMENTED AND VERIFIED (protocol) | 6 host tests; extension vitest; physical pairing outstanding |
+| Browser extension (MV3) + companion host | 16 | IMPLEMENTED AND VERIFIED (protocol) | 1 companion-host acceptance test (M23A re-count; previously recorded as 6); extension vitest (48 passed); physical pairing outstanding |
 | YouTube adapter + IFrame driver | 18 | IMPLEMENTED AND VERIFIED (macOS, real page once) | Y1 LIVE-VERIFIED 2026-10-26 |
 | Netflix adapter | 17, 19 | IMPLEMENTED BUT NOT PHYSICALLY VERIFIED | S-rows BLOCKED (MP-021) |
 | Prime Video adapter | 17, 19 | IMPLEMENTED BUT NOT PHYSICALLY VERIFIED | S-rows BLOCKED |

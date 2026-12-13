@@ -37,9 +37,14 @@ reproducible procedure for each. It consolidates
 3. Result values: `LIVE-VERIFIED` / `FAILED (issue MP-###)` / `BLOCKED`.
 4. Update this matrix and `ISSUE_REGISTER.md` in the same commit.
 
-## Current totals (2026-12-09)
+## Current totals (2026-12-09, unchanged at M23A)
 
 - LIVE-VERIFIED: 2 rows (Y1; O-row bundle from 2026-10-26 macOS run).
 - AUTOMATED-ONLY: 13 rows.
 - REASONED (argued from code, not observed): 7 rows.
 - UNVERIFIED: 30 onboarding rows + S1–S16.
+
+M23A (2026-12-14) re-read this matrix against HEAD and ran no physical row: no
+second device, no Safari build (no Xcode), and the project's Keychain/browser
+rule bars launching the installed app or a browser here. Every row therefore
+stays at its recorded state; nothing was upgraded by inference.
