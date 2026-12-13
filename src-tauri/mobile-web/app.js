@@ -19,6 +19,15 @@
     view: null,
     timer: null,
     busy: false,
+    // Every pairing/unpair begins a new epoch, so a response that belonged to
+    // the previous session is dropped instead of re-showing a revoked room.
+    epoch: 0,
+    // The server stamps every projection; an older projection never replaces a
+    // newer one, whichever response arrives last (MP-101).
+    viewAt: 0,
+    // Commands are serialized, not dropped: a pause queued behind a chat still
+    // reaches the desktop.
+    queue: Promise.resolve(),
   };
 
   function el(id) {
@@ -54,6 +63,8 @@
     state.token = payload.token;
     state.deviceId = payload.deviceId;
     state.deviceName = payload.deviceName || "";
+    state.epoch += 1;
+    state.viewAt = 0;
     try {
       window.localStorage.setItem(
         STORAGE_KEY,
@@ -72,6 +83,8 @@
     state.token = null;
     state.deviceId = null;
     state.deviceName = "";
+    state.epoch += 1;
+    state.viewAt = 0;
     try {
       window.localStorage.removeItem(STORAGE_KEY);
     } catch {
@@ -292,23 +305,99 @@
     });
   }
 
-  function renderSchedule(schedules) {
+  function planTime(ms) {
+    return new Date(ms).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+  }
+
+  function renderSchedule(view) {
+    var list = el("schedule-plans");
     var note = el("schedule-note");
-    if (!note) return;
-    if (!schedules || !schedules.length) {
-      note.hidden = true;
-      note.textContent = "";
-      return;
+    if (!list || !note) return;
+    list.innerHTML = "";
+    note.hidden = true;
+    note.textContent = "";
+
+    var room = view.room || {};
+    var schedules = view.schedules || [];
+    var pending = view.pendingSchedule || null;
+    var allowed = can("schedule");
+
+    function actionButton(label, variant, action, extra) {
+      var button = document.createElement("button");
+      button.type = "button";
+      button.className = "button button--quiet" + variant;
+      button.textContent = label;
+      button.disabled = !allowed;
+      button.addEventListener("click", function () {
+        if (!allowed) return;
+        send(action, extra);
+      });
+      return button;
     }
-    var next = schedules[0];
-    var when = new Date(next.startsAtMs);
-    note.hidden = false;
-    note.textContent =
-      "Next scheduled film: " + when.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" }) + ".";
+
+    function card(kicker, title, when, buttons) {
+      var item = document.createElement("div");
+      item.className = "plan";
+      var head = document.createElement("p");
+      head.className = "plan__kicker";
+      head.textContent = kicker;
+      var name = document.createElement("p");
+      name.className = "plan__title";
+      name.textContent = title || "A scheduled film";
+      var at = document.createElement("p");
+      at.className = "plan__when";
+      at.textContent = when;
+      item.appendChild(head);
+      item.appendChild(name);
+      item.appendChild(at);
+      (buttons || []).forEach(function (button) {
+        item.appendChild(button);
+      });
+      list.appendChild(item);
+    }
+
+    if (pending) {
+      card("INVITATION", pending.title, planTime(pending.startsAtMs), [
+        actionButton("Accept", " button--primary", "schedule.respond", {
+          scheduleId: pending.scheduleId,
+          accepted: true,
+        }),
+        actionButton("Decline", " button--danger", "schedule.respond", {
+          scheduleId: pending.scheduleId,
+          accepted: false,
+        }),
+      ]);
+    }
+
+    schedules.forEach(function (schedule) {
+      var buttons = [];
+      if (room.role === "host") {
+        buttons.push(
+          actionButton("Cancel", " button--danger", "schedule.cancel", {
+            scheduleId: schedule.scheduleId,
+          }),
+        );
+      }
+      card("PLANNED", schedule.title, planTime(schedule.startsAtMs), buttons);
+    });
+
+    if (!pending && !schedules.length) {
+      note.hidden = false;
+      note.textContent = "No planned watch. Plan one on the desktop.";
+    } else if (!allowed) {
+      note.hidden = false;
+      note.textContent = "This phone can see the plan but cannot answer or cancel it.";
+    } else if (room.role !== "host" && !pending) {
+      note.hidden = false;
+      note.textContent = "The host plans and cancels watches. Invitations appear here.";
+    }
   }
 
   function renderRoom(view) {
     if (!view) return;
+    var at = typeof view.serverTimeMs === "number" ? view.serverTimeMs : 0;
+    if (at && state.viewAt && at < state.viewAt) return;
+    if (at) state.viewAt = at;
     state.view = view;
     show("room");
     setConnection("live", "Live");
@@ -352,7 +441,7 @@
     renderChat(view.chat || []);
     renderReactions(view.reactions || [], view.allowedReactions || []);
     renderWatchlist(view.watchlist || []);
-    renderSchedule(view.schedules || []);
+    renderSchedule(view);
 
     var chatForm = el("chat-form");
     if (chatForm) {
@@ -389,8 +478,11 @@
       show("pairing");
       return;
     }
+    var token = state.token;
+    var epoch = state.epoch;
     try {
       var result = await api("/api/state");
+      if (token !== state.token || epoch !== state.epoch) return;
       if (result.status === 401) return handleUnauthorized();
       if (result.status !== 200 || !result.payload || !result.payload.state) {
         return showOffline(
@@ -400,12 +492,29 @@
       }
       renderRoom(result.payload.state);
     } catch {
+      if (token !== state.token || epoch !== state.epoch) return;
       showOffline("Check that Movie Party is open on the desktop and that both devices are on your Tailscale network.");
     }
   }
 
-  async function send(action, extra) {
-    if (state.busy || !state.token) return;
+  function send(action, extra) {
+    if (!state.token) return Promise.resolve(false);
+    var token = state.token;
+    var epoch = state.epoch;
+    state.queue = state.queue
+      .then(function () {
+        // A command queued for a session that has since been unpaired or
+        // replaced is dropped rather than sent with a stale credential.
+        if (token !== state.token || epoch !== state.epoch) return false;
+        return runCommand(action, extra, token, epoch);
+      })
+      .catch(function () {
+        return false;
+      });
+    return state.queue;
+  }
+
+  async function runCommand(action, extra, token, epoch) {
     state.busy = true;
     setBusy(true);
     try {
@@ -414,17 +523,25 @@
         body[key] = extra[key];
       });
       var result = await api("/api/command", { method: "POST", body: body });
-      if (result.status === 401) return handleUnauthorized();
+      if (token !== state.token || epoch !== state.epoch) return false;
+      if (result.status === 401) {
+        handleUnauthorized();
+        return false;
+      }
       if (result.status >= 400) {
         var message =
           (result.payload && result.payload.error && result.payload.error.message) ||
           "The desktop refused that.";
         noticeFromCommand(message);
-        return;
+        return false;
       }
       if (result.payload && result.payload.state) renderRoom(result.payload.state);
+      return true;
     } catch {
-      showOffline("The desktop stopped answering. Reopen Movie Party on it, then try again.");
+      if (token === state.token && epoch === state.epoch) {
+        showOffline("The desktop stopped answering. Reopen Movie Party on it, then try again.");
+      }
+      return false;
     } finally {
       state.busy = false;
       setBusy(false);
@@ -533,8 +650,10 @@
         var input = el("chat-text");
         var body = input ? input.value.trim() : "";
         if (!body) return;
-        send("chat", { text: body }).then(function () {
-          if (input) input.value = "";
+        send("chat", { text: body }).then(function (delivered) {
+          // Keep the typed text when the command did not land, so a queued or
+          // refused message can be sent again without retyping it.
+          if (delivered && input && input.value.trim() === body) input.value = "";
         });
       });
     }
