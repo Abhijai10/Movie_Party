@@ -47,7 +47,8 @@
       "icons/icon.ico"
     ],
     "resources": [
-      "mpv_runtime/"
+      "mpv_runtime/",
+      "third-party/"
     ],
     "macOS": {
       "signingIdentity": "-",

@@ -1,6 +1,6 @@
 # Licence notices
 
-Last reviewed: 2026-12-11 (M11B).
+Last reviewed: 2026-12-13 (M22A).
 
 ## The application
 
@@ -9,12 +9,33 @@ Party. All rights reserved." Nothing in this repository grants a right to
 redistribute the application; the notes below cover the third-party components
 it carries.
 
+## Aggregated third-party notices
+
+`src-tauri/third-party/THIRD_PARTY_NOTICES.md` is generated from the two
+lockfiles by `scripts/release/generate-notices.mjs` and committed. It lists
+every Rust crate in the `Cargo.lock` graph and every npm package in the pnpm
+store with its SPDX expression, and reproduces each distinct licence text
+verbatim (MIT/ISC/BSD-style files carry per-package copyright lines, so they are
+not merged). Regenerate it whenever a dependency changes:
+
+```
+node scripts/release/generate-notices.mjs          # rewrite the file
+node scripts/release/generate-notices.mjs --check  # fail if it is stale
+```
+
+The file ships inside every bundle as a Tauri resource: on macOS at
+`Movie Party.app/Contents/Resources/third-party/THIRD_PARTY_NOTICES.md`, on
+Windows beside the executable in `third-party\`. The RC packaging checklist in
+`docs/RELEASE_PROCESS.md` includes checking for it in the built artifact.
+
 ## Bundled media runtime (macOS and Windows builds)
 
 Release builds bundle an LGPL libmpv runtime built from pinned sources by
-`scripts/build-libmpv-macos.sh` / the Windows leg of `build.yml`. The licence
-texts for the libraries in that runtime are committed under
-`src-tauri/mpv_runtime/licenses/` and are copied into the installed app:
+`scripts/build-libmpv-macos.sh` (macOS) and the Windows leg of `build.yml`. mpv
+is built with `-Dgpl=false` and FFmpeg without `--enable-gpl`, so the runtime is
+LGPL-2.1-or-later by construction. The licence texts for the libraries in that
+runtime are committed under `src-tauri/mpv_runtime/licenses/` and are copied
+into the installed app:
 
 | Component | Licence text shipped |
 | --- | --- |
@@ -32,35 +53,35 @@ In an installed macOS build they are at
 `Movie Party.app/Contents/Resources/mpv_runtime/licenses/`; on Windows the
 `mpv_runtime\licenses` folder sits beside `mpv-2.dll`. The runtime is loaded as
 a shared library, not linked statically into the app binary, which is what the
-LGPL requires for relinking.
+LGPL requires for relinking. The build scripts and the exact source versions are
+published in this repository, and each release note names the runtime version;
+that is the written offer of source for the private beta.
 
 No system-wide `mpv` installation is used or required, and the app never runs
 `mpv` as a separate program.
 
 ## Rust crates and npm packages
 
-The application links permissively licensed crates (MIT, Apache-2.0, ISC,
-BSD-2/3-Clause) and ships a Vite bundle built from MIT/ISC-licensed packages.
-The resolver's exact versions and integrity hashes are in `Cargo.lock` and
-`pnpm-lock.yaml`.
+The application links permissively licensed crates (MIT, Apache-2.0,
+MIT OR Apache-2.0, BSD-2/3-Clause, ISC, MPL-2.0, Unicode-3.0, Zlib and
+composites of those) and ships a Vite bundle built from MIT/ISC/Apache-2.0
+packages. The generated notices file is the record of exact versions, licence
+expressions and texts; `Cargo.lock` and `pnpm-lock.yaml` carry the integrity
+hashes. Apache-2.0 `NOTICE` content travels in that file where a package ships
+one.
 
-**Known gap:** this repository does not yet ship an aggregated third-party
-licence bundle for those crates and packages. Apache-2.0 dependencies require
-their `NOTICE` content to travel with a distribution. Generate the bundle before
-a public release with a tool that reads the lockfiles (for example
-`cargo about generate` and a licence-check plugin for pnpm), add its output under
-`docs/third-party/`, and ship it with the release. Until then, treat a public
-distribution as carrying an incomplete notice set — say so rather than implying
-full compliance.
+No crate or npm package in the graph is copyleft beyond MPL-2.0 (file-level)
+and the LGPL runtime listed above.
 
 ## TMDB attribution
 
 Poster artwork comes from the TMDB API when a key is configured. TMDB's terms
 require the notice "This product uses the TMDB API but is not endorsed or
-certified by TMDB." The README carries it; the application UI does not yet show
-it (registered as MP-066 in `docs/tracking/ISSUE_REGISTER.md`). No TMDB artwork
-is redistributed inside the app bundle: posters are fetched at runtime and
-cached on the device.
+certified by TMDB." The application now shows that wording under the home hero
+and under the watchlist search results (`MovieCarouselHero.tsx`,
+`WatchlistView.tsx`), and the README carries it as well. MP-066 tracked the
+missing in-app notice and was closed in M17. No TMDB artwork is redistributed
+inside the app bundle: posters are fetched at runtime and cached on the device.
 
 ## What the app does not bundle
 
