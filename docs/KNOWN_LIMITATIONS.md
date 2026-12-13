@@ -57,6 +57,22 @@ a bug list, and not a promise that it will be fixed in V1.
 - A downgrade is unsupported: a newer database may have columns an older build does
   not understand.
 
+## Performance evidence and its environment
+
+- **Frame-rate numbers are from the software pixel path on a shared laptop.** The
+  certification harness (`docs/M21B_REPORT.md`) renders into the real CALayer but
+  uses software pixels, not the hardware video path of an installed window, and it
+  ran while unrelated work loaded the 8-core machine. 1080p30 measures 28.6 fps
+  delivered (95%) at the software ceiling; the hardware path and an idle machine
+  remain unmeasured, and 1080p60/4K, real audio A/V drift, shaped 10 Mbps and
+  Tailscale direct-vs-relayed comparisons are physical-validation rows, not claims.
+- **Phone-control and group-call latency is exercised functionally, not timed on
+  real devices.** No second device and no audio output exist on the certification
+  machine.
+- **A rendition can be larger than its source** (MP-118): an already-compressed
+  source re-encoded at a lower tier can grow; adaptive/transcode defaults stay off
+  and the job is consent- and fingerprint-gated.
+
 ## Evidence gaps recorded, not hidden
 
 The issue register (`docs/tracking/ISSUE_REGISTER.md`) and the physical validation
