@@ -14,6 +14,7 @@ export const MOBILE_CAPABILITIES: MobileCapability[] = [
   "sendChat",
   "react",
   "watchlist",
+  "schedule",
 ];
 
 export const MOBILE_CAPABILITY_LABELS: Record<MobileCapability, string> = {
@@ -22,6 +23,7 @@ export const MOBILE_CAPABILITY_LABELS: Record<MobileCapability, string> = {
   sendChat: "Send chat",
   react: "Send reactions",
   watchlist: "Change the watchlist",
+  schedule: "Answer or cancel planned watches",
 };
 
 /** `483921` reads as `483 921` in a panel, the way it is typed on a phone. */
@@ -89,9 +91,7 @@ export function deviceLine(device: MobileDeviceView, nowMs: number): string {
 
 export function deviceCapabilityList(device: MobileDeviceView): string {
   if (device.capabilities.length === 0) return "No permissions";
-  return device.capabilities
-    .map((capability) => MOBILE_CAPABILITY_LABELS[capability])
-    .join(", ");
+  return device.capabilities.map((capability) => MOBILE_CAPABILITY_LABELS[capability]).join(", ");
 }
 
 export function canAddDevice(status: MobileStatus | null): boolean {

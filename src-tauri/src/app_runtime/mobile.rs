@@ -244,6 +244,10 @@ struct CommandRequest {
     entry_id: String,
     #[serde(default)]
     watched: bool,
+    #[serde(default)]
+    schedule_id: String,
+    #[serde(default)]
+    accepted: bool,
 }
 
 /// The room a phone command was authorized against.
@@ -264,6 +268,8 @@ enum MobileAction {
     Chat,
     React,
     WatchlistWatched,
+    ScheduleCancel,
+    ScheduleRespond,
 }
 
 impl MobileAction {
@@ -275,6 +281,8 @@ impl MobileAction {
             "chat" => Ok(Self::Chat),
             "react" => Ok(Self::React),
             "watchlist.watched" => Ok(Self::WatchlistWatched),
+            "schedule.cancel" => Ok(Self::ScheduleCancel),
+            "schedule.respond" => Ok(Self::ScheduleRespond),
             other => Err(MobileError::with_message(
                 ErrorCode::BadRequest,
                 format!("Unknown action \"{other}\"."),
@@ -288,6 +296,7 @@ impl MobileAction {
             Self::Chat => Capability::SendChat,
             Self::React => Capability::React,
             Self::WatchlistWatched => Capability::Watchlist,
+            Self::ScheduleCancel | Self::ScheduleRespond => Capability::Schedule,
         }
     }
 
@@ -325,6 +334,7 @@ fn require(capabilities: u8, capability: Capability) -> Result<(), MobileError> 
                 Capability::SendChat => "send chat messages",
                 Capability::React => "send reactions",
                 Capability::Watchlist => "change the watchlist",
+                Capability::Schedule => "change the schedule",
             }
         ),
     ))
@@ -911,6 +921,60 @@ impl AppRuntime {
                         MobileError::with_message(ErrorCode::RoomRefused, reason.to_string())
                     })
             }
+            MobileAction::ScheduleCancel => {
+                let schedule_id = command.schedule_id.trim().to_string();
+                if schedule_id.is_empty() {
+                    return Err(MobileError::with_message(
+                        ErrorCode::BadRequest,
+                        "A schedule change needs a scheduleId.",
+                    ));
+                }
+                let _commit = self.begin_mobile_commit(&authorization)?;
+                // The role and the invitation are read under the commit gate,
+                // so a room transition cannot slip between the check and the
+                // effect.
+                let snapshot = self.snapshot();
+                if !snapshot.room.role.eq_ignore_ascii_case("host") {
+                    return Err(MobileError::with_message(
+                        ErrorCode::RoomRefused,
+                        "Only the host can cancel a planned watch.",
+                    ));
+                }
+                self.cancel_and_broadcast_schedule(&schedule_id)
+                    .map_err(|reason| {
+                        MobileError::with_message(ErrorCode::RoomRefused, reason)
+                    })?;
+                Ok(self.snapshot())
+            }
+            MobileAction::ScheduleRespond => {
+                let schedule_id = command.schedule_id.trim().to_string();
+                if schedule_id.is_empty() {
+                    return Err(MobileError::with_message(
+                        ErrorCode::BadRequest,
+                        "A schedule change needs a scheduleId.",
+                    ));
+                }
+                let _commit = self.begin_mobile_commit(&authorization)?;
+                let snapshot = self.snapshot();
+                if snapshot.room.role.eq_ignore_ascii_case("host") {
+                    return Err(MobileError::with_message(
+                        ErrorCode::RoomRefused,
+                        "Only the invited guest can answer a schedule invitation.",
+                    ));
+                }
+                if snapshot
+                    .pending_guest_schedule
+                    .as_ref()
+                    .map(|pending| pending.schedule_id.as_str())
+                    != Some(schedule_id.as_str())
+                {
+                    return Err(MobileError::with_message(
+                        ErrorCode::RoomRefused,
+                        "That schedule invitation is no longer pending.",
+                    ));
+                }
+                Ok(self.guest_accept_schedule(&schedule_id, command.accepted))
+            }
         }
     }
 
@@ -1126,7 +1190,7 @@ impl AppRuntime {
         schedules.sort_by_key(|schedule| schedule.scheduled_start_utc_ms);
         let schedules = schedules
             .iter()
-            .filter(|schedule| schedule.status != "cancelled")
+            .filter(|schedule| !schedule.status.eq_ignore_ascii_case("cancelled"))
             .take(5)
             .map(|schedule| {
                 json!({
@@ -1145,7 +1209,7 @@ impl AppRuntime {
         let pending_schedule = snapshot
             .pending_guest_schedule
             .as_ref()
-            .filter(|_| snapshot.room.role == "guest")
+            .filter(|_| snapshot.room.role.eq_ignore_ascii_case("guest"))
             .map(|pending| {
                 json!({
                     "scheduleId": pending.schedule_id,
@@ -1164,7 +1228,7 @@ impl AppRuntime {
             "screen": snapshot.screen,
             "room": {
                 "state": snapshot.room.state,
-                "role": snapshot.room.role,
+                "role": snapshot.room.role.to_ascii_lowercase(),
                 "hostOnlyControls": snapshot.room.host_only_controls,
             },
             "playback": {
@@ -1391,7 +1455,7 @@ mod tests {
                 .as_array()
                 .expect("capabilities")
                 .len(),
-            5
+            Capability::ALL.len()
         );
         // The projection carries room state and nothing that identifies the
         // desktop's files, peers or tokens.
@@ -1447,6 +1511,163 @@ mod tests {
             "the invitation credential reached the phone"
         );
         assert!(!rendered.contains("mSncRHUcatB8mqTKA0jVJPmc0JaWJsm4u17SWO9M-q0"));
+        runtime.mobile_stop();
+    }
+
+    fn insert_schedule(runtime: &AppRuntime, schedule_id: &str, media_id: &str, status: &str, at: i64) {
+        let state = runtime.lock();
+        state
+            .db
+            .as_ref()
+            .expect("db")
+            .insert_schedule(&crate::storage::sqlite::StoredSchedule {
+                schedule_id: schedule_id.to_string(),
+                room_id: "room".to_string(),
+                media_id: media_id.to_string(),
+                scheduled_start_utc_ms: at,
+                planned_preload_utc_ms: at - 60_000,
+                guest_device_id: "guest".to_string(),
+                status: status.to_string(),
+                created_at_ms: 1,
+            })
+            .expect("insert schedule");
+    }
+
+    #[test]
+    fn the_phone_names_a_planned_watch_and_hides_cancelled_rows_and_paths() {
+        let runtime = runtime_with_db();
+        insert_schedule(
+            &runtime,
+            "sched-old",
+            "/Users/owner/Movies/Old Film.mkv",
+            "Cancelled",
+            1_700_000_000_000,
+        );
+        insert_schedule(
+            &runtime,
+            "sched-new",
+            "/Users/owner/Private/Dune Part Two.mkv",
+            "Planned",
+            1_800_000_000_000,
+        );
+
+        let port = start_server(&runtime);
+        let (token, _) = pair(port, &runtime, "Ann's iPhone");
+        let (status, body) = call(port, "GET", "/api/state", Some(&token), None);
+        assert_eq!(status, 200, "state answered {body}");
+
+        let schedules = body["state"]["schedules"].as_array().expect("schedules");
+        assert_eq!(schedules.len(), 1, "a cancelled row is not offered: {body}");
+        assert_eq!(schedules[0]["title"], "Dune Part Two");
+        assert!(schedules[0].get("mediaId").is_none());
+        assert!(
+            !body["state"].to_string().contains("/Users/owner"),
+            "the media path reached the phone"
+        );
+        runtime.mobile_stop();
+    }
+
+    #[test]
+    fn the_phone_role_is_the_lower_case_room_role() {
+        let runtime = runtime_with_db();
+        runtime.lock().local_participant.role = "Host".to_string();
+
+        let port = start_server(&runtime);
+        let (token, _) = pair(port, &runtime, "Host phone");
+        let (_, body) = call(port, "GET", "/api/state", Some(&token), None);
+        assert_eq!(body["state"]["room"]["role"], "host");
+
+        runtime.lock().local_participant.role = "Guest".to_string();
+        let (_, body) = call(port, "GET", "/api/state", Some(&token), None);
+        assert_eq!(body["state"]["room"]["role"], "guest");
+        runtime.mobile_stop();
+    }
+
+    #[test]
+    fn the_phone_page_is_the_compiled_in_asset_set() {
+        // The binary embeds the reviewed sources, so the installed build serves
+        // exactly these files. A fixture's cache-busting query must not leak in.
+        let source = include_str!("mobile.rs");
+        for asset in ["index.html", "app.js", "styles.css"] {
+            assert!(
+                source.contains(&format!("include_str!(\"../../mobile-web/{asset}\")")),
+                "{asset} is not compiled into the binary"
+            );
+        }
+        assert!(PAGE_HTML.contains("href=\"styles.css\""));
+        assert!(PAGE_HTML.contains("src=\"app.js\""));
+        assert!(!PAGE_HTML.contains("?fixture="));
+        assert!(!PAGE_HTML.contains("?v="));
+        assert!(!PAGE_SCRIPT.is_empty() && !PAGE_STYLES.is_empty());
+    }
+
+    #[test]
+    fn only_the_host_cancels_a_planned_watch_from_the_phone() {
+        let runtime = runtime_with_db();
+        insert_schedule(&runtime, "sched-h", "Dune.mkv", "Planned", 1_800_000_000_000);
+        runtime.lock().local_participant.role = "Guest".to_string();
+
+        let port = start_server(&runtime);
+        let (token, _) = pair(port, &runtime, "Phone");
+        let body = json!({ "action": "schedule.cancel", "scheduleId": "sched-h" }).to_string();
+
+        let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&body));
+        assert_eq!(status, 409, "a guest cannot cancel: {response}");
+        assert_eq!(runtime.list_schedules().expect("schedules")[0].status, "Planned");
+
+        runtime.lock().local_participant.role = "Host".to_string();
+        let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&body));
+        assert_eq!(status, 200, "the host cancels: {response}");
+        assert_eq!(
+            runtime.list_schedules().expect("schedules")[0].status,
+            "Cancelled"
+        );
+        runtime.mobile_stop();
+    }
+
+    #[test]
+    fn the_invited_guest_answers_a_schedule_and_the_host_cannot() {
+        let runtime = runtime_with_db();
+        insert_schedule(&runtime, "sched-g", "Dune.mkv", "Planned", 1_800_000_000_000);
+        runtime.lock().local_participant.role = "Guest".to_string();
+        runtime.lock().pending_guest_schedule = Some("sched-g".to_string());
+
+        let port = start_server(&runtime);
+        let (token, _) = pair(port, &runtime, "Guest phone");
+
+        let wrong = json!({ "action": "schedule.respond", "scheduleId": "sched-other", "accepted": true })
+            .to_string();
+        let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&wrong));
+        assert_eq!(status, 409, "a stale invitation is refused: {response}");
+
+        let accept =
+            json!({ "action": "schedule.respond", "scheduleId": "sched-g", "accepted": true })
+                .to_string();
+        let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&accept));
+        assert_eq!(status, 200, "the guest answers: {response}");
+
+        runtime.lock().local_participant.role = "Host".to_string();
+        let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&accept));
+        assert_eq!(status, 409, "the host cannot answer its own invitation: {response}");
+        runtime.mobile_stop();
+    }
+
+    #[test]
+    fn a_phone_without_the_schedule_capability_cannot_change_a_schedule() {
+        let runtime = runtime_with_db();
+        insert_schedule(&runtime, "sched-c", "Dune.mkv", "Planned", 1_800_000_000_000);
+        runtime.lock().local_participant.role = "Host".to_string();
+
+        let port = start_server(&runtime);
+        let (token, device_id) = pair(port, &runtime, "Phone");
+        runtime
+            .mobile_set_device_capabilities(&device_id, vec![Capability::ViewRoom])
+            .expect("narrow the phone");
+
+        let body = json!({ "action": "schedule.cancel", "scheduleId": "sched-c" }).to_string();
+        let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&body));
+        assert_eq!(status, 403, "the capability gates the control: {response}");
+        assert_eq!(runtime.list_schedules().expect("schedules")[0].status, "Planned");
         runtime.mobile_stop();
     }
 
@@ -1917,6 +2138,8 @@ mod tests {
             text: text.to_string(),
             entry_id: String::new(),
             watched: false,
+            schedule_id: String::new(),
+            accepted: false,
         }
     }
 
@@ -2065,6 +2288,8 @@ mod tests {
             text: String::new(),
             entry_id: String::new(),
             watched: false,
+            schedule_id: String::new(),
+            accepted: false,
         };
         let request = command_request(&token, json!({ "action": "seek", "deltaMs": 5_000 }));
 
@@ -2233,6 +2458,8 @@ mod tests {
             text: String::new(),
             entry_id: "nope".to_string(),
             watched: true,
+            schedule_id: String::new(),
+            accepted: false,
         };
         let outcome = runtime.dispatch_mobile_command(&authorized, &command, room);
         let error = outcome.expect_err("an unknown entry is still refused");

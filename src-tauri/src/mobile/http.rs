@@ -279,6 +279,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_response_refuses_caching_and_pins_the_csp() {
+        let response = response(200, "text/html; charset=utf-8", b"page");
+        let head = String::from_utf8_lossy(&response);
+        assert!(head.contains("Cache-Control: no-store"));
+        assert!(head.contains("Content-Security-Policy: default-src 'none'; script-src 'self';"));
+        assert!(head.contains("X-Content-Type-Options: nosniff"));
+    }
+
+    #[test]
     fn parses_a_get_with_a_query() {
         let raw = b"GET /api/state?since=12&device=a1 HTTP/1.1\r\nHost: 100.64.0.2\r\n\r\n";
         let request = parse_request(raw, 1024).expect("request");

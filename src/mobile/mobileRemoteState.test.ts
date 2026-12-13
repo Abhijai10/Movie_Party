@@ -103,6 +103,7 @@ describe("mobile remote wording", () => {
       "Send chat",
       "Send reactions",
       "Change the watchlist",
+      "Answer or cancel planned watches",
     ]);
   });
 

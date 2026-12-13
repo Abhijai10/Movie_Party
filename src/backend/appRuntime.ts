@@ -1537,7 +1537,8 @@ export async function focusProviderPlayback(): Promise<AppSnapshot> {
 }
 
 /** M14: the optional phone remote. The desktop is the server and the authority. */
-export type MobileCapability = "viewRoom" | "controlPlayback" | "sendChat" | "react" | "watchlist";
+export type MobileCapability =
+  "viewRoom" | "controlPlayback" | "sendChat" | "react" | "watchlist" | "schedule";
 
 export type MobileDeviceView = {
   deviceId: string;

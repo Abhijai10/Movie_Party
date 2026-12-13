@@ -60,15 +60,19 @@ pub enum Capability {
     React,
     /// Read the shared watchlist and tick an entry as watched.
     Watchlist,
+    /// Respond to a schedule invitation (guest) or cancel a planned watch
+    /// (host). The runtime still applies the room role.
+    Schedule,
 }
 
 impl Capability {
-    pub const ALL: [Capability; 5] = [
+    pub const ALL: [Capability; 6] = [
         Capability::ViewRoom,
         Capability::ControlPlayback,
         Capability::SendChat,
         Capability::React,
         Capability::Watchlist,
+        Capability::Schedule,
     ];
 
     pub fn bit(self) -> u8 {
@@ -78,6 +82,7 @@ impl Capability {
             Capability::SendChat => 4,
             Capability::React => 8,
             Capability::Watchlist => 16,
+            Capability::Schedule => 32,
         }
     }
 
@@ -88,6 +93,7 @@ impl Capability {
             Capability::SendChat => "sendChat",
             Capability::React => "react",
             Capability::Watchlist => "watchlist",
+            Capability::Schedule => "schedule",
         }
     }
 
