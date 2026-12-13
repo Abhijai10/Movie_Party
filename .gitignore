@@ -71,3 +71,5 @@ temp/
 .kilo/
 .workbuddy-ai/
 .mlai/
+# Release signing keys (private material; never commit)
+.release-keys/

@@ -2,6 +2,24 @@
 
 ## 0.9.9 (stabilization)
 
+### Release candidate status (M22A, 2026-12-13)
+
+This is the release candidate for the private beta. It carries the stabilization
+fixes below plus the work landed after them: group parties (per-peer call mesh,
+capacity-gated cameras), the phone companion (control-only), advanced media
+(supervised `avconvert` jobs, room-wide rendition switching, runtime quality
+sampling), real-player subtitle/audio track enumeration, and the M21B performance
+certification. It is **not** a public release: macOS builds are not notarized and
+Windows builds are not signed, and the two-device/browser acceptance rows are
+still blocked on hardware and accounts.
+
+- Aggregated third-party notices now ship inside the app (MP-064).
+- What is verified, partial or unsupported at this exact commit — and the verdict
+  for each surface — is `docs/M22A_REPORT.md`. Read it before handing this build to
+  anyone.
+- Updating is manual: verify the download against `SHA256SUMS` and the signed
+  manifest, replace the app, keep the old bundle until the new one plays.
+
 The stabilization pass between v0.9.8 and the first beta. Everything here is a
 correctness, integrity or honesty fix — there are no new features, and no
 experimental work. The Shared Movie Experience remains gated off exactly as

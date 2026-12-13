@@ -75,6 +75,36 @@ shown live. A drift under ~250 ms is inside the target; the host pauses when the
 guest's buffer runs low, and corrections are logged in the panel. If every
 correction fails, the network is the cause — check the connection state first.
 
+## A quality switch did not happen
+
+A rendition switch is refused rather than half-applied: a guest without the file, a
+timeout, or a host that could not open the encoded file aborts the switch and the
+room keeps the original film at the same position. Reasons appear as
+`MP-RENDITION-*` codes. Check that the encoded file still exists on the host, that
+the fingerprint of the source has not changed (re-encode if it has), and that every
+guest is reachable. Nothing is lost by the refusal — press play and try again or stay
+on the current rendition.
+
+## The phone shows "Offline" or commands do nothing
+
+- A revoked or expired pairing is enforced on the next command; re-pair from
+  Settings → Mobile companion. A command started before a re-pair cannot touch the
+  new pairing's controls.
+- The phone must be on the same tailnet as the desktop, and the desktop must be
+  running. Backgrounding the phone stops polls; returning to the foreground
+  refreshes in place.
+- "Pending" means the desktop has not confirmed — the phone shows what the room
+  reports, not what it asked for.
+
+## Group call: voice works, no camera tiles
+
+Camera tiles are gated on measured capacity: the uplink and the film's bitrate have
+to leave room (`ADR-0008`). A third or fourth participant can therefore sit in a
+voice-only call by design. If capacity is reported but the camera never starts,
+check the camera permission and that no other app holds the device; muting or
+disabling the camera from the roster applies to every connection, and turning it
+back on renegotiates once rather than per peer.
+
 ## Upgrading from an older version
 
 Installing a newer build over an older one keeps preferences, watchlist and

@@ -66,6 +66,29 @@ from another key.
 
 ## Key management
 
+The release keypair was generated on 2026-12-13 for the M22A candidate. Its public
+half is committed at `docs/release-public-key.pem`; its private half is **not in the
+repository** and never will be.
+
+```
+fingerprint (SHA-256 of the SPKI DER): f4ef9d489b172f3a2a60a79eaaa74784eb6b0cba5efe4189e5f78490f412f2e9
+```
+
+**Owner custody (one action).** The private key file is at
+`.release-keys/release-signing-key.pem` in the owner's working copy — mode 0600 and
+ignored by Git (`.release-keys/` in `.gitignore`). Move it into the owner's secret
+store (1Password/Vault) and into the repository secret `RELEASE_SIGNING_KEY`
+(Settings → Secrets and variables → Actions), then delete the workspace copy:
+
+```bash
+mv .release-keys/release-signing-key.pem ~/path/to/secure/store/
+rmdir .release-keys 2>/dev/null || true
+```
+
+If the key is lost before it reaches the secret store, do not reuse the committed
+public key: regenerate a pair, replace `docs/release-public-key.pem` in the same
+commit as this document's fingerprint, and state the rotation in the release notes.
+
 Generate a keypair once, on a machine you control:
 
 ```bash
@@ -78,6 +101,10 @@ node scripts/release/manifest.mjs keygen --out ./release-keys
 - `release-keys/release-public-key.pem` → commit as
   `docs/release-public-key.pem`. The `release-integrity` job verifies with this
   file before uploading, so a manifest signed by any other key fails the job.
+
+The M22A candidate manifest and `SHA256SUMS` were produced and verified locally
+with this key; the exact hashes are in `docs/M22A_REPORT.md`. The artifact is not
+published, and no key material appears in any commit or log.
 
 The private key is only as safe as the machine and the secret store; it is not
 hardware-backed. Treat a lost key as a rotation, not a disaster: generate a new

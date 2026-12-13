@@ -73,7 +73,14 @@ superficially wired or unverified; it is not a rewrite and not an expansion.
 | **M18** | Test-media generator must reproduce the committed fixture (MP-009) | DONE | `fixture_properties::the_generator_declares_the_frame_rate_of_the_committed_fixture` (red at 15 fps, green at 30) |
 | **M19** | Full repository gates on the final tree | DONE for this batch — results in `BATCH15_REPORT.md` | fmt, clippy, serialized `cargo test`, vitest, tsc, eslint, `npm run build` |
 | **M20** | Tracker refresh, batch report, coherent commits, push | DONE for this batch | commits on `integration/m0a-baseline` |
-| **M21/M22** | Remaining closure scope (owner-defined, not started) | NOT STARTED | — |
+| **M19A** | Repository gates, serial-suite honesty, episodic transition fix | DONE | `docs/M19A_REPORT.md`; four defects fixed, transition gate now covered |
+| **M19B** | Readiness, roster, reconnect and capacity provenance | DONE | `docs/M19B_REPORT.md`; N-ary readiness names every blocker; buffering matched by device id (FF67ADB follow-up) |
+| **M19C** | Group voice/video as a per-peer mesh | IMPLEMENTED, AUTOMATED-ONLY | `src/call/peerMesh.ts`; 15 roster render tests and mesh unit tests; no real multi-device call |
+| **M20A** | Mobile companion production integration | IMPLEMENTED, AUTOMATED-ONLY | `docs/M20A_REPORT.md`; shipped `app.js` driven on a synthetic DOM; no physical phone |
+| **M20B** | Advanced media execution: supervised `avconvert` job, room-wide rendition switch, runtime quality samples | IMPLEMENTED, AUTOMATED-ONLY | `src-tauri/src/media/encode.rs`, `playback/rendition.rs`, `app_runtime/rendition_switch.rs`; MP-QUALITY-007 removed |
+| **M21A** | Real installed application and multi-device acceptance | BLOCKED (physical rows) | `docs/M21A_REPORT.md`; frozen `.app` verified, every two-device/browser row recorded BLOCKED |
+| **M21B** | Whole-application performance certification and final security review | DONE (software pixel path) | `docs/M21B_REPORT.md`; budgets asserted, 180-minute soak row |
+| **M22A** | Release-candidate closure: artifact, integrity, notices, docs, git | DONE, with named external blockers | `docs/M22A_REPORT.md` |
 
 Items that remain owner decisions or physical gaps are not closed by this
 cycle: MP-011 (telemetry control), MP-013 (Provider Shared sign-off), MP-020 /

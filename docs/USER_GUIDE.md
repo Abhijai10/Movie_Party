@@ -7,10 +7,12 @@ account, no server in the middle and nothing to subscribe to.
 ## Before the first party
 
 1. **Install Movie Party** from the release page. macOS: open the DMG and drag the
-   app to Applications. Windows: run the `-setup.exe`. The build is unsigned, so
+   app to Applications (the M22A candidate ships as a zip — unzip it into
+   Applications). Windows: run the `-setup.exe`. The build is unsigned, so
    macOS asks for confirmation the first time (right-click → Open, or System
    Settings → Privacy & Security → Open Anyway). Never disable Gatekeeper or
-   Windows Defender to run it.
+   Windows Defender to run it. Check the SHA-256 first
+   (`docs/RELEASE_INTEGRITY.md`).
 2. **Install Tailscale** on both devices and sign in to the same tailnet (or share
    a device). Movie Party cannot reach another machine without it. Settings →
    Connection shows whether the two devices can see each other.
@@ -51,6 +53,27 @@ for what has actually been observed per provider.
 - Friend invitations and room invitations are different things: one is a standing
   relationship, the other is a room that ends.
 
+## Watch with a group
+
+The same flow seats more than two people over the tailnet: every member is
+identified by device, joins through the ready check, and follows the host. Voice
+is the baseline. Camera tiles appear only when the measured uplink and the film's
+bitrate allow them (`ADR-0008`), and the group roster (top of the cinema) shows who
+is present, who is still readying and who is buffering. Mute, camera off, device
+change and privacy/ghost mode apply to every member's connection at once. A guest
+never sees the host-only Remove action; the host removes one member by device, and
+that member's connection is closed without disturbing the rest.
+
+## Your phone as a remote
+
+Settings → Mobile companion shows a pairing code and a LAN/tailnet address. Open it
+on a phone on the same tailnet, enter the code, and the phone becomes a control
+surface: room status, play/pause/seek, chat and reactions, watchlist and schedule
+controls for what you were granted, and a Revoke button for the desktop side.
+Opening the page again refreshes in place; a phone that was revoked stops being
+able to send commands immediately. The phone does not play the movie — it is a
+remote, and it says so.
+
 ## While watching
 
 - Chat, reactions and (if both allow it) a call sit in the cinema overlay. Controls
@@ -59,6 +82,31 @@ for what has actually been observed per provider.
   respected.
 - **Alt+D** opens the diagnostics panel: position, estimated drift, round-trip time,
   buffer ahead and correction count — numbers only, nothing personal.
+
+## Subtitles, audio tracks and quality
+
+- Subtitles: pick an embedded track or load an external `.srt`/`.sub`/`.vtt` file from
+  the track menu; timing offset and size are per-device playback preferences
+  (`Personalization`), so your guest's settings never change yours.
+- Audio: the track menu lists what the file actually carries. Switching is applied
+  to the local player and follows the room; audio description tracks are labelled.
+- Quality: the quality panel offers a tier only when a usable rendition exists for
+  it. Choosing one is a room-wide transaction: the host opens the encoded file, each
+  guest fetches and verifies it, and everybody rejoins at the captured position. A
+  refusal, timeout or failed open keeps the original session — nobody is left
+  watching a different file.
+- Transcoding is opt-in and consent-gated: it encodes into a new file beside the
+  source, never overwrites the original, is cancellable, and is refused when the
+  source fingerprint changed. Adaptive quality is off by default; measurements come
+  from the player, not only from an open panel.
+
+## Checking the build and updating
+
+Settings → About shows the version and the exact commit this binary was built from;
+**Alt+D** repeats it in diagnostics. There is no automatic updater: to update, verify
+and install the new build the same way as the first time (your data and database
+migrate in place). Keep the previous app bundle until the new one has played
+something, so you can go back.
 
 ## Scheduling
 

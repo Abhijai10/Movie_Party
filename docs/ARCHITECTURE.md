@@ -44,6 +44,36 @@ and accept commands; they never invent a position. Where a player cannot do
 something (rate, seekable ranges, capture), the contract says `Unsupported` rather
 than simulating it.
 
+## Group calls, rendition switching and the companion (M19C–M20B)
+
+Three subsystems added after the two-person cinema share the same authority rule:
+
+- **`src/call/peerMesh.ts`** (frontend) keeps one `RTCPeerConnection` and one remote
+  stream per authorised member; the local microphone/camera is captured once and
+  shared through per-peer senders. Offers, answers and ICE are addressed per peer id,
+  duplicate and stale-generation messages are dropped, glare is resolved by the
+  deterministic tie-break, and a failed pair is renegotiated without touching the
+  others. Leaving closes every connection and stops every local track. Camera
+  startup is gated on measured capacity (ADR-0008); voice is the baseline.
+- **`src-tauri/src/playback/rendition.rs` + `app_runtime/rendition_switch.rs`** make
+  a quality change one room transaction: prepare on every device, commit at the
+  captured position, abort on refusal/timeout with the original session intact. The
+  switch id is the dedupe key, so a late reply or a stale abort cannot move the
+  wrong room. Adaptive quality stays opt-in, and samples are drained from the player
+  loop rather than only while a settings panel is open.
+- **`src-tauri/src/media/encode.rs`** drives the OS `avconvert` encoder as a
+  supervised subprocess: consent, source fingerprint, safe output path (never the
+  original), cancellation, timeout, disk quota, progress and an output that libmpv
+  must decode before it is offered.
+
+The phone companion is the same rule from the other side:
+`src-tauri/mobile-web/app.js` is a control surface that only displays what the
+authoritative runtime answers. Pairing creates a device credential with a capability
+set; the page never receives media, invitation codes or desktop-private fields, and
+revocation is enforced on the next command. A poll that started before a newer state
+arrived cannot overwrite it, and a command from an older pairing cannot apply to a
+newer one.
+
 ## Boundaries
 
 - **UI ↔ core**: Tauri commands in, serialised events out. Long-running work is

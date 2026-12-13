@@ -371,3 +371,63 @@ gh release view <tag> --json body --jq '.body' | head -20
 
 If a leg fails after the build succeeded (e.g. a transient `Error saving asset` on upload), re-run only
 the failed job — `gh run rerun <run-id> --failed` — rather than re-dispatching the whole workflow.
+
+---
+
+## 7. Release-candidate packaging (M22A)
+
+The M22A candidate is built **from the exact release commit, on this Mac**, and then verified
+locally. Nothing is published. The steps below are the ones that were run; the results, hashes and
+what was blocked are in `docs/M22A_REPORT.md`.
+
+```bash
+# 0. The tree the artifact comes from. The SHA this prints is baked into the
+#    binary by src-tauri/build.rs and shown in Settings → About → Build.
+git rev-parse HEAD && git status --porcelain   # must be empty
+
+# 1. Frontend and lockstep checks
+pnpm install --frozen-lockfile   # lockfile must match
+pnpm build                       # tsc + vite → dist/
+npx tsc --noEmit
+npx vitest run
+
+# 2. Notices must be current before they are bundled
+node scripts/release/generate-notices.mjs --check
+
+# 3. The macOS bundle (no DMG: hdiutil is blocked in the agent sandbox)
+npx tauri build --bundles app
+
+# 4. What "verified bundle" means — all of these are checked, not assumed
+test -f "src-tauri/target/release/bundle/macos/Movie Party.app/Contents/Resources/mpv_runtime/libmpv.dylib"
+test -f "src-tauri/target/release/bundle/macos/Movie Party.app/Contents/Resources/third-party/THIRD_PARTY_NOTICES.md"
+codesign -dv "src-tauri/target/release/bundle/macos/Movie Party.app" 2>&1   # adhoc signature
+/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
+  "src-tauri/target/release/bundle/macos/Movie Party.app/Contents/Info.plist"
+
+# 5. Artifact + checksums + signed manifest
+ditto -c -k --sequesterRsrc --keepParent "src-tauri/target/release/bundle/macos/Movie Party.app" \
+  "dist/Movie-Party-0.9.9-macos-aarch64.app.zip"
+(cd dist && shasum -a 256 *.zip > SHA256SUMS)
+node scripts/release/manifest.mjs create --version 0.9.9 \
+  --artifact macos-aarch64:dist/Movie-Party-0.9.9-macos-aarch64.app.zip \
+  --out dist --key "$MOVIE_PARTY_RELEASE_KEY" --channel beta
+node scripts/release/manifest.mjs verify --manifest dist/release-manifest.json \
+  --signature dist/release-manifest.sig --public-key docs/release-public-key.pem \
+  --assets dist
+```
+
+The signing key is owner-managed: it lives outside the repository (default
+`~/.movie-party-release-keys/release-signing-key.pem`, mode 600) and is passed as a path, never
+printed. The matching public key is committed at `docs/release-public-key.pem`; `fingerprint` prints
+its SPKI digest so a user can compare it with `RELEASE_INTEGRITY.md`. Rotating the key means
+regenerating the pair, replacing the public key in the same commit as the doc update, and signing the
+next manifest with the new key — old manifests then fail verification, which is the point.
+
+### What cannot be done from this machine
+
+| Step | Why | How to do it |
+| --- | --- | --- |
+| Windows x64 installer at this SHA | macOS-only host; NSIS cross-build is unsupported by Tauri | `gh workflow run rc-build.yml --ref <sha>` (needs `GITHUB_TOKEN`) |
+| DMG | `hdiutil` is denied by the OS sandbox | `release.yml` on Actions, or run the same `npx tauri build` on an unsandboxed Mac |
+| CI/RC runs at this SHA | The workspace has no GitHub token | Push, then `gh workflow run ci.yml --ref integration/m0a-baseline` and `rc-build.yml` with the same ref, and read the run for that SHA |
+| Installed-app acceptance | Installing into `/Applications` and launching the packaged app are blocked by this project's testing rule (Keychain/browser rule) unless the owner explicitly authorizes the install and launch | Owner-run install from the verified zip, using `docs/RELEASE_INTEGRITY.md` and the rollback note in `docs/M22A_REPORT.md` |

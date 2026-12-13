@@ -1,39 +1,55 @@
-# Known limitations (V1 release candidate)
+# Known limitations (V1 release candidate, M22A)
 
 Written for the person deciding whether to hand this build to a beta tester. Each
 line is a limitation we can point at in the code or in the tracking documents — not
-a bug list, and not a promise that it will be fixed in V1.
+a bug list, and not a promise that it will be fixed in V1. The release decision and
+per-surface verdicts are in `docs/M22A_REPORT.md`.
 
 ## Distribution and update
 
-- **No automatic updater.** Nothing downloads or replaces the executable. Updates
-  are manual downloads checked against a signed manifest
-  (`docs/RELEASE_INTEGRITY.md`).
+- **No automatic updater, by design.** Nothing downloads or replaces the executable.
+  Updates are manual downloads checked against a signed release manifest and a
+  SHA-256 file (`docs/RELEASE_INTEGRITY.md`); the app never phones home for a
+  version. An unsigned auto-updater is deliberately not implemented.
 - **No macOS notarization and no Windows Authenticode signature.** There are no
-  Apple Developer ID or Windows signing credentials for this project. The first
-  launch needs an explicit user confirmation; that is expected, not damage.
-- **No aggregated third-party licence bundle for crates and npm packages yet**
-  (`docs/LICENCE_NOTICES.md`).
-- **TMDB attribution is in the README, not in the app UI** (MP-066).
+  Apple Developer ID or Windows code-signing credentials for this project. The
+  first launch needs an explicit user confirmation; that is expected, not damage.
+  The private-beta artifacts carry an ad-hoc macOS signature and no Windows
+  signature. Installing the Windows build requires SmartScreen's *More info → Run
+  anyway*; macOS requires right-click → Open once (or the documented `xattr`
+  removal of the quarantine flag). Do not disable Gatekeeper or Defender
+  system-wide.
+- **No DMG on this machine.** `hdiutil` is blocked inside the agent sandbox, so the
+  M22A candidate is distributed as a zipped `.app` plus checksums; the DMG is built
+  by `release.yml` on GitHub Actions. Installing from the zip means unzipping into
+  `/Applications` — the same bundle, without the disk-image step.
+- **The Windows candidate was not rebuilt at the M22A commit.** This machine is
+  macOS-only and the GitHub token needed to dispatch `rc-build.yml` is not
+  present, so the Windows installer for the final SHA is a CI step, not a local
+  artifact. Treat Windows as built-by-CI-but-unverified for this candidate.
 
 ## Platforms
 
 - **Windows installers are built, never exercised.** No human has installed or run
-  a Windows build of this version. Treat Windows as untested by the V1 candidate.
-- **Apple Silicon only.** No Intel macOS build and no Linux build.
+  a Windows build of this version at any SHA. Treat Windows as untested.
+- **Apple Silicon only.** No Intel macOS build and no Linux build; no `x86_64`
+  libmpv runtime is staged.
 - **Safari support is private beta** and needs Xcode to build the containing app.
+  The handler's two compile errors were fixed in M21, but the containing app has
+  not been built on this machine and no provider page has been driven through it.
 
 ## The core promise
 
-- **Two-machine playback has not been observed** in this milestone's candidate. The
-  pipeline is tested on loopback and with real media on one machine
-  (`docs/M2B_TWO_DEVICE_PROCEDURE.md` is the script for the real run); until two
+- **Two-machine playback has not been observed at this SHA.** The pipeline is
+  tested on loopback and with real media and a real libmpv surface on one machine
+  (`docs/M2B_TWO_DEVICE_PROCEDURE.md` is the script for the real run). Until two
   people run it, "synchronized cinema" is automated-test evidence, not field
-  evidence.
-- **Provider playback is not verified against real accounts.** Netflix, Prime Video
-  and JioHotstar adapters exist with automated coverage; no real provider page has
-  been loaded end to end (S1–S16 BLOCKED). Only the YouTube path was live-verified,
-  on one machine, in October.
+  evidence. The M21A acceptance rows are recorded BLOCKED for that reason.
+- **Provider playback is not verified against real accounts** at this SHA. Netflix,
+  Prime Video and JioHotstar adapters exist with automated coverage; the ten-scenario
+  generic browser matrix is `#[ignore]`d because it needs a browser this project's
+  testing rule forbids launching on the owner's Mac. The last live YouTube check
+  predates this candidate.
 - **No universal provider support.** A generic link is handled deliberately
   narrowly: one visible tab, refusal rather than guessing, no catalogue-vs-error
   inference (`docs/tracking/COMPATIBILITY_MATRIX.md`).
@@ -45,8 +61,11 @@ a bug list, and not a promise that it will be fixed in V1.
 - **No offline delivery.** A message, invitation or reminder reaches the other
   person only when both devices are reachable; the UI says "pending" rather than
   "sent".
-- **No hosted notifications, relay or cloud backend.** Any feature that would need
-  one is out of scope for V1.
+- **No hosted notifications, relay, TURN or cloud backend.** Group calls are a
+  peer mesh over the tailnet; there is no relay, so a pair that cannot reach each
+  other directly cannot call.
+- **Group video is capacity-gated.** Camera tiles appear only when the measured
+  uplink and the movie bitrate allow them (ADR-0008); voice is the baseline.
 
 ## Behaviour you may notice
 
@@ -56,6 +75,10 @@ a bug list, and not a promise that it will be fixed in V1.
   and rate instead of pretending.
 - A downgrade is unsupported: a newer database may have columns an older build does
   not understand.
+- **The phone companion is control-only.** It shows room status, play/pause/seek,
+  chat, reactions, watchlist and schedule controls; it does not play the movie.
+  Pairing is per-device and revocable, and revocation takes effect on the next
+  command.
 
 ## Performance evidence and its environment
 
@@ -77,5 +100,6 @@ a bug list, and not a promise that it will be fixed in V1.
 
 The issue register (`docs/tracking/ISSUE_REGISTER.md`) and the physical validation
 matrix (`docs/tracking/PHYSICAL_VALIDATION_MATRIX.md`) list every row that is still
-`UNVERIFIED` or `BLOCKED`, with the reason. The V1 verdict in
-`docs/M11B_REPORT.md` is conditional for exactly those reasons.
+`UNVERIFIED` or `BLOCKED`, with the reason. The release verdict in
+`docs/M22A_REPORT.md` separates what is verified at this commit from what is
+carried by earlier evidence and from what no run here could establish.
