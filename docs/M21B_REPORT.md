@@ -86,7 +86,26 @@ network/range path (covered by the M18/M19 range suites), not for these rows.
 `plays_representative_media_within_budget` extended run (`MP_PERF_SOAK_MINUTES`
 variant `sustained_playback_is_bounded`, ignored by default): 180 minutes of
 continuous 1080p30 playback with RSS-drift and CPU-quartile assertions.
-Result: <!-- SOAK-RESULT -->
+Result: **PASS, informational (2026-12-13).** `sustained_playback_is_bounded` ran
+10,801.26 s (180.0 min) and finished `ok` — 1 passed, 0 failed, exit 0, in a fresh
+whole run from 16:43:21 to 19:43:21 IST. Numbers: 88,081 samples; RSS first-quarter
+p50 122 MB, last-quarter p50 105 MB, **growth −17 MB** (150 MB bound, asserted and
+passed); CPU 63 % of one core; RSS peak 145 MB, median 107 MB; `vf_fps_p50` 30.0;
+delivered 22.5 fps steady; 76 frame drops total, 74 steady, **0 decoder drops**;
+render 35,491 µs / display 277 µs p50; `cache_s_p10` 1.00 s; A/V drift `NaN`
+(no audio device — same limit as the M17 rows).
+
+Caveats, stated plainly: the run used `MP_PERF_SOAK_STRICT=0`, so the harness
+logged "budgets not asserted (informational run)" — only the RSS bound and the
+sample floor were asserted. The clip is 30.0 s of 1080p30, so three hours is 360
+loop restarts, and drop accounting is the loop-restart branch. Delivered 22.5 of
+30 fps with 35.5 ms render against a 33.3 ms frame period is **below the ≥ 27 fps
+delivery gate strict mode asserts**, so this run certifies endurance, RSS
+stability and cache health, not throughput; the quiet-machine 1080p30 figure
+(28.6 fps, *Playback performance*) stays the performance claim. An earlier attempt
+was interrupted at 16:28:27 IST and its three automatic restarts failed because
+macOS had cleared `/tmp/mp-perf/hd30.mp4`; the fixture was regenerated and the job
+re-run from scratch, and the numbers above are that run's.
 
 ## Transfer throughput, reconnect, buffer health
 

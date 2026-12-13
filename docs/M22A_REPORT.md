@@ -246,7 +246,12 @@ single-machine components, 13 PARTIALLY IMPLEMENTED, 8 BLOCKED, 1 UNSUPPORTED,
 
 **Result: PASS (informational).** `sustained_playback_is_bounded` ran
 10,801.26 s (180.0 min) from 16:43:21 IST and finished `ok` — 1 passed, 0 failed,
-exit 0, no restarts. Final line from the harness:
+exit 0. This is a fresh whole run, not a resumed one: the job was interrupted at
+16:28:27 IST and its three automatic restarts failed with `MP_PERF_MEDIA points
+at "/tmp/mp-perf/hd30.mp4", which is not a file` because macOS had cleared the
+temporary fixture; after the fixture was regenerated the job ran again from
+16:43:21 to 19:43:21 IST and the numbers below are that run's. Final line from
+the harness:
 
 | | |
 | --- | --- |
@@ -258,13 +263,21 @@ exit 0, no restarts. Final line from the harness:
 | A/V drift | `NaN` — not measurable on this machine (no audio output device; same limit as the M17 audio rows) |
 
 The run used `MP_PERF_SOAK_STRICT=0`, so the harness logged "budgets not
-asserted (informational run)": it shows the player kept delivering for three
-hours with no decoder failure and no cache starvation, and it does **not**
-certify a performance budget. Two short foreground builds (~24 s total) ran on
-this machine inside the window; they are the only non-playback load in it.
+asserted (informational run)". Two assertions outside the budget block did run
+and passed: 88,081 samples against a floor of 100, and RSS growth **−17 MB**
+against a 150 MB leak bound — no leak over three hours. What the run does not
+certify is throughput. The certified clip is 30.0 s long, so three hours of it is
+360 loop restarts; steady delivery measured **22.5 of 30 fps (75 %)**, with
+render cost 35.5 ms against a 33.3 ms frame period, which is below the ≥ 27 fps
+delivery gate that strict mode asserts. That figure is the loaded-machine
+software-surface number already recorded in `docs/M21B_REPORT.md` (*Playback
+performance*) and `docs/KNOWN_LIMITATIONS.md`; the quiet-machine 1080p30
+measurement (28.6 fps) remains the claim. No other foreground work was run by
+this session inside the window, but the machine is shared and its load during
+the window is not recorded.
 
-(The 180-minute `sustained_playback_is_bounded` harness run; the row is now
-filled — §12.)
+The same result is carried into `docs/M21B_REPORT.md` (*Multi-hour session*),
+which held the placeholder until this run finished.
 
 ## 11. Verdicts
 
