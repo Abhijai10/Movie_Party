@@ -19,8 +19,9 @@
 //! by eye. They are deliberately loose enough for an 8-core / 8 GB Mac running
 //! software rendering, and every number that produced them is printed.
 //! `MP_PERF_ASSERT_BUDGETS=0` runs the same measurement with budgets printed
-//! and not asserted, for a strict-path run on a day the machine carries
-//! unrelated load; the default stays asserted.
+//! and not asserted, for a measurement pass on a day the machine carries
+//! unrelated load; the default stays asserted. No environment switch relaxes a
+//! budget: a measurement-only run is a diagnostic reading, never acceptance.
 //!
 //! Media is supplied with `MP_PERF_MEDIA` (generate one with
 //! `./scripts/make-test-media-macos.sh /tmp/hd.mp4 30 --width 1920 --height 1080
@@ -550,38 +551,86 @@ fn summarize_with(label: &str, session: &Session, assert_budgets: bool) {
             drop_ratio * 100.0
         );
     }
-    // Delivery is asserted against the source rate only while the renderer has
-    // headroom. Once one frame costs the whole frame period, no loop can deliver
-    // the source rate, and the honest gate is that delivery keeps up with what
-    // the measured render cost allows: a loop that sleeps on top of a saturated
-    // renderer still fails here, which is what MP-116 was.
-    if session.frame_render_us < frame_period_us * 0.9 {
-        assert!(
-            steady_delivered_fps >= expected_fps * 0.9,
-            "the host received {:.1} fps in steady state for {:.0} fps media",
-            steady_delivered_fps,
-            expected_fps
-        );
-    } else {
+    // Delivery is acceptance, not a diagnostic: the host must receive 90% of the
+    // source rate in steady state, always — on a quiet machine and on one whose
+    // ambient load saturates the software renderer alike. The measured render
+    // cost is printed beside a failure for diagnosis, and a render-bound run adds
+    // a ceiling note, but neither relaxes the gate: a loaded machine is a
+    // machine reading, and calling it a pass would hide a real delivery defect.
+    // The MP-116 regression (a fixed 30 ms sleep per frame) fails here.
+    assert!(
+        steady_delivered_fps >= expected_fps * 0.9,
+        "the host received {:.1} fps in steady state for {:.0} fps media (render {:.0} us/frame, {:.0}% of the {:.0} us frame period)",
+        steady_delivered_fps,
+        expected_fps,
+        session.frame_render_us,
+        session.frame_render_us / frame_period_us * 100.0,
+        frame_period_us
+    );
+    if session.frame_render_us >= frame_period_us * 0.9 {
         let render_ceiling_fps =
             1e6 / (session.frame_render_us + session.frame_display_us).max(1.0);
-        assert!(
-            steady_delivered_fps >= render_ceiling_fps * 0.75,
-            "the host received {:.1} fps in steady state, below the {:.1} fps the measured {:.0} us/frame render cost allows",
-            steady_delivered_fps,
-            render_ceiling_fps * 0.75,
-            session.frame_render_us
-        );
         eprintln!(
-            "PERF[{label}] note: render {:.0} us/frame is {:.0}% of the {:.0} us frame period; delivery {:.1} fps gated against the {:.1} fps render ceiling, not the {:.0} fps source",
+            "PERF[{label}] note: render {:.0} us/frame is {:.0}% of the {:.0} us frame period; measured render ceiling {:.1} fps (diagnostic only — delivery is still gated at the fixed 90% of the {:.0} fps source)",
             session.frame_render_us,
             session.frame_render_us / frame_period_us * 100.0,
             frame_period_us,
-            steady_delivered_fps,
             render_ceiling_fps,
             expected_fps
         );
     }
+}
+
+/// A session that never opened a player: the fields are set so the delivery gate
+/// can be exercised on its own. `steady_delivered_fps` is produced from the frame
+/// counters, so the gate sees exactly that rate.
+fn synthetic_session(steady_delivered_fps: f64, frame_render_us: f64) -> Session {
+    let window_s = 20.0;
+    let frames = (steady_delivered_fps * window_s).round() as u64;
+    let sample = |at_s: f64, frames_to_host: u64| Sample {
+        at: Duration::from_secs_f64(at_s),
+        position_ms: Some(at_s * 1000.0),
+        audio_pts: None,
+        video_pts: None,
+        dropped: Some(0.0),
+        decoder_dropped: Some(0.0),
+        vf_fps: Some(30.0),
+        cache_duration: Some(1.0),
+        cache_speed: Some(150_000.0),
+        rss_kb: Some(132 * 1024),
+        cpu_seconds: at_s * 0.52,
+        frames_to_host,
+    };
+    Session {
+        samples: vec![sample(1.0, 0), sample(1.0 + window_s, frames)],
+        startup_ms: 900.0,
+        open_ms: 0.0,
+        attach_ms: 860.0,
+        source_fps: Some(30.0),
+        width: Some(1920.0),
+        height: Some(1080.0),
+        seconds: window_s,
+        loop_count: 0,
+        frame_render_us,
+        frame_display_us: 300.0,
+    }
+}
+
+/// Delivery is gated at a fixed 90% of the source rate. This is the loaded-machine
+/// reading that the transient render-ceiling branch (0d5a879) accepted as a pass:
+/// 12.5 fps delivered for 30 fps media with one frame costing 78,599 us, 236% of
+/// the 33,333 us frame period. Restoring the fixed gate must make it fail.
+#[test]
+#[should_panic(expected = "in steady state for 30 fps media")]
+fn a_render_bound_session_still_has_to_deliver_ninety_percent_of_source() {
+    summarize_with("gate-regression", &synthetic_session(12.5, 78_599.0), true);
+}
+
+/// The same fixed gate must stay green on the quiet-machine reading (30.0 fps,
+/// 17,200 us/frame p50), so restoring it is not stricter than acceptance was.
+#[test]
+fn the_quiet_machine_reading_clears_the_same_fixed_gate() {
+    summarize_with("gate-quiet", &synthetic_session(30.0, 17_200.0), true);
 }
 
 fn media_path() -> Option<PathBuf> {
