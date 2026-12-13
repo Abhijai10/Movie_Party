@@ -134,6 +134,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             playback::commands::playback_advanced_snapshot,
             playback::commands::note_playback_advanced_source,
+            playback::commands::sample_playback_quality,
             playback::commands::set_playback_quality_mode,
             playback::commands::set_playback_quality_tier,
             playback::commands::set_playback_subtitle_style,

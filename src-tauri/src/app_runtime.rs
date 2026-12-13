@@ -99,6 +99,83 @@ impl SnapshotSink for TauriSink {
 
 // ── Snapshots (TS-visible; do not change fields without updating TS types) ─────
 
+/// Trusted inputs for the M15 advanced surfaces (M20B).
+///
+/// Built by [`AppRuntime::advanced_context`] from the same snapshot the UI
+/// renders. Nothing here is a command parameter, so no frontend can assert a
+/// role, a lifecycle or a media identity the runtime does not hold.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdvancedContext {
+    pub is_host: bool,
+    pub adapter: playback::AdapterKind,
+    pub lifecycle: playback::PlaybackLifecycle,
+    pub playing: bool,
+    pub room_state: String,
+    pub room_id: Option<String>,
+    pub session_generation: u64,
+    pub media_id: Option<String>,
+    pub media_fingerprint: Option<String>,
+    pub media_size: Option<u64>,
+    pub media_path: Option<String>,
+    /// What libmpv reports for the loaded file; `None` until it is decoded.
+    pub source_height: Option<u32>,
+    /// A provider page (Chrome/YouTube/generic) owns the picture, so local
+    /// media operations such as sharing and transcoding do not apply.
+    pub provider_backed: bool,
+    pub transfer_active: bool,
+    pub goodput_bps: u64,
+    pub buffer_ahead_ms: Option<u64>,
+    /// Frames libmpv dropped, when it counts them.
+    pub dropped_frames: Option<u64>,
+}
+
+/// One measured reading of the live pipeline, before the runtime turns it into
+/// a [`crate::media::quality::QualitySample`] (M20B).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiveQualityReading {
+    pub delivered_bitrate_bps: u64,
+    pub available_goodput_bps: u64,
+    pub decode_cpu_percent: f32,
+    /// `dropped_frames()` is cumulative; the delta is the sample's value.
+    pub cumulative_dropped_frames: Option<u64>,
+    pub buffered_ahead_ms: u64,
+    pub drift_ms: i64,
+    pub at_ms: u64,
+}
+
+/// A rendition the host is allowed to build (M20B). Holds the fully planned
+/// job; running it is the caller's step, so nothing is spawned until the UI
+/// has a cancellable job.
+#[derive(Debug, Clone)]
+pub struct PreparedRendition {
+    pub tier: crate::media::quality::QualityTier,
+    /// The source's media id: a rendition for any other file is discarded.
+    pub media_id: String,
+    /// The height this preset really produces.
+    pub height: u32,
+    pub source_height: u32,
+    pub request: crate::media::encode::EncodeRequest,
+}
+
+/// What the room is playing after a rendition was switched in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenditionSwitch {
+    pub tier: crate::media::quality::QualityTier,
+    pub media_id: String,
+    pub height: u32,
+    pub duration_ms: u64,
+    pub encoder: String,
+}
+
+/// Whether the floating PiP window the OS is showing exists right now.
+///
+/// This is the only state the UI reports as "PiP active"; a window the person
+/// closed by hand is gone from the manager, so nothing can claim otherwise.
+pub fn pip_window_is_open(app: &tauri::AppHandle) -> bool {
+    use tauri::Manager;
+    app.get_webview_window("pip").is_some()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSnapshot {
@@ -8404,6 +8481,339 @@ impl AppRuntime {
         self.lock().player.is_some()
     }
 
+    /// The trusted inputs the M15 advanced surfaces run on (M20B).
+    ///
+    /// Everything here comes from the authoritative runtime — the same values
+    /// the UI renders — so a command parameter can never claim to be the host,
+    /// to be playing, or to be a different source. Unmeasured values stay
+    /// `None`; no surface may substitute a default for them.
+    pub fn advanced_context(&self) -> AdvancedContext {
+        let snapshot = self.snapshot();
+        let (session_generation, media_id, media_fingerprint, media_size, media_path) = {
+            let state = self.lock();
+            (
+                state.session_generation,
+                state.media.as_ref().map(|media| media.media_id.clone()),
+                state.media.as_ref().map(|media| media.full_hash.clone()),
+                state.media.as_ref().map(|media| media.file_size),
+                state.local_media_path.clone(),
+            )
+        };
+        let player = self.lock().player.clone();
+        let (source_height, dropped_frames) = match player {
+            Some(player) => match player.lock() {
+                Ok(guard) => (guard.video_height(), guard.dropped_frames()),
+                Err(_) => (None, None),
+            },
+            None => (None, None),
+        };
+        let goodput_bps = snapshot
+            .transfer
+            .as_ref()
+            .map(|transfer| transfer.goodput_bps)
+            .unwrap_or(0);
+        AdvancedContext {
+            is_host: snapshot.room.role == "Host",
+            adapter: snapshot.playback.adapter,
+            lifecycle: snapshot.playback.lifecycle,
+            playing: snapshot.playback.lifecycle == playback::PlaybackLifecycle::Playing,
+            room_state: snapshot.room.state.clone(),
+            room_id: snapshot.room.room_id.clone(),
+            session_generation,
+            media_id,
+            media_fingerprint,
+            media_size,
+            media_path,
+            source_height,
+            provider_backed: snapshot.provider.mode != "LOCAL_PERFECT",
+            transfer_active: snapshot.transfer.is_some(),
+            goodput_bps,
+            buffer_ahead_ms: snapshot
+                .transfer
+                .as_ref()
+                .map(|transfer| transfer.buffer_ahead_ms),
+            dropped_frames,
+        }
+    }
+
+    /// M20B: one measured reading of the live pipeline, for adaptive quality.
+    ///
+    /// Every field is read from runtime state or the actual player; nothing is
+    /// accepted from the frontend. Returns `None` when no media is loaded, so
+    /// an idle room never counts as measured evidence.
+    pub fn quality_reading(&self) -> Option<LiveQualityReading> {
+        use std::sync::OnceLock;
+        use std::time::Instant;
+        static START: OnceLock<Instant> = OnceLock::new();
+        let start = START.get_or_init(Instant::now);
+
+        let context = self.advanced_context();
+        context.source_height?;
+        let (delivered_bitrate_bps, drift_ms) = {
+            let state = self.lock();
+            (
+                movie_bitrate_estimate_bps(&state),
+                state.last_estimated_drift_ms,
+            )
+        };
+        Some(LiveQualityReading {
+            delivered_bitrate_bps,
+            available_goodput_bps: context.goodput_bps,
+            decode_cpu_percent: crate::media::quality::process_cpu_percent(),
+            cumulative_dropped_frames: context.dropped_frames,
+            buffered_ahead_ms: context.buffer_ahead_ms.unwrap_or(0),
+            drift_ms,
+            at_ms: start.elapsed().as_millis() as u64,
+        })
+    }
+
+    /// M20B: a rendition switch is refused while anyone else is watching.
+    ///
+    /// Guests fetch chunks by media id from this host's Local Perfect server.
+    /// Swapping the source under them without a room-wide prepare would leave
+    /// their players reading the retired file, so the switch waits for the
+    /// guest-follow protocol instead of silently breaking the party.
+    fn rendition_switch_is_solo(&self) -> bool {
+        let state = self.lock();
+        let occupied = state
+            .peers
+            .iter()
+            .any(|peer| peer.connected && peer.role != "Host");
+        drop(state);
+        !occupied
+    }
+
+    /// Authorize and plan a rendition: host, own local file, consent, encoder,
+    /// real dimensions. Returns the job the caller may run.
+    pub fn prepare_rendition(
+        &self,
+        tier: crate::media::quality::QualityTier,
+        consent_granted: bool,
+    ) -> Result<PreparedRendition, String> {
+        use crate::media::encode::EncodeRequest;
+        use crate::media::transcode::{
+            AvConvertEncoder, TranscodeConsent, TranscodePlanner, TranscodeSource,
+        };
+
+        let context = self.advanced_context();
+        if !context.is_host {
+            return Err(format!(
+                "{} Only the host can change the room's media rendition.",
+                playback::advanced::FAILURE_QUALITY_NOT_HOST
+            ));
+        }
+        if context.provider_backed {
+            return Err(
+                "MP-QUALITY-006 A provider page is playing, so there is no local file to re-encode."
+                    .to_string(),
+            );
+        }
+        let (Some(media_id), Some(fingerprint), Some(path)) = (
+            context.media_id.clone(),
+            context.media_fingerprint.clone(),
+            context.media_path.clone(),
+        ) else {
+            return Err(
+                "MP-QUALITY-003 No local media is loaded, so there is no rendition to build."
+                    .to_string(),
+            );
+        };
+        let Some(source_height) = context.source_height else {
+            return Err(
+                "MP-QUALITY-003 The source dimensions are not measured yet; play it once, then choose a tier."
+                    .to_string(),
+            );
+        };
+        if !self.rendition_switch_is_solo() {
+            return Err(
+                "MP-QUALITY-007 A rendition switch while guests are attached is not supported yet; the room keeps the original file."
+                    .to_string(),
+            );
+        }
+        if !consent_granted {
+            return Err(
+                "MP-TRANSCODE-001 Confirm sharing this film with the room before building a lighter rendition."
+                    .to_string(),
+            );
+        }
+
+        let source_path = std::path::PathBuf::from(&path);
+        let scratch = self.cache_dir_for(&media_id)?.join("renditions");
+        let mut planner = TranscodePlanner::new();
+        planner.grant_consent(TranscodeConsent::grant(
+            fingerprint.clone(),
+            tier,
+            crate::media::transcode::now_ms(),
+        ));
+        let source = TranscodeSource::LocalFile {
+            path: source_path.clone(),
+            fingerprint,
+        };
+        let encoder = AvConvertEncoder;
+        let plan = planner
+            .plan(&source, tier, source_height, &encoder, &scratch)
+            .map_err(|error| error.to_string())?;
+        let command = planner
+            .encode_command(&plan, &encoder)
+            .map_err(|error| error.to_string())?;
+        let presets = crate::media::transcode::preset_height(tier);
+        let Some(expected_height) = presets else {
+            return Err(
+                "MP-TRANSCODE-004 This encoder has no preset at that tier; the file plays at original quality."
+                    .to_string(),
+            );
+        };
+        let mut arguments = command.arguments.clone();
+        if !arguments.iter().any(|argument| argument == "--progress") {
+            arguments.push("--progress".to_string());
+        }
+        let expected_quick_fingerprint = crate::media::manifest::quick_fingerprint(&source_path)
+            .map_err(|error| format!("MP-ENCODE-201 {error}"))?;
+        let source_size = std::fs::metadata(&source_path)
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+        Ok(PreparedRendition {
+            tier,
+            media_id,
+            height: expected_height,
+            source_height,
+            request: EncodeRequest {
+                source: source_path,
+                output: plan.output,
+                program: command.program,
+                arguments,
+                expected_quick_fingerprint,
+                source_height,
+                expected_height,
+                timeout: std::time::Duration::from_secs(30 * 60),
+                min_free_bytes: Some(
+                    source_size.saturating_add(crate::media::encode::QUOTA_HEADROOM_BYTES),
+                ),
+            },
+        })
+    }
+
+    /// Put a validated rendition in front of the room at the same playhead.
+    ///
+    /// The switch is one coordinator transaction: capture the position, swap
+    /// the served file and manifest, reopen the host player, seek back to that
+    /// position and resume only if the room was playing. Any failure reopens
+    /// the original at the same position, so a failed switch costs a pause, not
+    /// the session.
+    pub fn apply_rendition(
+        &self,
+        prepared: &PreparedRendition,
+        encoded: &crate::media::encode::EncodedMedia,
+    ) -> Result<RenditionSwitch, String> {
+        let context = self.advanced_context();
+        if !context.is_host || context.media_id.as_deref() != Some(prepared.media_id.as_str()) {
+            let _ = std::fs::remove_file(&encoded.path);
+            return Err(
+                "MP-QUALITY-005 The room's source changed while the rendition was encoding; the original keeps playing."
+                    .to_string(),
+            );
+        }
+        let (position_ms, was_playing, original_path, original_manifest) = {
+            let state = self.lock();
+            (
+                state.player_snapshot.position_ms,
+                state.room_state == RoomState::Playing,
+                state.local_media_path.clone(),
+                state.media.clone(),
+            )
+        };
+        let rendition_manifest = match crate::media::manifest::build_manifest(&encoded.path) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                let _ = std::fs::remove_file(&encoded.path);
+                return Err(format!(
+                    "MP-QUALITY-005 The rendition could not be read back: {error}"
+                ));
+            }
+        };
+        if rendition_manifest.media_id == prepared.media_id {
+            let _ = std::fs::remove_file(&encoded.path);
+            return Err(
+                "MP-QUALITY-005 The rendition resolves to the original file; nothing was switched."
+                    .to_string(),
+            );
+        }
+        let rendition_path = encoded.path.display().to_string();
+        let opened = {
+            let mut state = self.lock();
+            self.pause_for_switch(&mut state);
+            if let Some(handle) = state.served_media.clone() {
+                *handle.lock().unwrap_or_else(|error| error.into_inner()) =
+                    Some(rendition_path.clone());
+            }
+            state.media = Some(rendition_manifest.clone());
+            state.local_media_path = Some(rendition_path.clone());
+            let outcome = Self::open_host_source(&mut state, &encoded.path);
+            if outcome.is_ok() {
+                sync_room_snapshot(&mut state);
+            }
+            outcome.map_err(|error| Self::media_load_error_message(&error))
+        };
+        if let Err(error) = opened {
+            self.restore_original_source(
+                original_path.as_deref(),
+                original_manifest,
+                position_ms,
+                was_playing,
+            );
+            let _ = std::fs::remove_file(&encoded.path);
+            return Err(format!(
+                "MP-QUALITY-005 The rendition would not open ({error}); the original keeps playing."
+            ));
+        }
+        self.spawn_player_event_loop();
+        self.host_seek(position_ms, was_playing);
+        Ok(RenditionSwitch {
+            tier: prepared.tier,
+            media_id: rendition_manifest.media_id,
+            height: encoded.height,
+            duration_ms: encoded.duration_ms,
+            encoder: encoded.encoder.clone(),
+        })
+    }
+
+    fn pause_for_switch(&self, state: &mut AppRuntimeState) {
+        if state.room_state == RoomState::Playing {
+            state.room_state = RoomState::Paused;
+        }
+    }
+
+    /// A failed switch reopens the file the room was already playing.
+    fn restore_original_source(
+        &self,
+        path: Option<&str>,
+        manifest: Option<crate::media::manifest::MediaManifest>,
+        position_ms: u64,
+        was_playing: bool,
+    ) {
+        let Some(path) = path else {
+            return;
+        };
+        let original = std::path::PathBuf::from(path);
+        let opened = {
+            let mut state = self.lock();
+            if let Some(handle) = state.served_media.clone() {
+                *handle.lock().unwrap_or_else(|error| error.into_inner()) = Some(path.to_string());
+            }
+            state.media = manifest;
+            state.local_media_path = Some(path.to_string());
+            let outcome = Self::open_host_source(&mut state, &original);
+            if outcome.is_ok() {
+                sync_room_snapshot(&mut state);
+            }
+            outcome.is_ok()
+        };
+        if opened {
+            self.spawn_player_event_loop();
+            self.host_seek(position_ms, was_playing);
+        }
+    }
+
     /// M16: what the loaded movie offers, as libmpv reports it. Read from the
     /// live handle so the picker can never offer a track the player does not
     /// have, and so `subtitlesActive` comes from the real selection.
@@ -8488,6 +8898,31 @@ impl AppRuntime {
         guard
             .set_properties(properties)
             .map_err(|error| error.to_string())
+    }
+
+    /// Set subtitle properties and read the same names back from the player.
+    ///
+    /// The returned pairs are the player's effective values. A property the
+    /// backend did not keep is reported with an empty value rather than echoed
+    /// from the request (M20B).
+    pub fn apply_player_properties_verified(
+        &self,
+        properties: &[(String, String)],
+    ) -> Result<Vec<(String, String)>, String> {
+        let player = self.lock().player.clone();
+        let Some(player) = player else {
+            return Err("The local player is not running yet.".to_string());
+        };
+        let mut guard = player
+            .lock()
+            .map_err(|_| "The local player is unavailable.".to_string())?;
+        guard
+            .set_properties(properties)
+            .map_err(|error| error.to_string())?;
+        Ok(properties
+            .iter()
+            .map(|(name, _)| (name.clone(), guard.property_text(name).unwrap_or_default()))
+            .collect())
     }
 
     pub fn pause_playback(&self) -> AppSnapshot {
@@ -9210,15 +9645,16 @@ impl AppRuntime {
             if !known {
                 return Err("MP-CALL-016 unknown call target".to_string());
             }
-            let wire = if state.peers.len() == 1 { None } else { Some(id.to_owned()) };
+            let wire = if state.peers.len() == 1 {
+                None
+            } else {
+                Some(id.to_owned())
+            };
             return Ok((Some(id.to_owned()), wire));
         }
         match state.peers.len() {
             0 => Ok((None, None)),
-            1 => Ok((
-                state.peers.iter().next().map(|peer| peer.id.clone()),
-                None,
-            )),
+            1 => Ok((state.peers.iter().next().map(|peer| peer.id.clone()), None)),
             _ => Err("MP-CALL-016 call signal needs a target in a group".to_string()),
         }
     }

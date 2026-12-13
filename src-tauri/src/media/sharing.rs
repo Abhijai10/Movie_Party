@@ -15,6 +15,10 @@ use thiserror::Error;
 pub const FAILURE_SHARE_NO_CONSENT: &str = "MP-SHARE-001";
 pub const FAILURE_SHARE_PROTECTED: &str = "MP-SHARE-002";
 pub const FAILURE_SHARE_NOT_LOCAL: &str = "MP-SHARE-003";
+/// M20B: only the host owns the source, so only the host can share it.
+pub const FAILURE_SHARE_NOT_HOST: &str = "MP-SHARE-004";
+/// M20B: a grant from an older room generation is not reusable.
+pub const FAILURE_SHARE_STALE: &str = "MP-SHARE-005";
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ShareError {
@@ -26,6 +30,10 @@ pub enum ShareError {
     Protected,
     #[error("{FAILURE_SHARE_NOT_LOCAL}: only a local file can be shared")]
     NotLocal,
+    #[error("{FAILURE_SHARE_NOT_HOST}: only the host can share the room's media")]
+    NotHost,
+    #[error("{FAILURE_SHARE_STALE}: this consent belongs to an earlier room or source generation")]
+    StaleConsent,
 }
 
 impl ShareError {
@@ -34,8 +42,14 @@ impl ShareError {
             ShareError::NoConsent => FAILURE_SHARE_NO_CONSENT,
             ShareError::Protected => FAILURE_SHARE_PROTECTED,
             ShareError::NotLocal => FAILURE_SHARE_NOT_LOCAL,
+            ShareError::NotHost => FAILURE_SHARE_NOT_HOST,
+            ShareError::StaleConsent => FAILURE_SHARE_STALE,
         }
     }
+}
+
+pub fn share_error_code(error: &ShareError) -> &'static str {
+    error.code()
 }
 
 /// What we know about a file's protection. Unknown is refused: the safe answer
@@ -84,6 +98,31 @@ pub struct ShareGrant {
     pub fingerprint: String,
     pub display_name: String,
     pub granted_at_ms: u64,
+    /// The room and source generation the host consented in (M20B). A grant
+    /// never outlives that room.
+    #[serde(default)]
+    pub room_id: Option<String>,
+    #[serde(default)]
+    pub session_generation: u64,
+    /// Revoked grants stay in the history as evidence, and can never be
+    /// resumed.
+    #[serde(default)]
+    pub revoked: bool,
+}
+
+/// Which room generation a grant belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ShareConsent {
+    pub room_id: Option<String>,
+    pub session_generation: u64,
+}
+
+impl ShareGrant {
+    fn matches(&self, consent: &ShareConsent) -> bool {
+        !self.revoked
+            && self.session_generation == consent.session_generation
+            && self.room_id == consent.room_id
+    }
 }
 
 /// The visible privacy state of the room, shown on the desktop while anything
@@ -112,8 +151,21 @@ impl SharePolicy {
         &self.state
     }
 
+    /// The live consent, if the host has granted one in this generation.
+    pub fn active(&self) -> Option<ShareGrant> {
+        self.state
+            .active
+            .clone()
+            .filter(|grant| !grant.revoked && self.state.sharing)
+    }
+
     /// The host pressed "share this with the room" and confirmed.
-    pub fn grant(&mut self, media: ShareCandidate, now_ms: u64) -> Result<ShareGrant, ShareError> {
+    pub fn grant(
+        &mut self,
+        media: ShareCandidate,
+        now_ms: u64,
+        consent: ShareConsent,
+    ) -> Result<ShareGrant, ShareError> {
         if media.origin != ShareOrigin::LocalFile {
             return Err(ShareError::NotLocal);
         }
@@ -124,6 +176,9 @@ impl SharePolicy {
             fingerprint: media.fingerprint,
             display_name: media.display_name,
             granted_at_ms: now_ms,
+            room_id: consent.room_id,
+            session_generation: consent.session_generation,
+            revoked: false,
         };
         self.state.history.push(grant.clone());
         self.state.active = Some(grant.clone());
@@ -131,27 +186,41 @@ impl SharePolicy {
         Ok(grant)
     }
 
-    /// Start playing a candidate the host already granted.
-    pub fn resume(&mut self, fingerprint: &str) -> Result<(), ShareError> {
-        match self
+    /// Start playing a candidate the host already granted, in the *same* room
+    /// generation. A revoked grant, or one from an earlier room, cannot be
+    /// reused (M20B).
+    pub fn resume(&mut self, fingerprint: &str, consent: &ShareConsent) -> Result<(), ShareError> {
+        let known_media = self
             .state
             .history
             .iter()
-            .find(|grant| grant.fingerprint == fingerprint)
-        {
+            .any(|grant| grant.fingerprint == fingerprint);
+        match self.state.history.iter().find(|grant| {
+            grant.fingerprint == fingerprint && !grant.revoked && grant.matches(consent)
+        }) {
             Some(grant) => {
                 self.state.active = Some(grant.clone());
                 self.state.sharing = true;
                 Ok(())
             }
+            None if known_media => Err(ShareError::StaleConsent),
             None => Err(ShareError::NoConsent),
         }
     }
 
-    /// Stop sharing. Immediate, and the indicator goes out with it.
+    /// Stop sharing. Immediate, and the indicator goes out with it. The grant
+    /// itself stays in the history, marked revoked, so a later `resume` fails.
     pub fn revoke(&mut self) {
         self.state.sharing = false;
-        self.state.active = None;
+        if let Some(active) = self.state.active.take() {
+            if let Some(recorded) = self.state.history.iter_mut().rev().find(|grant| {
+                grant.fingerprint == active.fingerprint
+                    && grant.granted_at_ms == active.granted_at_ms
+                    && !grant.revoked
+            }) {
+                recorded.revoked = true;
+            }
+        }
     }
 
     /// Whether this fingerprint is still covered by a live grant.
@@ -178,6 +247,13 @@ mod tests {
         }
     }
 
+    fn consent() -> ShareConsent {
+        ShareConsent {
+            room_id: Some("room-1".to_string()),
+            session_generation: 7,
+        }
+    }
+
     #[test]
     fn nothing_is_shared_before_the_host_consents() {
         let mut policy = SharePolicy::new();
@@ -185,7 +261,7 @@ mod tests {
         assert!(!policy.may_share("blake3-film"));
         assert!(policy.state().active.is_none());
         assert_eq!(
-            policy.resume("blake3-film").unwrap_err(),
+            policy.resume("blake3-film", &consent()).unwrap_err(),
             ShareError::NoConsent
         );
     }
@@ -196,7 +272,7 @@ mod tests {
             let mut policy = SharePolicy::new();
             let mut media = local_file();
             media.protection = protection;
-            let error = policy.grant(media, 1_000).unwrap_err();
+            let error = policy.grant(media, 1_000, consent()).unwrap_err();
             assert_eq!(error, ShareError::Protected);
             assert_eq!(error.code(), "MP-SHARE-002");
             assert!(!policy.state().sharing);
@@ -209,7 +285,7 @@ mod tests {
         let mut media = local_file();
         media.origin = ShareOrigin::Remote;
         assert_eq!(
-            policy.grant(media, 1_000).unwrap_err(),
+            policy.grant(media, 1_000, consent()).unwrap_err(),
             ShareError::NotLocal
         );
         assert!(!policy.state().sharing);
@@ -218,26 +294,57 @@ mod tests {
     #[test]
     fn a_grant_turns_the_indicator_on_and_is_scope_limited_to_that_media() {
         let mut policy = SharePolicy::new();
-        let grant = policy.grant(local_file(), 5_000).expect("grant");
+        let grant = policy.grant(local_file(), 5_000, consent()).expect("grant");
         assert_eq!(grant.granted_at_ms, 5_000);
+        assert_eq!(grant.session_generation, 7);
         assert!(policy.state().sharing);
         assert!(policy.may_share("blake3-film"));
         assert!(!policy.may_share("another-film"));
     }
 
     #[test]
-    fn revoking_stops_sharing_and_keeps_the_audit_trail() {
+    fn revoking_stops_sharing_and_a_revoked_grant_can_never_be_reused() {
         let mut policy = SharePolicy::new();
-        policy.grant(local_file(), 1_000).expect("grant");
+        policy.grant(local_file(), 1_000, consent()).expect("grant");
         policy.revoke();
         assert!(!policy.state().sharing);
         assert!(!policy.may_share("blake3-film"));
         assert!(policy.state().active.is_none());
         assert_eq!(policy.state().history.len(), 1, "the grant stays on record");
 
-        assert_eq!(policy.resume("blake3-film"), Ok(()));
-        assert!(policy.may_share("blake3-film"));
+        // M20B reverses the old "resume revives it" behaviour on purpose:
+        // revoking must stop the future transfer, not pause it.
+        assert_eq!(
+            policy.resume("blake3-film", &consent()),
+            Err(ShareError::StaleConsent)
+        );
+        assert!(!policy.may_share("blake3-film"));
         assert_eq!(policy.state().history.len(), 1);
+    }
+
+    #[test]
+    fn a_grant_from_an_earlier_room_generation_is_not_reused() {
+        let mut policy = SharePolicy::new();
+        policy.grant(local_file(), 1_000, consent()).expect("grant");
+        let later_room = ShareConsent {
+            room_id: Some("room-1".to_string()),
+            session_generation: 8,
+        };
+        assert_eq!(
+            policy.resume("blake3-film", &later_room),
+            Err(ShareError::StaleConsent)
+        );
+        assert_eq!(
+            policy.resume(
+                "blake3-film",
+                &ShareConsent {
+                    room_id: Some("room-2".to_string()),
+                    session_generation: 7,
+                }
+            ),
+            Err(ShareError::StaleConsent)
+        );
+        assert!(policy.resume("blake3-film", &consent()).is_ok());
     }
 
     #[test]
@@ -245,5 +352,7 @@ mod tests {
         assert_eq!(ShareError::NoConsent.code(), "MP-SHARE-001");
         assert_eq!(ShareError::Protected.code(), "MP-SHARE-002");
         assert_eq!(ShareError::NotLocal.code(), "MP-SHARE-003");
+        assert_eq!(ShareError::NotHost.code(), "MP-SHARE-004");
+        assert_eq!(ShareError::StaleConsent.code(), "MP-SHARE-005");
     }
 }

@@ -23,6 +23,12 @@ use crate::playback::subtitles::{SubtitlePresentation, SubtitleStyle};
 
 pub const FAILURE_SUBTITLES_UNSUPPORTED: &str = "MP-SUB-001";
 pub const FAILURE_QUALITY_GATE_CLOSED: &str = "MP-QUALITY-001";
+/// M20B: the room's source belongs to the host, so a guest cannot pick a tier.
+pub const FAILURE_QUALITY_NOT_HOST: &str = "MP-QUALITY-002";
+/// M20B: the requested tier has no validated rendition behind it.
+pub const FAILURE_QUALITY_NO_RENDITION: &str = "MP-QUALITY-003";
+/// M20B: adaptive has microbenchmark evidence but no live pipeline samples.
+pub const FAILURE_QUALITY_UNMEASURED: &str = "MP-QUALITY-004";
 
 /// A presentation-level command, never a timeline command.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -67,6 +73,8 @@ pub struct AdvancedPlayback {
     gate: ModeGate,
     /// The coordinator's last lifecycle report. PiP needs a playing source.
     playing: bool,
+    /// M20B: real samples the runtime has fed in from the live pipeline.
+    live_samples: u32,
 }
 
 impl AdvancedPlayback {
@@ -79,6 +87,7 @@ impl AdvancedPlayback {
             pip: PipState::default(),
             gate: ModeGate::new(),
             playing: false,
+            live_samples: 0,
         }
     }
 
@@ -136,17 +145,31 @@ impl AdvancedPlayback {
     /// clears the gate; otherwise the room stays at original quality and the
     /// refusal says which mode and why.
     pub fn subscribe_quality(&mut self, mode: QualityMode) -> AdvancedOutcome {
-        if matches!(mode, QualityMode::Adaptive)
-            && !self
+        if matches!(mode, QualityMode::Adaptive) {
+            if !self
                 .gate
                 .may_enable_by_default(AdvancedMode::AdaptiveQuality)
-        {
-            self.quality =
-                AdaptiveQuality::new(QualityMode::Original, self.quality.source_height());
-            return AdvancedOutcome::refused(
-                FAILURE_QUALITY_GATE_CLOSED,
-                "adaptive quality has no measured evidence inside its budget, so original quality stays",
-            );
+            {
+                self.quality =
+                    AdaptiveQuality::new(QualityMode::Original, self.quality.source_height());
+                return AdvancedOutcome::refused(
+                    FAILURE_QUALITY_GATE_CLOSED,
+                    "adaptive quality has no measured evidence inside its budget, so original quality stays",
+                );
+            }
+            // A decision-function budget is not a measurement of the room.
+            if self.live_samples < crate::media::quality::MIN_LIVE_SAMPLES {
+                self.quality =
+                    AdaptiveQuality::new(QualityMode::Original, self.quality.source_height());
+                return AdvancedOutcome::refused(
+                    FAILURE_QUALITY_UNMEASURED,
+                    format!(
+                        "adaptive quality needs at least {} measured pipeline samples; {} recorded, so original quality stays",
+                        crate::media::quality::MIN_LIVE_SAMPLES,
+                        self.live_samples
+                    ),
+                );
+            }
         }
         self.quality = AdaptiveQuality::new(mode, self.quality.source_height());
         AdvancedOutcome::QualityApplied {
@@ -160,9 +183,22 @@ impl AdvancedPlayback {
 
     /// One measured sample from the live pipeline.
     pub fn observe_quality(&mut self, sample: QualitySample) -> AdvancedOutcome {
+        self.live_samples = self.live_samples.saturating_add(1);
         AdvancedOutcome::QualityApplied {
             decision: self.quality.observe(sample),
         }
+    }
+
+    /// M20B: how many real pipeline samples this room has recorded.
+    pub fn live_samples(&self) -> u32 {
+        self.live_samples
+    }
+
+    /// A different film is a different pipeline: nothing measured about the
+    /// previous one may keep adaptive quality open.
+    pub fn reset_live_samples(&mut self) {
+        self.live_samples = 0;
+        self.quality = AdaptiveQuality::new(QualityMode::Original, self.quality.source_height());
     }
 
     /// Apply the room's advanced command against the adapter that owns it.
@@ -300,18 +336,37 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_engages_once_measured_evidence_fits_the_budget() {
+    fn adaptive_is_refused_on_microbenchmark_evidence_alone() {
         let mut playback = AdvancedPlayback::new(1080);
         playback.record_evidence(evidence_fitting_adaptive());
+        let outcome = playback.subscribe_quality(QualityMode::Adaptive);
+        match outcome {
+            AdvancedOutcome::Refused { code, reason } => {
+                assert_eq!(code, FAILURE_QUALITY_UNMEASURED);
+                assert!(reason.contains("measured pipeline samples"));
+            }
+            other => panic!("expected refusal, got {other:?}"),
+        }
+        assert_eq!(playback.quality().mode(), QualityMode::Original);
+    }
+
+    #[test]
+    fn adaptive_engages_once_real_samples_exist_and_then_reacts_to_them() {
+        let mut playback = AdvancedPlayback::new(1080);
+        playback.record_evidence(evidence_fitting_adaptive());
+        for at_ms in [0, 600, 1_200] {
+            playback.observe_quality(starved(at_ms));
+        }
+        assert_eq!(playback.live_samples(), 3);
         assert!(!playback
             .subscribe_quality(QualityMode::Adaptive)
             .is_refusal());
         assert_eq!(playback.quality().mode(), QualityMode::Adaptive);
 
-        playback.observe_quality(starved(0));
-        playback.observe_quality(starved(1_000));
-        let third = playback.observe_quality(starved(2_000));
-        match third {
+        playback.observe_quality(starved(2_000));
+        playback.observe_quality(starved(3_000));
+        let sixth = playback.observe_quality(starved(4_000));
+        match sixth {
             AdvancedOutcome::QualityApplied { decision } => {
                 assert_eq!(decision.tier, QualityTier::P720);
             }

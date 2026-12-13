@@ -139,6 +139,54 @@ pub const CPU_CEILING_PERCENT: f32 = 85.0;
 pub const BUFFER_FLOOR_MS: u64 = 2_000;
 /// Samples closer together than this are not independent evidence.
 pub const MIN_SAMPLE_GAP_MS: u64 = 500;
+/// M20B: real pipeline samples needed before adaptive quality may be enabled.
+///
+/// The mode gate is opened by decision-function microbenchmarks; those time a
+/// function, they do not observe the room. Adaptive stays closed until the
+/// runtime has actually measured goodput, buffer, decode load and drops.
+pub const MIN_LIVE_SAMPLES: u32 = 3;
+
+/// M20B: CPU time this process has used, as a percentage of one core, since
+/// the previous call. Decode load is measured, not assumed: the value covers
+/// the whole process, which is the honest upper bound available without a
+/// per-thread libmpv counter.
+#[cfg(unix)]
+pub fn process_cpu_percent() -> f32 {
+    use std::sync::Mutex;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static PREVIOUS: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } != 0 {
+        return 0.0;
+    }
+    let cpu_ns = (usage.ru_utime.tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add((usage.ru_utime.tv_usec as u64).saturating_mul(1_000))
+        .saturating_add((usage.ru_stime.tv_sec as u64).saturating_mul(1_000_000_000))
+        .saturating_add((usage.ru_stime.tv_usec as u64).saturating_mul(1_000));
+    let wall_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0);
+    let mut previous = PREVIOUS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let percent = match *previous {
+        Some((last_cpu_ns, last_wall_ms)) if wall_ms > last_wall_ms => {
+            let cpu_delta = cpu_ns.saturating_sub(last_cpu_ns) as f64;
+            let wall_delta_ns = (wall_ms - last_wall_ms) as f64 * 1_000_000.0;
+            (cpu_delta / wall_delta_ns * 100.0) as f32
+        }
+        _ => 0.0,
+    };
+    *previous = Some((cpu_ns, wall_ms));
+    percent
+}
+
+#[cfg(not(unix))]
+pub fn process_cpu_percent() -> f32 {
+    0.0
+}
 
 /// One measured reading from the live pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
