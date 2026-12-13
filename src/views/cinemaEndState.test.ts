@@ -230,7 +230,8 @@ describe("M16 — CinemaView track selection wiring", () => {
   });
 
   it("re-applies the stored subtitle style once the picture starts", () => {
-    expect(CINEMA).toContain("setPlaybackSubtitleStyle(subtitleStyle, \"nativeLibmpv\")");
+    // The runtime reads the adapter itself (M20B); the command takes the style only.
+    expect(CINEMA).toContain("setPlaybackSubtitleStyle(subtitleStyle)");
     expect(CINEMA).toContain('snapshot.player.state !== "PLAYING"');
   });
 

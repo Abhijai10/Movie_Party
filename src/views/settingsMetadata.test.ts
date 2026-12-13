@@ -73,12 +73,14 @@ describe("settings metadata rows", () => {
 describe("playback personalisation wiring", () => {
   const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
 
-  it("mounts the panel inside the Playback section with the room's adapter and lifecycle", () => {
+  it("mounts the panel without frontend-supplied trust: the runtime owns role, adapter and lifecycle", () => {
     const settings = read("./SettingsView.tsx");
     expect(settings).toContain('from "../components/mp/PlaybackPersonalizationPanel"');
-    expect(settings).toContain("<PlaybackPersonalizationPanel");
-    expect(settings).toContain("adapter={snapshot.playback.adapter}");
-    expect(settings).toContain('playing={snapshot.playback.lifecycle === "playing"}');
+    expect(settings).toContain("<PlaybackPersonalizationPanel />");
+    expect(settings).not.toContain("adapter={snapshot.playback.adapter}");
+    expect(settings).not.toContain('playing={snapshot.playback.lifecycle === "playing"}');
+    const panel = read("../components/mp/PlaybackPersonalizationPanel.tsx");
+    expect(panel).toContain("notePlaybackAdvancedSource");
   });
 
   it("drives the real commands instead of keeping state to itself", () => {

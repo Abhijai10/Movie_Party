@@ -1068,7 +1068,7 @@ export function CinemaView({
     }
     subtitleStyleApplied.current = true;
     const { subtitleStyle } = loadPersonalization();
-    void setPlaybackSubtitleStyle(subtitleStyle, "nativeLibmpv").catch((error: unknown) => {
+    void setPlaybackSubtitleStyle(subtitleStyle).catch((error: unknown) => {
       console.error("set_playback_subtitle_style failed", error);
     });
   }, [snapshot.player.state]);

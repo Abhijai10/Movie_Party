@@ -570,10 +570,7 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
                 <span className="text-sky-200/80">Always on</span>
               </Row>
               <div className="mt-6 border-t border-white/[0.06] pt-6">
-                <PlaybackPersonalizationPanel
-                  adapter={snapshot.playback.adapter}
-                  playing={snapshot.playback.lifecycle === "playing"}
-                />
+                <PlaybackPersonalizationPanel />
               </div>
             </div>
           ) : null}

@@ -25,6 +25,14 @@ const BASE: PlaybackAdvancedSnapshot = {
   },
   pip: { active: false, adapter: null, reportsPosition: true, closesOnRouteChange: true },
   sharing: { sharing: false, active: null, history: [] },
+  effectiveSubtitle: [],
+  rendition: null,
+  transcode: null,
+  source: { displayName: "Movie Party test film.mp4", height: 1080, providerBacked: false, shareable: true },
+  liveSamples: 0,
+  playing: false,
+  isHost: true,
+  transferActive: false,
   modes: [
     { mode: "adaptiveQuality", enabledByDefault: false, evidence: null },
     { mode: "authorizedTranscode", enabledByDefault: false, evidence: null },
@@ -46,6 +54,10 @@ mockIPC((cmd, payload) => {
   const args = (payload ?? {}) as Record<string, unknown>;
   switch (cmd) {
     case "playback_advanced_snapshot":
+    case "note_playback_advanced_source":
+      return view;
+    case "sample_playback_quality":
+      view = { ...view, liveSamples: view.liveSamples + 1 };
       return view;
     case "set_playback_quality_mode": {
       const mode = args.mode === "adaptive" ? "adaptive" : "original";
@@ -66,50 +78,60 @@ mockIPC((cmd, payload) => {
     }
     case "set_playback_quality_tier": {
       const tier = typeof args.tier === "string" ? args.tier : "original";
-      view = { ...view, qualityTier: tier, lastRefusal: null };
-      return view;
-    }
-    case "set_playback_subtitle_style": {
-      const style = args.style as PlaybackAdvancedSnapshot["subtitles"]["style"];
-      if (args.adapter !== "nativeLibmpv") {
-        view = {
-          ...view,
-          lastRefusal: {
-            code: "MP-SUB-001",
-            reason: "this adapter does not expose subtitle styling to the host",
-          },
-        };
+      if (tier === "original") {
+        view = { ...view, qualityTier: tier, rendition: null, lastRefusal: null };
         return view;
       }
-      view = { ...view, subtitles: { ...view.subtitles, style }, lastRefusal: null };
+      view = {
+        ...view,
+        qualityTier: tier,
+        rendition: {
+          tier,
+          mediaId: `rendition-${tier}`,
+          height: tier === "720p" ? 720 : 480,
+          durationMs: 6_000,
+          encoder: "avconvert",
+        },
+        lastRefusal: null,
+      };
+      return view;
+    }
+    case "cancel_playback_transcode":
+      view = { ...view, transcode: null };
+      return view;
+    case "set_playback_subtitle_style": {
+      const style = args.style as PlaybackAdvancedSnapshot["subtitles"]["style"];
+      view = {
+        ...view,
+        subtitles: { ...view.subtitles, style },
+        effectiveSubtitle: [
+          ["sub-scale", style.fontScale.toFixed(2)],
+          ["sub-pos", String(style.positionPercent)],
+        ],
+        lastRefusal: null,
+      };
       return view;
     }
     case "set_playback_picture_in_picture": {
       const enabled = args.enabled === true;
-      if (enabled && args.adapter !== "nativeLibmpv" && args.adapter !== "genericWeb") {
-        view = {
-          ...view,
-          lastRefusal: {
-            code: "MP-PIP-001",
-            reason: "this adapter cannot be moved into picture-in-picture",
-          },
-        };
-        return view;
-      }
-      view = { ...view, pip: { ...view.pip, active: enabled, adapter: enabled ? String(args.adapter) : null } };
+      view = {
+        ...view,
+        pip: { ...view.pip, active: enabled, adapter: enabled ? "nativeLibmpv" : null },
+      };
       return view;
     }
+    case "playback_picture_in_picture_state":
+      return view;
     case "grant_playback_share": {
-      const candidate = args.candidate as { displayName: string; protection: string };
-      if (candidate.protection !== "unprotected") {
-        throw new Error("This media is protected, so it cannot be shared with the room.");
-      }
-      const grant = {
-        fingerprint: `local:${candidate.displayName.toLowerCase()}`,
-        displayName: candidate.displayName,
+      const active = {
+        fingerprint: "blake3-test-film",
+        displayName: view.source?.displayName ?? "This film",
         grantedAtMs: 1_700_000_000_000,
+        roomId: "room-1",
+        sessionGeneration: 3,
+        revoked: false,
       };
-      view = { ...view, sharing: { sharing: true, active: grant, history: [grant] } };
+      view = { ...view, sharing: { sharing: true, active, history: [active] } };
       return view;
     }
     case "revoke_playback_share":
@@ -134,7 +156,7 @@ createRoot(rootElement).render(
   <main className="min-h-screen bg-[#07080c] p-6 text-white">
     <h1 className="mb-4 text-lg text-white/90">Settings › Playback</h1>
     <div className="mx-auto max-w-2xl">
-      <PlaybackPersonalizationPanel adapter="nativeLibmpv" playing />
+      <PlaybackPersonalizationPanel />
     </div>
   </main>,
 );

@@ -2388,6 +2388,8 @@ export type PlaybackAdvancedSnapshot = {
     language: string | null;
     style: SubtitleStyle;
   };
+  /** What libmpv reported after the style was applied (M20B). */
+  effectiveSubtitle: Array<[string, string]>;
   pip: {
     active: boolean;
     adapter: string | null;
@@ -2396,9 +2398,45 @@ export type PlaybackAdvancedSnapshot = {
   };
   sharing: {
     sharing: boolean;
-    active: { fingerprint: string; displayName: string; grantedAtMs: number } | null;
-    history: Array<{ fingerprint: string; displayName: string; grantedAtMs: number }>;
+    active: {
+      fingerprint: string;
+      displayName: string;
+      grantedAtMs: number;
+      roomId?: string | null;
+      sessionGeneration?: number;
+      revoked?: boolean;
+    } | null;
+    history: Array<{
+      fingerprint: string;
+      displayName: string;
+      grantedAtMs: number;
+      roomId?: string | null;
+      sessionGeneration?: number;
+      revoked?: boolean;
+    }>;
   };
+  /** The rendition actually playing, once the host switched off the original. */
+  rendition: {
+    tier: string;
+    mediaId: string;
+    height: number;
+    durationMs: number;
+    encoder: string;
+  } | null;
+  /** A supervised encode in progress. */
+  transcode: { tier: string; height: number; percent: number } | null;
+  /** Real pipeline samples recorded for adaptive quality (M20B). */
+  liveSamples: number;
+  playing: boolean;
+  isHost: boolean;
+  transferActive: boolean;
+  /** The loaded media, as the runtime sees it. */
+  source: {
+    displayName: string;
+    height: number | null;
+    providerBacked: boolean;
+    shareable: boolean;
+  } | null;
   modes: AdvancedModeGate[];
   budgets: AdvancedModeBudget[];
   lastRefusal: { code: string; reason: string } | null;
@@ -2418,15 +2456,17 @@ export async function getPlaybackAdvancedSnapshot(): Promise<PlaybackAdvancedSna
   return invoke<PlaybackAdvancedSnapshot>("playback_advanced_snapshot");
 }
 
-/** M15: tell the advanced surfaces what the room is about to play. */
-export async function notePlaybackAdvancedSource(
-  sourceHeight: number,
-  adapter: PlaybackAdapter,
-): Promise<PlaybackAdvancedSnapshot> {
-  return invoke<PlaybackAdvancedSnapshot>("note_playback_advanced_source", {
-    sourceHeight,
-    adapter,
-  });
+/** M15/M20B: refresh the advanced surfaces from trusted runtime state. */
+export async function notePlaybackAdvancedSource(): Promise<PlaybackAdvancedSnapshot> {
+  return invoke<PlaybackAdvancedSnapshot>("note_playback_advanced_source");
+}
+
+/**
+ * M20B: one measured reading of the live pipeline. Adaptive quality needs
+ * several before it may open; the runtime decides, not the panel.
+ */
+export async function samplePlaybackQuality(): Promise<PlaybackAdvancedSnapshot> {
+  return invoke<PlaybackAdvancedSnapshot>("sample_playback_quality");
 }
 
 /** M15: "original" (the default) or "adaptive" (only with measured evidence). */
@@ -2436,20 +2476,25 @@ export async function setPlaybackQualityMode(
   return invoke<PlaybackAdvancedSnapshot>("set_playback_quality_mode", { mode });
 }
 
-/** M15: hold one tier explicitly; "original" returns the file as it is. */
-export async function setPlaybackQualityTier(
-  tier: string,
-  adapter: PlaybackAdapter,
-): Promise<PlaybackAdvancedSnapshot> {
-  return invoke<PlaybackAdvancedSnapshot>("set_playback_quality_tier", { tier, adapter });
+/**
+ * M15/M20B: hold one tier explicitly. Non-original tiers run a real encode and
+ * switch the host's source; the promise resolves only when that rendition is
+ * playing, and rejects (keeping the original) when it is not.
+ */
+export async function setPlaybackQualityTier(tier: string): Promise<PlaybackAdvancedSnapshot> {
+  return invoke<PlaybackAdvancedSnapshot>("set_playback_quality_tier", { tier });
+}
+
+/** M20B: stop a running encode; the original keeps playing. */
+export async function cancelPlaybackTranscode(): Promise<PlaybackAdvancedSnapshot> {
+  return invoke<PlaybackAdvancedSnapshot>("cancel_playback_transcode");
 }
 
 /** M15: apply a subtitle style on the surface that owns the picture. */
 export async function setPlaybackSubtitleStyle(
   style: SubtitleStyle,
-  adapter: PlaybackAdapter,
 ): Promise<PlaybackAdvancedSnapshot> {
-  return invoke<PlaybackAdvancedSnapshot>("set_playback_subtitle_style", { style, adapter });
+  return invoke<PlaybackAdvancedSnapshot>("set_playback_subtitle_style", { style });
 }
 
 /** M16: one audio or subtitle track libmpv reports for the loaded movie. */
@@ -2499,24 +2544,21 @@ export async function addExternalSubtitle(path: string, select = true): Promise<
 /** M15: enter or leave picture-in-picture for the playing surface. */
 export async function setPlaybackPictureInPicture(
   enabled: boolean,
-  adapter: PlaybackAdapter,
-  playing: boolean,
 ): Promise<PlaybackAdvancedSnapshot> {
-  return invoke<PlaybackAdvancedSnapshot>("set_playback_picture_in_picture", {
-    enabled,
-    adapter,
-    playing,
-  });
+  return invoke<PlaybackAdvancedSnapshot>("set_playback_picture_in_picture", { enabled });
 }
 
-/** M15: share one local, unprotected file with the room. */
-export async function grantPlaybackShare(candidate: {
-  fingerprint: string;
-  displayName: string;
-  origin: "localFile" | "remote";
-  protection: "unprotected" | "protected" | "unknown";
-}): Promise<PlaybackAdvancedSnapshot> {
-  return invoke<PlaybackAdvancedSnapshot>("grant_playback_share", { candidate });
+/**
+ * M20B: whether the floating window is really on screen. Poll this after the
+ * person may have closed it by hand, or after a route change.
+ */
+export async function getPlaybackPictureInPictureState(): Promise<PlaybackAdvancedSnapshot> {
+  return invoke<PlaybackAdvancedSnapshot>("playback_picture_in_picture_state");
+}
+
+/** M15/M20B: share the film the runtime has loaded with this room. */
+export async function grantPlaybackShare(): Promise<PlaybackAdvancedSnapshot> {
+  return invoke<PlaybackAdvancedSnapshot>("grant_playback_share");
 }
 
 /** M15: stop sharing immediately; the audit trail keeps the grant. */
