@@ -94,6 +94,18 @@ export function rosterRows(
   });
 }
 
+/**
+ * The two-press removal guard, pure so the device id that reaches `onRemove` is
+ * testable without a DOM. A press arms its own row; only a second press on the
+ * row that is armed hands that row's id to `onRemove` — never another member's.
+ */
+export function removalPress(
+  confirmingId: string | null,
+  rowId: string,
+): { armed: string } | { remove: string } {
+  return confirmingId === rowId ? { remove: rowId } : { armed: rowId };
+}
+
 function StateDot({ tone }: { tone: "ready" | "waiting" | "offline" }) {
   const color =
     tone === "ready" ? "bg-[#34D399]" : tone === "waiting" ? "bg-amber-300" : "bg-white/25";
@@ -250,12 +262,13 @@ export function ParticipantRoster({
               <button
                 type="button"
                 onClick={() => {
-                  if (!confirming) {
-                    setConfirmingId(row.id);
+                  const press = removalPress(confirmingId, row.id);
+                  if ("armed" in press) {
+                    setConfirmingId(press.armed);
                     return;
                   }
                   setConfirmingId(null);
-                  onRemove(row.id);
+                  onRemove(press.remove);
                 }}
                 disabled={removingDeviceId === row.id}
                 className={`min-h-[44px] shrink-0 rounded-full border px-3 text-[10px] uppercase tracking-[0.18em] transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C4A7FF] ${
