@@ -4,6 +4,13 @@ Created 2026-12-09 by batch M0A. This matrix states what Movie Party actually
 supports — not what providers claim. PRD §110 defines "supported": observed
 working, on a named OS and date, with the failure half also handled.
 
+**At the M22A release candidate (2026-12-13):** no row below was re-observed at the
+release commit. The last live provider observation is the Y1 YouTube check on
+2026-10-26; the ten-scenario browser matrix remains `#[ignore]`d because launching a
+browser on the owner's Mac is barred by the project's testing rule. Treat every
+"SUPPORTED" row below as carried evidence, not as a result at this SHA, and see
+`docs/M22A_REPORT.md` for the release verdict.
+
 ## Browsers (the extension's control surface)
 
 | Browser | Status | Notes |

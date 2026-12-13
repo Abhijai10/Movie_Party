@@ -161,7 +161,10 @@ function render(rust, npm, runtimeLicenses) {
   const { texts, unmatched } = collectLicenseTexts(all);
   const licenseKinds = new Map();
   for (const p of all) {
-    for (const part of p.license.split(/[,/]/).map((s) => s.trim()).filter(Boolean)) {
+    for (const part of p.license
+      .split(/[,/]/)
+      .map((s) => s.trim())
+      .filter(Boolean)) {
       licenseKinds.set(part, (licenseKinds.get(part) || 0) + 1);
     }
   }
@@ -194,7 +197,12 @@ function render(rust, npm, runtimeLicenses) {
   out.push(`component is compiled in. The full licence texts are bundled beside the`);
   out.push(`libraries and in the app resources:`);
   out.push(``);
-  out.push(table(runtimeLicenses.map((r) => [r.component, r.licence, r.bundledFile]), ["Component", "Licence", "Licence text in the bundle"]));
+  out.push(
+    table(
+      runtimeLicenses.map((r) => [r.component, r.licence, r.bundledFile]),
+      ["Component", "Licence", "Licence text in the bundle"],
+    ),
+  );
   out.push(``);
   out.push(`LGPL obligations honoured for this private beta: the libraries are dynamically`);
   out.push(`linked and can be replaced; the unmodified build scripts and library source`);
@@ -204,11 +212,21 @@ function render(rust, npm, runtimeLicenses) {
   out.push(``);
   out.push(`## Rust crates`);
   out.push(``);
-  out.push(table(rust.map((p) => [p.name, p.version, p.license]), ["Crate", "Version", "Licence"]));
+  out.push(
+    table(
+      rust.map((p) => [p.name, p.version, p.license]),
+      ["Crate", "Version", "Licence"],
+    ),
+  );
   out.push(``);
   out.push(`## npm packages`);
   out.push(``);
-  out.push(table(npm.map((p) => [p.name, p.version, p.license]), ["Package", "Version", "Licence"]));
+  out.push(
+    table(
+      npm.map((p) => [p.name, p.version, p.license]),
+      ["Package", "Version", "Licence"],
+    ),
+  );
   out.push(``);
   out.push(`## Licence texts`);
   out.push(``);
@@ -229,20 +247,51 @@ function render(rust, npm, runtimeLicenses) {
 // ---- main ------------------------------------------------------------------
 
 function main() {
-  const runtimeDir = path.join(repoRoot, "src-tauri/mpv_runtime/licenses");
   const runtimeLicenses = [
-    { component: "libmpv", licence: "LGPL-2.1-or-later", bundledFile: "mpv_runtime/licenses/LICENSE.ffmpeg.txt (GNU LGPL 2.1 text)" },
-    { component: "FFmpeg (libav*)", licence: "LGPL-2.1-or-later", bundledFile: "mpv_runtime/licenses/LICENSE.ffmpeg.txt" },
+    {
+      component: "libmpv",
+      licence: "LGPL-2.1-or-later",
+      bundledFile: "mpv_runtime/licenses/LICENSE.ffmpeg.txt (GNU LGPL 2.1 text)",
+    },
+    {
+      component: "FFmpeg (libav*)",
+      licence: "LGPL-2.1-or-later",
+      bundledFile: "mpv_runtime/licenses/LICENSE.ffmpeg.txt",
+    },
     { component: "libass", licence: "ISC", bundledFile: "mpv_runtime/licenses/LICENSE.libass.txt" },
-    { component: "libplacebo", licence: "LGPL-2.1-or-later", bundledFile: "mpv_runtime/licenses/LICENSE.libplacebo.txt" },
-    { component: "libpng", licence: "libpng-2.0", bundledFile: "mpv_runtime/licenses/LICENSE.libpng.txt" },
-    { component: "freetype", licence: "FTL / GPL-2.0-or-later (FTL applies)", bundledFile: "mpv_runtime/licenses/LICENSE.freetype.txt" },
-    { component: "fribidi", licence: "LGPL-2.1-or-later", bundledFile: "mpv_runtime/licenses/LICENSE.fribidi.txt" },
-    { component: "harfbuzz", licence: "MIT / Old-MIT", bundledFile: "mpv_runtime/licenses/LICENSE.harfbuzz.txt" },
+    {
+      component: "libplacebo",
+      licence: "LGPL-2.1-or-later",
+      bundledFile: "mpv_runtime/licenses/LICENSE.libplacebo.txt",
+    },
+    {
+      component: "libpng",
+      licence: "libpng-2.0",
+      bundledFile: "mpv_runtime/licenses/LICENSE.libpng.txt",
+    },
+    {
+      component: "freetype",
+      licence: "FTL / GPL-2.0-or-later (FTL applies)",
+      bundledFile: "mpv_runtime/licenses/LICENSE.freetype.txt",
+    },
+    {
+      component: "fribidi",
+      licence: "LGPL-2.1-or-later",
+      bundledFile: "mpv_runtime/licenses/LICENSE.fribidi.txt",
+    },
+    {
+      component: "harfbuzz",
+      licence: "MIT / Old-MIT",
+      bundledFile: "mpv_runtime/licenses/LICENSE.harfbuzz.txt",
+    },
   ].filter((r) => fs.existsSync(path.join(repoRoot, "src-tauri", r.bundledFile.split(" ")[0])));
 
-  const rust = rustPackages().sort((a, b) => a.name.localeCompare(b.name) || a.version.localeCompare(b.version));
-  const npm = npmPackages().sort((a, b) => a.name.localeCompare(b.name) || a.version.localeCompare(b.version));
+  const rust = rustPackages().sort(
+    (a, b) => a.name.localeCompare(b.name) || a.version.localeCompare(b.version),
+  );
+  const npm = npmPackages().sort(
+    (a, b) => a.name.localeCompare(b.name) || a.version.localeCompare(b.version),
+  );
   if (rust.length === 0 || npm.length === 0) {
     fail(`dependency graph came back empty (rust=${rust.length}, npm=${npm.length})`);
   }
@@ -250,15 +299,20 @@ function main() {
 
   if (check) {
     const committed = readFileOrNull(outPath);
-    if (committed === null) fail(`${path.relative(repoRoot, outPath)} does not exist; run without --check`);
+    if (committed === null)
+      fail(`${path.relative(repoRoot, outPath)} does not exist; run without --check`);
     if (committed !== content) fail(`${path.relative(repoRoot, outPath)} is stale; regenerate it`);
-    console.log(`generate-notices: ${path.relative(repoRoot, outPath)} is up to date (${rust.length} crates, ${npm.length} npm packages)`);
+    console.log(
+      `generate-notices: ${path.relative(repoRoot, outPath)} is up to date (${rust.length} crates, ${npm.length} npm packages)`,
+    );
     return;
   }
   fs.mkdirSync(path.dirname(outPath), { recursive: true });
   fs.writeFileSync(outPath, content);
   const size = fs.statSync(outPath).size;
-  console.log(`generate-notices: wrote ${path.relative(repoRoot, outPath)} (${(size / 1024).toFixed(0)} KiB, ${rust.length} crates, ${npm.length} npm packages)`);
+  console.log(
+    `generate-notices: wrote ${path.relative(repoRoot, outPath)} (${(size / 1024).toFixed(0)} KiB, ${rust.length} crates, ${npm.length} npm packages)`,
+  );
 }
 
 main();

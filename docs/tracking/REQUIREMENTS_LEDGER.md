@@ -166,3 +166,27 @@ audit (R-170–R-183).
 
 No requirement is marked complete on the strength of a state update, a fixture,
 a policy struct or an uninvoked method.
+
+## 7. M20–M22 closure rows (added by M22A)
+
+Section 6's counts cover the M0–M19A rows and are unchanged. These rows record the
+later batches; the evidence column names the test or artifact check, and the status
+classes mean exactly what section "How a requirement earns a status" says.
+
+| ID | Requirement | Origin | Production entry point | Runtime implementation | Side effect | Automated evidence | Physical evidence (SHA) | Status | Remaining work / acceptance test | Batch |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| R-190 | Pairing a phone creates a device credential and desktop permissions are enforced | M20A | `mobile.rs` pairing + command gate | capability set per device; session generation stamped at authorisation | command applied or refused with `MP-MOB-*` | HTTP suite and shipped-`app.js` DOM tests | none | AUTOMATED-ONLY | physical phone | M20A |
+| R-191 | The phone receives only the fields its capability permits | M20A | `snapshot_from_state` for mobile | no invite code, media paths or peer ids; titled plans, guest-only pending schedule | smaller payload, no secret leakage | snapshot field tests | none | AUTOMATED-ONLY | physical phone | M20A |
+| R-192 | Stale polls/commands cannot alter a newer state or pairing | M20A | `mobile-web/app.js` refresh/command path | poll sequence marks; command carries its pairing id | old failure cannot blank a live view; old command can't touch new pairing | four runtime tests on the bundled `app.js` | none | AUTOMATED-ONLY | physical phone foreground/background | M20A |
+| R-193 | The encoder job is supervised end to end | M20B | `media/encode.rs`, command path | consent, fingerprint, safe output, cancel/timeout/quota/progress, libmpv decode check, cleanup | new file only; original untouched | avconvert suite (7 tests) | none | AUTOMATED-ONLY | a real feature-length encode | M20B |
+| R-194 | A rendition switch is one room transaction | M20B | `playback/rendition.rs`, `app_runtime/rendition_switch.rs` | per-device prepare/commit/abort keyed by switch id; commit at captured position | both peers open the same file or nobody moves | rendition tests + loopback | none | AUTOMATED-ONLY | two physical devices | M20B |
+| R-195 | Quality samples come from the player, not the panel | M20B | `playback/commands.rs` drain | runtime ring buffer drained by commands | adaptive stays opt-in | focused tests (7/7) | none | AUTOMATED-ONLY | long real playback | M20B |
+| R-196 | A build is identifiable from inside the app; frozen `.app` starts | M21A | `build.rs` → `MOVIE_PARTY_GIT_SHA` → Diagnostics | version + SHA baked at compile time | About/Diagnostics shows both | plist/SHA stamp checks | `.app` from `1ade775` verified, window BLOCKED | VERIFIED WITH REAL SINGLE-MACHINE COMPONENTS | frozen build at each RC SHA | M21A |
+| R-197 | Performance budgets are asserted, not estimated | M21B | certification harness | render budgets, startup, memory, soak | numbers recorded per run | `performance_certification` suite | software pixel path only, 180-min soak | PARTIALLY IMPLEMENTED | hardware video path; idle machine | M21B |
+| R-198 | A macOS candidate is built from the exact release commit | M22A | `npx tauri build --bundles app` | LTO release build with bundled libmpv + notices | `.app` + zip + SHA-256 | artifact inspection (resources, plist, codesign, embedded SHA) | this machine, build SHA in `docs/M22A_REPORT.md` | VERIFIED WITH REAL SINGLE-MACHINE COMPONENTS | Windows artifact | M22A |
+| R-199 | Release metadata is signed and checksummed | M22A | `scripts/release/manifest.mjs` | Ed25519 over a canonical manifest; SHA-256 per asset | manifest + .sig + SHA256SUMS | create/verify/tamper-check run locally | none | VERIFIED WITH REAL SINGLE-MACHINE COMPONENTS | public key commit + owner secret custody | M22A |
+| R-200 | Third-party notices ship inside the artifact | M22A | `scripts/release/generate-notices.mjs` → `third-party/` resource | 562 crates + 229 npm packages + LGPL texts | file in `Contents/Resources/third-party/` | `--check` + artifact inspection | this machine | VERIFIED WITH REAL SINGLE-MACHINE COMPONENTS | Windows packaging check | M22A |
+| R-201 | CI/RC workflows run on the release SHA | M22A | `ci.yml`, `rc-build.yml` | — | — | — | none | BLOCKED | push + `gh workflow run --ref <sha>` (needs token) | M22A |
+| R-202 | Two-device and provider acceptance at the release SHA | M21A/M22A | physical procedure | — | — | — | none | BLOCKED | two machines + provider accounts + browser permission | M22A |
+| R-203 | Installed-app acceptance (Applications install, launch, playback) | M22A | owner Mac | — | — | — | none | BLOCKED | owner authorisation under the Keychain/browser rule | M22A |
+| R-204 | The final commit is on the remote and the working tree is clean | M22A | git | — | — | — | `git status`, `git ls-remote` | BLOCKED | local tree clean; push needs `GITHUB_TOKEN` | M22A |

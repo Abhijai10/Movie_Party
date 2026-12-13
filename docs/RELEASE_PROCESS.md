@@ -395,7 +395,9 @@ npx vitest run
 node scripts/release/generate-notices.mjs --check
 
 # 3. The macOS bundle (no DMG: hdiutil is blocked in the agent sandbox)
-npx tauri build --bundles app
+#    If pnpm's store lives outside the project the agent sandbox blocks it; build
+#    the frontend first (step 1) and skip the hook:
+npx tauri build --bundles app --config '{"build":{"beforeBuildCommand":""}}'
 
 # 4. What "verified bundle" means — all of these are checked, not assumed
 test -f "src-tauri/target/release/bundle/macos/Movie Party.app/Contents/Resources/mpv_runtime/libmpv.dylib"

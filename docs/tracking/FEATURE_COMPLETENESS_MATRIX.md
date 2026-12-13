@@ -51,11 +51,11 @@ this machine. PRD phase references in brackets.
 
 | Feature | PRD phase | Status | Evidence |
 |---|---|---|---|
-| macOS build (release) | 0 | IMPLEMENTED AND VERIFIED | `cargo build --release` exit 0, binary launches |
+| macOS build (release) | 0 | IMPLEMENTED AND VERIFIED (M22A RC) | release build from the M22A commit; bundle, resources, embedded SHA and codesign inspected (`docs/M22A_REPORT.md`) |
 | Windows build (CI) | 0 | IMPLEMENTED BUT NOT PHYSICALLY VERIFIED | CI run `35508509335` green 2026-10; no human Windows use |
 | Version consistency gate | — | IMPLEMENTED AND VERIFIED | `release.yml` needs `version-consistency.yml` (MP-045) |
 | DLL integrity pinning | — | IMPLEMENTED AND VERIFIED | SHA-256 refusal in workflows (MP-046) |
-| Signing | 32 | PARTIALLY IMPLEMENTED | ad-hoc only (`signingIdentity: "-"`) |
+| Signing | 32 | PARTIALLY IMPLEMENTED | ad-hoc only for the app (`signingIdentity: "-"`); release manifests are Ed25519-signed by the owner key (M22A) |
 | Notarization | 32 | NOT IMPLEMENTED | needs Apple Developer ID (MP-014) |
 | Auto-updater | 32 | NOT IMPLEMENTED (deliberate) | no `tauri-plugin-updater`; manual update with a signed manifest (`docs/RELEASE_INTEGRITY.md`) |
 | Signed release manifest | 32 | IMPLEMENTED AND VERIFIED (locally) | `scripts/release/manifest.mjs`: sign/verify exercised, tamper and unsigned cases refused; CI job wired (MP-063: needs the owner's key) |
@@ -70,7 +70,7 @@ this machine. PRD phase references in brackets.
 | Feature | PRD phase | Status | Evidence |
 |---|---|---|---|
 | TMDB attribution in the UI | — | IMPLEMENTED AND VERIFIED (source contract) | M17: home wall + watchlist search carry the required sentence; three source-contract tests in `watchlistContracts.test.ts` (MP-066) |
-| Third-party notice bundle | — | NOT IMPLEMENTED | MP-064 |
+| Third-party notice bundle | — | IMPLEMENTED AND VERIFIED (M22A) | `scripts/release/generate-notices.mjs` (562 crates, 229 npm packages) writes `src-tauri/third-party/THIRD_PARTY_NOTICES.md`; bundled as a resource and asserted present in the built `.app` (MP-064) |
 
 ## Post-V1 backlog (must not interfere with V1)
 
