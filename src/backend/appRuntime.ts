@@ -245,6 +245,9 @@ export type AppSnapshot = {
     bufferingParticipant: string | null;
     /** M19B: every member short of buffer, in roster order (display names). */
     bufferingParticipants?: string[];
+    /** M19B: the same members by device id and in the same order; absent on an
+     *  older snapshot, when only the names above are available. */
+    bufferingParticipantIds?: string[];
   };
   sync: {
     roomState: string;

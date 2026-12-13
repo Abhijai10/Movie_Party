@@ -313,6 +313,7 @@ export function LobbyView({
                 participants={snapshot.participants}
                 isHost={isHost}
                 buffering={snapshot.buffer.bufferingParticipants ?? []}
+                bufferingIds={snapshot.buffer.bufferingParticipantIds}
                 sharedControls={sharedControls}
                 onRemove={isHost ? handleRemoveMember : undefined}
                 removingDeviceId={removingDeviceId}

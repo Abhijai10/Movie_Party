@@ -86,12 +86,15 @@ function snapshot(
     role?: "HOST" | "GUEST";
     state?: string;
     buffering?: string[];
+    /** When present, the snapshot is a newer one that addresses the blame
+     *  list by device id; when absent it is an older name-only snapshot. */
+    bufferingIds?: string[];
     screen?: string;
     capacity?: PartyCapacity | null;
   } = {},
 ): AppSnapshot {
   const buffering = options.buffering ?? [];
-  return {
+  const bufferingIds = options.bufferingIds;  return {
     screen: options.screen ?? "LOBBY",
     room: {
       roomId: "room-1",
@@ -111,6 +114,10 @@ function snapshot(
       percent: 100,
       bufferingParticipant: buffering[0] ?? null,
       bufferingParticipants: buffering,
+      // An older snapshot has no id list at all; the field is absent, not empty.
+      ...(bufferingIds === undefined
+        ? {}
+        : { bufferingParticipantIds: bufferingIds }),
     },
     sync: {
       roomState: options.state ?? "LOBBY",
@@ -549,5 +556,114 @@ describe("lobby screen (production view), synthetic snapshot + fake IPC", () => 
     expect([...rows.keys()]).toEqual([HOST_ID, GUEST_C]);
     expect(html).not.toContain("Rahul Mehta");
     expect(removeButtons(html)).toEqual([`data-testid="remove-participant-${GUEST_C}"`]);
+  });
+});
+
+describe("buffering status follows the device id, not a shared name", () => {
+  const SAM_A = "phone-a";
+  const SAM_B = "phone-b";
+  const SAM_A_STALLING = member({
+    id: SAM_A,
+    name: "Sam",
+    bufferAheadMs: 400,
+  });
+  const SAM_B_READY = member({
+    id: SAM_B,
+    name: "Sam",
+    bufferAheadMs: 9_000,
+  });
+
+  it("marks only the same-named guest that is short, then clears on recovery", () => {
+    const stalled = rowsById(
+      renderLobby(
+        snapshot([HOST_MEMBER, SAM_A_STALLING, SAM_B_READY], {
+          state: "READY_CHECK",
+          // The backend names the member as well, but the name is shared; only
+          // the id can say which of the two Sams is short of buffer.
+          buffering: ["Sam"],
+          bufferingIds: [SAM_A],
+        }),
+      ),
+    );
+    expect(stalled.get(SAM_A)).toContain("Buffering");
+    expect(stalled.get(SAM_B)).not.toContain("Buffering");
+    expect(stalled.get(SAM_B)).toContain("Ready · 9s buffer");
+
+    const recovered = rowsById(
+      renderLobby(
+        snapshot(
+          [
+            HOST_MEMBER,
+            member({ id: SAM_A, name: "Sam", bufferAheadMs: 6_400 }),
+            SAM_B_READY,
+          ],
+          {
+            state: "READY_CHECK",
+            buffering: [],
+            bufferingIds: [],
+          },
+        ),
+      ),
+    );
+    expect(recovered.get(SAM_A)).not.toContain("Buffering");
+    expect(recovered.get(SAM_A)).toContain("Ready · 6s buffer");
+    expect(recovered.get(SAM_B)).not.toContain("Buffering");
+  });
+
+  it("does not guess from an older name-only snapshot when a name is shared", () => {
+    const rows = rowsById(
+      renderLobby(
+        snapshot([HOST_MEMBER, SAM_A_STALLING, SAM_B_READY], {
+          state: "READY_CHECK",
+          buffering: ["Sam"],
+        }),
+      ),
+    );
+    expect(rows.get(SAM_A)).not.toContain("Buffering");
+    expect(rows.get(SAM_B)).not.toContain("Buffering");
+    expect(rows.get(SAM_A)).toContain("Ready");
+  });
+
+  it("still marks a unique name on an older snapshot", () => {
+    const rows = rowsById(
+      renderLobby(
+        snapshot([HOST_MEMBER, GUEST_B_MEMBER], {
+          state: "READY_CHECK",
+          buffering: ["Rahul Mehta"],
+        }),
+      ),
+    );
+    expect(rows.get(GUEST_B)).toContain("Buffering");
+  });
+
+  it("keeps the ordinary two-person case applying the id it is handed", () => {
+    const rows = rowsById(
+      renderLobby(
+        snapshot([HOST_MEMBER, GUEST_B_MEMBER], {
+          state: "READY_CHECK",
+          buffering: ["Rahul Mehta"],
+          bufferingIds: [GUEST_B],
+        }),
+      ),
+    );
+    expect(rows.get(GUEST_B)).toContain("Buffering");
+    expect(rows.get(HOST_ID)).not.toContain("Buffering");
+  });
+
+  it("carries the id list into the cinema roster panel", () => {
+    const html = renderToStaticMarkup(
+      createElement(GroupRosterPanel, {
+        participants: [SAM_A_STALLING, SAM_B_READY],
+        isHost: true,
+        buffering: ["Sam"],
+        bufferingIds: [SAM_A],
+        capacity: null,
+        onRemove: noop,
+        onClose: noop,
+      }),
+    );
+    const rows = rowsById(html);
+    expect(rows.get(SAM_A)).toContain("Buffering");
+    expect(rows.get(SAM_B)).not.toContain("Buffering");
   });
 });

@@ -9,6 +9,9 @@ type ParticipantRosterProps = {
   isHost: boolean;
   /** Display names currently short of buffer (snapshot.buffer.bufferingParticipants). */
   buffering?: readonly string[];
+  /** The same members by device id (snapshot.buffer.bufferingParticipantIds);
+   *  absent on an older snapshot, when only names are available. */
+  bufferingIds?: readonly string[];
   /** Guests may drive playback when shared controls are on. */
   sharedControls?: boolean;
   /** Host-only member removal; absent means the surface is read-only. */
@@ -68,14 +71,34 @@ export function rosterRows(
   participants: readonly ParticipantSnapshot[],
   bufferingNames: Iterable<string>,
   sharedControls: boolean,
+  bufferingIds?: readonly string[],
 ): RosterRow[] {
-  const buffering = new Set(bufferingNames);
+  // Newer snapshots address the blame list by device id, which is the only
+  // identity that tells two members with the same display name apart. An
+  // older snapshot carries names only; a name shared by two members marks
+  // neither of them rather than guessing which one is short of buffer.
+  const ids = bufferingIds ? new Set(bufferingIds) : null;
+  const nameCounts = new Map<string, number>();
+  for (const participant of participants) {
+    nameCounts.set(
+      participant.displayName,
+      (nameCounts.get(participant.displayName) ?? 0) + 1,
+    );
+  }
+  const names = new Set(
+    ids
+      ? []
+      : [...bufferingNames].filter((name) => nameCounts.get(name) === 1),
+  );
   // The snapshot's local participant is always first; identity is the device
   // id, never "the first guest".
   const selfId = participants[0]?.id;
   return participants.map((participant) => {
     const you = participant.id === selfId;
-    const state = memberState(participant, buffering.has(participant.displayName));
+    const isBuffering = ids
+      ? ids.has(participant.id)
+      : names.has(participant.displayName);
+    const state = memberState(participant, isBuffering);
     return {
       id: participant.id,
       name: participant.displayName,
@@ -116,6 +139,7 @@ export function ParticipantRoster({
   participants,
   isHost,
   buffering = [],
+  bufferingIds,
   sharedControls = false,
   onRemove,
   removingDeviceId = null,
@@ -123,7 +147,7 @@ export function ParticipantRoster({
   testId,
 }: ParticipantRosterProps) {
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
-  const rows = rosterRows(participants, buffering, sharedControls);
+  const rows = rosterRows(participants, buffering, sharedControls, bufferingIds);
 
   return (
     <div

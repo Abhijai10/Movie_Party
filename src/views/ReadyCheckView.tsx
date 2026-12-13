@@ -184,6 +184,7 @@ export function ReadyCheckView({
             participants={snapshot.participants}
             isHost={isHost}
             buffering={snapshot.buffer.bufferingParticipants ?? []}
+            bufferingIds={snapshot.buffer.bufferingParticipantIds}
             sharedControls={snapshot.room.sharedControls}
             variant="row"
             testId="ready-roster"

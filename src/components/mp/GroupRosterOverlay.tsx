@@ -7,6 +7,8 @@ type GroupRosterPanelProps = {
   participants: readonly ParticipantSnapshot[];
   isHost: boolean;
   buffering: readonly string[];
+  /** The same members by device id; absent on an older snapshot. */
+  bufferingIds?: readonly string[];
   capacity?: PartyCapacity | null;
   onRemove?: (deviceId: string) => void;
   removingDeviceId?: string | null;
@@ -36,6 +38,7 @@ export function GroupRosterPanel({
   participants,
   isHost,
   buffering,
+  bufferingIds,
   capacity,
   onRemove,
   removingDeviceId = null,
@@ -75,6 +78,7 @@ export function GroupRosterPanel({
         participants={participants}
         isHost={isHost}
         buffering={buffering}
+        bufferingIds={bufferingIds}
         sharedControls={false}
         onRemove={onRemove}
         removingDeviceId={removingDeviceId}
@@ -111,6 +115,7 @@ export function GroupRosterOverlay({
   participants,
   isHost,
   buffering,
+  bufferingIds,
   capacity,
   onRemove,
   removingDeviceId = null,
@@ -146,6 +151,7 @@ export function GroupRosterOverlay({
           participants={participants}
           isHost={isHost}
           buffering={buffering}
+          bufferingIds={bufferingIds}
           capacity={capacity}
           onRemove={onRemove}
           removingDeviceId={removingDeviceId}

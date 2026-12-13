@@ -1445,6 +1445,7 @@ export function CinemaView({
           participants={snapshot.participants}
           isHost={isHost}
           buffering={snapshot.buffer.bufferingParticipants ?? []}
+          bufferingIds={snapshot.buffer.bufferingParticipantIds}
           capacity={snapshot.room.partyCapacity}
           onRemove={isHost ? handleRemoveMember : undefined}
           removingDeviceId={removingDeviceId}
