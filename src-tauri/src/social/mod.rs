@@ -197,8 +197,16 @@ impl SocialSnapshot {
             && self.playlists.is_empty()
     }
 
-    /// Build the frame that leaves this device. Nothing private survives it.
+    /// Build the frame that leaves this device, for `owner`'s records only.
+    ///
+    /// A device speaks for itself. Rows it received from a peer in an earlier
+    /// room stay in its database but out of every frame it builds, so turning
+    /// sharing on can never redistribute another person's private records to a
+    /// new audience. Group convergence inside one room is not affected: the host
+    /// relays what each guest declared in that room, which is that guest's own
+    /// frame (`retain_owned_by` on arrival).
     pub fn prepare_for_sharing(
+        owner: &str,
         recommendations: &[Recommendation],
         history: &[WatchHistoryEntry],
         stats: &[ViewingStats],
@@ -208,12 +216,14 @@ impl SocialSnapshot {
         SocialSnapshot {
             recommendations: recommendations
                 .iter()
+                .filter(|record| record.added_by_device_id == owner)
                 .take(MAX_SOCIAL_RECORDS)
                 .map(Recommendation::redacted_for_peers)
                 .collect(),
             history: if policy.share_history {
                 history
                     .iter()
+                    .filter(|entry| entry.device_id == owner && entry.updated_by_device_id == owner)
                     .take(MAX_SOCIAL_RECORDS)
                     .filter_map(history::redact_for_share)
                     .collect()
@@ -221,12 +231,18 @@ impl SocialSnapshot {
                 Vec::new()
             },
             stats: if policy.share_stats {
-                stats::outbound(stats, MAX_SOCIAL_RECORDS)
+                let owned: Vec<ViewingStats> = stats
+                    .iter()
+                    .filter(|row| row.device_id == owner && row.updated_by_device_id == owner)
+                    .cloned()
+                    .collect();
+                stats::outbound(&owned, MAX_SOCIAL_RECORDS)
             } else {
                 Vec::new()
             },
             playlists: playlists
                 .iter()
+                .filter(|playlist| playlist.added_by_device_id == owner)
                 .take(MAX_SOCIAL_RECORDS)
                 .map(EpisodePlaylist::redacted_for_peers)
                 .collect(),
@@ -373,11 +389,13 @@ mod tests {
             updated_at_ms: 2_000,
             updated_by_device_id: "device-a".into(),
         }];
-        let snapshot = SocialSnapshot::prepare_for_sharing(&[], &history, &[], &[], policy);
+        let snapshot =
+            SocialSnapshot::prepare_for_sharing("device-a", &[], &history, &[], &[], policy);
         assert!(snapshot.history.is_empty());
         assert!(snapshot.stats.is_empty());
 
         let shared = SocialSnapshot::prepare_for_sharing(
+            "device-a",
             &[],
             &history,
             &[],
@@ -392,6 +410,48 @@ mod tests {
         assert_eq!(shared.history[0].media_id, None);
         assert_eq!(shared.history[0].party_id, None);
         assert_eq!(shared.history[0].title, "Arrival");
+    }
+
+    /// One history row, as the share path sees it.
+    fn owned_history(id: &str, device: &str, stamp: i64) -> history::WatchHistoryEntry {
+        history::WatchHistoryEntry {
+            history_id: id.into(),
+            title: format!("Film {id}"),
+            year: Some(2016),
+            tmdb_id: None,
+            provider: None,
+            source_kind: "online".into(),
+            media_id: None,
+            party_id: None,
+            device_id: device.into(),
+            started_at_ms: stamp,
+            ended_at_ms: stamp + 100,
+            watched_ms: 100,
+            duration_ms: Some(100),
+            completed: false,
+            deleted: false,
+            updated_at_ms: stamp,
+            updated_by_device_id: device.into(),
+        }
+    }
+
+    #[test]
+    fn a_device_never_retransmits_another_devices_records() {
+        // B holds A's row because A shared it in an earlier room. B's own
+        // sharing policy is B's consent, not A's, so the row stays behind.
+        let policy = SharePolicy {
+            share_history: true,
+            share_stats: false,
+        };
+        let history = vec![
+            owned_history("h-a", "device-a", 1_000),
+            owned_history("h-b", "device-b", 2_000),
+        ];
+        let snapshot =
+            SocialSnapshot::prepare_for_sharing("device-b", &[], &history, &[], &[], policy);
+        assert_eq!(snapshot.history.len(), 1);
+        assert_eq!(snapshot.history[0].device_id, "device-b");
+        assert_eq!(snapshot.history[0].history_id, "h-b");
     }
 
     #[test]
@@ -595,6 +655,7 @@ mod tests {
         .expect("playlist");
 
         let shared = SocialSnapshot::prepare_for_sharing(
+            "device-a",
             std::slice::from_ref(&rec),
             &[],
             &[],
@@ -621,6 +682,7 @@ mod tests {
     #[test]
     fn a_device_that_shares_nothing_sends_nothing() {
         let shared = SocialSnapshot::prepare_for_sharing(
+            "device-a",
             &[],
             &[],
             &[],

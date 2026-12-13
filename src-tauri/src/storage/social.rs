@@ -392,6 +392,103 @@ impl MoviePartyDb {
         }
     }
 
+    /// Persist a whole converged social state in one transaction.
+    ///
+    /// A merge either lands whole or not at all: a reader can never see new
+    /// recommendations beside stale history, and a failure leaves the previous
+    /// state untouched. The caller must treat an error as "not committed" — it
+    /// may not mirror, acknowledge or broadcast the rows it tried to write.
+    pub fn replace_social_state(
+        &self,
+        recommendations: &[Recommendation],
+        history: &[WatchHistoryEntry],
+        stats: &[ViewingStats],
+        playlists: &[EpisodePlaylist],
+    ) -> Result<(), StorageError> {
+        let conn = lock(&self.conn)?;
+        conn.execute("BEGIN IMMEDIATE", []).map_err(storage_error)?;
+        let outcome = (|| -> Result<(), StorageError> {
+            conn.execute("DELETE FROM social_recommendations", [])
+                .map_err(storage_error)?;
+            for entry in recommendations {
+                let payload = serde_json::to_string(entry).map_err(storage_error)?;
+                conn.execute(
+                    "INSERT INTO social_recommendations
+                        (recommendation_id, payload, deleted, updated_at_ms, created_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        entry.recommendation_id,
+                        payload,
+                        i64::from(entry.deleted),
+                        entry.updated_at_ms,
+                        entry.created_at_ms,
+                    ],
+                )
+                .map_err(storage_error)?;
+            }
+            conn.execute("DELETE FROM social_watch_history", [])
+                .map_err(storage_error)?;
+            for entry in history {
+                let payload = serde_json::to_string(entry).map_err(storage_error)?;
+                conn.execute(
+                    "INSERT INTO social_watch_history
+                        (history_id, payload, deleted, device_id, started_at_ms, ended_at_ms, updated_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        entry.history_id,
+                        payload,
+                        i64::from(entry.deleted),
+                        entry.device_id,
+                        entry.started_at_ms,
+                        entry.ended_at_ms,
+                        entry.updated_at_ms,
+                    ],
+                )
+                .map_err(storage_error)?;
+            }
+            conn.execute("DELETE FROM social_viewing_stats", [])
+                .map_err(storage_error)?;
+            for row in stats {
+                let payload = serde_json::to_string(row).map_err(storage_error)?;
+                conn.execute(
+                    "INSERT INTO social_viewing_stats (device_id, payload, updated_at_ms)
+                     VALUES (?1, ?2, ?3)",
+                    params![row.device_id, payload, row.updated_at_ms],
+                )
+                .map_err(storage_error)?;
+            }
+            conn.execute("DELETE FROM social_playlists", [])
+                .map_err(storage_error)?;
+            for playlist in playlists {
+                let payload = serde_json::to_string(playlist).map_err(storage_error)?;
+                conn.execute(
+                    "INSERT INTO social_playlists
+                        (playlist_id, payload, deleted, updated_at_ms, created_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        playlist.playlist_id,
+                        payload,
+                        i64::from(playlist.deleted),
+                        playlist.updated_at_ms,
+                        playlist.created_at_ms,
+                    ],
+                )
+                .map_err(storage_error)?;
+            }
+            Ok(())
+        })();
+        match outcome {
+            Ok(()) => conn
+                .execute("COMMIT", [])
+                .map_err(storage_error)
+                .map(|_| ()),
+            Err(error) => {
+                let _ = conn.execute("ROLLBACK", []);
+                Err(error)
+            }
+        }
+    }
+
     // ── Privacy switches ───────────────────────────────────────────────────
 
     /// Read the owner's sharing switches. No row means nothing is shared.
@@ -506,6 +603,59 @@ mod tests {
         db.upsert_recommendation(&entry).expect("stored");
         db.upsert_recommendation(&entry).expect("stored again");
         assert_eq!(db.list_recommendations().expect("loaded").len(), 1);
+    }
+
+    #[test]
+    fn a_social_state_replace_lands_whole_or_not_at_all() {
+        let dir = std::env::temp_dir().join(format!("mp-social-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let path = dir.join("social.db");
+        let db = MoviePartyDb::open(&path).expect("file database");
+        // Seed one row so a rollback is visible in the recommendations table.
+        db.replace_recommendations(std::slice::from_ref(&recommendation()))
+            .expect("seed");
+        // A second connection removes the last table a bundle writes to, so the
+        // bundle half-succeeds unless it is one transaction.
+        let side = rusqlite::Connection::open(&path).expect("side connection");
+        side.execute("DROP TABLE social_playlists", [])
+            .expect("drop");
+        drop(side);
+        let playlist = EpisodePlaylist::new(
+            "Season 1",
+            vec![EpisodeInput {
+                title: "Pilot".into(),
+                source_kind: "localFile".into(),
+                media_id: Some("/Users/host/s01e01.mkv".into()),
+                duration_ms: Some(1_500_000),
+            }],
+            "device-a",
+            1_000,
+        )
+        .expect("playlist");
+        let other = Recommendation::new(
+            RecommendationInput {
+                title: "Moon".into(),
+                year: Some(2009),
+                tmdb_id: None,
+                source_kind: "localFile".into(),
+                media_id: None,
+                note: None,
+            },
+            "device-a",
+            "Abhi",
+            2_000,
+        )
+        .expect("valid");
+        assert!(
+            db.replace_social_state(&[other], &[], &[], &[playlist])
+                .is_err(),
+            "a bundle that cannot be written must not report success"
+        );
+        let stored = db.list_recommendations().expect("still readable");
+        assert_eq!(stored.len(), 1, "the failed bundle wrote nothing");
+        assert_eq!(stored[0].title, "Arrival", "the previous state survived");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

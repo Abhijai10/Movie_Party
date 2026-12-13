@@ -22,6 +22,15 @@ use crate::social::{
 use crate::storage::sqlite::MoviePartyDb;
 use crate::sync::state_machine::RoomState;
 
+/// The converged rows one merge produced, and what it changed.
+pub(crate) struct MergedSocial {
+    pub report: MergeReport,
+    pub recommendations: Vec<Recommendation>,
+    pub history: Vec<WatchHistoryEntry>,
+    pub stats: Vec<ViewingStats>,
+    pub playlists: Vec<EpisodePlaylist>,
+}
+
 /// Where the live party sits in an episodic playlist. Host-authoritative.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -992,28 +1001,35 @@ impl AppRuntime {
     // ── Peer sync ──────────────────────────────────────────────────────────
 
     /// The frame this device is allowed to send right now.
+    ///
+    /// Only this device's own records may leave it (`prepare_for_sharing` takes
+    /// the owner), and storage is the source of truth — the in-memory mirror also
+    /// holds rows merged from peers. A storage read that fails shares nothing
+    /// rather than the mirror: a sharing switch is not consent to pass on
+    /// somebody else's records.
     pub fn social_snapshot_for_peers(&self) -> SocialSnapshot {
-        let mirror = {
+        let (stats_rows, policy, owner) = {
             let state = self.lock();
             (
-                state.recommendations.clone(),
-                state.watch_history.clone(),
                 state.viewing_stats.clone(),
-                state.episode_playlists.clone(),
                 state.share_policy,
+                state.local_participant.id.clone(),
             )
         };
-        let (mut recommendations, mut history, stats_rows, mut playlists, policy) = mirror;
-        // Storage is the source of truth: a device that has not opened the
-        // Discover screen yet still shares what it wrote offline.
-        if let Ok(db) = self.social_db() {
-            recommendations = db.list_recommendations().unwrap_or(recommendations);
-            history = db.list_watch_history_with_tombstones().unwrap_or(history);
-            playlists = db
-                .list_episode_playlists_with_tombstones()
-                .unwrap_or(playlists);
-        }
+        let Ok(db) = self.social_db() else {
+            return SocialSnapshot::default();
+        };
+        let Ok(recommendations) = db.list_recommendations() else {
+            return SocialSnapshot::default();
+        };
+        let Ok(history) = db.list_watch_history_with_tombstones() else {
+            return SocialSnapshot::default();
+        };
+        let Ok(playlists) = db.list_episode_playlists_with_tombstones() else {
+            return SocialSnapshot::default();
+        };
         SocialSnapshot::prepare_for_sharing(
+            &owner,
             &recommendations,
             &history,
             &stats_rows,
@@ -1023,56 +1039,60 @@ impl AppRuntime {
         .fitted(crate::social::MAX_SOCIAL_FRAME_BYTES)
     }
 
-    /// Merge a peer's frame, persist the converged state and return the report.
-    pub fn merge_peer_social(&self, incoming: &SocialSnapshot) -> Result<MergeReport, String> {
-        let db = self.social_db()?;
-        let mut report = MergeReport::default();
-
+    /// Merge a peer's frame into storage as one transaction.
+    ///
+    /// A failed read is not an empty collection and a failed write is not a
+    /// merge: both come back as `Err`, and the caller must neither mirror nor
+    /// broadcast rows it did not persist. The four collections land together or
+    /// not at all, so a crash between them cannot leave recommendations from one
+    /// merge beside history from another.
+    pub(crate) fn merge_social_into_storage(
+        db: &crate::storage::sqlite::MoviePartyDb,
+        incoming: &SocialSnapshot,
+    ) -> Result<MergedSocial, String> {
         let mut recommendations = db
             .list_recommendations()
             .map_err(|e| format!("MP-STORE-001 {e}"))?;
+        let mut history = db
+            .list_watch_history_with_tombstones()
+            .map_err(|e| format!("MP-STORE-001 {e}"))?;
+        let mut stats_rows = db
+            .list_viewing_stats()
+            .map_err(|e| format!("MP-STORE-001 {e}"))?;
+        let mut playlists = db
+            .list_episode_playlists_with_tombstones()
+            .map_err(|e| format!("MP-STORE-001 {e}"))?;
+
+        let mut report = MergeReport::default();
         report.absorb(crate::social::recommend::merge_into(
             &mut recommendations,
             &incoming.recommendations,
         ));
-        if report.changed > 0 {
-            db.replace_recommendations(&recommendations)
-                .map_err(|e| format!("MP-STORE-001 {e}"))?;
-        }
-
-        let mut history = db
-            .list_watch_history_with_tombstones()
-            .map_err(|e| format!("MP-STORE-001 {e}"))?;
         report.absorb(history::merge_into(&mut history, &incoming.history));
-        if !incoming.history.is_empty() {
-            db.replace_watch_history(&history)
-                .map_err(|e| format!("MP-STORE-001 {e}"))?;
-        }
-
-        let mut stored_stats = db
-            .list_viewing_stats()
-            .map_err(|e| format!("MP-STORE-001 {e}"))?;
-        report.absorb(stats::merge_into(&mut stored_stats, &incoming.stats));
-        if !incoming.stats.is_empty() {
-            db.replace_viewing_stats(&stored_stats)
-                .map_err(|e| format!("MP-STORE-001 {e}"))?;
-        }
-
-        let mut playlists = db
-            .list_episode_playlists_with_tombstones()
-            .map_err(|e| format!("MP-STORE-001 {e}"))?;
+        report.absorb(stats::merge_into(&mut stats_rows, &incoming.stats));
         report.absorb(crate::social::episodes::merge_into(
             &mut playlists,
             &incoming.playlists,
         ));
-        if !incoming.playlists.is_empty() {
-            db.replace_episode_playlists(&playlists)
-                .map_err(|e| format!("MP-STORE-001 {e}"))?;
-        }
 
+        db.replace_social_state(&recommendations, &history, &stats_rows, &playlists)
+            .map_err(|e| format!("MP-STORE-001 {e}"))?;
+        Ok(MergedSocial {
+            report,
+            recommendations,
+            history,
+            stats: stats_rows,
+            playlists,
+        })
+    }
+
+    /// Merge a peer's frame, persist the converged state and return the report.
+    pub fn merge_peer_social(&self, incoming: &SocialSnapshot) -> Result<MergeReport, String> {
+        let db = self.social_db()?;
+        let merged = Self::merge_social_into_storage(&db, incoming)?;
         self.broadcast_social();
         self.rebuild_social(&db)?;
-        Ok(report)
+        Ok(merged.report)
     }
 
     /// Push the local frame to the host (guest) or to every guest (host).

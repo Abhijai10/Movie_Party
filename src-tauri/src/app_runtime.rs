@@ -845,6 +845,11 @@ struct AppRuntimeState {
     viewing_stats: Vec<crate::social::ViewingStats>,
     /// M12: episodic playlists, newest first.
     episode_playlists: Vec<crate::social::EpisodePlaylist>,
+    /// M23B: the latest social frame each guest declared in this room, by device
+    /// id. The host relays exactly what a peer declared here — never rows it
+    /// merely holds — so a record received in an earlier room cannot travel to a
+    /// new audience when sharing is switched on.
+    peer_social: Vec<(String, crate::social::SocialSnapshot)>,
     /// M19A: the host-authorized transition in flight, if any.
     episode_launch: Option<crate::social::episodes::EpisodeLaunch>,
     /// M19A: the file this host serves, shared with the QUIC server so an
@@ -1348,6 +1353,7 @@ impl AppRuntime {
                     watch_history: Vec::new(),
                     viewing_stats: Vec::new(),
                     episode_playlists: Vec::new(),
+                    peer_social: Vec::new(),
                     episode_launch: None,
                     served_media: None,
                     served_rendition: None,
@@ -3699,6 +3705,9 @@ impl AppRuntime {
             state.chat.clear();
             state.reactions.clear();
             state.invite = None;
+            // A new room has a new audience: what the previous room's guests
+            // declared in it must not be relayed to this one.
+            state.peer_social.clear();
             state.credentials = None;
             // MP-01: a fresh room is starting — anything still sleeping
             // towards a deadline from the previous session must abort.
@@ -5957,77 +5966,79 @@ impl AppRuntime {
                     // stands; a guest frame naming a third device is dropped
                     // before it can be stored or redistributed.
                     let mut snapshot = snapshot;
-                    if Self::is_host_role(&state) && envelope.sender != state.local_participant.id {
+                    let is_host = Self::is_host_role(&state);
+                    let from_peer = envelope.sender != state.local_participant.id;
+                    if is_host && from_peer {
                         snapshot.retain_owned_by(&envelope.sender);
                     }
-                    let mut report = crate::social::MergeReport::default();
-
-                    let mut recs = db.list_recommendations().unwrap_or_default();
-                    report.absorb(crate::social::recommend::merge_into(
-                        &mut recs,
-                        &snapshot.recommendations,
-                    ));
-                    if !snapshot.recommendations.is_empty() {
-                        let _ = db.replace_recommendations(&recs);
-                    }
-
-                    let mut history = db.list_watch_history_with_tombstones().unwrap_or_default();
-                    report.absorb(crate::social::history::merge_into(
-                        &mut history,
-                        &snapshot.history,
-                    ));
-                    if !snapshot.history.is_empty() {
-                        let _ = db.replace_watch_history(&history);
-                    }
-
-                    let mut stats = db.list_viewing_stats().unwrap_or_default();
-                    report.absorb(crate::social::stats::merge_into(
-                        &mut stats,
-                        &snapshot.stats,
-                    ));
-                    if !snapshot.stats.is_empty() {
-                        let _ = db.replace_viewing_stats(&stats);
-                    }
-
-                    let mut playlists = db
-                        .list_episode_playlists_with_tombstones()
-                        .unwrap_or_default();
-                    report.absorb(crate::social::episodes::merge_into(
-                        &mut playlists,
-                        &snapshot.playlists,
-                    ));
-                    if !snapshot.playlists.is_empty() {
-                        let _ = db.replace_episode_playlists(&playlists);
-                    }
+                    // The converged rows come from one transaction or not at
+                    // all: a read that fails is not an empty collection, and a
+                    // write that fails is not a merge. Neither is mirrored or
+                    // relayed as if it had happened.
+                    let merged = match Self::merge_social_into_storage(&db, &snapshot) {
+                        Ok(merged) => merged,
+                        Err(message) => {
+                            state.error = Some(message.clone());
+                            sync_room_snapshot(&mut state);
+                            tracing::warn!(%message, "social merge was not persisted");
+                            return;
+                        }
+                    };
 
                     // Mirror the converged state for the UI and the next frame.
-                    let mut live_recs: Vec<_> = recs
+                    let mut live_recs: Vec<_> = merged
+                        .recommendations
                         .iter()
                         .filter(|entry| !entry.deleted)
                         .cloned()
                         .collect();
                     crate::social::recommend::sort_for_display(&mut live_recs);
                     state.recommendations = live_recs;
-                    state.watch_history = history
+                    state.watch_history = merged
+                        .history
                         .iter()
                         .filter(|entry| !entry.deleted)
                         .cloned()
                         .collect();
-                    state.viewing_stats = stats;
-                    state.episode_playlists =
-                        playlists.iter().filter(|p| !p.deleted).cloned().collect();
+                    state.viewing_stats = merged.stats.clone();
+                    state.episode_playlists = merged
+                        .playlists
+                        .iter()
+                        .filter(|p| !p.deleted)
+                        .cloned()
+                        .collect();
 
-                    let is_host = Self::is_host_role(&state);
-                    let from_peer = envelope.sender != state.local_participant.id;
                     if is_host && from_peer {
-                        let outgoing = crate::social::SocialSnapshot::prepare_for_sharing(
-                            &recs,
-                            &history,
-                            &state.viewing_stats,
-                            &playlists,
+                        // Remember what this guest declared in this room. The
+                        // set is cleared when the room ends, so a frame declared
+                        // to one audience is never relayed to the next.
+                        match state
+                            .peer_social
+                            .iter_mut()
+                            .find(|(device, _)| device == &envelope.sender)
+                        {
+                            Some((_, frame)) => *frame = snapshot,
+                            None => state.peer_social.push((envelope.sender.clone(), snapshot)),
+                        }
+
+                        // Relay exactly what the people in this room declared
+                        // plus what this device owns. Rows received in an earlier
+                        // room are not retransmitted: they were shared with that
+                        // audience, not this one, and enabling sharing here is
+                        // not their owner's consent.
+                        let owner = state.local_participant.id.clone();
+                        let mut outgoing = crate::social::SocialSnapshot::prepare_for_sharing(
+                            &owner,
+                            &merged.recommendations,
+                            &merged.history,
+                            &merged.stats,
+                            &merged.playlists,
                             state.share_policy,
-                        )
-                        .fitted(crate::social::MAX_SOCIAL_FRAME_BYTES);
+                        );
+                        for (_, frame) in &state.peer_social {
+                            outgoing.merge(frame);
+                        }
+                        let outgoing = outgoing.fitted(crate::social::MAX_SOCIAL_FRAME_BYTES);
                         Self::send_host_event(
                             &mut state,
                             QuicServerEvent::SocialSync { snapshot: outgoing },
@@ -18100,6 +18111,67 @@ mod m13_group_runtime {
         assert_eq!(stored.len(), 1, "only the sender's own row may merge");
         assert_eq!(stored[0].title, "Mine");
         assert_eq!(stored[0].device_id, "guest-c");
+    }
+
+    #[test]
+    fn a_host_never_redistributes_records_it_received_in_an_earlier_room() {
+        use crate::social::history::{WatchHistoryEntry, WatchHistoryInput};
+        use crate::social::SharePolicy;
+
+        let runtime = AppRuntime::new();
+        let db = std::sync::Arc::new(
+            crate::storage::sqlite::MoviePartyDb::open_in_memory().expect("in-memory db"),
+        );
+        let local_device = runtime.inner.identity().device_id.clone();
+        {
+            let mut state = runtime.lock();
+            state.db = Some(db.clone());
+            // B hosts its own room with C and turns its own history sharing on.
+            state.share_policy = SharePolicy {
+                share_history: true,
+                share_stats: false,
+            };
+        }
+        let row = |title: &str, owner: &str| {
+            WatchHistoryEntry::new(
+                WatchHistoryInput {
+                    title: title.into(),
+                    year: Some(2024),
+                    tmdb_id: None,
+                    provider: None,
+                    source_kind: "localFile".into(),
+                    media_id: None,
+                    party_id: None,
+                    started_at_ms: 10,
+                    watched_ms: 1_000,
+                    duration_ms: Some(2_000),
+                },
+                owner,
+                10,
+            )
+            .expect("history entry")
+        };
+        // Room 1 left A's private row in B's database, next to B's own row.
+        db.replace_watch_history(&[
+            row("A's evening", "device-a"),
+            row("B's evening", &local_device),
+        ])
+        .expect("stored");
+
+        let frame = runtime.social_snapshot_for_peers();
+        assert!(
+            frame
+                .history
+                .iter()
+                .all(|entry| entry.device_id != "device-a"),
+            "B's sharing switch is B's consent, not A's: A's row must not travel on"
+        );
+        assert_eq!(
+            frame.history.len(),
+            1,
+            "B's own record is still shared as before"
+        );
+        assert_eq!(frame.history[0].device_id, local_device);
     }
 
     #[test]
