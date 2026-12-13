@@ -25,6 +25,11 @@
     // The server stamps every projection; an older projection never replaces a
     // newer one, whichever response arrives last (MP-101).
     viewAt: 0,
+    // A poll speaks for the moment it started. pollSeq counts starts and
+    // settledSeq records the highest start number a live view has overtaken, so
+    // a slow failure cannot blank a view that arrived after it began (MP-113).
+    pollSeq: 0,
+    settledSeq: 0,
     // Commands are serialized, not dropped: a pause queued behind a chat still
     // reaches the desktop.
     queue: Promise.resolve(),
@@ -398,6 +403,9 @@
     var at = typeof view.serverTimeMs === "number" ? view.serverTimeMs : 0;
     if (at && state.viewAt && at < state.viewAt) return;
     if (at) state.viewAt = at;
+    // Every live view overtakes the polls that were already running when it
+    // arrived: their failure is older news than this projection (MP-113).
+    state.settledSeq = state.pollSeq;
     state.view = view;
     show("room");
     setConnection("live", "Live");
@@ -480,11 +488,13 @@
     }
     var token = state.token;
     var epoch = state.epoch;
+    var seq = ++state.pollSeq;
     try {
       var result = await api("/api/state");
       if (token !== state.token || epoch !== state.epoch) return;
       if (result.status === 401) return handleUnauthorized();
       if (result.status !== 200 || !result.payload || !result.payload.state) {
+        if (seq <= state.settledSeq) return;
         return showOffline(
           (result.payload && result.payload.error && result.payload.error.message) ||
             "The desktop answered with something this phone did not understand.",
@@ -493,6 +503,9 @@
       renderRoom(result.payload.state);
     } catch {
       if (token !== state.token || epoch !== state.epoch) return;
+      // This poll is only allowed to report a loss if nothing live has arrived
+      // since it started; a newer view already superseded it.
+      if (seq <= state.settledSeq) return;
       showOffline("Check that Movie Party is open on the desktop and that both devices are on your Tailscale network.");
     }
   }
