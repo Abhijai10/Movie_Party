@@ -138,7 +138,7 @@ Newest evidence per suite. Rows marked “M23A” were run in this batch against
 | Extension | `npx vitest run extension/` | `2fd8559` (M23A) | 48 passed, exit 0 |
 | Types | `npx tsc --noEmit` | `2fd8559` (M23A) | exit 0 |
 | Lint | `npx eslint . --max-warnings=0` | `2fd8559` (M23A) | exit 0 |
-| Build | `npm run build` | `2fd8559` (M23A) | exit 0, 9.08 s, `dist/rc` preserved |
+| Build | `npm run build` | `2fd8559` (M23A) | exit 0; `dist/rc` checksum still verifies after the build |
 | Rust library | `cargo test --lib --offline -- --test-threads=1` | `2fd8559` (M23A) | 1341 passed, 15 ignored, exit 0 |
 | Integration (5 binaries) | `cargo test --offline --test m2_integration --test m3_closure --test m3_integration --test m3_m4_e2e --test host_guest_wiring -- --test-threads=1` | `2fd8559` (M23A) | 65 passed (28 + 7 + 18 + 9 + 3), exit 0 |
 | Rust format | `cargo +1.98.0 fmt --check` | `2fd8559` (M23A) | exit 0 |
