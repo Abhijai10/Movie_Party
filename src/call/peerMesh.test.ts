@@ -644,3 +644,78 @@ describe("parsePeerStats", () => {
     expect(stats.roundTripTimeMs).toBe(42);
   });
 });
+
+describe("M19C follow-up: a voice-only gate never opens a group camera", () => {
+  beforeEach(() => {
+    FakePeerConnection.instances = [];
+    FakePeerConnection.nextId = 1;
+    FakeTrack.nextId = 1;
+    acquireMedia.mockReset();
+    clock = 1;
+    vi.stubGlobal("MediaStream", FakeStream);
+    // What the real acquisition does: both kinds are captured even when the
+    // camera starts disabled, and the initial state is applied to the tracks.
+    acquireMedia.mockImplementation(
+      (_mode: string, cameraEnabled: boolean, microphoneEnabled: boolean) => {
+        const stream = localStream("both");
+        for (const track of stream.getVideoTracks()) {
+          track.enabled = cameraEnabled;
+        }
+        for (const track of stream.getAudioTracks()) {
+          track.enabled = microphoneEnabled;
+        }
+        return Promise.resolve({
+          stream: stream as unknown as MediaStream,
+          usedRealMedia: true,
+          errorCode: null,
+          deviceFallback: false,
+        });
+      },
+    );
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.clearAllMocks();
+  });
+
+  it("keeps voice on every pair and the camera shut until capacity permits it", async () => {
+    const mesh = await startPeerMesh({
+      selfId: "device-host",
+      role: "HOST",
+      mode: "VIDEO_VOICE",
+      cameraEnabled: false,
+      microphoneEnabled: true,
+      onSignal: () => undefined,
+    });
+    mesh.reconcile([
+      { deviceId: "device-a", role: "GUEST" },
+      { deviceId: "device-b", role: "GUEST" },
+    ]);
+    await settle();
+
+    const firstCall = acquireMedia.mock.calls[0] as unknown[] | undefined;
+    expect(acquireMedia).toHaveBeenCalledTimes(1);
+    expect(firstCall?.[1]).toBe(false);
+    // The microphone is never part of the camera gate.
+    expect(firstCall?.[2]).toBe(true);
+    for (const pc of FakePeerConnection.instances) {
+      const audio = pc.senders.filter((sender) => sender.track?.kind === "audio");
+      const video = pc.senders.filter((sender) => sender.track?.kind === "video");
+      expect(audio).toHaveLength(1);
+      expect(audio[0]?.track?.enabled).toBe(true);
+      expect(video.length).toBeGreaterThan(0);
+      expect(video.every((sender) => sender.track?.enabled === false)).toBe(true);
+    }
+
+    // Capacity arrives and permits video: the captured track turns on, and no
+    // second acquisition (and no renegotiation) is needed.
+    mesh.setLocalTracksEnabled(true, true);
+    await settle();
+    expect(acquireMedia).toHaveBeenCalledTimes(1);
+    for (const pc of FakePeerConnection.instances) {
+      const video = pc.senders.filter((sender) => sender.track?.kind === "video");
+      expect(video.every((sender) => sender.track?.enabled === true)).toBe(true);
+    }
+  });
+});
