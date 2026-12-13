@@ -120,6 +120,13 @@ pub trait LocalPlayer {
         Err(PlayerError::PresentationUnsupported)
     }
 
+    /// Read one player property back as text. Backends that cannot read a
+    /// property return `None`, which callers must report as "not applied/
+    /// not measured", never as an echoed request.
+    fn property_text(&self, _name: &str) -> Option<String> {
+        None
+    }
+
     /// Add a subtitle file the participant picked on this device, selecting it
     /// when `select` is set. Default: the backend cannot load external files.
     fn add_subtitle_file(&mut self, _path: &Path, _select: bool) -> Result<(), PlayerError> {
@@ -128,6 +135,19 @@ pub trait LocalPlayer {
 
     /// Return the duration of the loaded media in milliseconds, if known.
     fn duration(&self) -> Option<u64>;
+
+    /// The decoded picture height, as the backend reports it. `None` means
+    /// "not known yet": no caller may substitute a default, because the
+    /// advanced quality ladder caps itself against this value.
+    fn video_height(&self) -> Option<u32> {
+        None
+    }
+
+    /// Frames the backend dropped since the source was opened, when it
+    /// counts them. `None` is "not measured", never zero.
+    fn dropped_frames(&self) -> Option<u64> {
+        None
+    }
 
     /// Return how many milliseconds of media are buffered ahead of the current
     /// playback position. Returns `None` when the value is unknown.
@@ -235,6 +255,11 @@ pub(crate) fn candidate_libmpv_paths() -> Vec<PathBuf> {
             paths.push(parent.join("../../mpv_runtime/libmpv.dylib"));
         }
         // Developer-machine fallbacks (never required in a packaged app).
+        // Unit-test binaries live in `target/debug/deps`, where the relative
+        // dev-tree candidates above miss; this debug-only candidate points at
+        // the staged runtime. Release binaries embed no build-machine path.
+        #[cfg(debug_assertions)]
+        paths.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("mpv_runtime/libmpv.dylib"));
         paths.push(PathBuf::from("/opt/homebrew/lib/libmpv.dylib"));
         paths.push(PathBuf::from("/usr/local/lib/libmpv.dylib"));
         paths.push(PathBuf::from(

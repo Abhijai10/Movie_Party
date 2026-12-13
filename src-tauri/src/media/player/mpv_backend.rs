@@ -772,6 +772,17 @@ impl LocalPlayer for MpvPlayer {
         self.snapshot.duration_ms
     }
 
+    fn video_height(&self) -> Option<u32> {
+        self.property_text("height")
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .filter(|height| *height > 0)
+    }
+
+    fn dropped_frames(&self) -> Option<u64> {
+        self.property_text("frame-drop-count")
+            .and_then(|value| value.trim().parse::<u64>().ok())
+    }
+
     fn buffered_ahead_ms(&self) -> Option<u64> {
         None
     }

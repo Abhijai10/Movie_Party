@@ -165,20 +165,35 @@ impl EncoderBackend for AvConvertEncoder {
                 plan.original.display().to_string(),
                 "--output".to_string(),
                 plan.output.display().to_string(),
-                "--replace".to_string(),
+                "--progress".to_string(),
             ],
         })
     }
 }
 
-/// The ladder mapped onto AVFoundation's own presets.
+/// The ladder mapped onto AVFoundation's own presets, and only where the
+/// preset's height is no taller than the tier asked for. AVFoundation has no
+/// preset below 640x480, so 360p is refused rather than quietly delivered as
+/// 480p (M20B).
 fn avconvert_preset(tier: QualityTier) -> Option<&'static str> {
     match tier {
-        QualityTier::P360 => Some("Preset640x480"),
+        QualityTier::P360 => None,
         QualityTier::P480 => Some("Preset640x480"),
         QualityTier::P720 => Some("Preset1280x720"),
         QualityTier::P1080 => Some("Preset1920x1080"),
         QualityTier::P2160 => Some("Preset3840x2160"),
+        QualityTier::Original => None,
+    }
+}
+
+/// The picture height each preset really produces.
+pub fn preset_height(tier: QualityTier) -> Option<u32> {
+    match tier {
+        QualityTier::P360 => None,
+        QualityTier::P480 => Some(480),
+        QualityTier::P720 => Some(720),
+        QualityTier::P1080 => Some(1080),
+        QualityTier::P2160 => Some(2160),
         QualityTier::Original => None,
     }
 }
@@ -562,8 +577,29 @@ mod tests {
         assert_eq!(
             command.arguments.join(" "),
             "--preset Preset1280x720 --source /movies/film.mp4 \
-             --output /tmp/scratch/mp-transcode-abc-720p.mp4 --replace"
+             --output /tmp/scratch/mp-transcode-abc-720p.mp4 --progress"
         );
+        assert!(
+            !command
+                .arguments
+                .iter()
+                .any(|argument| argument == "--replace"),
+            "a rendition must never replace the original movie"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_smallest_tier_has_no_encoder_preset_because_avconvert_would_upscale() {
+        let plan = TranscodePlan {
+            original: PathBuf::from("/movies/film.mp4"),
+            output: PathBuf::from("/tmp/scratch/mp-transcode-abc-360p.mp4"),
+            tier: QualityTier::P360,
+            fingerprint: "abc".to_string(),
+        };
+        assert_eq!(AvConvertEncoder.command(&plan), None);
+        assert_eq!(preset_height(QualityTier::P360), None);
+        assert_eq!(preset_height(QualityTier::P720), Some(720));
     }
 
     #[cfg(target_os = "macos")]
