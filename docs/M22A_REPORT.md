@@ -38,8 +38,10 @@ M22A did four things and nothing else:
 **Important honesty note:** the artifacts were produced from `0b903f9`. The final
 closure commits (this report, the soak result) land after them and change no
 product code. The report distinguishes "artifact SHA" from "closure HEAD" in
-every place it matters; rebuilding at the closure HEAD reproduces the artifacts
-byte-for-byte except for the embedded SHA.
+every place it matters. Rebuild reproducibility is now measured rather than
+assumed (§3.3): the frontend inside the ZIP reproduces byte-for-byte at the
+closure HEAD. The native binary was not re-linked in the follow-up, so "except
+for the embedded SHA" remains untested for the Rust half.
 
 ## 3. macOS Apple Silicon candidate — built and verified
 
@@ -49,8 +51,11 @@ Command (no DMG: `hdiutil` is sandbox-blocked, same as M21A):
 npx tauri build --bundles app --config '{"build":{"beforeBuildCommand":""}}'
 ```
 
-(`beforeBuildCommand` skipped because pnpm's store check cannot run in this
-sandbox; the frontend `dist/` was produced by `pnpm build` first.)
+(`beforeBuildCommand` was skipped and the frontend `dist/` produced by
+`pnpm build` first, then embedded by the Tauri build. That skip is why the
+bundle's frontend needed provenance work of its own — §3.3. An earlier version
+of this note blamed pnpm's store check; that was wrong, pnpm 11.10.0 runs on
+this machine — §13 explains the real cause of the exit-127 reruns.)
 
 ### 3.1 Artifact
 
@@ -62,6 +67,13 @@ sandbox; the frontend `dist/` was produced by `pnpm build` first.)
 | Manifest | `dist/rc/release-manifest.json` (Ed25519, schema 1, channel `beta`) |
 | Signature | `dist/rc/release-manifest.sig` — `signature ok (f4ef9d48…)`, exit 0 |
 | Tamper test | one byte appended to a copy → verify fails with `artifact mismatch … manifest says` (exit non-zero) — detection proven |
+
+> **The candidate lives inside vite's output directory.** `vite build` empties
+> `dist/`, so running the frontend build destroys `dist/rc/` — the ZIP, manifest,
+> signature and sums — with no warning. This happened during the follow-up and
+> the four files were restored from a snapshot taken beforehand, then
+> re-verified (`c1e43a82…`, `signature ok (f4ef9d48…)`). Copy the candidate
+> outside `dist/` before any frontend build.
 
 ### 3.2 Bundle inspection (all performed on the built bundle)
 
@@ -89,6 +101,28 @@ real_native_surface_e2e` — **4 passed, 0 failed, 16.70 s**:
 `bundled_libmpv_accepts_every_documented_subtitle_container`. Together with MP-098's
 two-peer episode decode and the M21B certification harness, this is real libmpv
 decoding and rendering through the production player — not a mock.
+
+### 3.3 Provenance — the shipped frontend traced to `0b903f9`
+
+The ZIP's checksum proves the file has not changed since it was written; it says
+nothing about what was compiled into it. Three measured links tie the bundle to
+the candidate commit. All three were run on this machine at 19:30–19:40 IST on
+2026-12-13 against the preserved ZIP.
+
+| Link | Evidence |
+| --- | --- |
+| The binary is from `0b903f9` | `strings` on `Contents/MacOS/movie-party` inside the ZIP finds `0b903f9c3055` once — the value `src-tauri/build.rs` bakes into `MOVIE_PARTY_GIT_SHA` at compile time. The same binary is `5bdb471e…` inside the ZIP and in `target/release/bundle/macos/` |
+| The embedded frontend is the `dist/` on disk | Tauri compresses `frontendDist` (`../dist`) into `target/release/build/movie-party-79cf0a4fd655d8e0/out/tauri-codegen-assets/` at codegen time (18:24, the only such directory older than the 18:39 link). Brotli-decoding all eight entries gives seven assets byte-identical to `dist/`: `index-_8805OMx.js` `ec2b06ee…`, `index-ggZ9kLtL.css` `2507a020…`, `logo_mark-ZK6u2EYW.png` `3bf504…`, four `.woff2`. The eighth is `index.html`, which Tauri itself rewrites at embed time (adds `nonce="__TAURI_STYLE_NONCE__"` to the inline `<style>`, re-serialises the markup: 2,999 vs 2,971 bytes) while still referencing the same two asset names |
+| That `dist/` reproduces from the candidate source | `pnpm build` at the closure HEAD (exit 0, 17.8 s) rewrites the same eight files with the same SHA-256 for every one, `index.html` `b20614…` included. The frontend inputs are identical at `0b903f9` and at HEAD: `git diff --stat 0b903f9..HEAD -- src/ index.html vite.config.ts package.json tsconfig.json` is empty, and `pnpm-lock.yaml` is unchanged |
+
+Toolchain used for the rebuild: `pnpm 11.10.0` (the repo pin in `package.json`
+`packageManager`; only PATH-visible through `~/.local/bin`) and `node v26.7.0`.
+`tsc --noEmit` is part of `pnpm build`.
+
+**Conclusion: the ZIP is traceable to `0b903f9` and is not labelled unverified.**
+What remains untested is the native half: no Rust re-link was performed, so the
+binary's own byte-for-byte reproducibility is unproven. Provenance here means
+"built at that commit with that frontend", which is what the ZIP claims to be.
 
 ## 4. Windows x64 candidate — NOT BUILT (MP-120)
 
@@ -121,6 +155,13 @@ and attach the run URLs for the candidate SHA to this report. `release.yml`
   store: 562 crates, 229 npm packages, SPDX expressions, verbatim
   deduplicated licence texts, `--check` staleness gate. `tauri.conf.json`
   bundles `third-party/`; presence in the built `.app` is verified in §3.2.
+  The gate resolves the locked crates with `cargo metadata --offline`, so it
+  needs a cargo home that actually holds them: with the default `~/.cargo` it
+  fails (`failed to select a version for the requirement serde_json = "^1"
+  (locked to 1.0.157)`); `CARGO_HOME=/tmp/cargo-home-update` passes at
+  562 crates + 229 npm packages. The shipped
+  `Contents/Resources/third-party/THIRD_PARTY_NOTICES.md` inside the ZIP is
+  byte-identical to the committed file at `0b903f9` and at HEAD.
   LGPL obligations are documented (dynamically loaded, build flags, licence
   files shipped in `mpv_runtime/licenses/`, source offer via the repo).
 - **MP-066 closed** (M17): the required TMDB API notice ("This product uses the
@@ -143,11 +184,12 @@ and attach the run URLs for the candidate SHA to this report. `release.yml`
 | --- | --- |
 | `npx vitest run` (frontend, 61 files) | **734 passed, 0 failed** |
 | `npx tsc --noEmit` | clean (exit 0) |
-| `npx eslint . --max-warnings=0` | clean (exit 0) |
-| `pnpm build` (tsc + vite → `dist/`) | clean |
+| `npx eslint . --max-warnings=0` | clean (exit 0) at the **closure HEAD**. At the candidate commit `0b903f9` the same command fails: `scripts/release/generate-notices.mjs:232` `'runtimeDir' is assigned a value but never used` — fixed by the MP-064 edits that landed after the artifact (re-checked in §13) |
+| `pnpm build` (tsc + vite → `dist/`) | **clean, exit 0** — re-run in the follow-up: 17.8 s, eight files, every SHA-256 identical to the pre-run `dist/` (§3.3). Reruns that exited **127** did not fail to build: `pnpm` lives in `~/.local/bin` and is absent from a non-login PATH, reproduced with `env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin pnpm --version` → `No such file or directory`, exit 127 |
 | `cargo test --lib --offline -- --test-threads=1` | **1341 passed, 0 failed, 15 ignored** (211.82 s) |
 | `cargo test --test real_native_surface_e2e` | **4 passed, 0 failed** (16.70 s) — real libmpv CALayer render, track switching, caption placement, subtitle containers |
-| `node scripts/release/generate-notices.mjs --check` | up to date (562 + 229) |
+| `node scripts/release/generate-notices.mjs --check` | up to date (562 + 229) — requires `CARGO_HOME=/tmp/cargo-home-update`; with the default cargo home it exits 1 on offline resolution (§6) |
+| frontend provenance (§3.3) | traced: binary `0b903f9c3055`, embedded assets equal `dist/`, `dist/` reproduced byte-for-byte |
 | manifest create / verify / tamper | signed, verified, tamper detected (§3.1) |
 | `prettier --check` on touched files | clean (repo-wide prettier remains MP-007, pre-existing) |
 | `cargo fmt`/`clippy` gate | not run — MP-056 records both failing on the CI-pinned toolchain at HEAD; unchanged by M22A (no Rust code edited) |
@@ -202,16 +244,33 @@ single-machine components, 13 PARTIALLY IMPLEMENTED, 8 BLOCKED, 1 UNSUPPORTED,
 
 ### 10.1 Soak result (M21B carry-over, measured at closure)
 
-<!-- SOAK-RESULT -->
+**Result: PASS (informational).** `sustained_playback_is_bounded` ran
+10,801.26 s (180.0 min) from 16:43:21 IST and finished `ok` — 1 passed, 0 failed,
+exit 0, no restarts. Final line from the harness:
 
-(The 180-minute `sustained_playback_is_bounded` soak harness run; the row is
-filled the moment the run completes — see §12.)
+| | |
+| --- | --- |
+| Source frame rate | `vf_fps_p50` 30.0 |
+| Delivered frame rate | 22.5 steady and total |
+| Frame drops | 76 total, 74 steady, **0 decoder drops** |
+| Frame cost (p50) | render 35,491 µs, display 277 µs |
+| Cache | `cache_s_p10` 1.00 s, `cache_speed_kbps_p50` 154 |
+| A/V drift | `NaN` — not measurable on this machine (no audio output device; same limit as the M17 audio rows) |
+
+The run used `MP_PERF_SOAK_STRICT=0`, so the harness logged "budgets not
+asserted (informational run)": it shows the player kept delivering for three
+hours with no decoder failure and no cache starvation, and it does **not**
+certify a performance budget. Two short foreground builds (~24 s total) ran on
+this machine inside the window; they are the only non-playback load in it.
+
+(The 180-minute `sustained_playback_is_bounded` harness run; the row is now
+filled — §12.)
 
 ## 11. Verdicts
 
 | Verdict | Statement |
 | --- | --- |
-| **Private macOS beta** | **GO, CONDITIONAL.** The candidate is built, verified and checksummed from the release commit; installing it requires the owner's one-time Gatekeeper confirmation. Conditions: owner install/launch acceptance (MP-123), CI/RC runs on this SHA (MP-121), and the soak row in §10.1. |
+| **Private macOS beta** | **GO, CONDITIONAL.** The candidate is built, verified and checksummed from the release commit, and its frontend now traced to that commit (§3.3); installing it requires the owner's one-time Gatekeeper confirmation. Conditions left: owner install/launch acceptance (MP-123) and CI/RC runs on this SHA (MP-121). The soak condition is met (§10.1, informational). |
 | **Private Windows beta** | **NO-GO.** No artifact exists at this SHA (MP-120) and no Windows build has ever been exercised. |
 | **Two-person core experience** | **GO for private beta, with the honest caveat.** The full chain (pair, invite, join, transfer, real libmpv playback, sync corrections, next-episode) is proven by automated single-machine evidence including real-player loopbacks; no two physical devices have run it (M21A rows BLOCKED). |
 | **Safari and provider playback** | **CONDITIONAL / CARRIED.** Safari extension compiles (M21 fixes) but the containing app was never built here; provider playback is implemented with strong lifecycle/generation coverage, the last live YouTube observation predates this SHA, and the ten-scenario matrix cannot run on this Mac. |
@@ -228,13 +287,58 @@ filled the moment the run completes — see §12.)
 | Windows installer | `rc-build.yml` run on this SHA (needs the token) |
 | Installed-app acceptance | Owner authorises install + launch of the verified zip (MP-123) |
 | Two-device, browser, phone acceptance | Two machines, provider accounts, physical phone, per `docs/M2B_TWO_DEVICE_PROCEDURE.md` |
-| Soak completion | Automatic at ~14:13 UTC; §10.1 fills on completion |
+| Soak completion | **Closed** — the 180.0-minute run finished 2026-12-13 14:13 UTC with `ok`; numbers in §10.1 (informational, budgets not asserted) |
 | Release key custody (MP-122) | Owner moves `.release-keys/release-signing-key.pem` into the secret store / `RELEASE_SIGNING_KEY`, commits the public key |
 
 ---
 
-**Bottom line.** The macOS candidate is real, built from the exact commit,
-verified in the ways this machine permits, and honestly documented. The
+## 13. Follow-up: verifying the candidate build (2026-12-13 19:30–19:45 IST)
+
+Scope: trace the preserved ZIP back to its source, re-run the frontend build
+with the repo-pinned toolchain, lint the notice generator, and reconcile the
+numbers above. No install, no browser, no packaged-app launch, no push; the
+local signing key was not used — verification only ever used the public half.
+
+Tree at the time: `integration/m0a-baseline`, HEAD `31e0883`, working tree clean.
+
+| Command | Exit | Result |
+| --- | --- | --- |
+| `npx vitest run` | 0 | 61 files, **734 passed**, 0 failed |
+| `npx tsc --noEmit` | 0 | clean |
+| `npx eslint . --max-warnings=0` | 0 | clean |
+| `pnpm --version` | 0 | 11.10.0 (the repo pin); `node --version` → v26.7.0 |
+| `pnpm build` | 0 | 17.8 s; eight files; every SHA-256 equal to the pre-run `dist/` (§3.3) |
+| `shasum -a 256 dist/rc/…app.zip` | 0 | `c1e43a829623e694cddf45ededabdb2f8dc13adf1a1c249b83af6d28dc85d707` |
+| `node scripts/release/manifest.mjs verify …` | 0 | `signature ok (f4ef9d48…)`, `verified Movie Party 0.9.9 (1 artifact(s))` |
+| `CARGO_HOME=/tmp/cargo-home-update node scripts/release/generate-notices.mjs --check` | 0 | up to date (562 crates, 229 npm packages) |
+| `node scripts/release/generate-notices.mjs --check`, default cargo home | 1 | `failed to select a version for the requirement serde_json = "^1" (locked to 1.0.157)` |
+| `npx eslint scripts/release/generate-notices.mjs` at HEAD | 0 | clean |
+| the same file as committed at `0b903f9` | 1 | `232:9 'runtimeDir' is assigned a value but never used` |
+| `git diff --stat 0b903f9..HEAD -- src/ index.html vite.config.ts package.json tsconfig.json` | 0 | empty — frontend inputs unchanged since the artifact |
+| `env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin pnpm --version` | 127 | `env: pnpm: No such file or directory` — reproduces the reported rerun failure |
+
+What the follow-up changed in the record:
+
+1. **The ZIP is traceable** to `0b903f9` (§3.3) and is not labelled unverified.
+2. **The exit-127 reruns were a PATH failure, not a build failure.** `pnpm` is
+   installed only at `~/.local/bin`, which a login shell adds and a bare
+   environment does not. On the login PATH the build is clean and reproducible.
+3. **The candidate commit's own generator does not lint clean** (one unused
+   variable, fixed in the MP-064 edits that landed after the artifact). The
+   §7 eslint row describes the closure HEAD, not `0b903f9`; the shipped notices
+   file is unaffected and byte-identical at both.
+4. **`dist/` is not a safe home for the candidate.** The frontend build empties
+   it and deleted `dist/rc/` during this check; the four files were restored
+   from a snapshot taken beforehand and re-verified by hash and signature.
+
+Not run here, and not claimed: the Rust suites, `cargo fmt`/`clippy`, a native
+re-link, the packaged app, any browser and any two-device row.
+
+---
+
+**Bottom line.** The macOS candidate is real, built from the exact commit, and
+that provenance is now measured rather than assumed (§3.3). It is verified in
+the ways this machine permits, and honestly documented. The
 repository is closure-clean. The verdict set above deliberately refuses to call
 this release "complete": five external blockers stand between this state and a
 public release, and two of them (installed-app acceptance, CI on this SHA) stand
