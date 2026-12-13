@@ -128,6 +128,65 @@ Suite after the follow-up: `cargo test --lib --offline -- --test-threads=1` →
 **1154 passed, 0 failed, 5 ignored**; `cargo +1.98.0 fmt`/`clippy -D warnings`
 clean; frontend unchanged and green.
 
+## M20B — advanced operations execute against the authoritative runtime
+
+The M15 follow-up left several commands that changed a local snapshot: the
+transcoder was a planner, quality tiers never touched a rendition, subtitle
+styles were stored but not verified, share candidates were typed by the user,
+and PiP state could be reported without a window. M20B removes every one of
+those shortcuts.
+
+- **Trusted context.** `AppRuntime::advanced_context()` builds
+  `is_host`, `adapter`, `lifecycle`, `playing`, room id, `session_generation`,
+  media id/fingerprint/size/path, `source_height`, `provider_backed` and
+  `transfer_active` from runtime state. No advanced command takes a role, a
+  playing flag, an adapter, a height or a fingerprint from the frontend.
+- **Encoder job** (`media/encode.rs`). `EncodeRun::start` refuses when the
+  output is the source, the quick fingerprint changed, or the target would
+  upscale; it checks free space (`statvfs`, bytes not blocks), spawns
+  `avconvert` with piped streams, parses `--progress`, honours cancel and
+  deadline, kills and removes partial output, then opens the result with the
+  bundled libmpv (real surface-attached decode) and rejects empty, undecodable
+  or shorter-than-source output. `TMPDIR` is left to the caller/production
+  environment; the test process points it at the build tree because the XPC
+  encoder cannot write into the harness temp directory here.
+- **Quality switches** (`AppRuntime::prepare_rendition` / `apply_rendition`).
+  Host-only, provider-backed media refused, requires a measured source height,
+  refuses while guests are attached (`MP-QUALITY-007`), needs live consent,
+  builds the rendition under the media cache, swaps the served handle, reopens
+  the host player and seeks back to the sampled position; any failure restores
+  the original at the same position and deletes the rendition.
+- **Adaptive quality** now needs **real samples**. `ModeGate` microbenchmarks
+  alone are refused with `MP-QUALITY-004`; the runtime feeds
+  `QualitySample`s (delivered bitrate, measured goodput, buffer depth, process
+  CPU as decode load, cumulative-to-delta dropped frames, drift) and a new film
+  resets the count to zero.
+- **Subtitles** are applied on the native player and read back
+  (`note_subtitle_selection_with_readback`); the snapshot carries the effective
+  property values, and unsupported formats stay `MP-SUB-001`.
+- **PiP** is reported from `app.webview_window("pip")`; the command refuses on
+  a non-native adapter (`Unsupported`) and `sync_pip_window` follows the real
+  window close.
+- **Sharing** binds consent to media id + `session_generation`: grants carry
+  `roomId`, `sessionGeneration` and `revoked`; revocation marks history and
+  `resume` refuses a revoked or older-room grant (`MP-SHARE-005`), so stale
+  grants cannot be reused. The panel's indicator distinguishes
+  `transfer_active` (guests pulling now) from a granted-but-idle share, and
+  candidates come from the runtime's loaded media, not a typed name.
+
+Defects found and fixed while closing this: quota compared filesystem blocks
+to bytes (every encode refused); `probe_media` never attached a surface, so
+validation always saw 0p; `SharePolicy::resume` ignored the revoked flag, so a
+revoked grant could be re-activated; adaptive could open on microbenchmarks
+alone.
+
+Evidence on this machine: the supervised encode runs against
+`tests/fixtures/movie_party_test_with_audio_320x240.mp4` with
+`PresetPassthrough` (no preset scale is smaller than 240p, so passthrough is
+the only non-upscaling encode): exit 0, progress to 100 %, output validated by
+the bundled decoder, audio preserved, original untouched. Rendition switching
+while guests are attached is **refused**, not implemented.
+
 ## Open items
 
 - Run a real movie through the `avconvert` path end to end and measure encode
