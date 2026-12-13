@@ -1,12 +1,17 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { loadRemotePage, type RemotePage } from "../test-ui/mobileRemoteHarness";
 
 /**
- * The phone remote's page is plain JavaScript served by the Rust binary, so it
- * has no DOM test harness. These assertions read the shipped source and pin the
- * wiring that keeps the phone safe: the token goes in a header (never a URL),
- * every command names an action, the page has no inline script, and the desktop
+ * The phone remote's page is plain JavaScript served by the Rust binary. The
+ * assertions at the top of this file read the shipped source and pin the wiring
+ * that keeps the phone safe: the token goes in a header (never a URL), every
+ * command names an action, the page has no inline script, and the desktop
  * settings section is mounted where the person looks for it.
+ *
+ * The runtime block at the bottom executes the same shipped app.js against a
+ * synthetic DOM, fake fetch and manual timers, so ordering between overlapping
+ * polls and commands is exercised as behaviour rather than read as source.
  */
 
 const page = readFileSync("src-tauri/mobile-web/index.html", "utf8");
@@ -132,3 +137,206 @@ describe("Settings › Mobile companion", () => {
     expect(settings).toContain('next.includes("viewRoom")');
   });
 });
+
+interface RoomView {
+  serverTimeMs: number;
+  screen: string;
+  room: { state: string; role: string; hostOnlyControls: boolean };
+  playback: {
+    state: string;
+    positionMs: number;
+    durationMs: number;
+    bufferedAheadMs: number;
+    error: string | null;
+  };
+  participants: Array<{ name: string; role: string; connected: boolean; ready: boolean }>;
+  chat: Array<{ id: string; sender: string; body: string }>;
+  reactions: Array<{ id: string; sender: string; reaction: string }>;
+  allowedReactions: string[];
+  watchlist: Array<{ entryId: string; title: string; year: number; sourceKind: string; addedBy: string }>;
+  schedules: Array<{ scheduleId: string; title: string; startsAtMs: number }>;
+  pendingSchedule: null;
+  device: { capabilities: string[] };
+}
+
+const GUEST_CAPABILITIES = ["viewRoom", "controlPlayback", "sendChat", "react", "watchlist", "schedule"];
+
+function roomView(options: {
+  at: number;
+  positionMs?: number;
+  state?: string;
+  role?: string;
+  capabilities?: string[];
+}): RoomView {
+  const playbackState = options.state ?? "playing";
+  return {
+    serverTimeMs: options.at,
+    screen: "cinema",
+    room: { state: playbackState, role: options.role ?? "guest", hostOnlyControls: true },
+    playback: {
+      state: playbackState,
+      positionMs: options.positionMs ?? 0,
+      durationMs: 600_000,
+      bufferedAheadMs: 0,
+      error: null,
+    },
+    participants: [],
+    chat: [],
+    reactions: [],
+    allowedReactions: ["😂"],
+    watchlist: [],
+    schedules: [],
+    pendingSchedule: null,
+    device: { capabilities: options.capabilities ?? GUEST_CAPABILITIES },
+  };
+}
+
+function pairedPhone(): RemotePage {
+  const phone = loadRemotePage({ html: page, script });
+  phone.seedCredential({ token: "tok-A", deviceId: "dev-A", deviceName: "Phone A" });
+  return phone;
+}
+
+describe("phone remote runtime (shipped app.js, synthetic DOM)", () => {
+  it("refreshes in place when the phone returns to the foreground, never by reloading", async () => {
+    const phone = pairedPhone();
+    phone.boot();
+    expect(phone.calls).toHaveLength(1);
+    expect(phone.call(0).path).toBe("/api/state");
+    await phone.call(0).respond(200, { state: roomView({ at: 1000, positionMs: 5000 }) });
+    await phone.flush();
+    expect(phone.element("room").hidden).toBe(false);
+    expect(phone.element("playback-readout").textContent).toBe("Playing · 0:05 / 10:00");
+
+    // A hidden tab stops polling and does not refresh on its own.
+    phone.setVisibility("hidden");
+    phone.dispatchDocument("visibilitychange");
+    phone.timers.tickIntervals();
+    expect(phone.calls).toHaveLength(1);
+
+    phone.setVisibility("visible");
+    phone.dispatchDocument("visibilitychange");
+    expect(phone.calls).toHaveLength(2);
+    expect(phone.call(1).path).toBe("/api/state");
+    expect(phone.call(1).init?.headers?.Authorization).toBe("Bearer tok-A");
+
+    await phone.call(1).respond(200, { state: roomView({ at: 2000, positionMs: 12_000 }) });
+    await phone.flush();
+    expect(phone.element("playback-readout").textContent).toBe("Playing · 0:12 / 10:00");
+    expect(phone.element("room").hidden).toBe(false);
+    expect(phone.element("offline").hidden).toBe(true);
+    expect(phone.timers.intervalCount()).toBe(1);
+    expect(phone.reloads()).toBe(0);
+  });
+
+  it("never lets an older failed poll blank a view that arrived after it started", async () => {
+    const phone = pairedPhone();
+    phone.boot();
+    const older = phone.call(0);
+    void phone.remote.refresh();
+    const newer = phone.call(1);
+    expect(phone.calls).toHaveLength(2);
+
+    await newer.respond(200, { state: roomView({ at: 2000, positionMs: 12_000 }) });
+    await phone.flush();
+    expect(phone.element("playback-readout").textContent).toBe("Playing · 0:12 / 10:00");
+
+    await older.fail(new Error("connection reset"));
+    await phone.flush();
+    expect(phone.element("room").hidden).toBe(false);
+    expect(phone.element("offline").hidden).toBe(true);
+    expect(phone.element("connection").textContent).toBe("Live");
+    expect(phone.element("playback-readout").textContent).toBe("Playing · 0:12 / 10:00");
+    expect(phone.remote.state.viewAt).toBe(2000);
+    expect(phone.reloads()).toBe(0);
+  });
+
+  it("still reports a loss when the newest poll fails, and recovers on the next success", async () => {
+    const phone = pairedPhone();
+    phone.boot();
+    await phone.call(0).respond(200, { state: roomView({ at: 1000, positionMs: 5000 }) });
+    await phone.flush();
+
+    void phone.remote.refresh();
+    const superseded = phone.call(1);
+    void phone.remote.refresh();
+    const newest = phone.call(2);
+    await newest.respond(200, { state: roomView({ at: 2000, positionMs: 12_000 }) });
+    await phone.flush();
+    await superseded.fail(new Error("connection reset"));
+    await phone.flush();
+    expect(phone.element("room").hidden).toBe(false);
+    expect(phone.element("offline").hidden).toBe(true);
+
+    void phone.remote.refresh();
+    const lost = phone.call(3);
+    await lost.fail(new Error("desktop unreachable"));
+    await phone.flush();
+    expect(phone.element("room").hidden).toBe(true);
+    expect(phone.element("offline").hidden).toBe(false);
+    expect(phone.element("connection").textContent).toBe("Offline");
+    expect(phone.element("offline-reason").textContent).toContain("Movie Party is open on the desktop");
+
+    void phone.remote.refresh();
+    await phone.call(4).respond(200, { state: roomView({ at: 3000, positionMs: 30_000 }) });
+    await phone.flush();
+    expect(phone.element("offline").hidden).toBe(true);
+    expect(phone.element("room").hidden).toBe(false);
+    expect(phone.element("playback-readout").textContent).toBe("Playing · 0:30 / 10:00");
+  });
+
+  it("drops a command that belonged to an earlier pairing before it can touch current controls", async () => {
+    const phone = pairedPhone();
+    phone.boot();
+    await phone.call(0).respond(200, { state: roomView({ at: 1000, positionMs: 5000 }) });
+    await phone.flush();
+    expect(phone.element("toggle").getAttribute("data-action")).toBe("pause");
+
+    // A pause starts under pairing A.
+    phone.element("toggle").dispatch("click");
+    await phone.flush();
+    expect(phone.calls).toHaveLength(2);
+    expect(phone.call(1).path).toBe("/api/command");
+    expect(phone.call(1).init?.headers?.Authorization).toBe("Bearer tok-A");
+    expect(phone.call(1).body() ?? "").toContain('"action":"pause"');
+
+    // A chat queued behind it belongs to pairing A too.
+    phone.element("chat-text").value = "still there?";
+    phone.element("chat-form").dispatch("submit");
+    await phone.flush();
+    expect(phone.calls).toHaveLength(2);
+
+    // The phone is paired again while the pause is still in flight.
+    phone.element("pair-code").value = "123456";
+    phone.element("pair-form").dispatch("submit");
+    expect(phone.calls).toHaveLength(3);
+    expect(phone.call(2).path).toBe("/api/pair");
+    expect(phone.call(2).body() ?? "").toContain('"code":"123456"');
+    await phone.call(2).respond(200, {
+      token: "tok-B",
+      deviceId: "dev-B",
+      deviceName: "Phone B",
+      state: roomView({ at: 50, positionMs: 60_000 }),
+    });
+    await phone.flush();
+    expect(phone.remote.state.token).toBe("tok-B");
+    expect(phone.element("playback-readout").textContent).toBe("Playing · 1:00 / 10:00");
+
+    // The stale pause finishes with a state from pairing A.
+    await phone.call(1).respond(200, { state: roomView({ at: 1500, positionMs: 0, state: "paused" }) });
+    await phone.flush();
+    expect(phone.element("playback-readout").textContent).toBe("Playing · 1:00 / 10:00");
+    expect(phone.element("toggle").getAttribute("aria-label")).toBe("Pause");
+    expect(phone.element("toggle").getAttribute("data-action")).toBe("pause");
+    expect(phone.element("toggle").hasAttribute("data-busy")).toBe(false);
+    expect(phone.element("connection").textContent).toBe("Live");
+    expect(phone.element("room").hidden).toBe(false);
+    expect(phone.remote.state.viewAt).toBe(50);
+    expect(phone.element("chat-text").value).toBe("still there?");
+
+    // The queued chat from pairing A never reached the desktop under pairing B.
+    expect(phone.calls).toHaveLength(3);
+    expect(phone.calls.map((call) => call.path)).toEqual(["/api/state", "/api/command", "/api/pair"]);
+  });
+});
+
