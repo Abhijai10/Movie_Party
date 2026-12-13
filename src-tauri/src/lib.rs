@@ -146,6 +146,8 @@ pub fn run() {
             playback::commands::grant_playback_share,
             playback::commands::revoke_playback_share,
             playback::commands::run_playback_measurement,
+            playback::commands::cancel_playback_transcode,
+            playback::commands::playback_picture_in_picture_state,
             app_metadata,
             get_prerequisite_statuses,
             take_pending_deep_links,
