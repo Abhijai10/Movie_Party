@@ -133,9 +133,7 @@ impl std::fmt::Debug for EncodeRun {
 impl EncodeRun {
     /// Validate the request, then start the process.
     pub fn start(request: &EncodeRequest, cancel: Arc<AtomicBool>) -> Result<Self, EncodeError> {
-        if let Err(error) = self_check(request) {
-            return Err(error);
-        }
+        self_check(request)?;
         let free = free_bytes(request.output.parent().unwrap_or_else(|| Path::new(".")))
             .unwrap_or(u64::MAX);
         let needed = request.min_free_bytes.unwrap_or(QUOTA_HEADROOM_BYTES);
@@ -282,7 +280,7 @@ impl EncodeRun {
             ));
         }
         let probe = probe_media(&self.output)?;
-        let expected = self.expected_height.max(1) as u32;
+        let expected = self.expected_height.max(1);
         if probe.height > self.source_height && self.source_height > 0 {
             self.remove_partial();
             return Err(EncodeError::InvalidOutput(format!(

@@ -205,7 +205,7 @@ struct Session {
 /// Runs the production path — open → attach → play — then the shipped render
 /// loop (render immediately; sleep 5 ms only when no frame is ready),
 /// sampling process and mpv counters every 100 ms.
-fn run_session(media: &PathBuf, seconds: f64) -> Session {
+fn run_session(media: &Path, seconds: f64) -> Session {
     let libmpv = common::require_libmpv();
     std::env::set_var(
         "MOVIE_PARTY_LIBMPV_PATH",
