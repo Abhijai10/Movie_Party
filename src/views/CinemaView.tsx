@@ -2,7 +2,7 @@ import { YoutubeSlot, YoutubePanel } from "../youtube/YoutubePanel";
 import { useCallback, useEffect, useMemo, useRef, useState, type SyntheticEvent } from "react";
 import { runLocalPeerConnectionLoopback } from "../call/webrtc";
 import { startPeerMesh, type PeerCallView, type PeerMesh } from "../call/peerMesh";
-import { callCapacityAdvice, callCapacityNote } from "../call/callCapacity";
+import { callCapacityAdvice, callCapacityNote, partyCameraAllowed } from "../call/callCapacity";
 import {
   enumerateCallDevices,
   readCallDevicePreferences,
@@ -315,12 +315,15 @@ export function CinemaView({
     callRoster,
   ]);
   const callUplinkMeasured = snapshot.room.partyCapacity?.measured ?? false;
-  // Video is gated only when the party's own capacity model exists and says the
-  // uplink cannot carry it: an older/no-capacity room keeps the call it had.
-  // Voice is never cut by an estimate.
-  const effectiveCameraEnabled =
-    localCameraEnabled &&
-    (snapshot.room.partyCapacity == null || callCapacity.support === "VIDEO_VOICE");
+  // Video is gated by the party's own capacity model. A snapshot with no
+  // capacity field at all keeps the two-person call it had — but absence of the
+  // field does not vouch for a group, whose fan-out is the host's uplink, so a
+  // group waits for it and starts on voice. The microphone is never gated here.
+  const effectiveCameraEnabled = partyCameraAllowed({
+    localCameraEnabled,
+    capacityKnown: snapshot.room.partyCapacity != null,
+    advice: callCapacity,
+  });
   const isComposing = chatVisibility.manualOpen;
   const isHistoryOpen = isChatOverlayOpen(chatVisibility);
   // The history panel renders unless its 5 s auto-hide has dismissed it

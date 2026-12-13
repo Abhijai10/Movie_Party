@@ -56,6 +56,16 @@ describe("M19C — the group call is wired, not just available", () => {
     expect(CINEMA).toContain("effectiveCameraEnabled");
   });
 
+  it("asks the capacity model before a group's camera opens", () => {
+    expect(CINEMA).toContain("partyCameraAllowed(");
+    // The pre-M13 fallback that opened a group's camera on a snapshot with no
+    // capacity field at all.
+    expect(CINEMA).not.toContain("snapshot.room.partyCapacity == null ||");
+    // The gate reaches capture, and the microphone never goes through it.
+    expect(CINEMA).toContain("cameraEnabled: effectiveCameraEnabled");
+    expect(CINEMA).toContain("microphoneEnabled: localMicrophoneEnabled");
+  });
+
   it("applies mute, camera and privacy across every pair", () => {
     expect(CINEMA).toContain("setLocalTracksEnabled(");
     expect(CINEMA).toContain("isPrivacyMode ||");

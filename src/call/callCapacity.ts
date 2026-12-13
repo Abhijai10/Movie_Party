@@ -18,6 +18,8 @@ export type CallCapacityAdvice = {
   /** Bits/s the call adds to the host's uplink, for the whole party. */
   callUplinkBps: number;
   headroomBps: number;
+  /** The party size the advice was computed for. */
+  guestCount: number;
   reason: string;
 };
 
@@ -48,6 +50,7 @@ export function callCapacityAdvice(input: CallCapacityInput): CallCapacityAdvice
       support: "UNAVAILABLE",
       callUplinkBps: 0,
       headroomBps,
+      guestCount: guests,
       reason: "No one else is in the party yet.",
     };
   }
@@ -56,6 +59,7 @@ export function callCapacityAdvice(input: CallCapacityInput): CallCapacityAdvice
       support: "VOICE_ONLY",
       callUplinkBps: 0,
       headroomBps,
+      guestCount: guests,
       reason: "The host uplink is not known yet, so the call starts on voice only.",
     };
   }
@@ -66,6 +70,7 @@ export function callCapacityAdvice(input: CallCapacityInput): CallCapacityAdvice
       support: "VIDEO_VOICE",
       callUplinkBps: videoCost,
       headroomBps,
+      guestCount: guests,
       reason: `${String(Math.round(videoCost / 1000))} kbps of call fits in ${String(
         Math.round(headroomBps / 1000),
       )} kbps of headroom above the movie.`,
@@ -78,6 +83,7 @@ export function callCapacityAdvice(input: CallCapacityInput): CallCapacityAdvice
       support: "VOICE_ONLY",
       callUplinkBps: voiceCost,
       headroomBps,
+      guestCount: guests,
       reason: `Video needs ${String(Math.round(videoCost / 1000))} kbps but only ${String(
         Math.round(headroomBps / 1000),
       )} kbps is free above the movie.`,
@@ -88,10 +94,35 @@ export function callCapacityAdvice(input: CallCapacityInput): CallCapacityAdvice
     support: "UNAVAILABLE",
     callUplinkBps: 0,
     headroomBps,
+    guestCount: guests,
     reason: `The movie alone uses the measured ${String(
       Math.round(uplink / 1000),
     )} kbps uplink; a call would starve it.`,
   };
+}
+
+/**
+ * May this device's camera open?
+ *
+ * A party that carries a capacity model — measured, host-configured or the
+ * conservative default — opens video only when that model says video fits
+ * beside the movie. A snapshot with no capacity field at all predates M13: it
+ * keeps the two-person call V1 verified, but absence of the field is not
+ * evidence that a group's fan-out fits the host's uplink, so a group waits for
+ * it and starts on voice. The microphone is never part of this decision.
+ */
+export function partyCameraAllowed(input: {
+  localCameraEnabled: boolean;
+  capacityKnown: boolean;
+  advice: CallCapacityAdvice;
+}): boolean {
+  if (!input.localCameraEnabled) {
+    return false;
+  }
+  if (input.capacityKnown) {
+    return input.advice.support === "VIDEO_VOICE";
+  }
+  return input.advice.guestCount <= 1;
 }
 
 /** One line for the call overlay, or null when there is nothing to say. */
