@@ -107,6 +107,59 @@ was interrupted at 16:28:27 IST and its three automatic restarts failed because
 macOS had cleared `/tmp/mp-perf/hd30.mp4`; the fixture was regenerated and the job
 re-run from scratch, and the numbers above are that run's.
 
+## Strict short baseline (2026-12-13, after the soak)
+
+The soak ran with `MP_PERF_SOAK_STRICT=0`, and a follow-up asked what strict mode
+changes. It changes nothing in the measurement: `summarize_with`
+(`src-tauri/tests/performance_certification.rs:341`) prints every number first
+and only then returns early when `assert_budgets` is false, so the same
+`run_session` loop, media and player produce the numbers either way. The 22.5 fps
+was therefore a property of that 180-minute window, not of the flag.
+
+A short strict run was taken with the existing in-process harness on the same
+1080p30 fixture (`MP_PERF_MEDIA=/tmp/mp-perf/hd30.mp4`), on a Mac that was **not
+quiet**: other work on this machine held load average 24–35 on 8 cores
+throughout. Numbers, reported separately as asked:
+
+| Run | `MP_PERF_SECONDS` | Load at start | delivered fps (steady) | vf_fps p50 | frame drops (steady / total) | decoder drops | render / display p50 | `cache_s_p10` | cache-speed p50 | CPU (1 core) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| strict code path, fps budget lifted to measure | 30 | 22.2 | **16.2** | 30.0 | 401 / 412 | 0 | 60,664 / 365 µs | 1.00 s | 152 kbps | 54 % |
+| strict, default budgets (`npm`-default gate) | 20 | 26.1 | **16.8** | 30.0 | 250 / 260 | 0 | 58,319 / 310 µs | 1.00 s | 154 kbps | 56 % |
+
+The second run is the strict gate unmodified: it **fails** at 16.8 fps against
+the ≥ 27 fps budget (exit 101, `panicked at …:542`, the delivery assert) and the
+harness printed `render 58319 us/frame is 175% of the 33333 us frame period;
+drop ratio 43.86% reported, not asserted`. That failure is a machine-load result,
+not a regression: delivery is `1/(render+display)` to within 1.5 % in both runs
+(58.6 ms → 17.05 fps computed, 16.8 measured), the process held only 56 % of one
+core, and the quiet-machine figure (28.6 fps, *Playback performance*) still clears
+27.
+
+What this does and does not establish:
+
+- **No app-side bottleneck was confirmed, so nothing in playback was changed.**
+  Render cost is 99 % of frame wall time here; the loop's idle branch (5 ms sleep,
+  `src-tauri/src/app_runtime.rs:8360`) only runs when a frame is not yet due, and
+  with 58 ms renders the loop never reaches it.
+- **The soak's 22.5 fps at 35.5 ms render has two causes that this baseline
+  separates.** Its render figure is a p50 while delivered fps is a mean over the
+  whole window, and the window ran under the same ambient load as these runs, so
+  the mean render was above 35.5 ms. 35.8 ms p50 alone allows 27.9 fps; the
+  measured 22.5 fps needs a 44.4 ms mean. Neither figure is reproducible without
+  an unloaded machine, and a "fix" aimed at the 8.6 ms difference would be
+  speculation, which the request excluded.
+- Because the fps budget cannot be met while this Mac carries another user's
+  load, the soak was **not** repeated: a second 180-minute run under contention
+  would measure the load, not the product.
+
+Reproduce:
+
+```sh
+cd src-tauri
+MP_PERF_MEDIA=/tmp/mp-perf/hd30.mp4 MP_PERF_SECONDS=20 \
+  cargo test --release --test performance_certification plays_representative -- --nocapture
+```
+
 ## Transfer throughput, reconnect, buffer health
 
 Production QUIC room transport, loopback, 64 KiB chunks
