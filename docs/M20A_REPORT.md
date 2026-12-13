@@ -24,7 +24,7 @@ bare acknowledgement (`9d040d0`).
 
 | Check | Result |
 | --- | --- |
-| `cargo test --lib --offline -- --test-threads=1` | 1297 passed, 0 failed, 15 ignored |
+| `cargo test --lib --offline -- --test-threads=1` | 1298 passed, 0 failed, 15 ignored (final code) |
 | `cargo test --lib --offline mobile` (after the last edit) | 58 passed, 0 failed |
 | `npx vitest run` | 703 passed |
 | `npx tsc --noEmit` | clean |
