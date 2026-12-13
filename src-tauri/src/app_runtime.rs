@@ -6,6 +6,7 @@ pub mod onboarding;
 mod provider_chooser;
 mod provider_playback;
 mod provider_room;
+mod rendition_switch;
 pub mod roster;
 pub mod social;
 pub mod tailscale_access;
@@ -639,6 +640,9 @@ const READY_MINIMUM_BUFFER_MS: u64 = 5_000;
 /// consumer two spellings: `player_state_wire_name` is the only place a
 /// player state becomes a string.
 pub const PLAYER_STATE_ERROR: &str = "PLAYER_ERROR";
+/// M20B follow-up: measurements queue until an advanced-quality command
+/// drains them. Bounded so a long film cannot grow runtime state.
+pub const MAX_QUEUED_QUALITY_SAMPLES: usize = 64;
 
 /// Wire name for a player state. Every variant keeps its `Debug` form except
 /// `Error`, which uses [`PLAYER_STATE_ERROR`] so the failure state reads the
@@ -846,6 +850,22 @@ struct AppRuntimeState {
     /// M19A: the file this host serves, shared with the QUIC server so an
     /// episode transition can swap it without dropping the connection.
     served_media: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
+    /// M20B: the rendition this host offers to guests during a room-wide
+    /// switch. Served by media id; the active file keeps playing until commit.
+    served_rendition: Option<quic::RenditionMediaHandle>,
+    /// M20B: the switch in flight; guest replies land in its coordinator from
+    /// the network thread while the host waits for the verdict.
+    rendition_switch: Option<
+        std::sync::Arc<std::sync::Mutex<Option<crate::playback::rendition::SwitchCoordinator>>>,
+    >,
+    /// M20B: guest side — the rendition this device proved it can read and is
+    /// waiting to be committed to.
+    prepared_rendition: Option<crate::playback::rendition::RenditionAnnouncement>,
+    /// M20B follow-up: live pipeline readings taken while media plays, whether
+    /// or not the settings panel is open. The advanced-quality state drains
+    /// these on the next command; adaptive quality still starts off.
+    quality_samples: std::collections::VecDeque<LiveQualityReading>,
+    last_quality_sample_at: Option<std::time::Instant>,
     /// M12: the host-authoritative episode cursor for the live party.
     current_episode: Option<crate::app_runtime::social::EpisodeCursor>,
     /// M19A follow-up: Cinema's native surface, remembered so the player a
@@ -1318,6 +1338,11 @@ impl AppRuntime {
                     episode_playlists: Vec::new(),
                     episode_launch: None,
                     served_media: None,
+                    served_rendition: None,
+                    rendition_switch: None,
+                    prepared_rendition: None,
+                    quality_samples: std::collections::VecDeque::new(),
+                    last_quality_sample_at: None,
                     current_episode: None,
                     native_surface_handle: None,
                     share_policy: crate::social::SharePolicy::default(),
@@ -3844,6 +3869,7 @@ impl AppRuntime {
         // task, so the host can still remove a member afterwards.
         let member_control = server.member_control();
         let served_media = server.media_handle();
+        let served_rendition = server.rendition_handle();
         let coordinator_for_run = Arc::clone(&coordinator);
         let server_handle = tokio::spawn(server.run(Some(coordinator_for_run)));
 
@@ -3857,6 +3883,7 @@ impl AppRuntime {
             state.host_event_tx = Some(event_tx_arc.clone());
             state.member_control = Some(member_control);
             state.served_media = Some(served_media);
+            state.served_rendition = Some(served_rendition);
             state.host_session = Some(HostSession {
                 server_handle,
                 bound_addr,
@@ -4418,6 +4445,21 @@ impl AppRuntime {
                     .map(|value| value.min(bits_per_second))
                     .unwrap_or(bits_per_second);
                 state.party_measured_uplink_bps = Some(measured);
+            }
+            QuicHostEvent::GuestRenditionReply {
+                device_id,
+                switch_id,
+                ready,
+                reason,
+            } => {
+                // M20B: the switch coordinator is the only authority on
+                // whether the room moves; this only records the answer.
+                self.record_guest_rendition_reply(crate::playback::rendition::RenditionReply {
+                    device_id,
+                    switch_id,
+                    ready,
+                    reason,
+                });
             }
             QuicHostEvent::GuestPlayReady {
                 broadcaster_device_id: _,
@@ -6027,6 +6069,72 @@ impl AppRuntime {
                     } else {
                         runtime.record_episode_verdict(verdict);
                     }
+                    return;
+                }
+                QuicServerEvent::RenditionPrepare { announcement } => {
+                    // M20B: only the room's host names the rendition. The
+                    // guest reaches the host over the connection it already
+                    // holds, so the fetch runs on its own task; a caller with
+                    // no reactor records nothing and stays on the original.
+                    if state
+                        .invite
+                        .as_ref()
+                        .is_none_or(|invite| invite.host_device_id != envelope.sender)
+                    {
+                        return;
+                    }
+                    drop(state);
+                    let runtime = Self::from_inner(inner);
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            runtime.guest_prepare_rendition(announcement).await;
+                        });
+                    }
+                    return;
+                }
+                QuicServerEvent::RenditionCommit {
+                    switch_id,
+                    media_id,
+                    position_ms,
+                    was_playing,
+                } => {
+                    if state
+                        .invite
+                        .as_ref()
+                        .is_none_or(|invite| invite.host_device_id != envelope.sender)
+                    {
+                        return;
+                    }
+                    drop(state);
+                    let runtime = Self::from_inner(inner);
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            runtime
+                                .guest_commit_rendition(
+                                    switch_id,
+                                    media_id,
+                                    position_ms,
+                                    was_playing,
+                                )
+                                .await;
+                        });
+                    }
+                    return;
+                }
+                QuicServerEvent::RenditionAbort {
+                    switch_id,
+                    code,
+                    reason,
+                } => {
+                    if state
+                        .invite
+                        .as_ref()
+                        .is_none_or(|invite| invite.host_device_id != envelope.sender)
+                    {
+                        return;
+                    }
+                    drop(state);
+                    Self::from_inner(inner).guest_abort_rendition(&switch_id, &code, &reason);
                     return;
                 }
                 QuicServerEvent::ControlGrant { request_id, .. } => {
@@ -8130,6 +8238,11 @@ impl AppRuntime {
                         Self::apply_drift_correction(&mut state.playback, &player_arc, decision);
                     }
                 }
+                // M20B follow-up: measure the live pipeline every poll, not
+                // only while someone has the settings panel open.
+                if position_changed {
+                    runtime.record_live_quality_sample();
+                }
             }
         });
         // Store the handle so it is aborted on leave_party, and abort any
@@ -8540,6 +8653,44 @@ impl AppRuntime {
         }
     }
 
+    /// M20B follow-up: take one reading of the live pipeline if one is due.
+    ///
+    /// Called from the player's own 200 ms poll, so measurements exist as long
+    /// as media is loaded — the settings panel does not have to be open, and
+    /// closing it no longer stops adaptive evidence. The reading is only
+    /// *evidence*: adaptive quality stays off until the user enables it.
+    pub fn record_live_quality_sample(&self) {
+        let due = {
+            let state = self.lock();
+            state.media.is_some()
+                && state.last_quality_sample_at.is_none_or(|last| {
+                    last.elapsed()
+                        >= std::time::Duration::from_millis(
+                            crate::media::quality::MIN_SAMPLE_GAP_MS,
+                        )
+                })
+        };
+        if !due {
+            return;
+        }
+        let Some(reading) = self.quality_reading() else {
+            return;
+        };
+        let mut state = self.lock();
+        while state.quality_samples.len() >= MAX_QUEUED_QUALITY_SAMPLES {
+            state.quality_samples.pop_front();
+        }
+        state.quality_samples.push_back(reading);
+        state.last_quality_sample_at = Some(std::time::Instant::now());
+    }
+
+    /// M20B follow-up: hand the queued measurements to the advanced-quality
+    /// authority, newest last.
+    pub fn take_quality_samples(&self) -> Vec<LiveQualityReading> {
+        let mut state = self.lock();
+        state.quality_samples.drain(..).collect()
+    }
+
     /// M20B: one measured reading of the live pipeline, for adaptive quality.
     ///
     /// Every field is read from runtime state or the actual player; nothing is
@@ -8571,20 +8722,20 @@ impl AppRuntime {
         })
     }
 
-    /// M20B: a rendition switch is refused while anyone else is watching.
+    /// M20B follow-up: who the room-wide prepare must hear from.
     ///
-    /// Guests fetch chunks by media id from this host's Local Perfect server.
-    /// Swapping the source under them without a room-wide prepare would leave
-    /// their players reading the retired file, so the switch waits for the
-    /// guest-follow protocol instead of silently breaking the party.
-    fn rendition_switch_is_solo(&self) -> bool {
+    /// Only guests this host has seated and that are still connected take
+    /// part. A peer that has dropped cannot acknowledge, so it is not waited
+    /// for — the roster the switch commits against is the roster that can
+    /// actually read the rendition.
+    fn rendition_guests_to_prepare(&self) -> Vec<String> {
         let state = self.lock();
-        let occupied = state
+        state
             .peers
             .iter()
-            .any(|peer| peer.connected && peer.role != "Host");
-        drop(state);
-        !occupied
+            .filter(|peer| peer.connected && !peer.role.eq_ignore_ascii_case("host"))
+            .map(|peer| peer.id.clone())
+            .collect()
     }
 
     /// Authorize and plan a rendition: host, own local file, consent, encoder,
@@ -8628,12 +8779,6 @@ impl AppRuntime {
                     .to_string(),
             );
         };
-        if !self.rendition_switch_is_solo() {
-            return Err(
-                "MP-QUALITY-007 A rendition switch while guests are attached is not supported yet; the room keeps the original file."
-                    .to_string(),
-            );
-        }
         if !consent_granted {
             return Err(
                 "MP-TRANSCODE-001 Confirm sharing this film with the room before building a lighter rendition."
@@ -8709,6 +8854,22 @@ impl AppRuntime {
         prepared: &PreparedRendition,
         encoded: &crate::media::encode::EncodedMedia,
     ) -> Result<RenditionSwitch, String> {
+        self.apply_rendition_with_timeout(
+            prepared,
+            encoded,
+            crate::playback::rendition::DEFAULT_PREPARE_TIMEOUT_MS,
+        )
+    }
+
+    /// M20B follow-up: the room-wide switch, with the prepare deadline exposed
+    /// so a test can exercise the timeout without waiting the production
+    /// interval.
+    pub(crate) fn apply_rendition_with_timeout(
+        &self,
+        prepared: &PreparedRendition,
+        encoded: &crate::media::encode::EncodedMedia,
+        prepare_timeout_ms: u64,
+    ) -> Result<RenditionSwitch, String> {
         let context = self.advanced_context();
         if !context.is_host || context.media_id.as_deref() != Some(prepared.media_id.as_str()) {
             let _ = std::fs::remove_file(&encoded.path);
@@ -8743,6 +8904,32 @@ impl AppRuntime {
             );
         }
         let rendition_path = encoded.path.display().to_string();
+        // M20B: the room decides before the host leaves the original. Guests
+        // fetch this exact rendition by media id while it is only *offered*;
+        // the host's served file and player are untouched until every seated
+        // guest has proved it can read it.
+        let guests = self.rendition_guests_to_prepare();
+        let announcement = crate::playback::rendition::RenditionAnnouncement {
+            switch_id: format!("switch-{}", crate::media::transcode::now_ms()),
+            media_id: rendition_manifest.media_id.clone(),
+            source_media_id: prepared.media_id.clone(),
+            height: encoded.height,
+            duration_ms: encoded.duration_ms,
+            position_ms,
+            was_playing,
+            room_generation: self.lock().session_generation,
+        };
+        let room_wide = !guests.is_empty();
+        if let Err(error) = self.prepare_room_rendition(
+            announcement.clone(),
+            &rendition_manifest,
+            &rendition_path,
+            guests,
+            prepare_timeout_ms,
+        ) {
+            let _ = std::fs::remove_file(&encoded.path);
+            return Err(error);
+        }
         let opened = {
             let mut state = self.lock();
             self.pause_for_switch(&mut state);
@@ -8759,6 +8946,13 @@ impl AppRuntime {
             outcome.map_err(|error| Self::media_load_error_message(&error))
         };
         if let Err(error) = opened {
+            // The guests already fetched the rendition on the promise of a
+            // commit; it will not come. Withdraw the offer so a later request
+            // falls back to the original, and tell the room to abort.
+            self.withdraw_rendition(
+                announcement.switch_id.as_str(),
+                rendition_manifest.media_id.as_str(),
+            );
             self.restore_original_source(
                 original_path.as_deref(),
                 original_manifest,
@@ -8772,6 +8966,25 @@ impl AppRuntime {
         }
         self.spawn_player_event_loop();
         self.host_seek(position_ms, was_playing);
+        if room_wide {
+            // Every guest proved it can read this rendition, so the room moves
+            // as one: withdraw the offer (the active file is now the rendition)
+            // and tell the guests the committed playhead.
+            let mut state = self.lock();
+            if let Some(handle) = state.served_rendition.clone() {
+                *handle.lock().unwrap_or_else(|error| error.into_inner()) = None;
+            }
+            Self::send_host_event(
+                &mut state,
+                QuicServerEvent::RenditionCommit {
+                    switch_id: announcement.switch_id.clone(),
+                    media_id: rendition_manifest.media_id.clone(),
+                    position_ms,
+                    was_playing,
+                },
+            );
+            sync_room_snapshot(&mut state);
+        }
         Ok(RenditionSwitch {
             tier: prepared.tier,
             media_id: rendition_manifest.media_id,
@@ -10923,7 +11136,11 @@ fn apply_recovery_to_state(state: &mut AppRuntimeState, event: FailureEvent, pla
             state.peers.mark_all_disconnected();
             state.buffer.buffering_participant = names.first().cloned();
             state.buffer.buffering_participants = if stalled.is_empty() { names } else { stalled };
-            state.buffer.buffering_participant_ids = if stalled_ids.is_empty() { ids } else { stalled_ids };
+            state.buffer.buffering_participant_ids = if stalled_ids.is_empty() {
+                ids
+            } else {
+                stalled_ids
+            };
         }
         FailureEvent::TransferInterrupted => {
             state.buffer.guest_buffer_ahead_ms = 0;
@@ -18341,6 +18558,339 @@ mod m13_group_runtime {
         assert!(
             runtime.lock().current_episode.is_some(),
             "and its cursor stays where the host left it"
+        );
+    }
+}
+
+/// M20B follow-up: a rendition switch is a room transaction, not a host-local
+/// file change. These drive the real runtime: seated guests, the offered
+/// rendition handle, guest replies and the prepare deadline.
+#[cfg(test)]
+mod m20b_room_rendition_tests {
+    use super::*;
+    use crate::media::manifest::{build_manifest, MediaManifest};
+    use crate::playback::rendition::{
+        RenditionAnnouncement, RenditionReply, DEFAULT_PREPARE_TIMEOUT_MS,
+    };
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    fn guest(id: &str) -> ParticipantSnapshot {
+        ParticipantSnapshot {
+            id: id.into(),
+            display_name: id.into(),
+            role: "GUEST".into(),
+            connected: true,
+            media_ready: true,
+            camera_enabled: false,
+            microphone_enabled: false,
+            buffer_ahead_ms: 5_000,
+        }
+    }
+
+    fn host_with_guests(ids: &[&str]) -> (AppRuntime, std::path::PathBuf, MediaManifest) {
+        let runtime = AppRuntime::new_without_emitter();
+        {
+            let mut state = runtime.lock();
+            for id in ids {
+                state.peers.upsert(guest(id));
+            }
+            let served = Arc::new(Mutex::new(Some("/original/movie.mp4".to_string())));
+            state.served_media = Some(served);
+            state.served_rendition = Some(Arc::new(Mutex::new(None)));
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "mp-room-rendition-{}-{}",
+            std::process::id(),
+            crate::media::transcode::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rendition-720p.mp4");
+        std::fs::write(&path, b"synthetic-720p-rendition").unwrap();
+        let manifest = build_manifest(&path).unwrap();
+        (runtime, path, manifest)
+    }
+
+    fn announcement(manifest: &MediaManifest) -> RenditionAnnouncement {
+        RenditionAnnouncement {
+            switch_id: "switch-room".into(),
+            media_id: manifest.media_id.clone(),
+            source_media_id: "original-media".into(),
+            height: 720,
+            duration_ms: 60_000,
+            position_ms: 21_500,
+            was_playing: true,
+            room_generation: 4,
+        }
+    }
+
+    fn wait_for_switch(runtime: &AppRuntime) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if runtime.lock().rendition_switch.is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the room never opened a rendition switch");
+    }
+
+    fn reply(device: &str, ready: bool, reason: Option<&str>) -> RenditionReply {
+        RenditionReply {
+            device_id: device.into(),
+            switch_id: "switch-room".into(),
+            ready,
+            reason: reason.map(str::to_string),
+        }
+    }
+
+    fn offered_media_id(runtime: &AppRuntime) -> Option<String> {
+        let handle = runtime.lock().served_rendition.clone()?;
+        let slot = handle.lock().unwrap();
+        slot.as_ref().map(|media| media.media_id.clone())
+    }
+
+    fn offer_rendition(runtime: &AppRuntime, manifest: &MediaManifest, path: &std::path::Path) {
+        let handle = runtime.lock().served_rendition.clone().unwrap();
+        *handle.lock().unwrap() = Some(crate::network::quic::PreparedRenditionMedia {
+            media_id: manifest.media_id.clone(),
+            path: path.display().to_string(),
+        });
+    }
+
+    #[test]
+    fn every_seated_guest_prepares_the_same_rendition_before_the_room_commits() {
+        let (runtime, path, manifest) = host_with_guests(&["device-b", "device-c"]);
+        let announcement = announcement(&manifest);
+        let path_text = path.display().to_string();
+
+        let worker = {
+            let runtime = runtime.clone();
+            let announcement = announcement.clone();
+            let manifest = manifest.clone();
+            std::thread::spawn(move || {
+                runtime.prepare_room_rendition(
+                    announcement,
+                    &manifest,
+                    &path_text,
+                    vec!["device-b".into(), "device-c".into()],
+                    5_000,
+                )
+            })
+        };
+        wait_for_switch(&runtime);
+
+        // The rendition is offered by its media id while the original still
+        // serves: a guest can read the exact file without anyone leaving it.
+        assert_eq!(offered_media_id(&runtime), Some(manifest.media_id.clone()));
+        assert_eq!(
+            runtime
+                .lock()
+                .served_media
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .clone(),
+            Some("/original/movie.mp4".to_string()),
+            "the active file must not move during prepare"
+        );
+
+        runtime.record_guest_rendition_reply(reply("device-b", true, None));
+        runtime.record_guest_rendition_reply(reply("device-c", true, None));
+        let outcome = worker.join().expect("the prepare worker panicked");
+        assert_eq!(outcome, Ok(()), "both guests proved the rendition");
+        assert!(
+            runtime
+                .lock()
+                .media
+                .as_ref()
+                .map(|media| media.media_id.clone())
+                .is_none(),
+            "the coordinator still owns the loaded media; prepare alone swaps nothing"
+        );
+    }
+
+    #[test]
+    fn a_silent_guest_times_the_switch_out_and_the_original_session_stays() {
+        let (runtime, path, manifest) = host_with_guests(&["device-b"]);
+        let path_text = path.display().to_string();
+        {
+            let mut state = runtime.lock();
+            state.player_snapshot.position_ms = 21_500;
+            state.sync.position_ms = 21_500;
+        }
+        let started = Instant::now();
+        let outcome = runtime.prepare_room_rendition(
+            announcement(&manifest),
+            &manifest,
+            &path_text,
+            vec!["device-b".into()],
+            120,
+        );
+        let error = outcome.expect_err("a guest that never answers must not switch the room");
+        assert!(
+            error.starts_with("MP-RENDITION-005"),
+            "the refusal names the prepare deadline, got: {error}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(offered_media_id(&runtime), None, "the offer is withdrawn");
+        let state = runtime.lock();
+        assert_eq!(state.player_snapshot.position_ms, 21_500);
+        assert_eq!(state.sync.position_ms, 21_500);
+        assert!(
+            state.prepared_rendition.is_none(),
+            "an aborted switch leaves nothing prepared"
+        );
+    }
+
+    #[test]
+    fn a_guest_refusal_keeps_the_room_on_the_original_file() {
+        let (runtime, path, manifest) = host_with_guests(&["device-b", "device-c"]);
+        let path_text = path.display().to_string();
+        let worker = {
+            let runtime = runtime.clone();
+            let manifest = manifest.clone();
+            let announcement = announcement(&manifest);
+            std::thread::spawn(move || {
+                runtime.prepare_room_rendition(
+                    announcement,
+                    &manifest,
+                    &path_text,
+                    vec!["device-b".into(), "device-c".into()],
+                    5_000,
+                )
+            })
+        };
+        wait_for_switch(&runtime);
+        runtime.record_guest_rendition_reply(reply("device-b", true, None));
+        runtime.record_guest_rendition_reply(reply(
+            "device-c",
+            false,
+            Some("MP-RENDITION-004 this device cannot decode 720p"),
+        ));
+        let error = worker
+            .join()
+            .expect("the prepare worker panicked")
+            .expect_err("one refusal must abort the switch");
+        assert!(
+            error.starts_with("MP-RENDITION-006"),
+            "the refusal names the guest's answer, got: {error}"
+        );
+        assert!(error.contains("device-c"));
+        assert_eq!(offered_media_id(&runtime), None);
+        assert_eq!(
+            runtime
+                .lock()
+                .served_media
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .clone(),
+            Some("/original/movie.mp4".to_string()),
+            "the host still serves the original file"
+        );
+    }
+
+    #[test]
+    fn one_guest_returning_does_not_commit_a_switch_that_nobody_confirmed() {
+        // Two-person room: the room-wide prepare must not commit on the host's
+        // own opinion when the guest is silent.
+        let (runtime, path, manifest) = host_with_guests(&["only-guest"]);
+        let path_text = path.display().to_string();
+        let error = runtime
+            .prepare_room_rendition(
+                announcement(&manifest),
+                &manifest,
+                &path_text,
+                vec!["only-guest".into()],
+                100,
+            )
+            .expect_err("a solo host preference is not the guest's acknowledgement");
+        assert!(error.starts_with("MP-RENDITION-005"));
+    }
+
+    #[test]
+    fn a_solo_room_still_switches_without_waiting_for_anyone() {
+        let (runtime, path, manifest) = host_with_guests(&[]);
+        let path_text = path.display().to_string();
+        assert_eq!(
+            runtime.prepare_room_rendition(
+                announcement(&manifest),
+                &manifest,
+                &path_text,
+                Vec::new(),
+                DEFAULT_PREPARE_TIMEOUT_MS,
+            ),
+            Ok(()),
+            "with nobody attached the M20B solo behaviour is unchanged"
+        );
+    }
+
+    #[test]
+    fn a_guest_rejects_a_rendition_announced_for_another_room_generation() {
+        let (runtime, path, manifest) = host_with_guests(&["device-b"]);
+        let mut announcement = announcement(&manifest);
+        announcement.room_generation = 99;
+        let path_text = path.display().to_string();
+        let worker = {
+            let runtime = runtime.clone();
+            let manifest = manifest.clone();
+            std::thread::spawn(move || {
+                runtime.prepare_room_rendition(
+                    announcement,
+                    &manifest,
+                    &path_text,
+                    vec!["device-b".into()],
+                    5_000,
+                )
+            })
+        };
+        wait_for_switch(&runtime);
+        runtime.record_guest_rendition_reply(reply(
+            "device-b",
+            false,
+            Some("MP-RENDITION-001 this switch was announced under another room generation"),
+        ));
+        let error = worker
+            .join()
+            .unwrap()
+            .expect_err("a stale generation aborts");
+        assert!(error.starts_with("MP-RENDITION-006"));
+    }
+
+    #[test]
+    fn a_failed_host_open_withdraws_the_offer_and_keeps_the_original_served() {
+        // After every guest acked, the host still has to open the file. When
+        // that fails the guests must not keep a readable offer for a rendition
+        // the room will never play.
+        let (runtime, path, manifest) = host_with_guests(&["device-b"]);
+        offer_rendition(&runtime, &manifest, &path);
+        assert_eq!(offered_media_id(&runtime), Some(manifest.media_id.clone()));
+
+        runtime.withdraw_rendition("switch-room", &manifest.media_id);
+        assert_eq!(offered_media_id(&runtime), None, "the offer is gone");
+        assert_eq!(
+            runtime
+                .lock()
+                .served_media
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .clone(),
+            Some("/original/movie.mp4".to_string()),
+            "and the room still reads the original"
+        );
+
+        // A withdrawal for a different rendition cannot clear this one.
+        offer_rendition(&runtime, &manifest, &path);
+        runtime.withdraw_rendition("switch-room", "another-media-id");
+        assert_eq!(
+            offered_media_id(&runtime),
+            Some(manifest.media_id.clone()),
+            "only the named rendition is withdrawn"
         );
     }
 }

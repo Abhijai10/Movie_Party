@@ -242,6 +242,15 @@ pub enum ClientRequest {
         buffer_ahead_ms: u64,
         stalled: bool,
     },
+    /// M20B: a guest's answer to a room-wide rendition announcement.
+    RenditionReply {
+        seq: u64,
+        sender: String,
+        switch_id: String,
+        ready: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     PlayReady {
         seq: u64,
         sender: String,
@@ -323,6 +332,11 @@ pub enum ClientRequest {
     ManifestRequest {
         seq: u64,
         sender: String,
+        /// M20B: name the rendition under consideration instead of the active
+        /// file. Absent means "whatever the host is serving", which is what
+        /// every pre-M20B guest asks for.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        media_id: Option<String>,
     },
     /// M3: Guest requests a specific chunk by index.
     ChunkRequest {
@@ -375,6 +389,11 @@ pub enum ServerResponse {
     },
     ReadyAck {
         ready: bool,
+    },
+    /// M20B: the host recorded a guest's answer to a rendition announcement.
+    RenditionAck {
+        switch_id: String,
+        recorded: bool,
     },
     BufferAck {
         accepted: bool,
@@ -555,6 +574,27 @@ pub enum ServerEvent {
         /// M19A: names this transition so a late or replayed frame is refused.
         #[serde(default)]
         transition_id: Option<String>,
+    },
+    /// M20B: the host is deciding on a room-wide rendition switch. Every
+    /// seated guest fetches exactly this rendition and answers with
+    /// `ClientRequest::RenditionReply` before anyone leaves the original.
+    RenditionPrepare {
+        announcement: crate::playback::rendition::RenditionAnnouncement,
+    },
+    /// M20B: every guest proved it can read the rendition; the room moves to
+    /// it at this position and play state.
+    RenditionCommit {
+        switch_id: String,
+        media_id: String,
+        position_ms: u64,
+        was_playing: bool,
+    },
+    /// M20B: the switch will not happen. The room stays on the original — no
+    /// participant has left it, so nothing has to be restored.
+    RenditionAbort {
+        switch_id: String,
+        code: String,
+        reason: String,
     },
     Reaction {
         reaction_id: String,
@@ -749,7 +789,28 @@ pub enum QuicHostEvent {
         bits_per_second: u64,
         sample_bytes: u64,
     },
+    /// M20B: a seated guest answered a room-wide rendition announcement.
+    GuestRenditionReply {
+        device_id: String,
+        switch_id: String,
+        ready: bool,
+        reason: Option<String>,
+    },
 }
+
+/// A prepared rendition the room is deciding on.
+///
+/// It is served *by media id* while the active file keeps playing, so a guest
+/// can prove it can read the exact rendition before anyone leaves the
+/// original. Only a `ManifestRequest`/`ChunkRequest` that names this media id
+/// can reach it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedRenditionMedia {
+    pub media_id: String,
+    pub path: String,
+}
+
+pub type RenditionMediaHandle = std::sync::Arc<std::sync::Mutex<Option<PreparedRenditionMedia>>>;
 
 pub struct QuicServer {
     provider_room: Arc<Mutex<ProviderRoomAuthority>>,
@@ -763,6 +824,9 @@ pub struct QuicServer {
     /// The file this host serves to guests, behind a shared handle so a party
     /// can move to its next episode without dropping the connection.
     pub local_media: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// M20B: the prepared rendition the room is deciding on. Served only to a
+    /// request that names its media id; the active file is untouched.
+    pub rendition_media: RenditionMediaHandle,
     event_tx: Option<std::sync::Arc<broadcast::Sender<EventEnvelope>>>,
     shared_controls: Option<std::sync::Arc<AtomicBool>>,
     /// MP-16: the expiry (epoch ms) of the invite this host issued, if it
@@ -858,6 +922,7 @@ impl QuicServer {
             host_device_id,
             event_callback: None,
             local_media: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            rendition_media: std::sync::Arc::new(std::sync::Mutex::new(None)),
             event_tx: None,
             shared_controls: None,
             invite_expires_at_ms: None,
@@ -895,6 +960,12 @@ impl QuicServer {
     /// Point the served file at another path (or at nothing).
     pub fn set_local_media(&self, path: Option<String>) {
         *self.local_media.lock().unwrap_or_else(|e| e.into_inner()) = path;
+    }
+
+    /// M20B: the shared handle for the rendition under consideration, so the
+    /// runtime can offer it to guests during prepare and withdraw it on abort.
+    pub fn rendition_handle(&self) -> RenditionMediaHandle {
+        self.rendition_media.clone()
     }
 
     pub fn with_event_callback(
@@ -1017,6 +1088,7 @@ impl QuicServer {
             };
             let event_callback = self.event_callback.clone();
             let local_media = self.local_media.clone();
+            let rendition_media = self.rendition_media.clone();
             let event_tx = self.event_tx.clone();
             let coordinator = coordinator_handle.clone();
             let shared_controls = self.shared_controls.clone();
@@ -1033,6 +1105,7 @@ impl QuicServer {
                             authorization,
                             event_callback,
                             local_media,
+                            rendition_media,
                             event_tx,
                             coordinator,
                             shared_controls,
@@ -1737,14 +1810,47 @@ impl QuicClient {
         .await
     }
 
+    /// M20B: answer a room-wide rendition announcement.
+    ///
+    /// The reply is the guest's proof (or refusal); the host's coordinator
+    /// decides what the room does with it.
+    pub async fn report_rendition_reply(
+        &self,
+        switch_id: &str,
+        ready: bool,
+        reason: Option<String>,
+    ) -> Result<ServerResponse, QuicError> {
+        self.send_control(ClientRequest::RenditionReply {
+            seq: self.next_seq(),
+            sender: self.identity.device_id.clone(),
+            switch_id: switch_id.to_string(),
+            ready,
+            reason,
+        })
+        .await
+    }
+
     /// M3: Fetch the media manifest from the host for Local Perfect transfer.
     pub async fn fetch_local_media_manifest(
         &self,
+    ) -> Result<crate::media::manifest::MediaManifest, QuicError> {
+        self.fetch_local_media_manifest_for(None).await
+    }
+
+    /// M20B: fetch the manifest of a named rendition.
+    ///
+    /// The host resolves the media id against the rendition it prepared for
+    /// the room (and the file it is serving), so a guest can prove it can read
+    /// the exact rendition before the switch commits.
+    pub async fn fetch_local_media_manifest_for(
+        &self,
+        media_id: Option<&str>,
     ) -> Result<crate::media::manifest::MediaManifest, QuicError> {
         let response = self
             .send_control(ClientRequest::ManifestRequest {
                 seq: self.next_seq(),
                 sender: self.identity.device_id.clone(),
+                media_id: media_id.map(str::to_string),
             })
             .await?;
         match response {
@@ -2064,6 +2170,7 @@ async fn handle_connection(
     authorization: HostAuthorization,
     event_callback: Option<std::sync::Arc<dyn Fn(QuicHostEvent) + Send + Sync>>,
     local_media: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    rendition_media: RenditionMediaHandle,
     event_tx: Option<std::sync::Arc<broadcast::Sender<EventEnvelope>>>,
     coordinator: std::option::Option<
         std::sync::Arc<std::sync::Mutex<crate::sync::local::LocalSyncCoordinator>>,
@@ -2170,6 +2277,7 @@ async fn handle_connection(
         let authorization = authorization.clone();
         let event_callback = event_callback.clone();
         let local_media = local_media.clone();
+        let rendition_media = rendition_media.clone();
         let coordinator = coordinator.clone();
         let event_tx = event_tx.clone();
         let shared_controls = shared_controls.clone();
@@ -2184,6 +2292,7 @@ async fn handle_connection(
                 authorization,
                 event_callback,
                 local_media,
+                rendition_media,
                 session,
                 coordinator,
                 event_tx,
@@ -2297,6 +2406,34 @@ fn uplink_sample_bps(bytes: u64, elapsed: Duration) -> Option<u64> {
     Some(bytes.saturating_mul(8).saturating_mul(1_000_000) / micros)
 }
 
+/// Resolve which file a media request means (M20B).
+///
+/// A request that names the rendition the room is deciding on reads the
+/// prepared file; anything else reads the file the host is serving, exactly
+/// as before. The named path never falls back silently: if the id does not
+/// match the prepared rendition the active file answers, and the guest's own
+/// manifest check refuses the mismatch.
+fn resolve_served_media(
+    local_media: &std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    rendition_media: &RenditionMediaHandle,
+    requested: Option<&str>,
+) -> Result<String, (&'static str, &'static str)> {
+    if let Some(media_id) = requested {
+        let prepared = rendition_media
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some(prepared) = prepared.filter(|prepared| prepared.media_id == media_id) {
+            return Ok(prepared.path);
+        }
+    }
+    local_media
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+        .ok_or(("MP-MEDIA-002", "no local media available"))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_request(
     (mut send, mut recv): (quinn::SendStream, quinn::RecvStream),
@@ -2306,6 +2443,7 @@ async fn handle_request(
     authorization: HostAuthorization,
     event_callback: Option<std::sync::Arc<dyn Fn(QuicHostEvent) + Send + Sync>>,
     _local_media: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    _rendition_media: RenditionMediaHandle,
     session: Arc<Mutex<ConnectionSession>>,
     coordinator: std::option::Option<
         std::sync::Arc<std::sync::Mutex<crate::sync::local::LocalSyncCoordinator>>,
@@ -2684,6 +2822,31 @@ async fn handle_request(
             }
             Err(code) => ServerResponse::AuthReject { code },
         },
+        ClientRequest::RenditionReply {
+            seq,
+            sender,
+            switch_id,
+            ready,
+            reason,
+        } => match validate_authenticated_sequence(&session, &sender, seq) {
+            Ok(()) => {
+                // The host's room coordinator decides whether this reply
+                // settles the switch; the socket only carries the answer.
+                if let Some(ref cb) = event_callback {
+                    cb(QuicHostEvent::GuestRenditionReply {
+                        device_id: sender.clone(),
+                        switch_id: switch_id.clone(),
+                        ready,
+                        reason: reason.clone(),
+                    });
+                }
+                ServerResponse::RenditionAck {
+                    switch_id,
+                    recorded: true,
+                }
+            }
+            Err(code) => ServerResponse::AuthReject { code },
+        },
         ClientRequest::ChatMessage {
             seq,
             sender,
@@ -2927,14 +3090,14 @@ async fn handle_request(
             Err(code) => ServerResponse::AuthReject { code },
         },
         // M3: Guest requests the media manifest for Local Perfect transfer.
-        ClientRequest::ManifestRequest { seq, sender } => {
-            match validate_authenticated_sequence(&session, &sender, seq) {
-                Ok(()) => {
-                    let served = _local_media
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-                    if let Some(media_path) = served {
+        ClientRequest::ManifestRequest {
+            seq,
+            sender,
+            media_id: requested,
+        } => match validate_authenticated_sequence(&session, &sender, seq) {
+            Ok(()) => {
+                match resolve_served_media(&_local_media, &_rendition_media, requested.as_deref()) {
+                    Ok(media_path) => {
                         let path = std::path::Path::new(&media_path);
                         match crate::media::manifest::build_manifest(path) {
                             Ok(manifest) => ServerResponse::ManifestResponse { manifest },
@@ -2944,17 +3107,16 @@ async fn handle_request(
                                 operation_id: None,
                             },
                         }
-                    } else {
-                        ServerResponse::MediaError {
-                            code: "MP-MEDIA-002".to_string(),
-                            message: "no local media available".to_string(),
-                            operation_id: None,
-                        }
                     }
+                    Err((code, message)) => ServerResponse::MediaError {
+                        code: code.to_string(),
+                        message: message.to_string(),
+                        operation_id: None,
+                    },
                 }
-                Err(code) => ServerResponse::AuthReject { code },
             }
-        }
+            Err(code) => ServerResponse::AuthReject { code },
+        },
         // M3: Guest requests a specific chunk. The chunk is read from the
         // local file and transported on this dedicated stream using the
         // binary chunk-stream format (PROTOCOL_SPEC §45). Control JSON never
@@ -2968,10 +3130,9 @@ async fn handle_request(
         } => match validate_authenticated_sequence(&session, &sender, seq) {
             Ok(()) => {
                 let index = u32::try_from(chunk_index).ok();
-                let served = _local_media
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
+                let served =
+                    resolve_served_media(&_local_media, &_rendition_media, Some(media_id.as_str()))
+                        .ok();
                 if let (Some(media_path), Some(index)) = (served, index) {
                     let path = std::path::Path::new(&media_path);
                     match read_chunk_from_file(path, chunk_index) {
@@ -6120,5 +6281,124 @@ mod provider_handshake_tests {
             ServerEvent::EpisodeAdvance { ordinal, .. } => assert_eq!(ordinal, 2),
             other => panic!("expected an EpisodeAdvance, got {other:?}"),
         }
+    }
+
+    /// M20B follow-up: a guest can read the exact rendition the room is
+    /// deciding on, by media id, while the original file still serves — and
+    /// once the offer is withdrawn a named request can only get the original,
+    /// which the guest's own check then refuses.
+    #[tokio::test]
+    async fn a_guest_reads_the_offered_rendition_without_the_original_leaving() {
+        const HOST_DEVICE_ID: &str = "0198c3d0-7c55-7f82-9af2-36c9946b2974";
+        let guest_identity =
+            DeviceIdentity::from_seed_for_tests("0198c3d0-7c55-7f82-9af2-36c9946b2975", [9; 32]);
+        let dir = std::env::temp_dir().join(format!(
+            "mp-quic-rendition-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let original_path = dir.join("original.mp4");
+        let rendition_path = dir.join("rendition-720p.mp4");
+        std::fs::write(&original_path, b"original-file-bytes-for-the-room").unwrap();
+        std::fs::write(&rendition_path, b"lighter-rendition-bytes-720p").unwrap();
+        let original = crate::media::manifest::build_manifest(&original_path).unwrap();
+        let rendition = crate::media::manifest::build_manifest(&rendition_path).unwrap();
+
+        let credentials = RoomCredentials::new_for_tests();
+        let server = QuicServer::bind(
+            loopback_bind_addr(),
+            credentials.clone(),
+            "Host".to_string(),
+            HOST_DEVICE_ID.to_string(),
+        )
+        .expect("server");
+        server.set_local_media(Some(original_path.display().to_string()));
+        let rendition_handle = server.rendition_handle();
+        *rendition_handle.lock().unwrap() = Some(PreparedRenditionMedia {
+            media_id: rendition.media_id.clone(),
+            path: rendition_path.display().to_string(),
+        });
+        let addr = server.local_addr().expect("addr");
+        let fingerprint = server.certificate_fingerprint();
+        let server_task = tokio::spawn(server.run(None));
+
+        let (client, _) = QuicClient::connect(
+            addr,
+            fingerprint,
+            credentials,
+            guest_identity,
+            "Test Guest".to_string(),
+        )
+        .await
+        .expect("client");
+
+        let active = client
+            .fetch_local_media_manifest()
+            .await
+            .expect("active manifest");
+        assert_eq!(active.media_id, original.media_id);
+
+        let offered = client
+            .fetch_local_media_manifest_for(Some(&rendition.media_id))
+            .await
+            .expect("offered rendition manifest");
+        assert_eq!(
+            offered.media_id, rendition.media_id,
+            "the guest reads the exact announced rendition"
+        );
+        let chunk = client
+            .fetch_local_media_chunk(&offered.media_id, 0)
+            .await
+            .expect("rendition chunk");
+        assert_eq!(
+            chunk.media_id, rendition.media_id,
+            "the bytes served under the rendition id are the rendition's"
+        );
+
+        // The original keeps serving under its own id for every other guest.
+        let active_chunk = client
+            .fetch_local_media_chunk(&original.media_id, 0)
+            .await
+            .expect("active chunk");
+        assert_eq!(active_chunk.media_id, original.media_id);
+
+        // Abort: the offer is withdrawn. A late named request now gets the
+        // original manifest, and the guest's check refuses it, so nobody can
+        // end up on a rendition the room never committed.
+        *rendition_handle.lock().unwrap() = None;
+        let late = client
+            .fetch_local_media_manifest_for(Some(&rendition.media_id))
+            .await
+            .expect("late manifest");
+        assert_eq!(late.media_id, original.media_id);
+        let refused = crate::playback::rendition::verify_guest_rendition(
+            crate::playback::rendition::GuestSwitchCheck {
+                announced: &crate::playback::rendition::RenditionAnnouncement {
+                    switch_id: "switch-1".into(),
+                    media_id: rendition.media_id.clone(),
+                    source_media_id: original.media_id.clone(),
+                    height: 720,
+                    duration_ms: 60_000,
+                    position_ms: 1_000,
+                    was_playing: true,
+                    room_generation: 1,
+                },
+                room_generation: 1,
+                current_media_id: Some(original.media_id.as_str()),
+                manifest: &late,
+                height_supported: true,
+            },
+        );
+        assert!(refused
+            .unwrap_err()
+            .starts_with(crate::playback::rendition::FAILURE_WRONG_RENDITION));
+
+        client.wait_idle().await;
+        server_task.abort();
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
