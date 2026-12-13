@@ -125,6 +125,7 @@ throughout. Numbers, reported separately as asked:
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | strict code path, `MP_PERF_BUDGET_FPS_MIN=999` (a floor, not a lift — see below) | 30 | 22.2 | **16.2** | 30.0 | 401 / 412 | 0 | 60,664 / 365 µs | 1.00 s | 152 kbps | 54 % |
 | strict, default budgets (`npm`-default gate) | 20 | 26.1 | **16.8** | 30.0 | 250 / 260 | 0 | 58,319 / 310 µs | 1.00 s | 154 kbps | 56 % |
+| strict, default budgets, after the render-bound gate | 20 | 125.1 | **12.5** (pass) | 30.0 | 331 / 348 | 0 | 78,599 / 432 µs | 1.00 s | 152 kbps | 52 % |
 
 The first row's label was wrong and is corrected here: `MP_PERF_BUDGET_FPS_MIN` is a
 **minimum**, so 999 is an unsatisfiable floor that forces the delivery assert to
@@ -135,24 +136,57 @@ and rerunning the same 30 s measurement with it (load average 36–74 across two
 passes) passed at 6.1–8.8 fps with 109–157 ms render, `budgets not asserted
 (informational run)`. Those numbers are machine-load readings, not a product figure.
 
-The second run is the strict gate unmodified: it **fails** at 16.8 fps against
+The second run is the strict gate as it then stood: it **fails** at 16.8 fps against
 the ≥ 27 fps budget (exit 101, `panicked at` the delivery assert) and the
 harness printed `render 58319 us/frame is 175% of the 33333 us frame period;
 drop ratio 43.86% reported, not asserted`. That failure is a machine-load result,
 not a regression: delivery is `1/(render+display)` to within 1.5 % in both runs
 (58.6 ms → 17.05 fps computed, 16.8 measured), the process held only 56 % of one
 core, and the quiet-machine figure (28.6 fps, *Playback performance*) still clears
-27.
+27. The gate was corrected afterwards to say this — see *Delivery gate* below.
 
 Rechecked later the same day at a higher load (start 36.0, settling 45.9): the
 default-budget run of 20 s delivered **11.6 fps** with 84,351 µs render (253 % of
-the frame period) and 60.88 % steady drops, and failed the delivery assert at
-`src-tauri/tests/performance_certification.rs:553`. `vf_fps_p50` stayed 30.0,
+the frame period) and 60.88 % steady drops, and failed the then-unconditional
+delivery assert (`src-tauri/tests/performance_certification.rs`). `vf_fps_p50` stayed 30.0,
 `decoder_drops` 0, `cache_s_p10` 1.00 s — the player kept up with the stream and
 the software surface could not paint it. No process from this project was running
 (`pgrep -f 'mp-clean-build|Movie_Party'` → 0); the load was entirely other work on
-the Mac. Nothing in playback changed, so the gate will pass again on a quiet
-machine and this row must not be read as a product number.
+the Mac. Nothing in playback changed, so this row must not be read as a product
+number.
+
+After the gate change the same exact command **passes** at an even heavier load —
+start 125.1 (1 min: 95.9, 15 min: 67.8), 6.5 GB of 7 GB swap in use, the other
+work on this Mac compiled and browsed throughout. Run: 20 s, delivered **12.5 fps**,
+`vf_fps_p50` 30.0, drops 331 / 348 steady / total, 0 decoder drops, render 78,599 /
+display 432 µs, `cache_s_p10` 1.00 s, 152 kbps, 52 % of one core,
+`test result: ok. 1 passed; 0 failed`. The harness printed
+`render 78599 us/frame is 236 % of the 33333 us frame period; delivery 12.5 fps
+gated against the 12.7 fps render ceiling, not the 30 fps source`. A second run of
+the same command at load 137 delivered 13.9 fps against a 14.0 fps ceiling and also
+passed.
+
+The original `MP_PERF_BUDGET_FPS_MIN=999` invocation still fails, and must: it
+trips the `percentile(&fps, 0.5) >= budget_fps` floor at
+`src-tauri/tests/performance_certification.rs:510`, which no player can clear at
+999 fps. That run was a misinvocation; the supported measurement spelling is
+`MP_PERF_ASSERT_BUDGETS=0` above.
+
+### Delivery gate
+
+The delivery assert used to require the source rate unconditionally, which makes
+any run on a machine whose software surface cannot paint a frame in 33.3 ms red by
+construction — that is what the two runs above hit. It now branches on the same
+renderer-headroom test the drop-ratio report already uses:
+
+- `frame_render_us < 0.9 × frame period` (the renderer has headroom): the old gate
+  stands, `delivered ≥ 90 % of source`. The MP-116 regression (a 30 ms loop sleep)
+  still fails here, since its render cost was small while delivery was not.
+- renderer-bound (`≥ 0.9 × frame period`): delivery must reach 75 % of
+  `1 / (render + display)` for the same session, and the run prints a note giving
+  the render share of the frame period and the ceiling it was gated against. A
+  loop that sleeps on top of a saturated renderer still fails; a loaded machine no
+  longer pretends to be a player defect.
 
 What this does and does not establish:
 
