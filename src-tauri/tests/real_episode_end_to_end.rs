@@ -261,9 +261,9 @@ mod macos {
             .advance_episode(&playlist_id, None)
             .expect("announce the first episode");
         let first_episode = match opened {
-            movie_party_lib::social::episodes::EpisodeTransition::Advance { episode_id, .. } => {
-                episode_id
-            }
+            movie_party_lib::social::episodes::EpisodeTransition::Advance {
+                episode_id, ..
+            } => episode_id,
             other => panic!("expected the first episode, got {other:?}"),
         };
         runtime
@@ -273,12 +273,16 @@ mod macos {
         // The guest loads the same source asynchronously and votes ready when
         // its own player is genuine; the host can only schedule the play after
         // that vote, so wait for it instead of racing it.
-        wait_until(&runtime, "the guest ready for the first episode", |snapshot| {
-            snapshot
-                .participants
-                .iter()
-                .any(|participant| participant.role == "GUEST" && participant.media_ready)
-        })
+        wait_until(
+            &runtime,
+            "the guest ready for the first episode",
+            |snapshot| {
+                snapshot
+                    .participants
+                    .iter()
+                    .any(|participant| participant.role == "GUEST" && participant.media_ready)
+            },
+        )
         .await;
         runtime.set_ready();
         runtime.host_play();
@@ -313,7 +317,9 @@ mod macos {
             )
         });
 
-        let launch = runtime.episode_launch().expect("the transition is recorded");
+        let launch = runtime
+            .episode_launch()
+            .expect("the transition is recorded");
         assert_eq!(
             launch.identity.ordinal, 2,
             "the announcement names episode two"
@@ -410,9 +416,7 @@ mod macos {
             "the room stays on episode two"
         );
         assert_eq!(
-            runtime
-                .episode_launch()
-                .map(|launch| launch.transition_id),
+            runtime.episode_launch().map(|launch| launch.transition_id),
             Some(launch.transition_id.clone()),
             "no second transition replaced the one that is playing"
         );
