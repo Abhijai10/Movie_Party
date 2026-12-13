@@ -9,7 +9,6 @@ export type MobileRoomView = {
   room: {
     state: string;
     role: string;
-    inviteCode: string | null;
     hostOnlyControls: boolean;
   };
   playback: {
@@ -30,7 +29,8 @@ export type MobileRoomView = {
     sourceKind: string;
     addedBy: string;
   }[];
-  schedules: { scheduleId: string; mediaId: string; startsAtMs: number; status: string }[];
+  schedules: { scheduleId: string; title: string; startsAtMs: number; status: string }[];
+  pendingSchedule: { scheduleId: string; title: string; startsAtMs: number } | null;
   device: { id: string; name: string; platform: string; capabilities: string[] };
   error: string | null;
 };

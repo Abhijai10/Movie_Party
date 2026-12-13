@@ -317,7 +317,7 @@
     var playback = view.playback || {};
     var room = view.room || {};
     text("room-state", roomEybrow(room));
-    text("room-title", room.inviteCode ? "Party " + room.inviteCode : "Movie Party");
+    text("room-title", room.role === "host" ? "Your party" : "You're in the party");
     text("room-role", room.role === "host" ? "Host" : "Guest");
 
     var control = can("controlPlayback");

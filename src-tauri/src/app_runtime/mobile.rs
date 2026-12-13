@@ -1108,7 +1108,7 @@ impl AppRuntime {
                 })
             })
             .collect::<Vec<_>>();
-        let watchlist = watchlist
+        let watchlist_view = watchlist
             .iter()
             .filter(|entry| !entry.deleted && !entry.watched)
             .take(20)
@@ -1131,12 +1131,32 @@ impl AppRuntime {
             .map(|schedule| {
                 json!({
                     "scheduleId": schedule.schedule_id,
-                    "mediaId": schedule.media_id,
+                    "title": schedule_title(
+                        &schedule.media_id,
+                        &watchlist,
+                        snapshot.media.as_ref(),
+                    ),
                     "startsAtMs": schedule.scheduled_start_utc_ms,
                     "status": schedule.status,
                 })
             })
             .collect::<Vec<_>>();
+        // The invitation is only actionable on the guest that received it.
+        let pending_schedule = snapshot
+            .pending_guest_schedule
+            .as_ref()
+            .filter(|_| snapshot.room.role == "guest")
+            .map(|pending| {
+                json!({
+                    "scheduleId": pending.schedule_id,
+                    "title": schedule_title(
+                        &pending.media_id,
+                        &watchlist,
+                        snapshot.media.as_ref(),
+                    ),
+                    "startsAtMs": pending.scheduled_start_utc_ms,
+                })
+            });
 
         json!({
             "serverTimeMs": wall_now_ms(),
@@ -1145,7 +1165,6 @@ impl AppRuntime {
             "room": {
                 "state": snapshot.room.state,
                 "role": snapshot.room.role,
-                "inviteCode": snapshot.room.invite_code,
                 "hostOnlyControls": snapshot.room.host_only_controls,
             },
             "playback": {
@@ -1159,8 +1178,9 @@ impl AppRuntime {
             "chat": chat,
             "reactions": reactions,
             "allowedReactions": crate::chat::allowed_reactions(),
-            "watchlist": watchlist,
+            "watchlist": watchlist_view,
             "schedules": schedules,
+            "pendingSchedule": pending_schedule,
             "device": device_view(device),
             "error": snapshot.error,
         })
@@ -1174,6 +1194,43 @@ fn device_view(device: &PairedDevice) -> serde_json::Value {
         "platform": device.platform,
         "capabilities": capabilities_from_mask(device.capabilities),
     })
+}
+
+/// A display title for a scheduled film.
+///
+/// A schedule stores the device's own media id, which for a picked file can be
+/// a full path. The phone is shown this name instead of the id, so it can name
+/// the film without receiving a path or a filename it does not need.
+fn schedule_title(
+    media_id: &str,
+    watchlist: &[crate::watchlist::WatchlistEntry],
+    media: Option<&crate::media::manifest::MediaManifest>,
+) -> String {
+    if let Some(entry) = watchlist
+        .iter()
+        .find(|entry| entry.media_id.as_deref() == Some(media_id))
+    {
+        return match entry.year {
+            Some(year) => format!("{} ({year})", entry.title),
+            None => entry.title.clone(),
+        };
+    }
+    if let Some(media) = media.filter(|media| media.media_id == media_id) {
+        return media_name(&media.filename);
+    }
+    media_name(media_id)
+}
+
+fn media_name(media_id: &str) -> String {
+    let base = media_id.rsplit(['/', '\\']).next().unwrap_or(media_id);
+    let stem = base.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(base);
+    let spaced = stem.replace(['.', '_'], " ");
+    let trimmed = spaced.trim();
+    if trimmed.is_empty() {
+        "A scheduled film".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn mobile_status_from(state: &AppRuntimeState, now_ms: i64) -> MobileStatus {
@@ -1350,6 +1407,46 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].device_id, device_id);
         assert!(listed[0].online, "a poll marks the phone online");
+        runtime.mobile_stop();
+    }
+
+    #[test]
+    fn the_phone_projection_never_carries_the_room_invitation_code() {
+        let runtime = runtime_with_db();
+        let encoded = {
+            let mut state = runtime.lock();
+            state.invite = Some(crate::room::MoviePartyInvite {
+                v: 1,
+                protocol_major: 1,
+                protocol_minor: 0,
+                room_id: "EjRWeJCrze8BI0VniavN7w".to_string(),
+                join_secret: "mSncRHUcatB8mqTKA0jVJPmc0JaWJsm4u17SWO9M-q0".to_string(),
+                host_device_id: "host-device".to_string(),
+                host_ip: "127.0.0.1".to_string(),
+                host_port: 47_821,
+                server_certificate_fingerprint: "3VJR83iDjJSTGaBR8Ywkwm5e1eNRTLnDfdrIsEc2Plw"
+                    .to_string(),
+                expires_at_ms: i64::MAX,
+            });
+            crate::room::encode_invite(state.invite.as_ref().expect("invite")).expect("encoded")
+        };
+        assert!(!encoded.is_empty());
+
+        let port = start_server(&runtime);
+        let (token, _) = pair(port, &runtime, "Ann's iPhone");
+        let (status, body) = call(port, "GET", "/api/state", Some(&token), None);
+        assert_eq!(status, 200, "state answered {body}");
+
+        // The invitation link is the credential a guest uses to join. A paired
+        // phone is already in the room and never needs it, so it must not be
+        // shipped in the projection (nor in the pairing response).
+        assert!(body["state"]["room"].get("inviteCode").is_none());
+        let rendered = body["state"].to_string();
+        assert!(
+            !rendered.contains(&encoded),
+            "the invitation credential reached the phone"
+        );
+        assert!(!rendered.contains("mSncRHUcatB8mqTKA0jVJPmc0JaWJsm4u17SWO9M-q0"));
         runtime.mobile_stop();
     }
 

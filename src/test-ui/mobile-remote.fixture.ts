@@ -38,7 +38,7 @@ const view: MobileRoomView = {
   serverTimeMs: now,
   protocolVersion: 1,
   screen: "cinema",
-  room: { state: "playing", role: "guest", inviteCode: "7QK2", hostOnlyControls: true },
+  room: { state: "playing", role: "guest", hostOnlyControls: true },
   playback: {
     state: "playing",
     positionMs: 1_832_000,
@@ -61,8 +61,9 @@ const view: MobileRoomView = {
     { entryId: "w2", title: "Heat", year: 1995, sourceKind: "local", addedBy: "Ravi" },
   ],
   schedules: [
-    { scheduleId: "s1", mediaId: "m1", startsAtMs: now + 86_400_000, status: "planned" },
+    { scheduleId: "s1", title: "In the Mood for Love (2000)", startsAtMs: now + 86_400_000, status: "planned" },
   ],
+  pendingSchedule: null,
   device: {
     id: "d1",
     name: "Living room phone",
