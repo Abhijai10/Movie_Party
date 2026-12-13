@@ -143,3 +143,24 @@ bounded by the revoke's own return, which is the point after which nothing does.
   deliberately fake test vectors in `room/invite.rs` and
   `extension/test-vectors/companion-signing.json`; no credential. A full-tree
   scan also hits compiled artifacts under `target/`, which are not source.
+
+## M23B — friendship acknowledgement, identity binding, social relay
+
+Re-audited at `940b055` (96 commits after the audited `4ff3b79`). Three confirmed
+defects were reproduced on local code and fixed; the full analysis is in
+`docs/M23B_REPORT.md`.
+
+| Surface | STRIDE | Control (verified in code and tests) |
+|---|---|---|
+| Friendship acknowledgement (recipient) | Tampering, Elevation, Repudiation | One transactional decision bound to the open `RECEIVED` invitation, this device, this public key and the permitted trust states; `BLOCKED`/`REMOVED` outrank a late acceptance; zero affected rows is never reported as a friendship (`RecordFriendAcceptanceAck` → `RecipientAck`) |
+| Friendship acceptance (issuer) | Spoofing | A peer name bound to one device id stays bound to it; a differing key is `IdentityConflict`, and the upsert can only fill a null pin (`COALESCE`); a recipient-specific invitation cannot be spent by another device |
+| Friend exchange transport | Spoofing (on-path) | Self-signed TLS inside WireGuard, accepted as a documented alternative to pinned TLS: endpoint authenticity is the tailnet's, trust is the signed nonce-bound envelope, replay is closed by the one-shot nonce and expiry. Residual: an on-path tailnet peer can read a frame, cannot forge one |
+| Social relay (host) | Information disclosure, Elevation | Outgoing frames carry only rows the sender owns (`prepare_for_sharing(owner, …)`) plus the frames each guest declared *in this room* (`peer_social`, cleared with the room); rows from an earlier room are not retransmitted, so B's consent cannot stand in for A's |
+| Social merge (host, guest) | Tampering, Denial of service | All four collections are read with `?` and written in one transaction; a read error is not an empty collection and a failed write is neither mirrored nor broadcast |
+| Mobile grants | Elevation | Unchanged and re-verified (MP-083/M22 gates); the documented boundary — nothing protected starts after `mobile_revoke_device` returns — still holds |
+
+Residual risks accepted in this batch: permissive TLS on the friendship channel
+(endpoint identity rests on the tailnet, see above); the observed socket address
+stored as a contact's `ip` is not cryptographically bound to the peer name and is
+used only for reachability; a record already held by another device cannot be
+recalled from it, and the protocol makes no remote-erasure claim.
