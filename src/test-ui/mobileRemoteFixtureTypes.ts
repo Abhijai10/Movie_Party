@@ -18,7 +18,7 @@ export type MobileRoomView = {
     bufferedAheadMs: number;
     error: string | null;
   };
-  participants: { id: string; name: string; role: string; connected: boolean; ready: boolean }[];
+  participants: { name: string; role: string; connected: boolean; ready: boolean }[];
   chat: { id: string; sender: string; body: string }[];
   reactions: { id: string; sender: string; reaction: string }[];
   allowedReactions: string[];

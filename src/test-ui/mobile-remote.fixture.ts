@@ -47,8 +47,8 @@ const view: MobileRoomView = {
     error: null,
   },
   participants: [
-    { id: "p1", name: "Ann", role: "host", connected: true, ready: true },
-    { id: "p2", name: "Ravi", role: "guest", connected: true, ready: true },
+    { name: "Ann", role: "host", connected: true, ready: true },
+    { name: "Ravi", role: "guest", connected: true, ready: true },
   ],
   chat: [
     { id: "c1", sender: "Ann", body: "Pausing when the tea is ready." },

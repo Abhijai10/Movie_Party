@@ -1164,9 +1164,8 @@ impl AppRuntime {
             .iter()
             .map(|participant| {
                 json!({
-                    "id": participant.id,
                     "name": participant.display_name,
-                    "role": participant.role,
+                    "role": participant.role.to_ascii_lowercase(),
                     "connected": participant.connected,
                     "ready": participant.media_ready,
                 })
@@ -1877,6 +1876,37 @@ mod tests {
         );
         assert_eq!(status, 400);
         assert_eq!(body["error"]["code"], "MP-MOB-010");
+        runtime.mobile_stop();
+    }
+
+    #[test]
+    fn the_command_response_carries_the_completed_state() {
+        let runtime = runtime_with_db();
+        let port = start_server(&runtime);
+        let (token, _) = pair(port, &runtime, "Ann's iPhone");
+
+        let (status, body) = call(
+            port,
+            "POST",
+            "/api/command",
+            Some(&token),
+            Some(&json!({ "action": "chat", "text": "from the phone" }).to_string()),
+        );
+        assert_eq!(status, 200, "chat answered {body}");
+        // The success response is not an acknowledgement: it is the state the
+        // authoritative runtime produced after applying the command.
+        let chat = body["state"]["chat"].as_array().expect("chat");
+        assert!(
+            chat.iter().any(|message| message["body"] == "from the phone"),
+            "the response reads the applied state: {body}"
+        );
+
+        let (_, polled) = call(port, "GET", "/api/state", Some(&token), None);
+        assert!(polled["state"]["chat"]
+            .as_array()
+            .expect("chat")
+            .iter()
+            .any(|message| message["body"] == "from the phone"));
         runtime.mobile_stop();
     }
 
