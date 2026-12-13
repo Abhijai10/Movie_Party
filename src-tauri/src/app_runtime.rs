@@ -1300,6 +1300,18 @@ impl AppRuntime {
         runtime
     }
 
+    /// Test hook: like [`Self::new_with_emitter`], but always injects the fake
+    /// key store and notifier. Integration test binaries are compiled without
+    /// `cfg(test)`, so the plain constructor would hand them `NativeKeyStore`.
+    #[doc(hidden)]
+    pub fn new_with_emitter_for_test(emitter: Option<Arc<dyn SnapshotSink>>) -> Self {
+        Self::new_with_emitter_and_key_store(
+            emitter,
+            Arc::new(crate::notifications::FakeNotifier::new()),
+            Arc::new(crate::secure::FakeKeyStore::new()),
+        )
+    }
+
     /// Test hook: inject an explicit OS-protected key store (e.g. a shared
     /// [`crate::secure::FakeKeyStore`] across runtime restarts).
     #[doc(hidden)]

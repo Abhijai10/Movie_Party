@@ -4,6 +4,8 @@
 // without requiring libmpv installed.
 // ──────────────────────────────────────────────────────────────────────────────
 
+mod common;
+
 use movie_party_lib::media::player::{
     detect_libmpv, LibMpvPlayer, LocalPlayer, PlayerError, PlayerState,
 };
@@ -478,7 +480,6 @@ fn test_16_player_error_does_not_corrupt_coordinator() {
 
 // ── Test helpers for AppRuntime E2E tests ──────────────────────────────────
 
-use movie_party_lib::app_runtime::AppRuntime;
 use std::sync::OnceLock;
 
 static M3_ENV_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
@@ -500,7 +501,7 @@ async fn test_17_appruntime_player_dispatch() {
     let path = std::env::temp_dir().join(format!("m3_e2e_{}.mp4", uuid::Uuid::now_v7()));
     std::fs::write(&path, b"test-media-content-for-player").expect("write fixture");
 
-    let runtime = AppRuntime::new();
+    let runtime = common::isolated_runtime();
     let snap = runtime
         .create_local_party(Some(path.to_str().unwrap().to_string()), false)
         .await
@@ -565,7 +566,7 @@ async fn test_18_player_buffering_feeds_strict_sync() {
     let path = std::env::temp_dir().join(format!("m3_buf_{}.mp4", uuid::Uuid::now_v7()));
     std::fs::write(&path, b"test-media-content").expect("write fixture");
 
-    let runtime = AppRuntime::new();
+    let runtime = common::isolated_runtime();
     let _snap = runtime
         .create_local_party(Some(path.to_str().unwrap().to_string()), false)
         .await

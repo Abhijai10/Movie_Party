@@ -3,6 +3,8 @@
 // QUIC, lifecycle ownership/cleanup, and strict-sync authority proofs.
 // ──────────────────────────────────────────────────────────────────────────────
 
+mod common;
+
 use std::sync::{Arc, OnceLock};
 
 use tokio::sync::Mutex;
@@ -85,7 +87,7 @@ async fn uncached_http_range_triggers_real_quic_fetch_and_serves() {
     let path = temp_media(2_500_000);
     let source = std::fs::read(&path).expect("read source");
 
-    let host = AppRuntime::new();
+    let host = common::isolated_runtime();
     let host_snap = host
         .create_local_party(Some(path.to_str().unwrap().to_string()), false)
         .await
@@ -195,7 +197,7 @@ async fn cache_write_contention_eventually_persists_chunk() {
     let path = temp_media(1_200_000);
     let source = std::fs::read(&path).expect("read source");
 
-    let host = AppRuntime::new();
+    let host = common::isolated_runtime();
     let host_snap = host
         .create_local_party(Some(path.to_str().unwrap().to_string()), false)
         .await
@@ -362,7 +364,7 @@ async fn guest_fetch_media_owns_session_and_leave_releases_everything() {
     std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", "1");
     let path = temp_media(1_200_000);
 
-    let host = AppRuntime::new();
+    let host = common::isolated_runtime();
     let host_snap = host
         .create_local_party(Some(path.to_str().unwrap().to_string()), false)
         .await
@@ -381,7 +383,7 @@ async fn guest_fetch_media_owns_session_and_leave_releases_everything() {
     .await
     .expect("connect");
 
-    let guest = AppRuntime::new();
+    let guest = common::isolated_runtime();
     // Install the live client so guest_fetch_media has a transport.
     guest.inject_client_for_test(client);
     let fetch = guest.guest_fetch_media().await.expect("guest fetch");
@@ -429,7 +431,7 @@ async fn reconnect_reuses_single_session_worker() {
     std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", "1");
     let path = temp_media(1_100_000);
 
-    let host = AppRuntime::new();
+    let host = common::isolated_runtime();
     let host_snap = host
         .create_local_party(Some(path.to_str().unwrap().to_string()), false)
         .await
@@ -438,7 +440,7 @@ async fn reconnect_reuses_single_session_worker() {
     let (invite, addr) = invite_details(&invite_code);
     let credentials = invite_to_credentials(&invite);
 
-    let guest = AppRuntime::new();
+    let guest = common::isolated_runtime();
     // MP-18: the host admits exactly one authenticated peer. A reconnect is the
     // *same* guest, so both connections must present the same device identity —
     // which is what production does, since the guest's identity is persisted
@@ -539,7 +541,7 @@ async fn guest_starvation_pauses_host_and_guest_with_consensus_resume() {
     std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", "1");
     let path = temp_media(1_000_000);
 
-    let host = AppRuntime::new();
+    let host = common::isolated_runtime();
     let host_snap = host
         .create_local_party(Some(path.to_str().unwrap().to_string()), false)
         .await
@@ -547,7 +549,7 @@ async fn guest_starvation_pauses_host_and_guest_with_consensus_resume() {
     let invite_code = host_snap.room.invite_code.clone().expect("invite");
     let (_invite, _addr) = invite_details(&invite_code);
 
-    let guest = AppRuntime::new();
+    let guest = common::isolated_runtime();
     guest
         .join_party(invite_code.clone())
         .await

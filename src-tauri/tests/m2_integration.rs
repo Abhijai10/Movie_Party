@@ -3,6 +3,8 @@
 // All use real loopback QUIC and real AppRuntime paths.
 // ──────────────────────────────────────────────────────────────────────────────
 
+mod common;
+
 use movie_party_lib::app_runtime::AppRuntime;
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
@@ -77,8 +79,8 @@ async fn setup_host_guest() -> (AppRuntime, AppRuntime, String) {
     let _env_guard = env_lock().lock().await;
     std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", "1");
 
-    let host = AppRuntime::new();
-    let guest = AppRuntime::new();
+    let host = common::isolated_runtime();
+    let guest = common::isolated_runtime();
 
     let media = temp_media_path();
     write_temp_media(&media);
@@ -936,7 +938,6 @@ async fn test_t_seek_waits_for_guest_and_resumes_together() {
 #[cfg(test)]
 mod env_tests {
     use super::*;
-    use movie_party_lib::app_runtime::AppRuntime;
 
     struct ScopedEnv {
         key: &'static str,
@@ -966,7 +967,7 @@ mod env_tests {
         // fail with a stable Tailscale error. localhost is never used.
         let _g0 = scoped("MOVIE_PARTY_DEV_LOOPBACK", "");
         std::env::remove_var("MOVIE_PARTY_DEV_LOOPBACK");
-        let r0 = AppRuntime::new();
+        let r0 = common::isolated_runtime();
         match r0.create_local_party(None, false).await {
             Ok(snap) => {
                 assert_eq!(snap.network.transport, "quic");
@@ -996,7 +997,7 @@ mod env_tests {
 
         // 0 → Tailscale path (same behavior as no env var).
         let _g1 = scoped("MOVIE_PARTY_DEV_LOOPBACK", "0");
-        let r1 = AppRuntime::new();
+        let r1 = common::isolated_runtime();
         match r1.create_local_party(None, false).await {
             Ok(snap) => {
                 assert!(
@@ -1015,7 +1016,7 @@ mod env_tests {
 
         // 1 → loopback always, regardless of Tailscale availability.
         let _g2 = scoped("MOVIE_PARTY_DEV_LOOPBACK", "1");
-        let r2 = AppRuntime::new();
+        let r2 = common::isolated_runtime();
         let snap = r2
             .create_local_party(None, false)
             .await
@@ -1115,8 +1116,8 @@ mod env_tests {
         }
 
         // Now test the full AppRuntime create+join over the real Tailscale IP.
-        let host = AppRuntime::new();
-        let guest = AppRuntime::new();
+        let host = common::isolated_runtime();
+        let guest = common::isolated_runtime();
 
         let host_snap = host
             .create_local_party(None, false)
@@ -1169,8 +1170,8 @@ mod env_tests {
         let _env_guard = env_lock().lock().await;
         std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", "1");
 
-        let host = AppRuntime::new();
-        let guest = AppRuntime::new();
+        let host = common::isolated_runtime();
+        let guest = common::isolated_runtime();
 
         let snap = host
             .create_local_party(None, false)
@@ -1211,8 +1212,8 @@ async fn m5_call_signal_offer_arrives_at_guest() {
     let _env_guard = env_lock().lock().await;
     std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", "1");
 
-    let host = AppRuntime::new();
-    let guest = AppRuntime::new();
+    let host = common::isolated_runtime();
+    let guest = common::isolated_runtime();
 
     let snap = host
         .create_local_party(None, false)
@@ -1251,8 +1252,8 @@ async fn m5_call_signal_answer_arrives_at_host() {
     let _env_guard = env_lock().lock().await;
     std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", "1");
 
-    let host = AppRuntime::new();
-    let guest = AppRuntime::new();
+    let host = common::isolated_runtime();
+    let guest = common::isolated_runtime();
 
     let snap = host
         .create_local_party(None, false)
@@ -1292,8 +1293,8 @@ async fn m5_call_signal_ice_arrives_bidirectional() {
     let _env_guard = env_lock().lock().await;
     std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", "1");
 
-    let host = AppRuntime::new();
-    let guest = AppRuntime::new();
+    let host = common::isolated_runtime();
+    let guest = common::isolated_runtime();
 
     let snap = host
         .create_local_party(None, false)
@@ -1354,9 +1355,9 @@ async fn test_w_guest_joins_second_room_cleanly_from_running_app() {
     let _env_guard = env_lock().lock().await;
     std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", "1");
 
-    let host_a = AppRuntime::new();
-    let host_b = AppRuntime::new();
-    let guest = AppRuntime::new();
+    let host_a = common::isolated_runtime();
+    let host_b = common::isolated_runtime();
+    let guest = common::isolated_runtime();
 
     let media_a = temp_media_path();
     write_temp_media(&media_a);

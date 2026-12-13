@@ -27,6 +27,20 @@
 
 use std::path::{Path, PathBuf};
 
+use movie_party_lib::app_runtime::AppRuntime;
+
+/// An `AppRuntime` whose identity storage is the in-memory `FakeKeyStore`.
+///
+/// Integration test binaries compile the library crate without `cfg(test)`, so
+/// `AppRuntime::new()` here would build `NativeKeyStore`; any identity write
+/// would then reach the OS keychain. Every integration test must construct its
+/// runtimes through this helper instead.
+pub fn isolated_runtime() -> AppRuntime {
+    AppRuntime::new_with_key_store_for_test(std::sync::Arc::new(
+        movie_party_lib::secure::FakeKeyStore::new(),
+    ))
+}
+
 /// The committed H.264 fixture, relative to `src-tauri/`.
 pub const FIXTURE_RELATIVE: &str = "tests/fixtures/movie_party_test_320x240.mp4";
 

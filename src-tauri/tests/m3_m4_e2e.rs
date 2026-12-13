@@ -1,7 +1,8 @@
 use std::sync::OnceLock;
 use tokio::sync::Mutex;
 
-use movie_party_lib::app_runtime::AppRuntime;
+mod common;
+
 use movie_party_lib::media::cache::CACHE_DATA_FILE;
 use movie_party_lib::media::transfer::validate_chunk_packet;
 use movie_party_lib::storage::sqlite::{MoviePartyDb, StoredSchedule};
@@ -22,7 +23,7 @@ async fn test_e2e_host_guest_manifest_transfer() {
     let manifest = movie_party_lib::media::manifest::build_manifest(&path).expect("build_manifest");
     assert!(manifest.chunk_count >= 2);
 
-    let host = AppRuntime::new();
+    let host = common::isolated_runtime();
     let host_snap = host
         .create_local_party(Some(path.to_str().unwrap().to_string()), false)
         .await
@@ -30,7 +31,7 @@ async fn test_e2e_host_guest_manifest_transfer() {
     assert!(host_snap.media.is_some());
 
     let invite_code = host_snap.room.invite_code.clone().expect("invite");
-    let guest = AppRuntime::new();
+    let guest = common::isolated_runtime();
     guest.join_party(invite_code).await.expect("guest join");
 
     // Wait for the auto-fetch to complete

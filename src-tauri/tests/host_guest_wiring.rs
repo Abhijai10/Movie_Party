@@ -1,4 +1,6 @@
 use base64::Engine;
+mod common;
+
 use movie_party_lib::app_runtime::{AppRuntime, AppSnapshot, SnapshotSink};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -51,7 +53,7 @@ async fn test_host_guest_wiring() {
     std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", "1");
 
     let host_sink = Arc::new(RecordingSink::default());
-    let host = AppRuntime::new_with_emitter(Some(host_sink.clone()));
+    let host = AppRuntime::new_with_emitter_for_test(Some(host_sink.clone()));
 
     // Create a temporary dummy file to act as the host's local media
     let temp_dir = std::env::temp_dir();
@@ -68,7 +70,7 @@ async fn test_host_guest_wiring() {
     assert!(invite_code.starts_with("movieparty://join/"));
 
     let guest_sink = Arc::new(RecordingSink::default());
-    let guest = AppRuntime::new_with_emitter(Some(guest_sink.clone()));
+    let guest = AppRuntime::new_with_emitter_for_test(Some(guest_sink.clone()));
 
     let guest_snapshot = guest
         .join_party(invite_code)
@@ -158,7 +160,7 @@ async fn guest_rejects_tampered_invite_certificate_fingerprint() {
         prev: std::env::var_os("MOVIE_PARTY_DEV_LOOPBACK"),
     };
 
-    let host = AppRuntime::new();
+    let host = common::isolated_runtime();
     let host_snapshot = host
         .create_local_party(None, false)
         .await
@@ -172,7 +174,7 @@ async fn guest_rejects_tampered_invite_certificate_fingerprint() {
         "tampered invite must differ from original"
     );
 
-    let guest = AppRuntime::new();
+    let guest = common::isolated_runtime();
     let join_result = guest.join_party(tampered_invite).await;
 
     assert!(
