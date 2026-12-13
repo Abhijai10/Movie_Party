@@ -145,6 +145,16 @@ impl PeerRoster {
             .map(|member| member.display_name.clone())
             .collect()
     }
+
+    /// `stalled_members` addressed by stable device id, for the surfaces that
+    /// have to point at one member when two of them share a display name.
+    pub fn stalled_member_ids(&self, minimum_buffer_ms: u64) -> Vec<String> {
+        self.members
+            .iter()
+            .filter(|member| member.connected && member.buffer_ahead_ms < minimum_buffer_ms)
+            .map(|member| member.id.clone())
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -245,5 +255,23 @@ mod tests {
 
         let stalled = roster.stalled_members(1000);
         assert_eq!(stalled, vec!["Ada", "Bo"]);
+    }
+
+    #[test]
+    fn stalled_ids_tell_two_members_apart_when_they_share_a_name() {
+        let mut roster = PeerRoster::new();
+        roster.upsert(member("phone-a", "Sam", true, true, 400));
+        roster.upsert(member("phone-b", "Sam", true, true, 9_000));
+
+        // The name list cannot say which Sam is short: one entry, ambiguous.
+        assert_eq!(roster.stalled_members(5_000), vec!["Sam"]);
+        assert_eq!(
+            roster.stalled_member_ids(5_000),
+            vec!["phone-a"],
+            "only the member that is actually short of buffer is named"
+        );
+
+        roster.get_mut("phone-a").expect("sam a").buffer_ahead_ms = 6_000;
+        assert!(roster.stalled_member_ids(5_000).is_empty());
     }
 }

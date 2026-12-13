@@ -274,6 +274,7 @@ impl Default for AppSnapshot {
                 percent: 0,
                 buffering_participant: None,
                 buffering_participants: Vec::new(),
+                buffering_participant_ids: Vec::new(),
             },
             sync: SyncSnapshot {
                 room_state: "CREATED".to_string(),
@@ -395,6 +396,11 @@ pub struct BufferSnapshot {
     /// the first entry here.
     #[serde(default)]
     pub buffering_participants: Vec<String>,
+    /// M19B: the same members as `buffering_participants`, by stable device id
+    /// and in the same order. Two members can share a display name, so the name
+    /// list alone cannot say which of them is short of buffer.
+    #[serde(default)]
+    pub buffering_participant_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1343,6 +1349,7 @@ impl AppRuntime {
                         percent: 0,
                         buffering_participant: None,
                         buffering_participants: Vec::new(),
+                        buffering_participant_ids: Vec::new(),
                     },
                     sync: SyncSnapshot {
                         room_state: "CREATED".to_string(),
@@ -3547,6 +3554,7 @@ impl AppRuntime {
             percent: 0,
             buffering_participant: None,
             buffering_participants: Vec::new(),
+            buffering_participant_ids: Vec::new(),
         };
         state.network.connected = false;
         state.network.path = "Not connected".to_string();
@@ -4067,6 +4075,7 @@ impl AppRuntime {
                 percent: 0,
                 buffering_participant: None,
                 buffering_participants: Vec::new(),
+                buffering_participant_ids: Vec::new(),
             };
             state.sync = SyncSnapshot {
                 room_state: "CREATED".to_string(),
@@ -5633,21 +5642,16 @@ impl AppRuntime {
                     };
                     // M13: blame is a set, not one slot — in a group more than
                     // one member can be short of buffer at the same time.
-                    let mut buffering = Vec::new();
-                    if buffer_ahead_ms < READY_MINIMUM_BUFFER_MS {
-                        if let Some(name) = state.buffer.buffering_participant.clone() {
-                            buffering.push(name);
-                        }
-                    }
-                    for member in state.peers.iter() {
-                        if member.connected
-                            && member.buffer_ahead_ms < READY_MINIMUM_BUFFER_MS
-                            && !buffering.contains(&member.display_name)
-                        {
-                            buffering.push(member.display_name.clone());
-                        }
-                    }
+                    // M19B: the set is addressed by device id, because two
+                    // members can share a display name.
+                    let (buffering_ids, buffering) = buffer_low_members(
+                        &state.peers,
+                        sender,
+                        state.buffer.buffering_participant.as_deref(),
+                        buffer_ahead_ms,
+                    );
                     state.buffer.buffering_participants = buffering;
+                    state.buffer.buffering_participant_ids = buffering_ids;
                     state.buffer.guest_buffer_ahead_ms = buffer_ahead_ms;
                     let room_state = state
                         .sync_coordinator
@@ -9172,6 +9176,7 @@ impl AppRuntime {
             percent: 0,
             buffering_participant: None,
             buffering_participants: Vec::new(),
+            buffering_participant_ids: Vec::new(),
         };
         state.sync = SyncSnapshot {
             room_state: "ENDED".to_string(),
@@ -10866,6 +10871,36 @@ mod write_retry_tests {
     }
 }
 
+/// The blame list for one member's `BUFFER_LOW` report: the reporting member
+/// when its own report is under the threshold, followed by every connected
+/// member short of buffer. Both lists are deduped by device id, so two members
+/// who share a display name each get their own entry.
+fn buffer_low_members(
+    peers: &roster::PeerRoster,
+    sender_id: &str,
+    sender_name: Option<&str>,
+    sender_buffer_ahead_ms: u64,
+) -> (Vec<String>, Vec<String>) {
+    let mut ids: Vec<String> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    if sender_buffer_ahead_ms < READY_MINIMUM_BUFFER_MS {
+        if let Some(name) = sender_name {
+            ids.push(sender_id.to_string());
+            names.push(name.to_string());
+        }
+    }
+    for member in peers.iter() {
+        if member.connected
+            && member.buffer_ahead_ms < READY_MINIMUM_BUFFER_MS
+            && !ids.contains(&member.id)
+        {
+            ids.push(member.id.clone());
+            names.push(member.display_name.clone());
+        }
+    }
+    (ids, names)
+}
+
 fn apply_recovery_to_state(state: &mut AppRuntimeState, event: FailureEvent, plan: RecoveryPlan) {
     if plan.pauses_playback_for_both {
         state.room_state = RoomState::Reconnecting;
@@ -10878,14 +10913,17 @@ fn apply_recovery_to_state(state: &mut AppRuntimeState, event: FailureEvent, pla
             // disconnected and the blame list names the members that were
             // holding the room, not one anonymous "Guest".
             let stalled = state.peers.stalled_members(READY_MINIMUM_BUFFER_MS);
+            let stalled_ids = state.peers.stalled_member_ids(READY_MINIMUM_BUFFER_MS);
             let names: Vec<String> = state
                 .peers
                 .iter()
                 .map(|participant| participant.display_name.clone())
                 .collect();
+            let ids: Vec<String> = state.peers.ids();
             state.peers.mark_all_disconnected();
             state.buffer.buffering_participant = names.first().cloned();
             state.buffer.buffering_participants = if stalled.is_empty() { names } else { stalled };
+            state.buffer.buffering_participant_ids = if stalled_ids.is_empty() { ids } else { stalled_ids };
         }
         FailureEvent::TransferInterrupted => {
             state.buffer.guest_buffer_ahead_ms = 0;
@@ -14584,6 +14622,47 @@ fn local_device_toggles_never_mutate_peer_snapshot() {
         local_after.camera_enabled, local_before.camera_enabled,
         "local toggles must visibly change local state"
     );
+}
+
+#[test]
+fn buffer_low_blames_the_member_that_is_short_not_a_shared_display_name() {
+    fn participant(id: &str, name: &str, buffer_ahead_ms: u64) -> ParticipantSnapshot {
+        ParticipantSnapshot {
+            id: id.into(),
+            display_name: name.into(),
+            role: "GUEST".into(),
+            connected: true,
+            media_ready: true,
+            camera_enabled: true,
+            microphone_enabled: true,
+            buffer_ahead_ms,
+        }
+    }
+
+    let mut peers = roster::PeerRoster::new();
+    peers.upsert(participant("phone-a", "Sam", 400));
+    peers.upsert(participant("phone-b", "Sam", 9_000));
+
+    let (ids, names) = buffer_low_members(&peers, "host", Some("Host"), 20_000);
+    assert_eq!(
+        ids,
+        vec!["phone-a"],
+        "only the member short of buffer is blamed"
+    );
+    assert_eq!(names, vec!["Sam"]);
+
+    peers.get_mut("phone-a").expect("sam a").buffer_ahead_ms = 6_000;
+    let (ids, names) = buffer_low_members(&peers, "host", Some("Host"), 20_000);
+    assert!(ids.is_empty(), "the recovered member drops out by id");
+    assert!(names.is_empty());
+
+    // The ordinary two-person case is unchanged: the reporting host and the
+    // single guest both short of buffer are named once each.
+    let mut pair = roster::PeerRoster::new();
+    pair.upsert(participant("guest", "Cy", 3_000));
+    let (ids, names) = buffer_low_members(&pair, "host", Some("Host"), 4_000);
+    assert_eq!(ids, vec!["host", "guest"]);
+    assert_eq!(names, vec!["Host", "Cy"]);
 }
 
 // ── adaptive camera ladder runtime wiring (PRD §41) ───
