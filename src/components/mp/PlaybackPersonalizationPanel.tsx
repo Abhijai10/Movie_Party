@@ -8,7 +8,6 @@ import {
   notePlaybackAdvancedSource,
   revokePlaybackShare,
   runPlaybackMeasurement,
-  samplePlaybackQuality,
   setPlaybackPictureInPicture,
   setPlaybackQualityMode,
   setPlaybackQualityTier,
@@ -75,12 +74,12 @@ export function PlaybackPersonalizationPanel() {
   const playing = snapshot?.playing === true;
   const sourceLoaded = snapshot?.source != null;
 
-  // Adaptive is fed by real readings: while the room is playing, each tick is
-  // one measured sample of goodput, buffer, decode load and dropped frames.
+  // M20B follow-up: the runtime samples the live pipeline on its own, so these
+  // ticks only read the state; closing the panel no longer stops measurements.
   useEffect(() => {
     if (!playing || !sourceLoaded) return;
     const timer = window.setInterval(() => {
-      samplePlaybackQuality()
+      getPlaybackAdvancedSnapshot()
         .then(setSnapshot)
         .catch(() => undefined);
     }, 1000);

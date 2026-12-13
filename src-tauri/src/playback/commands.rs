@@ -214,7 +214,6 @@ impl Default for Surfaces {
 pub struct PlaybackAdvancedState {
     inner: Mutex<Surfaces>,
 }
-
 impl PlaybackAdvancedState {
     pub fn new() -> Self {
         Self::default()
@@ -735,7 +734,21 @@ pub fn playback_advanced_snapshot(
     state: tauri::State<'_, PlaybackAdvancedState>,
     runtime: tauri::State<'_, crate::app_runtime::AppRuntime>,
 ) -> PlaybackAdvancedSnapshot {
+    drain_runtime_quality(&state, &runtime);
     state.observe_source(&runtime.advanced_context())
+}
+
+/// M20B follow-up: fold the measurements the player loop took into the
+/// advanced-quality state.
+///
+/// The runtime samples while media plays whether or not the panel is open;
+/// every command that can consult the adaptive gate drains those readings
+/// first, so an enabled adaptive mode sees evidence that was collected with
+/// the panel closed.
+fn drain_runtime_quality(state: &PlaybackAdvancedState, runtime: &crate::app_runtime::AppRuntime) {
+    for reading in runtime.take_quality_samples() {
+        state.sample_quality(reading);
+    }
 }
 
 /// M20B: no command takes a source height or adapter from the frontend. The
@@ -745,16 +758,19 @@ pub fn note_playback_advanced_source(
     state: tauri::State<'_, PlaybackAdvancedState>,
     runtime: tauri::State<'_, crate::app_runtime::AppRuntime>,
 ) -> PlaybackAdvancedSnapshot {
+    drain_runtime_quality(&state, &runtime);
     state.observe_source(&runtime.advanced_context())
 }
 
-/// M20B: one measured reading of the live pipeline. The panel calls this on a
-/// timer; adaptive quality cannot open until enough of these exist.
+/// M20B: one measured reading of the live pipeline. The player loop already
+/// samples independently of the panel; this folds those in and adds a fresh
+/// reading when one is available.
 #[tauri::command]
 pub fn sample_playback_quality(
     state: tauri::State<'_, PlaybackAdvancedState>,
     runtime: tauri::State<'_, crate::app_runtime::AppRuntime>,
 ) -> PlaybackAdvancedSnapshot {
+    drain_runtime_quality(&state, &runtime);
     match runtime.quality_reading() {
         Some(reading) => {
             state.observe_source(&runtime.advanced_context());
@@ -767,8 +783,10 @@ pub fn sample_playback_quality(
 #[tauri::command]
 pub fn set_playback_quality_mode(
     state: tauri::State<'_, PlaybackAdvancedState>,
+    runtime: tauri::State<'_, crate::app_runtime::AppRuntime>,
     mode: String,
 ) -> Result<PlaybackAdvancedSnapshot, String> {
+    drain_runtime_quality(&state, &runtime);
     state.set_quality_mode(&mode)
 }
 
@@ -782,6 +800,7 @@ pub async fn set_playback_quality_tier(
     tier: QualityTier,
 ) -> Result<PlaybackAdvancedSnapshot, String> {
     let runtime = runtime.inner().clone();
+    drain_runtime_quality(&state, &runtime);
     let context = runtime.advanced_context();
     if tier == QualityTier::Original {
         return Ok(state.set_quality_tier(&context, tier));
