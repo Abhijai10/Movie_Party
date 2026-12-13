@@ -18,6 +18,9 @@
 //! Budgets are asserted so a regression fails the run instead of being noticed
 //! by eye. They are deliberately loose enough for an 8-core / 8 GB Mac running
 //! software rendering, and every number that produced them is printed.
+//! `MP_PERF_ASSERT_BUDGETS=0` runs the same measurement with budgets printed
+//! and not asserted, for a strict-path run on a day the machine carries
+//! unrelated load; the default stays asserted.
 //!
 //! Media is supplied with `MP_PERF_MEDIA` (generate one with
 //! `./scripts/make-test-media-macos.sh /tmp/hd.mp4 30 --width 1920 --height 1080
@@ -329,7 +332,15 @@ fn percentile(values: &[f64], p: f64) -> f64 {
 }
 
 fn summarize(label: &str, session: &Session) {
-    summarize_with(label, session, true)
+    // The strict short run can also be asked for a measurement-only pass the
+    // way the soak is (`MP_PERF_SOAK_STRICT=0` below): an `MP_PERF_ASSERT_
+    // BUDGETS=0` invocation prints every number and asserts nothing. A floor
+    // budget such as `MP_PERF_BUDGET_FPS_MIN=999` is not that switch — it can
+    // only fail, so a measurement run must use this variable instead.
+    let strict = std::env::var("MP_PERF_ASSERT_BUDGETS")
+        .map(|v| v != "0")
+        .unwrap_or(true);
+    summarize_with(label, session, strict)
 }
 
 /// `assert_budgets` false prints every number and asserts nothing: the soak
