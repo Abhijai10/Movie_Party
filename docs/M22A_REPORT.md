@@ -205,10 +205,10 @@ and attach the run URLs for the candidate SHA to this report. `release.yml`
   workspace (`GITHUB_TOKEN` unset; the keychain rule bars interactive credentials).
   Push is therefore the one open step. Nothing was force-pushed or rewritten.
 - **PR into `main`:** prepared, not created (creation needs the push):
-  `origin/main` is `0af3c54`; `main..integration/m0a-baseline` is 248 commits,
-  341 files, +108,858/−5,572, fast-forwardable (0 commits behind). Merge is
-  **not** done: release acceptance (§10) is conditional, and the owner must
-  authorise the merge after the blocked rows clear.
+  `origin/main` is `0af3c54`; `main..integration/m0a-baseline` is 252 commits,
+  342 files, +109,335/−5,572, fast-forwardable (0 commits behind, measured at
+  `55fb1a3`). Merge is **not** done: release acceptance (§10) is conditional, and
+  the owner must authorise the merge after the blocked rows clear.
 
 ## 9. Local installation — NOT performed (MP-123)
 
