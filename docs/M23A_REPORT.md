@@ -27,6 +27,13 @@ The seven commits only in the local branch at start were `617f183`, `42f404b`,
 the clippy-gate repair, the batch report and three documentation corrections).
 Nothing from that window was discarded or duplicated: M23A built on `77e374e`.
 
+**Push at the end of M23A:** `git fetch` works, but
+`git push origin integration/m0a-baseline` was refused with
+`fatal: could not read Username for 'https://github.com': terminal prompts disabled`.
+`GITHUB_TOKEN` is unset and the configured credential helper is `osxkeychain`,
+which the project's keychain rule forbids touching. The M23A commits (`2fd8559`, `54f278b` and this correction) therefore remain
+local and R-204 stays BLOCKED until the owner saves `GITHUB_TOKEN` in the Vault.
+
 ## 2. M16A–M22A evidence review
 
 - **Final performance correction.** `eef226c` put steady delivery back at the
