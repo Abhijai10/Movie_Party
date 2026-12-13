@@ -269,8 +269,14 @@ mod tests {
     use super::run_loopback_local_perfect_with_player;
     use crate::media::player::LibMpvPlayer;
 
-    #[tokio::test]
+    /// The two loopback runs move real bytes over QUIC with paced timers. Under
+    /// full-suite parallelism they starve each other and the transport reports
+    /// an unexpected response; they run one at a time.
+    static LOOPBACK_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn loopback_local_perfect_moves_real_file_bytes_end_to_end() {
+        let _serial = LOOPBACK_SERIAL.lock().await;
         let root = std::env::temp_dir().join(Uuid::now_v7().to_string());
         std::fs::create_dir_all(&root).expect("temp root");
         let media = root.join("fixture.mkv");
@@ -297,6 +303,7 @@ mod tests {
 
     #[tokio::test]
     async fn loopback_local_perfect_survives_reconnect_and_completes_transfer() {
+        let _serial = LOOPBACK_SERIAL.lock().await;
         let root = std::env::temp_dir().join(Uuid::now_v7().to_string());
         std::fs::create_dir_all(&root).expect("temp root");
         let media = root.join("large.mkv");

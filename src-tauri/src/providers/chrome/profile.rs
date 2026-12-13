@@ -2,10 +2,19 @@
 //! profile cannot remove a live ownership lock. Never import browser credentials.
 use super::ManagedChromeError;
 use std::{
+    collections::HashSet,
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
+    sync::{LazyLock, Mutex as StdMutex},
 };
+
+/// Lock files this process currently holds. The OS lock alone has been
+/// observed to look free for an instant under thread contention, which let a
+/// second in-process lease take the same profile; this registry makes the
+/// exclusivity explicit instead of timing-dependent.
+static ACTIVE_LEASES: LazyLock<StdMutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| StdMutex::new(HashSet::new()));
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -30,8 +39,18 @@ pub struct OwnershipRecord {
 #[derive(Debug)]
 pub(super) struct ProfileLease {
     _lock: File,
+    lock_path: PathBuf,
     record_path: PathBuf,
     pub record: OwnershipRecord,
+}
+
+impl Drop for ProfileLease {
+    fn drop(&mut self) {
+        ACTIVE_LEASES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.lock_path);
+    }
 }
 
 fn profile_error(error: impl std::fmt::Display) -> ManagedChromeError {
@@ -77,6 +96,12 @@ impl ProfileLease {
             .ok_or(ManagedChromeError::InvalidProviderProfile)?;
         directory(root)?;
         let lock = root.join(format!(".{provider}.lock"));
+        let mut active = ACTIVE_LEASES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if active.contains(&lock) {
+            return Err(ManagedChromeError::ProfileBusy);
+        }
         let record_path = root.join(format!(".{provider}.ownership"));
         if fs::symlink_metadata(&lock).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err(profile_error("Ownership file must not be a symbolic link"));
@@ -130,8 +155,10 @@ impl ProfileLease {
         }
         directory(profile)?;
         let profile = fs::canonicalize(profile).map_err(profile_error)?;
+        active.insert(lock.clone());
         Ok(Self {
             _lock: file,
+            lock_path: lock,
             record_path,
             record: OwnershipRecord {
                 provider: provider.into(),
