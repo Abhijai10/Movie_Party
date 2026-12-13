@@ -572,16 +572,26 @@ mod tests {
 
     /// macOS's XPC encoder writes intermediates into the process TMPDIR, which
     /// the harness temp directory refuses; pointing it at the build tree for
-    /// the duration of an encoder test makes the child able to write.
+    /// the duration of an encoder test makes the child able to write. Only one
+    /// test may hold this at a time, since TMPDIR is process-wide.
     struct TempDirOverride {
         previous: Option<std::ffi::OsString>,
+        _guard: std::sync::MutexGuard<'static, ()>,
     }
+
+    static TMPDIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     impl TempDirOverride {
         fn set(path: &Path) -> Self {
+            let guard = TMPDIR_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let previous = std::env::var_os("TMPDIR");
             std::env::set_var("TMPDIR", path);
-            Self { previous }
+            Self {
+                previous,
+                _guard: guard,
+            }
         }
     }
 
