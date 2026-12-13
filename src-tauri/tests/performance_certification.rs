@@ -329,6 +329,16 @@ fn percentile(values: &[f64], p: f64) -> f64 {
 }
 
 fn summarize(label: &str, session: &Session) {
+    summarize_with(label, session, true)
+}
+
+/// `assert_budgets` false prints every number and asserts nothing: the soak
+/// uses it when the machine cannot hold frame rate (a shared laptop under
+/// unrelated load), so its run still answers the question the soak exists for —
+/// memory and resource stability over hours — without pretending the day's
+/// ambient load is a product result. The drift and sample-count assertions
+/// live in the soak itself and always run.
+fn summarize_with(label: &str, session: &Session, assert_budgets: bool) {
     let warmup = 1.0;
     let steady: Vec<&Sample> = session
         .samples
@@ -436,6 +446,10 @@ fn summarize(label: &str, session: &Session) {
     );
 
     // ── Budgets ─────────────────────────────────────────────────────────
+    if !assert_budgets {
+        eprintln!("PERF[{label}] budgets not asserted (informational run)");
+        return;
+    }
     let budget_startup_ms = env_f64("MP_PERF_BUDGET_STARTUP_MS", 3000.0);
     let budget_rss_mb = env_f64("MP_PERF_BUDGET_RSS_MB", 1200.0);
     let budget_cpu = env_f64("MP_PERF_BUDGET_CPU_PERCENT", 500.0);
@@ -707,7 +721,13 @@ fn sustained_playback_is_bounded() {
         percentile(&last_rss, 0.5),
         growth_mb
     );
-    summarize("soak", &session);
+    summarize_with(
+        "soak",
+        &session,
+        std::env::var("MP_PERF_SOAK_STRICT")
+            .map(|v| v != "0")
+            .unwrap_or(true),
+    );
     assert!(
         growth_mb <= 150.0,
         "RSS grew {:.0} MB across the soak; that is a leak, not a cache",
