@@ -111,7 +111,7 @@ re-run from scratch, and the numbers above are that run's.
 
 The soak ran with `MP_PERF_SOAK_STRICT=0`, and a follow-up asked what strict mode
 changes. It changes nothing in the measurement: `summarize_with`
-(`src-tauri/tests/performance_certification.rs:341`) prints every number first
+(`src-tauri/tests/performance_certification.rs:343`) prints every number first
 and only then returns early when `assert_budgets` is false, so the same
 `run_session` loop, media and player produce the numbers either way. The 22.5 fps
 was therefore a property of that 180-minute window, not of the flag.
@@ -125,7 +125,7 @@ throughout. Numbers, reported separately as asked:
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | strict code path, `MP_PERF_BUDGET_FPS_MIN=999` (a floor, not a lift — see below) | 30 | 22.2 | **16.2** | 30.0 | 401 / 412 | 0 | 60,664 / 365 µs | 1.00 s | 152 kbps | 54 % |
 | strict, default budgets (`npm`-default gate) | 20 | 26.1 | **16.8** | 30.0 | 250 / 260 | 0 | 58,319 / 310 µs | 1.00 s | 154 kbps | 56 % |
-| strict, default budgets, after the render-bound gate | 20 | 125.1 | **12.5** (pass) | 30.0 | 331 / 348 | 0 | 78,599 / 432 µs | 1.00 s | 152 kbps | 52 % |
+| strict, default budgets (the fixed gate — this run **fails**, see below) | 20 | 125.1 | **12.5** | 30.0 | 331 / 348 | 0 | 78,599 / 432 µs | 1.00 s | 152 kbps | 52 % |
 
 The first row's label was wrong and is corrected here: `MP_PERF_BUDGET_FPS_MIN` is a
 **minimum**, so 999 is an unsatisfiable floor that forces the delivery assert to
@@ -142,8 +142,9 @@ harness printed `render 58319 us/frame is 175% of the 33333 us frame period;
 drop ratio 43.86% reported, not asserted`. That failure is a machine-load result,
 not a regression: delivery is `1/(render+display)` to within 1.5 % in both runs
 (58.6 ms → 17.05 fps computed, 16.8 measured), the process held only 56 % of one
-core, and the quiet-machine figure (28.6 fps, *Playback performance*) still clears
-27. The gate was corrected afterwards to say this — see *Delivery gate* below.
+core, and the quiet-machine figure (30.0 fps, *Playback performance*) still clears
+27. A loaded run failing this gate is the gate doing its job; it is never
+acceptance evidence.
 
 Rechecked later the same day at a higher load (start 36.0, settling 45.9): the
 default-budget run of 20 s delivered **11.6 fps** with 84,351 µs render (253 % of
@@ -155,38 +156,67 @@ the software surface could not paint it. No process from this project was runnin
 the Mac. Nothing in playback changed, so this row must not be read as a product
 number.
 
-After the gate change the same exact command **passes** at an even heavier load —
-start 125.1 (1 min: 95.9, 15 min: 67.8), 6.5 GB of 7 GB swap in use, the other
-work on this Mac compiled and browsed throughout. Run: 20 s, delivered **12.5 fps**,
-`vf_fps_p50` 30.0, drops 331 / 348 steady / total, 0 decoder drops, render 78,599 /
-display 432 µs, `cache_s_p10` 1.00 s, 152 kbps, 52 % of one core,
-`test result: ok. 1 passed; 0 failed`. The harness printed
-`render 78599 us/frame is 236 % of the 33333 us frame period; delivery 12.5 fps
-gated against the 12.7 fps render ceiling, not the 30 fps source`. A second run of
-the same command at load 137 delivered 13.9 fps against a 14.0 fps ceiling and also
-passed.
+Under `0d5a879` the same command was also run at an even heavier load — start
+125.1 (1 min: 95.9, 15 min: 67.8), 6.5 GB of 7 GB swap in use — and reported
+`test result: ok. 1 passed; 0 failed`: 20 s, delivered **12.5 fps**, `vf_fps_p50`
+30.0, drops 331 / 348 steady / total, 0 decoder drops, render 78,599 / display
+432 µs, `cache_s_p10` 1.00 s, 152 kbps, 52 % of one core. **That was not a strict
+pass.** `0d5a879` had replaced the fixed 90 %-of-source delivery assertion with
+75 % of the measured render ceiling, so the run was gated against 12.7 fps and
+printed `delivery 12.5 fps gated against the 12.7 fps render ceiling, not the
+30 fps source`. A second run of the same command at load 137 delivered 13.9 fps
+against a 14.0 fps ceiling and "passed" the same way. Against the fixed gate both
+fail (12.5 and 13.9 fps < 27 fps for 30 fps media); they are loaded-machine
+readings, and the report no longer counts them as acceptance. The branch is gone
+from the harness; a render-bound session now prints the ceiling as a diagnostic
+and still fails the delivery assert (pinned by
+`a_render_bound_session_still_has_to_deliver_ninety_percent_of_source`).
 
 The original `MP_PERF_BUDGET_FPS_MIN=999` invocation still fails, and must: it
 trips the `percentile(&fps, 0.5) >= budget_fps` floor at
-`src-tauri/tests/performance_certification.rs:510`, which no player can clear at
+`src-tauri/tests/performance_certification.rs:511`, which no player can clear at
 999 fps. That run was a misinvocation; the supported measurement spelling is
 `MP_PERF_ASSERT_BUDGETS=0` above.
 
 ### Delivery gate
 
-The delivery assert used to require the source rate unconditionally, which makes
-any run on a machine whose software surface cannot paint a frame in 33.3 ms red by
-construction — that is what the two runs above hit. It now branches on the same
-renderer-headroom test the drop-ratio report already uses:
+Delivery is gated at a **fixed 90 % of the source rate** in steady state, on a
+quiet machine and on a loaded one alike. A render-bound session — one frame
+costing ≥ 90 % of the frame period — prints the render share and the measured
+`1 / (render + display)` ceiling as a **diagnostic note**, then still fails the
+same assertion: a saturated software renderer is a machine reading, and letting
+it relax acceptance hides a real delivery defect instead of reporting one. The
+MP-116 regression (a fixed 30 ms sleep per frame) fails this gate, as does a loop
+that sleeps on top of a saturated renderer.
 
-- `frame_render_us < 0.9 × frame period` (the renderer has headroom): the old gate
-  stands, `delivered ≥ 90 % of source`. The MP-116 regression (a 30 ms loop sleep)
-  still fails here, since its render cost was small while delivery was not.
-- renderer-bound (`≥ 0.9 × frame period`): delivery must reach 75 % of
-  `1 / (render + display)` for the same session, and the run prints a note giving
-  the render share of the frame period and the ceiling it was gated against. A
-  loop that sleeps on top of a saturated renderer still fails; a loaded machine no
-  longer pretends to be a player defect.
+The 75 %-of-render-ceiling branch added in `0d5a879` was that relaxation and is
+removed. It had let the 12.5 and 13.9 fps loaded runs above through as "passes";
+under the restored gate they fail at 27 fps, as they should, and they are not
+acceptance.
+
+Two tests in `src-tauri/tests/performance_certification.rs` run with no media and
+pin the gate: `a_render_bound_session_still_has_to_deliver_ninety_percent_of_source`
+feeds the 12.5 fps / 78,599 µs session through `summarize_with` and requires the
+panic with the "steady state for 30 fps media" message (it returned green under
+`0d5a879`), and `the_quiet_machine_reading_clears_the_same_fixed_gate` keeps the
+30.0 fps / 17,200 µs reading green, so the restored assertion is not stricter
+than acceptance.
+
+`MP_PERF_ASSERT_BUDGETS=0` remains as a measurement-only switch for loaded days;
+it asserts nothing and its output is a diagnostic reading, never acceptance.
+
+**Acceptance for this candidate.** The strict evidence is the quiet-machine run in
+*Playback performance* (load 3.9): 1080p30 delivered **30.0 of 30 fps (100 %),
+zero steady drops, 17.2 ms render**, against the ≥ 27 fps budget with every budget
+gate asserted and passing, and 1080p60 at 59.9/60 fps with zero steady drops. The
+product code is byte-identical to that run: `git diff 9b955c4..HEAD -- src-tauri/src`
+is empty, and everything committed since is release documentation, the licensing
+notices, the Vite release-artifact guard and this harness, so the quiet numbers are
+reused rather than repeated. On 2026-12-13 the Mac was again carrying unrelated load
+(load average 31–68 at the time of writing), so no new strict run was taken: under the
+no-weakening rule the acceptance result is that reused quiet run, and it is
+reported as **acceptance evidence carried forward**, with today's strict
+re-execution **blocked by machine load**, not as a fresh pass.
 
 What this does and does not establish:
 
@@ -356,7 +386,8 @@ created again on a fresh port with fresh credentials).
 | --- | --- | --- |
 | Startup ≤ 3,000 ms (`MP_PERF_BUDGET_STARTUP_MS`) | `performance_certification.rs` (`plays_representative_media_within_budget`) | designated machine, `MP_PERF_MEDIA` set |
 | RSS ≤ 1,200 MB and CPU ≤ 500% of one core (`MP_PERF_BUDGET_RSS_MB`, `MP_PERF_BUDGET_CPU_PERCENT`) | same test | same |
-| Steady delivery ≥ 90% of source fps (`MP_PERF_BUDGET_FPS_MIN`) | same test | same |
+| Steady delivery ≥ **fixed** 90% of the source fps (no override) | same test | same |
+| mpv-reported rate p50 ≥ 90% of source (`MP_PERF_BUDGET_FPS_MIN`) | same test | same |
 | mpv drops ≤ 1% after warm-up, when render cost < 90% of the frame period | same test | same |
 | A/V drift ≤ 100 ms and cache depth ≥ 0.5 s (`MP_PERF_BUDGET_DRIFT_MS`, `MP_PERF_BUDGET_CACHE_S`) | same test (drift needs a media file with audio) | same |
 | QUIC goodput ≥ 80 Mbps and reconnect ≤ 1,000 ms | `quic_transport_goodput_and_reconnect_are_measured` | **every CI Rust run** (no media needed) |
