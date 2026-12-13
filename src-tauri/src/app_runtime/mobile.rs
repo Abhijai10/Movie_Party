@@ -941,9 +941,7 @@ impl AppRuntime {
                     ));
                 }
                 self.cancel_and_broadcast_schedule(&schedule_id)
-                    .map_err(|reason| {
-                        MobileError::with_message(ErrorCode::RoomRefused, reason)
-                    })?;
+                    .map_err(|reason| MobileError::with_message(ErrorCode::RoomRefused, reason))?;
                 Ok(self.snapshot())
             }
             MobileAction::ScheduleRespond => {
@@ -1513,7 +1511,13 @@ mod tests {
         runtime.mobile_stop();
     }
 
-    fn insert_schedule(runtime: &AppRuntime, schedule_id: &str, media_id: &str, status: &str, at: i64) {
+    fn insert_schedule(
+        runtime: &AppRuntime,
+        schedule_id: &str,
+        media_id: &str,
+        status: &str,
+        at: i64,
+    ) {
         let state = runtime.lock();
         state
             .db
@@ -1603,7 +1607,13 @@ mod tests {
     #[test]
     fn only_the_host_cancels_a_planned_watch_from_the_phone() {
         let runtime = runtime_with_db();
-        insert_schedule(&runtime, "sched-h", "Dune.mkv", "Planned", 1_800_000_000_000);
+        insert_schedule(
+            &runtime,
+            "sched-h",
+            "Dune.mkv",
+            "Planned",
+            1_800_000_000_000,
+        );
         runtime.lock().local_participant.role = "Guest".to_string();
 
         let port = start_server(&runtime);
@@ -1612,7 +1622,10 @@ mod tests {
 
         let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&body));
         assert_eq!(status, 409, "a guest cannot cancel: {response}");
-        assert_eq!(runtime.list_schedules().expect("schedules")[0].status, "Planned");
+        assert_eq!(
+            runtime.list_schedules().expect("schedules")[0].status,
+            "Planned"
+        );
 
         runtime.lock().local_participant.role = "Host".to_string();
         let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&body));
@@ -1627,15 +1640,22 @@ mod tests {
     #[test]
     fn the_invited_guest_answers_a_schedule_and_the_host_cannot() {
         let runtime = runtime_with_db();
-        insert_schedule(&runtime, "sched-g", "Dune.mkv", "Planned", 1_800_000_000_000);
+        insert_schedule(
+            &runtime,
+            "sched-g",
+            "Dune.mkv",
+            "Planned",
+            1_800_000_000_000,
+        );
         runtime.lock().local_participant.role = "Guest".to_string();
         runtime.lock().pending_guest_schedule = Some("sched-g".to_string());
 
         let port = start_server(&runtime);
         let (token, _) = pair(port, &runtime, "Guest phone");
 
-        let wrong = json!({ "action": "schedule.respond", "scheduleId": "sched-other", "accepted": true })
-            .to_string();
+        let wrong =
+            json!({ "action": "schedule.respond", "scheduleId": "sched-other", "accepted": true })
+                .to_string();
         let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&wrong));
         assert_eq!(status, 409, "a stale invitation is refused: {response}");
 
@@ -1647,14 +1667,23 @@ mod tests {
 
         runtime.lock().local_participant.role = "Host".to_string();
         let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&accept));
-        assert_eq!(status, 409, "the host cannot answer its own invitation: {response}");
+        assert_eq!(
+            status, 409,
+            "the host cannot answer its own invitation: {response}"
+        );
         runtime.mobile_stop();
     }
 
     #[test]
     fn a_phone_without_the_schedule_capability_cannot_change_a_schedule() {
         let runtime = runtime_with_db();
-        insert_schedule(&runtime, "sched-c", "Dune.mkv", "Planned", 1_800_000_000_000);
+        insert_schedule(
+            &runtime,
+            "sched-c",
+            "Dune.mkv",
+            "Planned",
+            1_800_000_000_000,
+        );
         runtime.lock().local_participant.role = "Host".to_string();
 
         let port = start_server(&runtime);
@@ -1666,7 +1695,10 @@ mod tests {
         let body = json!({ "action": "schedule.cancel", "scheduleId": "sched-c" }).to_string();
         let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&body));
         assert_eq!(status, 403, "the capability gates the control: {response}");
-        assert_eq!(runtime.list_schedules().expect("schedules")[0].status, "Planned");
+        assert_eq!(
+            runtime.list_schedules().expect("schedules")[0].status,
+            "Planned"
+        );
         runtime.mobile_stop();
     }
 
@@ -1897,7 +1929,8 @@ mod tests {
         // authoritative runtime produced after applying the command.
         let chat = body["state"]["chat"].as_array().expect("chat");
         assert!(
-            chat.iter().any(|message| message["body"] == "from the phone"),
+            chat.iter()
+                .any(|message| message["body"] == "from the phone"),
             "the response reads the applied state: {body}"
         );
 

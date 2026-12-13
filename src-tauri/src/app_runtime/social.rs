@@ -792,7 +792,10 @@ impl AppRuntime {
             // room could never pass its own readiness gate.
             if let Err(error) = Self::open_host_source(&mut state, &media_path) {
                 state.local_participant.media_ready = false;
-                Self::set_player_diagnostic_error(&mut state, Self::media_load_error_message(&error));
+                Self::set_player_diagnostic_error(
+                    &mut state,
+                    Self::media_load_error_message(&error),
+                );
             }
             sync_room_snapshot(&mut state);
         }
@@ -864,10 +867,9 @@ impl AppRuntime {
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         if genuinely_ready {
-                            coordinator
-                                .host_ready(crate::sync::consensus::ParticipantReadiness::ready(
-                                    5_000,
-                                ));
+                            coordinator.host_ready(
+                                crate::sync::consensus::ParticipantReadiness::ready(5_000),
+                            );
                             coordinator.update_readiness_consensus(5_000);
                         }
                         coordinator.all_ready(5_000)
