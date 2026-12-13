@@ -113,7 +113,8 @@ browser or packaged app was launched.
 - `617f183` — fix(test-isolation): integration binaries and the key store.
 - `42f404b` — fix(clippy): restore the CI-pinned 1.98 gate.
 - `052f4b8` — docs(register): M23 findings and stale-row corrections.
-- This report is the batch's final commit. The push was attempted once and
+- This report and its follow-up ledger note are the batch's final commits. The
+  push was attempted once and
   refused for authentication (`fatal: could not read Username for
   'https://github.com': terminal prompts disabled`; the sandbox blocks the gh
   config), so these commits remain local and R-204 stays BLOCKED until a
