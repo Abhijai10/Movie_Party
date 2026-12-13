@@ -1,10 +1,15 @@
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
+import { preserveReleaseArtifacts } from "./src/release/preserveReleaseArtifacts";
 
 const host = process.env.TAURI_DEV_HOST;
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [
+    react(),
+    preserveReleaseArtifacts({ root: fileURLToPath(new URL(".", import.meta.url)) }),
+  ],
   clearScreen: false,
   server: {
     host: host ?? false,

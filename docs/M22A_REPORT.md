@@ -69,11 +69,22 @@ this machine — §13 explains the real cause of the exit-127 reruns.)
 | Tamper test | one byte appended to a copy → verify fails with `artifact mismatch … manifest says` (exit non-zero) — detection proven |
 
 > **The candidate lives inside vite's output directory.** `vite build` empties
-> `dist/`, so running the frontend build destroys `dist/rc/` — the ZIP, manifest,
-> signature and sums — with no warning. This happened during the follow-up and
-> the four files were restored from a snapshot taken beforehand, then
-> re-verified (`c1e43a82…`, `signature ok (f4ef9d48…)`). Copy the candidate
-> outside `dist/` before any frontend build.
+> `dist/` in `renderStart`, so running the frontend build destroyed `dist/rc/` —
+> the ZIP, manifest, signature and sums — with no warning. This happened during
+> the follow-up and the four files were restored from a snapshot taken
+> beforehand, then re-verified (`c1e43a82…`, `signature ok (f4ef9d48…)`).
+>
+> **Guarded since:** `src/release/preserveReleaseArtifacts.ts`, wired in
+> `vite.config.ts`, copies `dist/rc/` aside at `buildStart`, keeps it staged
+> through `buildEnd` (Rollup runs `renderStart`, where vite empties the
+> directory, after that hook), and restores every file byte for byte in
+> `writeBundle`/`closeBundle`, keeping the staged copy and failing the build if
+> a hash does not match. A build killed in between is recovered on the next
+> `buildStart`. Verified on the real candidate: `vite build` and `npm run build`
+> both exit 0 with `dist/rc/` unchanged (`SHA256SUMS` OK, `signature ok
+> (f4ef9d48…)`), and nine disposable-fixture tests cover the round trip,
+> interrupted-build recovery, tamper replacement, loud failure and the no-op
+> case.
 
 ### 3.2 Bundle inspection (all performed on the built bundle)
 
@@ -340,9 +351,11 @@ What the follow-up changed in the record:
    variable, fixed in the MP-064 edits that landed after the artifact). The
    §7 eslint row describes the closure HEAD, not `0b903f9`; the shipped notices
    file is unaffected and byte-identical at both.
-4. **`dist/` is not a safe home for the candidate.** The frontend build empties
+4. **`dist/` was not a safe home for the candidate.** The frontend build empties
    it and deleted `dist/rc/` during this check; the four files were restored
-   from a snapshot taken beforehand and re-verified by hash and signature.
+   from a snapshot taken beforehand and re-verified by hash and signature. The
+   guard in `src/release/preserveReleaseArtifacts.ts` (see §3.1) now stages and
+   restores them across a build; the candidate itself was not moved.
 
 Not run here, and not claimed: the Rust suites, `cargo fmt`/`clippy`, a native
 re-link, the packaged app, any browser and any two-device row.
