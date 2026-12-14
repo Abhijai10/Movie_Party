@@ -175,6 +175,7 @@ jobs:
       # is set so a runner whose Chrome lives elsewhere still resolves it.
       - name: Generic website browser matrix (10 scenarios)
         if: runner.os == 'macOS'
+        timeout-minutes: 20
         shell: bash
         run: |
           export MP_MATRIX_CHROME="${MP_MATRIX_CHROME:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}"
