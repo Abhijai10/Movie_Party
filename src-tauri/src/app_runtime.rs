@@ -3044,10 +3044,7 @@ impl AppRuntime {
                 .iter()
                 .any(|s| {
                     s.schedule_id == schedule_id
-                        && matches!(
-                            s.status.as_str(),
-                            "Planned" | "WaitingForPeer" | "Accepted"
-                        )
+                        && matches!(s.status.as_str(), "Planned" | "WaitingForPeer" | "Accepted")
                 });
             if !live {
                 return Err(format!(
@@ -15621,7 +15618,12 @@ mod scheduling_tests {
             .expect("live edit");
         {
             let state = runtime.lock();
-            let row = state.db.as_ref().expect("db").list_schedules().expect("list");
+            let row = state
+                .db
+                .as_ref()
+                .expect("db")
+                .list_schedules()
+                .expect("list");
             assert_eq!(row.len(), 1);
             assert_eq!(row[0].media_id, "m-2");
             assert_eq!(row[0].planned_preload_utc_ms, 555);
@@ -15632,12 +15634,23 @@ mod scheduling_tests {
             .cancel_and_broadcast_schedule("sched-h3")
             .expect("cancel");
         let refused = runtime.update_and_broadcast_schedule_media("sched-h3", "m-3", 1, 2);
-        assert!(refused.is_err(), "a cancelled schedule must not be editable");
+        assert!(
+            refused.is_err(),
+            "a cancelled schedule must not be editable"
+        );
         let state = runtime.lock();
-        let row = state.db.as_ref().expect("db").list_schedules().expect("list");
+        let row = state
+            .db
+            .as_ref()
+            .expect("db")
+            .list_schedules()
+            .expect("list");
         assert_eq!(row.len(), 1);
         assert_eq!(row[0].status, "Cancelled", "the cancel must stick");
-        assert_eq!(row[0].media_id, "m-2", "the refused edit must change nothing");
+        assert_eq!(
+            row[0].media_id, "m-2",
+            "the refused edit must change nothing"
+        );
     }
 
     /// MP-068: the guest's persisted copy follows the host's edit, and a stale
@@ -15664,7 +15677,12 @@ mod scheduling_tests {
         super::AppRuntime::apply_peer_event_pub(&inner, envelope(update.clone()), update.clone());
         {
             let state = runtime.lock();
-            let row = state.db.as_ref().expect("db").list_schedules().expect("list");
+            let row = state
+                .db
+                .as_ref()
+                .expect("db")
+                .list_schedules()
+                .expect("list");
             assert_eq!(row[0].media_id, "m-2");
             assert_eq!(row[0].planned_preload_utc_ms, 555);
             assert_eq!(row[0].scheduled_start_utc_ms, 999);
@@ -15679,13 +15697,21 @@ mod scheduling_tests {
         super::AppRuntime::apply_peer_event_pub(&inner, envelope(update.clone()), update);
         super::AppRuntime::apply_peer_event_pub(&inner, envelope(create.clone()), create);
         let state = runtime.lock();
-        let row = state.db.as_ref().expect("db").list_schedules().expect("list");
+        let row = state
+            .db
+            .as_ref()
+            .expect("db")
+            .list_schedules()
+            .expect("list");
         assert_eq!(row.len(), 1, "a cancelled schedule must not multiply");
         assert_eq!(
             row[0].status, "Cancelled",
             "no stale replay may bring a cancelled schedule back"
         );
-        assert_eq!(row[0].media_id, "m-2", "no stale edit may overwrite the copy");
+        assert_eq!(
+            row[0].media_id, "m-2",
+            "no stale edit may overwrite the copy"
+        );
     }
 
     /// Host: GuestScheduleAccept flips the stored status to Accepted.

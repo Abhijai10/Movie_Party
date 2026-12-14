@@ -4300,7 +4300,10 @@ mod tests {
                 |row| row.get::<_, String>(0),
             )
             .expect("row after stale writes");
-        assert_eq!(still_deleted, "Deleted", "no stale write may revive a deleted schedule");
+        assert_eq!(
+            still_deleted, "Deleted",
+            "no stale write may revive a deleted schedule"
+        );
     }
 
     /// MP-068: a deletion is durable. Reopening the same database keeps the
@@ -4339,7 +4342,8 @@ mod tests {
                 db.list_schedules().expect("list").is_empty(),
                 "the restart must not bring the screening back"
             );
-            db.insert_schedule(&schedule).expect("replayed create returns ok");
+            db.insert_schedule(&schedule)
+                .expect("replayed create returns ok");
             assert!(
                 db.list_schedules().expect("list2").is_empty(),
                 "a replayed create after a restart must not resurrect it"
