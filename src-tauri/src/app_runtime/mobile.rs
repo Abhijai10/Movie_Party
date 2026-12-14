@@ -921,119 +921,121 @@ impl AppRuntime {
         };
         let outcome = (|| -> Result<AppSnapshot, MobileError> {
             match action {
-            MobileAction::Play => {
-                let _commit = self.begin_mobile_commit(&authorization)?;
-                Ok(self.resume_playback())
-            }
-            MobileAction::Pause => {
-                let _commit = self.begin_mobile_commit(&authorization)?;
-                Ok(self.pause_playback())
-            }
-            MobileAction::Seek => {
-                let delta = command
-                    .delta_ms
-                    .clamp(-MAX_SEEK_DELTA_MS, MAX_SEEK_DELTA_MS);
-                if delta == 0 {
-                    return Err(MobileError::with_message(
-                        ErrorCode::BadRequest,
-                        "A seek needs a non-zero deltaMs.",
-                    ));
+                MobileAction::Play => {
+                    let _commit = self.begin_mobile_commit(&authorization)?;
+                    Ok(self.resume_playback())
                 }
-                let _commit = self.begin_mobile_commit(&authorization)?;
-                Ok(self.seek_relative(delta))
-            }
-            MobileAction::Chat => {
-                let body = command.text.trim().to_string();
-                if body.is_empty() {
-                    return Err(MobileError::with_message(
-                        ErrorCode::BadRequest,
-                        "A chat message needs text.",
-                    ));
+                MobileAction::Pause => {
+                    let _commit = self.begin_mobile_commit(&authorization)?;
+                    Ok(self.pause_playback())
                 }
-                let _commit = self.begin_mobile_commit(&authorization)?;
-                self.send_chat_message(body).map_err(|reason| {
-                    MobileError::with_message(ErrorCode::RoomRefused, reason.to_string())
-                })
-            }
-            MobileAction::React => {
-                let reaction = command.text.trim().to_string();
-                if reaction.is_empty() {
-                    return Err(MobileError::with_message(
-                        ErrorCode::BadRequest,
-                        "A reaction needs one of the allowed reactions.",
-                    ));
+                MobileAction::Seek => {
+                    let delta = command
+                        .delta_ms
+                        .clamp(-MAX_SEEK_DELTA_MS, MAX_SEEK_DELTA_MS);
+                    if delta == 0 {
+                        return Err(MobileError::with_message(
+                            ErrorCode::BadRequest,
+                            "A seek needs a non-zero deltaMs.",
+                        ));
+                    }
+                    let _commit = self.begin_mobile_commit(&authorization)?;
+                    Ok(self.seek_relative(delta))
                 }
-                let _commit = self.begin_mobile_commit(&authorization)?;
-                self.send_reaction(reaction).map_err(|reason| {
-                    MobileError::with_message(ErrorCode::RoomRefused, reason.to_string())
-                })
-            }
-            MobileAction::WatchlistWatched => {
-                if command.entry_id.trim().is_empty() {
-                    return Err(MobileError::with_message(
-                        ErrorCode::BadRequest,
-                        "A watchlist change needs an entryId.",
-                    ));
-                }
-                let _commit = self.begin_mobile_commit(&authorization)?;
-                self.set_watchlist_watched(command.entry_id.trim(), command.watched)
-                    .map(|_| self.snapshot())
-                    .map_err(|reason| {
+                MobileAction::Chat => {
+                    let body = command.text.trim().to_string();
+                    if body.is_empty() {
+                        return Err(MobileError::with_message(
+                            ErrorCode::BadRequest,
+                            "A chat message needs text.",
+                        ));
+                    }
+                    let _commit = self.begin_mobile_commit(&authorization)?;
+                    self.send_chat_message(body).map_err(|reason| {
                         MobileError::with_message(ErrorCode::RoomRefused, reason.to_string())
                     })
-            }
-            MobileAction::ScheduleCancel => {
-                let schedule_id = command.schedule_id.trim().to_string();
-                if schedule_id.is_empty() {
-                    return Err(MobileError::with_message(
-                        ErrorCode::BadRequest,
-                        "A schedule change needs a scheduleId.",
-                    ));
                 }
-                let _commit = self.begin_mobile_commit(&authorization)?;
-                // The role and the invitation are read under the commit gate,
-                // so a room transition cannot slip between the check and the
-                // effect.
-                let snapshot = self.snapshot();
-                if !snapshot.room.role.eq_ignore_ascii_case("host") {
-                    return Err(MobileError::with_message(
-                        ErrorCode::RoomRefused,
-                        "Only the host can cancel a planned watch.",
-                    ));
+                MobileAction::React => {
+                    let reaction = command.text.trim().to_string();
+                    if reaction.is_empty() {
+                        return Err(MobileError::with_message(
+                            ErrorCode::BadRequest,
+                            "A reaction needs one of the allowed reactions.",
+                        ));
+                    }
+                    let _commit = self.begin_mobile_commit(&authorization)?;
+                    self.send_reaction(reaction).map_err(|reason| {
+                        MobileError::with_message(ErrorCode::RoomRefused, reason.to_string())
+                    })
                 }
-                self.cancel_and_broadcast_schedule(&schedule_id)
-                    .map_err(|reason| MobileError::with_message(ErrorCode::RoomRefused, reason))?;
-                Ok(self.snapshot())
-            }
-            MobileAction::ScheduleRespond => {
-                let schedule_id = command.schedule_id.trim().to_string();
-                if schedule_id.is_empty() {
-                    return Err(MobileError::with_message(
-                        ErrorCode::BadRequest,
-                        "A schedule change needs a scheduleId.",
-                    ));
+                MobileAction::WatchlistWatched => {
+                    if command.entry_id.trim().is_empty() {
+                        return Err(MobileError::with_message(
+                            ErrorCode::BadRequest,
+                            "A watchlist change needs an entryId.",
+                        ));
+                    }
+                    let _commit = self.begin_mobile_commit(&authorization)?;
+                    self.set_watchlist_watched(command.entry_id.trim(), command.watched)
+                        .map(|_| self.snapshot())
+                        .map_err(|reason| {
+                            MobileError::with_message(ErrorCode::RoomRefused, reason.to_string())
+                        })
                 }
-                let _commit = self.begin_mobile_commit(&authorization)?;
-                let snapshot = self.snapshot();
-                if snapshot.room.role.eq_ignore_ascii_case("host") {
-                    return Err(MobileError::with_message(
-                        ErrorCode::RoomRefused,
-                        "Only the invited guest can answer a schedule invitation.",
-                    ));
+                MobileAction::ScheduleCancel => {
+                    let schedule_id = command.schedule_id.trim().to_string();
+                    if schedule_id.is_empty() {
+                        return Err(MobileError::with_message(
+                            ErrorCode::BadRequest,
+                            "A schedule change needs a scheduleId.",
+                        ));
+                    }
+                    let _commit = self.begin_mobile_commit(&authorization)?;
+                    // The role and the invitation are read under the commit gate,
+                    // so a room transition cannot slip between the check and the
+                    // effect.
+                    let snapshot = self.snapshot();
+                    if !snapshot.room.role.eq_ignore_ascii_case("host") {
+                        return Err(MobileError::with_message(
+                            ErrorCode::RoomRefused,
+                            "Only the host can cancel a planned watch.",
+                        ));
+                    }
+                    self.cancel_and_broadcast_schedule(&schedule_id)
+                        .map_err(|reason| {
+                            MobileError::with_message(ErrorCode::RoomRefused, reason)
+                        })?;
+                    Ok(self.snapshot())
                 }
-                if snapshot
-                    .pending_guest_schedule
-                    .as_ref()
-                    .map(|pending| pending.schedule_id.as_str())
-                    != Some(schedule_id.as_str())
-                {
-                    return Err(MobileError::with_message(
-                        ErrorCode::RoomRefused,
-                        "That schedule invitation is no longer pending.",
-                    ));
+                MobileAction::ScheduleRespond => {
+                    let schedule_id = command.schedule_id.trim().to_string();
+                    if schedule_id.is_empty() {
+                        return Err(MobileError::with_message(
+                            ErrorCode::BadRequest,
+                            "A schedule change needs a scheduleId.",
+                        ));
+                    }
+                    let _commit = self.begin_mobile_commit(&authorization)?;
+                    let snapshot = self.snapshot();
+                    if snapshot.room.role.eq_ignore_ascii_case("host") {
+                        return Err(MobileError::with_message(
+                            ErrorCode::RoomRefused,
+                            "Only the invited guest can answer a schedule invitation.",
+                        ));
+                    }
+                    if snapshot
+                        .pending_guest_schedule
+                        .as_ref()
+                        .map(|pending| pending.schedule_id.as_str())
+                        != Some(schedule_id.as_str())
+                    {
+                        return Err(MobileError::with_message(
+                            ErrorCode::RoomRefused,
+                            "That schedule invitation is no longer pending.",
+                        ));
+                    }
+                    Ok(self.guest_accept_schedule(&schedule_id, command.accepted))
                 }
-                Ok(self.guest_accept_schedule(&schedule_id, command.accepted))
-            }
             }
         })();
         if outcome.is_err() {
@@ -2625,7 +2627,9 @@ mod tests {
         assert_eq!(retry, 200, "the retry is answered, not refused");
         let chat = runtime.snapshot().chat;
         assert_eq!(
-            chat.iter().filter(|line| line.body == "coming in now").count(),
+            chat.iter()
+                .filter(|line| line.body == "coming in now")
+                .count(),
             1,
             "one press, one message: {:?}",
             chat.iter().map(|line| &line.body).collect::<Vec<_>>()
@@ -2642,7 +2646,9 @@ mod tests {
         assert_eq!(status, 200);
         let chat = runtime.snapshot().chat;
         assert_eq!(
-            chat.iter().filter(|line| line.body == "coming in now").count(),
+            chat.iter()
+                .filter(|line| line.body == "coming in now")
+                .count(),
             2,
             "a fresh id is a fresh message"
         );
@@ -2667,7 +2673,10 @@ mod tests {
         let (first, first_body) = call(port, "POST", "/api/command", Some(&token), Some(&body));
         let (retry, retry_body) = call(port, "POST", "/api/command", Some(&token), Some(&body));
         assert_eq!(first, 400, "{first_body}");
-        assert_eq!(retry, 400, "the refusal is repeated, not cached: {retry_body}");
+        assert_eq!(
+            retry, 400,
+            "the refusal is repeated, not cached: {retry_body}"
+        );
         assert_eq!(retry_body["error"]["code"], "MP-MOB-010");
         assert!(
             !runtime

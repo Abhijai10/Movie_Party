@@ -157,15 +157,16 @@ run in this repository; nothing here rests on a two-physical-device run.
 
 ## 6. Status summary
 
-81 requirements are recorded: 66 from M0–M19A (R-001–R-188) and 15 from the
-M20–M22 closure (R-190–R-204). M23A recounted the table rather than trusting the
-previous summary: the three M17B friendship rows had reused R-124–R-126 and are
-renumbered R-186–R-188 in section 3.
+83 requirements are recorded: 66 from M0–M19A (R-001–R-188), 15 from the
+M20–M22 closure (R-190–R-204) and 2 from the M24B remediation (R-205–R-206).
+M23A recounted the table rather than trusting the previous summary: the three
+M17B friendship rows had reused R-124–R-126 and are renumbered R-186–R-188 in
+section 3.
 
 - **VERIFIED WITH REAL SINGLE-MACHINE COMPONENTS:** 9 — R-010, R-013, R-014,
   R-015, R-160 (local playback and track work), R-196 (frozen `.app`), R-198,
   R-199 and R-200 (the macOS candidate and its signed metadata).
-- **AUTOMATED-ONLY:** 48 — proven by unit, loopback or bundled-runner tests, not
+- **AUTOMATED-ONLY:** 50 — proven by unit, loopback or bundled-runner tests, not
   by two physical devices.
 - **PARTIALLY IMPLEMENTED:** 13 — R-023, R-031, R-032, R-040, R-050, R-061,
   R-090, R-122, R-123, R-126, R-129, R-130, R-197, each with the missing link
@@ -203,3 +204,10 @@ requirement earns a status" says.
 | R-202 | Two-device and provider acceptance at the release SHA | M21A/M22A | physical procedure | — | — | — | none | BLOCKED | two machines + provider accounts + browser permission | M22A |
 | R-203 | Installed-app acceptance (Applications install, launch, playback) | M22A | owner Mac | — | — | — | none | BLOCKED | owner authorisation under the Keychain/browser rule | M22A |
 | R-204 | The final commit is on the remote and the working tree is clean | M22A | git | — | — | — | `git status`, `git ls-remote` | BLOCKED | M22A: local tree clean; push needs `GITHUB_TOKEN`. M23: commits `617f183`, `42f404b`, `052f4b8`, `8316031`, `f4678f3` and the batch's docs corrections remain local; one push attempt returned `fatal: could not read Username for 'https://github.com': terminal prompts disabled`. M23A: local commits `2fd8559` and `54f278b` sit on top of `77e374e`; `git fetch` succeeds (public read) but `git push origin integration/m0a-baseline` fails identically (`terminal prompts disabled`); `GITHUB_TOKEN` is unset and the credential helper is `osxkeychain`, which the project rule forbids using. The remote tip is still `7302396`. Owner saves `GITHUB_TOKEN` in the Vault, then pushes. | M22A; M23; M23A |
+
+## 8. M24B remediation rows (added by M24B)
+
+| ID | Requirement | Batch | Where | Evidence | Acceptance | Environment | Status | Remaining | Last seen |
+|---|---|---|---|---|---|---|---|---|---|
+| R-205 | A scheduled screening can be edited, re-pointed at a movie, re-timed and deleted, and the change converges on every participant, survives a restart and never resurrects a deleted or cancelled schedule | M24B | `src-tauri/src/storage/sqlite.rs`, `src-tauri/src/app_runtime.rs`, `src/backend/appRuntime.ts`, `src/views/HomeView.tsx`, `src/views/ScheduleView.tsx` | tombstones (`Deleted`), updates bounded to `Planned`/`WaitingForPeer`/`Accepted`, edit/delete affordances in Home, edit mode in the form | `cargo test --lib -- scheduling` (20 pass), `cargo test --lib -- storage::sqlite::tests` (64 pass, includes the restart test), `npx vitest run src/views/p2Contracts.test.ts` | in-process runtime + real SQLite file on this machine | AUTOMATED-ONLY | the same edit driven from two packaged apps over Tailscale, and a DST/clock-change run | M24B |
+| R-206 | A phone retry after a lost response does not repeat a chat, reaction, seek, toggle or schedule answer | M24B | `src-tauri/mobile-web/app.js`, `src-tauri/src/app_runtime/mobile.rs` | per-command `requestId`, one automatic retry under the same id, server-side applied-id set (bounded, rolled back on refusal) | `cargo test --lib -- app_runtime::mobile` (34 pass), `npx vitest run src/views/mobileCompanionContracts.test.ts` (18 pass) | real HTTP listener on loopback with injected keystore | AUTOMATED-ONLY | a real phone losing Wi-Fi mid-command | M24B |
