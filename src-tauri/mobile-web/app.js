@@ -12,6 +12,13 @@
   var POLL_MS = 2500;
   var REQUEST_TIMEOUT_MS = 8000;
 
+  /** Unique per command attempt, reused by the one retry of a lost response. */
+  var requestCounter = 0;
+  function nextRequestId() {
+    requestCounter += 1;
+    return "cmd-" + Date.now().toString(36) + "-" + requestCounter.toString(36);
+  }
+
   var state = {
     token: null,
     deviceId: null,
@@ -531,11 +538,25 @@
     state.busy = true;
     setBusy(true);
     try {
-      var body = { action: action };
+      var body = { action: action, requestId: nextRequestId() };
       Object.keys(extra || {}).forEach(function (key) {
         body[key] = extra[key];
       });
-      var result = await api("/api/command", { method: "POST", body: body });
+      var result;
+      try {
+        result = await api("/api/command", { method: "POST", body: body });
+      } catch (first) {
+        if (token !== state.token || epoch !== state.epoch) return false;
+        // A lost response may still have been applied on the desktop. Retry
+        // once, with the same requestId, so the desktop answers the retry
+        // instead of chatting or seeking a second time.
+        if (first && first.name === "AbortError") throw first;
+        try {
+          result = await api("/api/command", { method: "POST", body: body });
+        } catch {
+          throw first;
+        }
+      }
       if (token !== state.token || epoch !== state.epoch) return false;
       if (result.status === 401) {
         handleUnauthorized();

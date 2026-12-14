@@ -43,6 +43,18 @@ const TOUCH_INTERVAL_MS: i64 = 5_000;
 /// Bounds on what the phone may ask for in one seek.
 const MAX_SEEK_DELTA_MS: i64 = 10 * 60 * 1000;
 
+/// How many applied phone command ids are remembered for retry deduplication.
+/// A phone sends a handful of commands a minute; 256 covers any realistic
+/// retry window without growing without bound.
+const APPLIED_COMMANDS_CAP: usize = 256;
+
+fn applied_at_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
 /// Connections answered at once. The page polls a few times a minute, so four
 /// workers is generous; the point is that no single client owns the listener.
 const MOBILE_WORKERS: usize = 4;
@@ -80,6 +92,11 @@ pub(super) struct MobileState {
     /// critical section that would apply it. Only one command can be committing
     /// at a time (the commit gate), so a single slot is enough.
     commit_room: Option<RoomStamp>,
+    /// Applied command ids, keyed `device_id` + `request_id`, with the wall
+    /// clock they were applied at. A retry that lost its response finds its id
+    /// here and is answered without the effect running a second time. Bounded
+    /// and pruned on insert, so a phone that never retries cannot grow it.
+    pub applied_commands: HashMap<String, i64>,
 }
 
 /// One phone's authorization, versioned.
@@ -248,6 +265,10 @@ struct CommandRequest {
     schedule_id: String,
     #[serde(default)]
     accepted: bool,
+    /// The phone's own id for this attempt. A retry that lost its response
+    /// reuses it, and the server applies the effect once.
+    #[serde(default)]
+    request_id: String,
 }
 
 /// The room a phone command was authorized against.
@@ -839,6 +860,18 @@ impl AppRuntime {
     ) -> Result<AppSnapshot, MobileError> {
         let action = MobileAction::parse(&command.action)?;
         require(device.capabilities, action.capability())?;
+        // A lost response is retried with the same requestId, and a retry must
+        // not chat twice, seek twice or answer an invitation twice. Checked
+        // here, before the effect; a duplicate gets the room as it stands so
+        // the phone can re-render from a real answer.
+        let request_id = command.request_id.trim().to_string();
+        if !request_id.is_empty() {
+            let key = format!("{}:{request_id}", device.device_id);
+            let applied = self.lock().mobile.applied_commands.contains_key(&key);
+            if applied {
+                return Ok(self.snapshot());
+            }
+        }
         // M16B R-04 / MP-083: the check above reads the device as it was when
         // the request arrived. Re-read it here, immediately before anything is
         // applied, so a capability narrowed or a device revoked inside that
@@ -859,7 +892,35 @@ impl AppRuntime {
         )?;
         #[cfg(test)]
         self.run_mobile_commit_hook();
-        match action {
+        // Record the id so a retry finds it, and roll the record back when the
+        // effect did not land: a retry must be able to try again, and a failed
+        // command must never be answered with a success it did not produce.
+        let record = if request_id.is_empty() {
+            None
+        } else {
+            let key = format!("{}:{request_id}", device.device_id);
+            {
+                let _commit = self.begin_mobile_commit(&authorization)?;
+                let mut state = self.lock();
+                if state.mobile.applied_commands.len() >= APPLIED_COMMANDS_CAP {
+                    let oldest = state
+                        .mobile
+                        .applied_commands
+                        .values()
+                        .copied()
+                        .min()
+                        .unwrap_or(0);
+                    state.mobile.applied_commands.retain(|_, at| *at > oldest);
+                }
+                state
+                    .mobile
+                    .applied_commands
+                    .insert(key.clone(), applied_at_ms());
+            }
+            Some(key)
+        };
+        let outcome = (|| -> Result<AppSnapshot, MobileError> {
+            match action {
             MobileAction::Play => {
                 let _commit = self.begin_mobile_commit(&authorization)?;
                 Ok(self.resume_playback())
@@ -973,7 +1034,14 @@ impl AppRuntime {
                 }
                 Ok(self.guest_accept_schedule(&schedule_id, command.accepted))
             }
+            }
+        })();
+        if outcome.is_err() {
+            if let Some(key) = record {
+                self.lock().mobile.applied_commands.remove(&key);
+            }
         }
+        outcome
     }
 
     /// The room a command arriving now would be authorized against.
@@ -2203,6 +2271,7 @@ mod tests {
             watched: false,
             schedule_id: String::new(),
             accepted: false,
+            request_id: String::new(),
         }
     }
 
@@ -2353,6 +2422,7 @@ mod tests {
             watched: false,
             schedule_id: String::new(),
             accepted: false,
+            request_id: String::new(),
         };
         let request = command_request(&token, json!({ "action": "seek", "deltaMs": 5_000 }));
 
@@ -2523,6 +2593,7 @@ mod tests {
             watched: true,
             schedule_id: String::new(),
             accepted: false,
+            request_id: String::new(),
         };
         let outcome = runtime.dispatch_mobile_command(&authorized, &command, room);
         let error = outcome.expect_err("an unknown entry is still refused");
@@ -2531,5 +2602,81 @@ mod tests {
             error.message, "MP-WATCH-008 unknown entry",
             "the room half must not gate a watchlist tick"
         );
+    }
+
+    /// M24B: a phone that lost its response retries with the same requestId;
+    /// the desktop answers the retry without chatting, seeking or accepting a
+    /// second time, and a genuinely new command still lands.
+    #[test]
+    fn a_retried_command_with_the_same_request_id_is_applied_once() {
+        let runtime = runtime_with_db();
+        let port = start_server(&runtime);
+        let (token, _) = pair(port, &runtime, "Ann's iPhone");
+
+        let body = json!({
+            "action": "chat",
+            "text": "coming in now",
+            "requestId": "retry-1",
+        })
+        .to_string();
+        let (first, _) = call(port, "POST", "/api/command", Some(&token), Some(&body));
+        let (retry, _) = call(port, "POST", "/api/command", Some(&token), Some(&body));
+        assert_eq!(first, 200);
+        assert_eq!(retry, 200, "the retry is answered, not refused");
+        let chat = runtime.snapshot().chat;
+        assert_eq!(
+            chat.iter().filter(|line| line.body == "coming in now").count(),
+            1,
+            "one press, one message: {:?}",
+            chat.iter().map(|line| &line.body).collect::<Vec<_>>()
+        );
+
+        // A new id is a new intent and must still land.
+        let next = json!({
+            "action": "chat",
+            "text": "coming in now",
+            "requestId": "retry-2",
+        })
+        .to_string();
+        let (status, _) = call(port, "POST", "/api/command", Some(&token), Some(&next));
+        assert_eq!(status, 200);
+        let chat = runtime.snapshot().chat;
+        assert_eq!(
+            chat.iter().filter(|line| line.body == "coming in now").count(),
+            2,
+            "a fresh id is a fresh message"
+        );
+        runtime.mobile_stop();
+    }
+
+    /// A command that was refused must not be remembered as applied: the
+    /// retry has to run again and answer the same refusal, never a false
+    /// success.
+    #[test]
+    fn a_refused_command_is_not_remembered_as_applied() {
+        let runtime = runtime_with_db();
+        let port = start_server(&runtime);
+        let (token, _) = pair(port, &runtime, "Ann's iPhone");
+
+        let body = json!({
+            "action": "chat",
+            "text": "",
+            "requestId": "empty-1",
+        })
+        .to_string();
+        let (first, first_body) = call(port, "POST", "/api/command", Some(&token), Some(&body));
+        let (retry, retry_body) = call(port, "POST", "/api/command", Some(&token), Some(&body));
+        assert_eq!(first, 400, "{first_body}");
+        assert_eq!(retry, 400, "the refusal is repeated, not cached: {retry_body}");
+        assert_eq!(retry_body["error"]["code"], "MP-MOB-010");
+        assert!(
+            !runtime
+                .lock()
+                .mobile
+                .applied_commands
+                .contains_key("empty-1"),
+            "nothing was applied, so nothing may be remembered"
+        );
+        runtime.mobile_stop();
     }
 }

@@ -338,5 +338,45 @@ describe("phone remote runtime (shipped app.js, synthetic DOM)", () => {
     expect(phone.calls).toHaveLength(3);
     expect(phone.calls.map((call) => call.path)).toEqual(["/api/state", "/api/command", "/api/pair"]);
   });
+
+  it("retries a lost command once, under the same request id, so it cannot chat twice", async () => {
+    const phone = pairedPhone();
+    phone.boot();
+    await phone.call(0).respond(200, { state: roomView({ at: 1000, positionMs: 5000 }) });
+    await phone.flush();
+
+    phone.element("chat-text").value = "on my way";
+    phone.element("chat-form").dispatch("submit");
+    await phone.flush();
+    expect(phone.calls).toHaveLength(2);
+    expect(phone.call(1).path).toBe("/api/command");
+    const firstBody = JSON.parse(phone.call(1).body() ?? "{}") as {
+      action?: string;
+      text?: string;
+      requestId?: string;
+    };
+    expect(firstBody.action).toBe("chat");
+    expect(firstBody.text).toBe("on my way");
+    expect(typeof firstBody.requestId).toBe("string");
+    expect((firstBody.requestId ?? "").length).toBeGreaterThan(5);
+
+    // The response is lost: the phone retries by itself, same id, once.
+    await phone.call(1).fail(new Error("connection reset"));
+    await phone.flush();
+    expect(phone.calls).toHaveLength(3);
+    expect(phone.call(2).path).toBe("/api/command");
+    const retryBody = JSON.parse(phone.call(2).body() ?? "{}") as { requestId?: string };
+    expect(retryBody.requestId).toBe(firstBody.requestId);
+
+    await phone.call(2).respond(200, {
+      state: {
+        ...roomView({ at: 1200, positionMs: 6000 }),
+        chat: [{ id: "m1", sender: "Phone A", body: "on my way" }],
+      },
+    });
+    await phone.flush();
+    expect(phone.element("chat-text").value).toBe("");
+    expect(phone.calls).toHaveLength(3);
+  });
 });
 
