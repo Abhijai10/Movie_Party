@@ -3651,6 +3651,15 @@ impl AppRuntime {
             if let Some(task) = state.player_render_task.take() {
                 task.abort();
             }
+            // M24A: a runtime that was fetching as a guest can become a host in
+            // the very next command. The old demand worker updates
+            // `state.transfer`/`state.error` without a generation check, so it
+            // must die with its session — exactly as `join_party` and
+            // `leave_party` already do.
+            if let Some(task) = state.transfer_task.take() {
+                task.abort();
+                state.old_transfer_task = Some(task);
+            }
             if let Some(task) = state.transfer_stall_watcher_task.take() {
                 task.abort();
             }
@@ -3708,6 +3717,15 @@ impl AppRuntime {
             // A new room has a new audience: what the previous room's guests
             // declared in it must not be relayed to this one.
             state.peer_social.clear();
+            // M24A-M2: a runtime that was a guest keeps that label and
+            // roster. The frontend gates every host control on role HOST, and
+            // the runtime gates `host_play` on the internal "Host" spelling, so
+            // a wrong role makes the new host unable to start its own party.
+            state.local_participant.role = "Host".to_string();
+            state.local_participant.connected = false;
+            state.local_participant.media_ready = false;
+            state.local_participant.buffer_ahead_ms = 0;
+            state.peers.clear();
             state.credentials = None;
             // MP-01: a fresh room is starting — anything still sleeping
             // towards a deadline from the previous session must abort.
