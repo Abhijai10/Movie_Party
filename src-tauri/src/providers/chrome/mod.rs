@@ -1117,7 +1117,7 @@ mod tests {
         let executable = fake_chrome(
             root.path(),
             &format!(
-                "echo $$ > {pids}\nsleep 300 &\necho $! >> {pids}\nwait",
+                "echo $$ > \"{pids}\"\nsleep 300 &\necho $! >> \"{pids}\"\nwait",
                 pids = pid_file.display()
             ),
         );
@@ -1157,7 +1157,7 @@ mod tests {
         let executable = fake_chrome(
             root.path(),
             &format!(
-                "echo $$ > {pids}\nsleep 300 &\necho $! >> {pids}\nexit 3",
+                "echo $$ > \"{pids}\"\nsleep 300 &\necho $! >> \"{pids}\"\nexit 3",
                 pids = pid_file.display()
             ),
         );
