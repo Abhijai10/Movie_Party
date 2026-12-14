@@ -992,6 +992,68 @@ mod tests {
         std::fs::remove_dir_all(inviter_dir).ok();
     }
 
+    /// M24A: Tailscale can come online after the invitation was issued, so the
+    /// exchange listener starts late. The acceptance attempt made before it is
+    /// up must stay pending (with a stable reason), and the same invitation
+    /// must settle exactly once when the listener appears.
+    #[tokio::test]
+    async fn an_acceptance_waits_out_a_late_exchange_listener() {
+        let (inviter, recipient) = runtime_pair();
+        let inviter_dir = with_db(&inviter);
+        let dir = with_db(&recipient);
+        let link = link_from(&inviter, now());
+        let preview = recipient.preview_friend_invite(&link).expect("preview");
+
+        // No listener, no tailnet name: the click is kept as a pending claim,
+        // not settled and not lost.
+        let early = recipient
+            .accept_friend_invitation(preview.nonce.clone())
+            .await
+            .expect("the click is recorded, not failed");
+        assert_eq!(early.status, "PENDING");
+        assert!(
+            early.detail.as_deref().is_some_and(|detail| {
+                detail.starts_with("MP-NET-TS") || detail.starts_with("MP-FRIEND-015")
+            }),
+            "pending reason should name the missing private path: {:?}",
+            early.detail
+        );
+        assert_eq!(
+            recipient.friendship_state(&format!("{PEER}.")),
+            Some(FriendshipState::AwaitingConfirmation),
+            "the click reserves the contact but creates no friend yet"
+        );
+        let db = recipient.lock().db.clone().expect("db");
+        assert_eq!(
+            db.friend_invite_row(&preview.nonce)
+                .expect("read")
+                .expect("row")
+                .outcome,
+            "PENDING",
+            "the early attempt must not close the invitation"
+        );
+
+        // The listener comes up; the pending invitation settles.
+        let accepted = accept_over_loopback(&inviter, &recipient, preview.nonce.clone())
+            .await
+            .expect("late listener still accepts");
+        assert_eq!(accepted.status, "ACCEPTED");
+        assert_eq!(
+            recipient.friendship_state(&format!("{PEER}.")),
+            Some(FriendshipState::Accepted)
+        );
+        assert_eq!(recipient.list_friends().len(), 1);
+
+        // And the same invitation cannot be delivered twice.
+        let duplicate = recipient
+            .retry_friend_acceptance(preview.nonce.clone())
+            .await
+            .unwrap_err();
+        assert!(duplicate.contains("MP-FRIEND-005"), "said: {duplicate}");
+        std::fs::remove_dir_all(dir).ok();
+        std::fs::remove_dir_all(inviter_dir).ok();
+    }
+
     #[tokio::test]
     async fn declining_closes_the_door_without_creating_a_friend() {
         let (inviter, recipient) = runtime_pair();
