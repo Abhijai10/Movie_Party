@@ -67,7 +67,7 @@ surface that makes that honest:
 | A page with several elements | SUPPORTED — requires the user's explicit choice | adapter tests |
 | Cross-origin iframes | NOT INSPECTED (browser security) | discovery reports only same-origin documents |
 | Canvas / closed shadow-root / DRM players | NOT SUPPORTED, reported as a limitation | `WebsiteSupport::PlayerUnsupported` |
-| HLS on Chromium | NOT SUPPORTED without a bundled player library — no dependency added | `canPlayType` probe; `HlsUnsupported` |
+| HLS on Chromium | NOT SUPPORTED without a bundled player library — no dependency added | `canPlayType` probe; `HlsUnsupported`; M25B evaluated bundling `hls.js` and deferred it (MP-085: owner approval, licence/size/security notes recorded there). Such sources stay manual. |
 | HLS on Safari | MODELLED, NOT VERIFIED — no Safari build exists | `WebsiteSupport::NativeHls` |
 | Live / unseekable sources | LIMITED — manual synchronization only | `LiveUnseekable` |
 

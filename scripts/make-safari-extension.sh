@@ -6,7 +6,7 @@
 # What it does, in order:
 #   1. Checks the inputs it needs (extension sources, Swift bridge, entitlements).
 #   2. Runs `xcrun safari-web-extension-converter` on `extension/` to generate
-#      the Xcode project (app name Movie Party, bundle com.movieparty.safari).
+#      the Xcode project (app name Movie Party, bundle app.movieparty.safari).
 #   3. Replaces the generated native handler and the generated app entry source
 #      with ours (the project references both paths, so the build picks them up),
 #      and names our least-privilege entitlements to xcodebuild.
