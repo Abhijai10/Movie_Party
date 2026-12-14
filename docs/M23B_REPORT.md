@@ -156,19 +156,9 @@ the read/broadcast path.
   covers commit-under-verify; the room-generation and capability re-checks are
   the M22 gates described in the threat model. The documented boundary stands:
   once `mobile_revoke_device` returns, no protected effect begins.
-- MP-052, re-checked over the full history (525 commits): `gitleaks detect
-  --redact` reports 17 findings, all of them the generic rule matching 8-character
-  identifiers, all inside fake test vectors (`room/invite.rs`,
-  `extension/test-vectors/companion-signing.json`) or variable names
-  (`mp_tmdb_token`, a pairing helper). The two removed AI-session transcripts
-  (`issues analysis.md`, `deepseek usage finished mid session.md`, commit
-  `f3e9a8c`) remain in history exactly as MP-052 recorded — an invitation-shaped
-  link and API-key-shaped debug output from that session. Nothing in either was
-  printed or copied here. Re-assessment: the invitation secret was a single-use
-  room credential with a 24 h TTL, long expired, and the API-key-shaped strings
-  are short debug fragments, not a live provider key. The room still recommends
-  the owner confirm whether that session ever held a provider key; the decision to
-  rewrite history stays with the owner. MP-052 stays OPEN for that decision.
+- MP-052, re-checked over the full history (525 commits): 17 `gitleaks` hits,
+  all generic-rule false positives, and the two removed AI-session transcripts
+  stay in history. Detail and the open owner decision: appendix at the end.
 - `cargo audit` (root `Cargo.lock`): no vulnerabilities, 10 yanked-crate warnings
   (allowed). The JS tree has no `package-lock.json`; it is a pnpm project pinned
   by `packageManager: pnpm@11.10.0` in `package.json` and `pnpm-lock.yaml`
@@ -227,3 +217,20 @@ authoritative acceptance reading is a quiet-machine run, still outstanding.
 Not verified here, and unchanged from M23A: the installed-app acceptance run,
 the Windows installer, CI workflow runs (no credentials), the release public key
 commit, and a quiet-machine reading for the strict 90 % playback gate.
+
+
+## Appendix: MP-052 history-scan detail
+
+Re-checked over the full history (525 commits). `gitleaks detect --redact` reports
+17 findings, all of them the generic rule matching 8-character identifiers, all
+inside fake test vectors (`room/invite.rs`,
+`extension/test-vectors/companion-signing.json`) or variable names
+(`mp_tmdb_token`, a pairing helper). The two removed AI-session transcripts
+(`issues analysis.md`, `deepseek usage finished mid session.md`, commit
+`f3e9a8c`) remain in history exactly as MP-052 recorded — an invitation-shaped
+link and API-key-shaped debug output from that session. Nothing in either was
+printed or copied here. Re-assessment: the invitation secret was a single-use
+room credential with a 24 h TTL, long expired, and the API-key-shaped strings are
+short debug fragments, not a live provider key. The owner should still confirm
+whether that session ever held a provider key; the history-rewrite decision stays
+with the owner. MP-052 stays OPEN for that decision.
