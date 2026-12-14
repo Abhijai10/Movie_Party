@@ -5029,7 +5029,10 @@ mod tests {
             .await
             .expect("commit ack response");
         assert!(
-            matches!(response, ServerResponse::RenditionAck { recorded: true, .. }),
+            matches!(
+                response,
+                ServerResponse::RenditionAck { recorded: true, .. }
+            ),
             "the host must record the acknowledgement, got {response:?}"
         );
 

@@ -295,10 +295,8 @@ impl AppRuntime {
         let runtime = self.clone();
         tauri::async_runtime::spawn(async move {
             for _ in 0..RENDITION_COMMIT_RETRIES {
-                tokio::time::sleep(std::time::Duration::from_millis(
-                    RENDITION_COMMIT_RETRY_MS,
-                ))
-                .await;
+                tokio::time::sleep(std::time::Duration::from_millis(RENDITION_COMMIT_RETRY_MS))
+                    .await;
                 if !runtime.resend_unacknowledged_commit(&switch_id) {
                     return;
                 }
@@ -432,7 +430,8 @@ impl AppRuntime {
         if current.as_deref() == Some(media_id.as_str()) {
             // Already on it (a duplicate commit): restore the playhead only.
             self.restore_local_playhead(position_ms, was_playing);
-            self.acknowledge_rendition_commit(&switch_id, &media_id).await;
+            self.acknowledge_rendition_commit(&switch_id, &media_id)
+                .await;
             return;
         }
         // The host swapped the served file before this frame, so the ordinary
@@ -444,7 +443,8 @@ impl AppRuntime {
                     state.prepared_rendition = None;
                 }
                 self.restore_local_playhead(position_ms, was_playing);
-                self.acknowledge_rendition_commit(&switch_id, &media_id).await;
+                self.acknowledge_rendition_commit(&switch_id, &media_id)
+                    .await;
             }
             Err(error) => {
                 let mut state = self.lock();

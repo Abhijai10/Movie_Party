@@ -285,7 +285,10 @@ impl PlaybackAdvancedState {
         &self,
         tier: QualityTier,
         height: u32,
-    ) -> (Arc<std::sync::atomic::AtomicBool>, Arc<std::sync::atomic::AtomicU8>) {
+    ) -> (
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<std::sync::atomic::AtomicU8>,
+    ) {
         let _stale = self.take_transcode();
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let progress = Arc::new(std::sync::atomic::AtomicU8::new(0));
