@@ -23,11 +23,11 @@ export function provenanceLine(capacity: PartyCapacity): string {
     case "measured": {
       const age = capacity.measuredAgeMs;
       const ageNote =
-        age === null || age === undefined
+        age === null
           ? ""
           : age < 60_000
             ? " (moments ago)"
-            : ` (${Math.round(age / 60_000)} min ago)`;
+            : ` (${String(Math.round(age / 60_000))} min ago)`;
       return `Measured from this party's own media transfer · ${formatMbps(capacity.uplinkBps)} up${ageNote}`;
     }
     case "hostConfigured":
