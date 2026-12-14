@@ -141,7 +141,42 @@ loaded 8-core machine is a reading. The batch's own suites run green together in
 isolation and together, and `.mlai/DECISIONS.md` already says acceptance is a
 quiet-machine run, not a loaded one.
 
-## 5. Open
+## 5. Follow-up: Rust and acceptance checks (2026-12-14)
+
+Measured at `18d9e8a` with `427a704` as the baseline. No later exact-revision
+full-suite result existed to reuse: the three runs in section 4 were loaded
+readings, and `encode.rs` changed afterwards.
+
+- Quiet full library run, once: `cargo test --lib --offline` — **1353 passed,
+  5 failed, 15 ignored, exit 101** (45.7 s; load 4.4, 64% idle at start). The
+  five failures were the atomic reconnect guard, both loopback transfer tests,
+  `range_server_full_get_requires_complete_file` and
+  `create_party_keeps_the_owned_browser_until_leave`. Every one of them, plus
+  the range-server tests that failed in the preceding loaded run, passes when
+  run serially in isolation (7/7).
+- Same-condition baseline: the full suite at `427a704` failed **7** of 1372
+  under the same quiet load — `a_request_for_the_whole_file_is_bounded_not_buffered`,
+  two rendition tests, both Chrome launch tests and `bundled_runtime_is_loadable`
+  (the worktree has no staged `libmpv.dylib`). The failure families overlap and
+  shift between runs, so the parallel-suite flakiness predates M24B; no M24B
+  regression was confirmed and no assertion was changed.
+- `18d9e8a` fixes the one deterministic failure found: the fake Chrome stand-in
+  wrote its pid with unquoted redirection, and the mandated T7 `TMPDIR` contains
+  a space, so both launch tests saw an empty pid list. Quoting the path makes
+  them pass under the T7 `TMPDIR`; assertions unchanged.
+- `65fb1d7` restores the certification contract: smoke is exactly the default
+  3 s fixture with `MP_PERF_MEDIA` unset, and every explicit input under 10 s is
+  refused. `cargo test --lib -- media::encode`: 9 passed.
+- Frontend and static checks at `18d9e8a`: `tsc --noEmit` exit 0, `eslint .`
+  exit 0, `vitest run` 748 passed (62 files), `pnpm run build` exit 0,
+  `cargo fmt --check` exit 0.
+- R-205/R-206 stay AUTOMATED-ONLY and unverified: no owner-authorized second Mac
+  or phone was available, so the two-device Tailscale run and the real
+  phone-loses-Wi-Fi-mid-command run remain with the owner (steps in section 6
+  below).
+- Nothing was pushed; the batch stays local as in section 6.
+
+## 6. Open
 
 - Physical acceptance of a schedule edit between two packaged apps (and a DST or
   clock change) has not been run. R-205 stays AUTOMATED-ONLY.
