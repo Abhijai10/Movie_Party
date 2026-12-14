@@ -275,6 +275,7 @@ impl Default for AppSnapshot {
                     uplink_bps: crate::room::CONSERVATIVE_UPLINK_BPS,
                     measured: false,
                     source: "conservativeDefault".to_string(),
+                    measured_age_ms: None,
                     seat_ceiling: quic::MAX_GUESTS,
                 },
             },
@@ -381,6 +382,12 @@ pub struct PartyCapacitySnapshot {
     /// `conservativeDefault`. Copy branches on this; `measured` is kept for
     /// callers of the older shape.
     pub source: String,
+    /// M25A: how old the measurement behind `uplink_bps` is, in ms, when it
+    /// came from real traffic. `None` for configured and defaulted uplinks:
+    /// they have no measurement to age. A figure from a transfer that ended
+    /// long ago is still the best known bound, but the UI must say so rather
+    /// than present it as the network's current capacity.
+    pub measured_age_ms: Option<u64>,
     /// The build's seat ceiling (`network::quic::MAX_GUESTS`), so the UI can
     /// name the limiting factor without hardcoding it.
     pub seat_ceiling: usize,
@@ -921,6 +928,9 @@ struct AppRuntimeState {
     /// `None` until a real chunk transfer completes; capacity prefers this over
     /// the conservative default and labels it as measured.
     party_measured_uplink_bps: Option<u64>,
+    /// M25A: when that observation landed (epoch ms), so a snapshot can say
+    /// how stale the figure is instead of presenting it as current.
+    party_measured_uplink_at_ms: Option<u64>,
     /// M13: membership control for the live host server, kept after the server
     /// moved into its task so the host can remove a member.
     member_control: Option<quic::MemberControl>,
@@ -1482,6 +1492,7 @@ impl AppRuntime {
                     pending_operations: VecDeque::new(),
                     host_event_tx: None,
                     party_uplink_bps: None,
+                    party_measured_uplink_at_ms: None,
                     party_measured_uplink_bps: None,
                     member_control: None,
                     shared_controls_flag: Arc::new(AtomicBool::new(false)),
@@ -3663,6 +3674,7 @@ impl AppRuntime {
         // A measurement belongs to the room that observed it; the next party
         // must start conservative again.
         state.party_measured_uplink_bps = None;
+        state.party_measured_uplink_at_ms = None;
         state.media = None;
         state.transfer = None;
         state.buffer = BufferSnapshot {
@@ -4557,6 +4569,7 @@ impl AppRuntime {
                     .map(|value| value.min(bits_per_second))
                     .unwrap_or(bits_per_second);
                 state.party_measured_uplink_bps = Some(measured);
+                state.party_measured_uplink_at_ms = Some(crate::media::transcode::now_ms());
             }
             QuicHostEvent::GuestRenditionReply {
                 device_id,
@@ -10827,6 +10840,14 @@ fn party_capacity_snapshot(state: &AppRuntimeState) -> PartyCapacitySnapshot {
         uplink_bps: capacity.uplink.bits_per_second,
         measured: capacity.uplink.source == crate::room::UplinkSource::Measured,
         source: source.to_string(),
+        // Only a measured uplink has an age: a configured or defaulted figure
+        // is a decision or a bound, not an observation that can go stale.
+        measured_age_ms: match capacity.uplink.source {
+            crate::room::UplinkSource::Measured => state
+                .party_measured_uplink_at_ms
+                .map(|at| crate::media::transcode::now_ms().saturating_sub(at)),
+            _ => None,
+        },
         seat_ceiling: crate::network::quic::MAX_GUESTS,
     }
 }
@@ -17677,6 +17698,25 @@ mod m13_group_runtime {
         assert_eq!(
             snapshot.room.party_capacity.seat_ceiling,
             crate::network::quic::MAX_GUESTS
+        );
+        assert!(
+            snapshot.room.party_capacity.measured_age_ms.is_some(),
+            "a measured uplink must say when it was observed, not present itself as current"
+        );
+    }
+
+    #[test]
+    fn a_configured_or_default_uplink_has_no_measurement_age() {
+        let runtime = host_runtime();
+        let snapshot = snapshot_from_state(&runtime.lock());
+        assert_eq!(snapshot.room.party_capacity.measured_age_ms, None);
+
+        runtime.set_party_uplink_bps(Some(40_000_000));
+        let snapshot = snapshot_from_state(&runtime.lock());
+        assert_eq!(snapshot.room.party_capacity.source, "hostConfigured");
+        assert_eq!(
+            snapshot.room.party_capacity.measured_age_ms, None,
+            "a host decision is not an observation that can go stale"
         );
     }
 

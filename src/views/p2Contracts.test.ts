@@ -295,6 +295,7 @@ describe("M19B — the party roster is every seated device", () => {
       uplinkBps: 8_000_000,
       measured: false,
       source: "conservativeDefault",
+      measuredAgeMs: null,
       seatCeiling: 5,
     };
     expect(provenanceLine(base)).toMatch(/safe default/i);
@@ -308,8 +309,13 @@ describe("M19B — the party roster is every seated device", () => {
       source: "measured" as const,
       uplinkBps: 24_000_000,
       measured: true,
+      measuredAgeMs: 30_000,
     };
     expect(provenanceLine(observed)).toMatch(/measured from this party/i);
+    expect(provenanceLine(observed)).toMatch(/min ago|moments ago/i);
+
+    const stale = { ...observed, measuredAgeMs: 10 * 60_000 };
+    expect(provenanceLine(stale)).toMatch(/10 min ago/);
   });
 
   it("names whether the uplink or the seat ceiling is the limit", () => {
@@ -319,6 +325,7 @@ describe("M19B — the party roster is every seated device", () => {
       uplinkBps: 8_000_000,
       measured: false,
       source: "conservativeDefault",
+      measuredAgeMs: null,
       seatCeiling: 5,
     };
     expect(limitingLine(uplinkBound)).toMatch(/your uplink is the limit/i);

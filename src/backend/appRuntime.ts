@@ -219,6 +219,8 @@ export type PartyCapacity = {
   uplinkBps: number;
   measured: boolean;
   source: "measured" | "hostConfigured" | "conservativeDefault";
+  /** How old the measurement is, ms, when it came from real traffic. */
+  measuredAgeMs: number | null;
   seatCeiling: number;
 };
 

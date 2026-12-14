@@ -20,8 +20,16 @@ function formatMbps(bitsPerSecond: number): string {
 /** Where the advertised uplink came from, in words that never over-claim. */
 export function provenanceLine(capacity: PartyCapacity): string {
   switch (capacity.source) {
-    case "measured":
-      return `Measured from this party's own media transfer · ${formatMbps(capacity.uplinkBps)} up`;
+    case "measured": {
+      const age = capacity.measuredAgeMs;
+      const ageNote =
+        age === null || age === undefined
+          ? ""
+          : age < 60_000
+            ? " (moments ago)"
+            : ` (${Math.round(age / 60_000)} min ago)`;
+      return `Measured from this party's own media transfer · ${formatMbps(capacity.uplinkBps)} up${ageNote}`;
+    }
     case "hostConfigured":
       return `Your uplink setting · ${formatMbps(capacity.uplinkBps)} up`;
     default:

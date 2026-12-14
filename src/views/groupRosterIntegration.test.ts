@@ -39,6 +39,7 @@ const CAPACITY: PartyCapacity = {
   uplinkBps: 10_000_000,
   measured: true,
   source: "measured",
+  measuredAgeMs: 5_000,
   seatCeiling: 6,
 };
 
