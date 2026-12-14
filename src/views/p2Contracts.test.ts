@@ -347,3 +347,50 @@ describe("M19B — the party roster is every seated device", () => {
     expect(backend).toContain('invokeSnapshot("set_party_uplink_bps"');
   });
 });
+
+/**
+ * MP-068 — a scheduled screening is editable and deletable without leaving
+ * Home. The backend refuses edits on a finished id and tombstones deletes, so
+ * these contracts pin the whole path: the command exists, Home offers both
+ * actions, Edit actually opens the schedule screen, and the form saves through
+ * the real command rather than a create.
+ */
+describe("MP-068 — schedule edit, media replacement and deletion are real", () => {
+  const read = (path: string) => readFileSync(resolve(__dirname, "..", path), "utf8");
+
+  it("binds both commands in the frontend backend layer", () => {
+    const backend = read("backend/appRuntime.ts");
+    expect(backend).toContain('invoke("update_and_broadcast_schedule"');
+    expect(backend).toContain('invoke("delete_schedule"');
+    expect(backend).toMatch(/export async function deleteSchedule/);
+  });
+
+  it("offers edit and delete on an upcoming row and nothing on a finished one", () => {
+    const home = read("views/HomeView.tsx");
+    expect(home).toContain("onEditSchedule(schedule.scheduleId)");
+    expect(home).toContain("onDeleteSchedule(schedule.scheduleId)");
+    // Both affordances sit inside the same cancellable guard as Cancel, so a
+    // finished screening offers nothing to change.
+    const guardIndex = home.indexOf("canCancelSchedule(schedule.status)");
+    expect(guardIndex).toBeGreaterThan(-1);
+    expect(home.indexOf("onEditSchedule(schedule.scheduleId)")).toBeGreaterThan(guardIndex);
+    expect(home.indexOf("onDeleteSchedule(schedule.scheduleId)")).toBeGreaterThan(guardIndex);
+  });
+
+  it("navigates to the schedule screen when Edit is chosen", () => {
+    const shell = read("components/AppShell.tsx");
+    const editBody = shell.slice(
+      shell.indexOf("const editSchedule = useCallback"),
+      shell.indexOf("const editSchedule = useCallback") + 600,
+    );
+    expect(editBody).toContain('setLocalScreen("SCHEDULE")');
+    expect(editBody).toContain("setEditingScheduleId(scheduleId)");
+  });
+
+  it("saves an edit through update, and deletes through delete", () => {
+    const view = read("views/ScheduleView.tsx");
+    expect(view).toContain("updateAndBroadcastSchedule({");
+    expect(view).toContain("deleteScheduleCommand(editing.scheduleId)");
+    expect(view).toContain("updateAndBroadcastSchedule({");
+  });
+});

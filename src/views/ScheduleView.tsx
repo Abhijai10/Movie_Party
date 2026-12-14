@@ -7,11 +7,14 @@ import { StatusIndicator } from "../components/mp/StatusIndicator";
 import {
   candidateOnlineFor,
   createAndBroadcastSchedule,
+  deleteSchedule as deleteScheduleCommand,
   friendStatusFor,
   pickMediaFile,
   tailnetPeers,
+  updateAndBroadcastSchedule,
   type AppSnapshot,
   type StoredFriend,
+  type StoredSchedule,
   type TailnetPeersView,
 } from "../backend/appRuntime";
 import { listRecentMedia, localStorageOrNull, rememberMedia, type RecentMedia } from "../schedule/recentMedia";
@@ -52,6 +55,12 @@ type ScheduleViewProps = {
    * picks on this screen still wins over both.
    */
   initialMedia?: { ref: string; label: string } | null;
+  /**
+   * MP-068: an existing live schedule being edited. The form prefills from
+   * it and submits through `update_and_broadcast_schedule`, and a Delete
+   * action tombstones the schedule on every participant.
+   */
+  editing?: StoredSchedule | null;
 };
 
 const CALL_MODES: Array<{ id: CallMode; label: string }> = [
@@ -121,17 +130,34 @@ export function ScheduleView({
   onScheduled,
   friends,
   initialMedia = null,
+  editing = null,
 }: ScheduleViewProps) {
   const activeMedia = snapshot.media;
   const guest = snapshot.participants.find((participant) => participant.role !== snapshot.room.role);
   const roomId = snapshot.room.roomId ?? "";
 
-  const [dateValue, setDateValue] = useState("");
-  const [timeValue, setTimeValue] = useState("");
+  const [dateValue, setDateValue] = useState(() =>
+    editing
+      ? (() => {
+          const d = new Date(editing.scheduledStartUtcMs);
+          const pad = (n: number) => String(n).padStart(2, "0");
+          return `${String(d.getFullYear())}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+        })()
+      : "",
+  );
+  const [timeValue, setTimeValue] = useState(() =>
+    editing
+      ? (() => {
+          const d = new Date(editing.scheduledStartUtcMs);
+          return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+        })()
+      : "",
+  );
   const [callMode, setCallMode] = useState<CallMode>("VIDEO_VOICE");
   const [preloadMinutesEarly, setPreloadMinutesEarly] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
   /** Guest selection: a saved friend's peer key, or "connected" (the live
    * participant), or "manual" (type a device id). */
   const [guestChoice, setGuestChoice] = useState<string>("connected");
@@ -181,9 +207,11 @@ export function ScheduleView({
         }
       : initialMedia != null
         ? { ref: initialMedia.ref, label: initialMedia.label, fromActiveParty: false }
-        : activeMedia != null
-          ? { ref: activeMedia.mediaId, label: activeMedia.filename, fromActiveParty: true }
-          : null;
+        : editing != null
+          ? { ref: editing.mediaId, label: editing.mediaId, fromActiveParty: false }
+          : activeMedia != null
+            ? { ref: activeMedia.mediaId, label: activeMedia.filename, fromActiveParty: true }
+            : null;
   const movieRef = movieSource?.ref ?? "";
   const movieLabel = movieSource?.label ?? "";
 
@@ -233,7 +261,7 @@ export function ScheduleView({
   const plannedPreloadUtcMs =
     recommendedPreloadUtcMs != null
       ? preloadEarliestOnly(recommendedPreloadUtcMs, preloadMinutesEarly)
-      : null;
+      : editing?.plannedPreloadUtcMs ?? null;
 
   const guestOnline = guest?.connected ?? false;
   const guestName = guest?.displayName ?? "your partner";
@@ -267,6 +295,22 @@ export function ScheduleView({
     setError(null);
     setSubmitting(true);
     void (async () => {
+      if (editing) {
+        // MP-068: host edit — same stable id, current revision broadcast.
+        const updated = await updateAndBroadcastSchedule({
+          scheduleId: editing.scheduleId,
+          mediaId: movieRef,
+          scheduledStartUtcMs: scheduledUtcMs,
+          plannedPreloadUtcMs: plannedPreloadUtcMs,
+        });
+        setSubmitting(false);
+        if (updated) {
+          onScheduled();
+        } else {
+          setError("Movie Party could not save the change. The schedule may have been cancelled.");
+        }
+        return;
+      }
       const scheduleId = await createAndBroadcastSchedule({
         // A schedule made outside a party uses a stable local placeholder
         // room id — the party created at show time owns the real room.
@@ -320,10 +364,12 @@ export function ScheduleView({
           transition={{ duration: 0.5 }}
         >
           <h1 className="font-serif-display text-white text-4xl tracking-[-0.02em]">
-            Schedule the movie
+            {editing ? "Edit the screening" : "Schedule the movie"}
           </h1>
           <p className="mt-3 text-sm text-white/50">
-            Pick a time — Movie Party preloads the movie so the night starts perfectly in sync.
+            {editing
+              ? "Change the movie or the time — every accepted guest is updated."
+              : "Pick a time — Movie Party preloads the movie so the night starts perfectly in sync."}
           </p>
 
           <div className="mt-10 schedule-form-grid" data-testid="schedule-form">
@@ -619,8 +665,20 @@ export function ScheduleView({
                 disabled={submitting || scheduledUtcMs == null}
                 data-testid="schedule-create-btn"
               >
-                {submitting ? "Saving…" : "Save Schedule"}
+                {submitting ? "Saving…" : editing ? "Save changes" : "Save Schedule"}
               </CinemaButton>
+              {editing ? (
+                <CinemaButton
+                  variant="neutral"
+                  onClick={() => {
+                    setConfirmingDelete(true);
+                  }}
+                  disabled={submitting}
+                  data-testid="schedule-delete-btn"
+                >
+                  Delete schedule
+                </CinemaButton>
+              ) : null}
               <p className="text-xs text-white/40">
                 Your friend gets a reminder — even if they're offline right now.
               </p>
@@ -631,6 +689,51 @@ export function ScheduleView({
                 Scheduled movie:{" "}
                 <span className="text-white/90">{formatTimeLabel(scheduledUtcMs)}</span>
               </p>
+            ) : null}
+
+            {confirmingDelete && editing ? (
+              <div
+                className="rounded-xl border border-rose-400/25 bg-rose-400/[0.06] p-4 schedule-span-2"
+                data-testid="schedule-delete-confirm"
+                role="alertdialog"
+                aria-label="Delete this schedule?"
+              >
+                <p className="text-sm text-rose-100/90">
+                  Delete this screening? Your friend's copy is removed too, and a late update
+                  cannot bring it back.
+                </p>
+                <div className="mt-3 flex gap-3">
+                  <CinemaButton
+                    variant="neutral"
+                    onClick={() => {
+                      setError(null);
+                      void deleteScheduleCommand(editing.scheduleId).then((deleted) => {
+                        setConfirmingDelete(false);
+                        if (deleted) {
+                          onScheduled();
+                        } else {
+                          setError(
+                            "Movie Party could not delete this screening. It may already be finished.",
+                          );
+                        }
+                      });
+                    }}
+                    disabled={submitting}
+                    data-testid="schedule-delete-confirm-btn"
+                  >
+                    Delete
+                  </CinemaButton>
+                  <CinemaButton
+                    variant="ghost"
+                    onClick={() => {
+                      setConfirmingDelete(false);
+                    }}
+                    data-testid="schedule-delete-cancel-btn"
+                  >
+                    Keep it
+                  </CinemaButton>
+                </div>
+              </div>
             ) : null}
 
             {!guestOnline ? (

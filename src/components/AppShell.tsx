@@ -8,6 +8,7 @@ import {
   clearContinueWatching,
   commandErrorMessage,
   createLocalParty,
+  deleteSchedule as deleteScheduleCommand,
   dismissContinueWatching,
   refreshContinueWatching,
   type ResumeView,
@@ -156,6 +157,8 @@ function AppShellContent({
     ref: string;
     label: string;
   } | null>(null);
+  /** MP-068: the live schedule being edited on the schedule screen. */
+  const [editingScheduleId, setEditingScheduleId] = useState<string | null>(null);
   const [isJoining, setIsJoining] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   // M9A: the home starter that opened this screen preselects the source, so
@@ -632,6 +635,7 @@ function AppShellContent({
     setCommandError(null);
     setDevScreen(null);
     setSchedulePrefill(prefill);
+    setEditingScheduleId(null);
     setLocalScreen("SCHEDULE");
   };
 
@@ -781,6 +785,32 @@ function AppShellContent({
       void refreshUpcoming();
     });
   }, [refreshUpcoming]);
+
+  // MP-068: delete (tombstone + broadcast) — distinct from cancel so the
+  // record disappears everywhere and a stale sync replay cannot resurrect it.
+  const deleteSchedule = useCallback(
+    (scheduleId: string) => {
+      setCommandError(null);
+      void deleteScheduleCommand(scheduleId).then((deleted) => {
+        if (!deleted) {
+          setCommandError("Movie Party could not delete that screening. Try again.");
+          return;
+        }
+        void refreshUpcoming();
+      });
+    },
+    [refreshUpcoming],
+  );
+
+  // MP-068: edit opens the schedule form in edit mode for that id.
+  const editSchedule = useCallback((scheduleId: string) => {
+    abandonFlows();
+    setCommandError(null);
+    setDevScreen(null);
+    setSchedulePrefill(null);
+    setEditingScheduleId(scheduleId);
+    setLocalScreen("SCHEDULE");
+  }, [abandonFlows]);
 
   // Media naming for Upcoming cards — the snapshot's live media when it
   // matches, else a stored cache entry name, else the honest raw id.
@@ -1126,6 +1156,8 @@ function AppShellContent({
           onOpenWatchlist={goWatchlist}
           onOpenDiscover={goDiscover}
           onCancelSchedule={cancelSchedule}
+          onEditSchedule={editSchedule}
+          onDeleteSchedule={deleteSchedule}
           resumeCandidates={resumeCandidates}
           resumingSessionId={resumingSessionId}
           onResume={resumeCandidate}
@@ -1159,15 +1191,22 @@ function AppShellContent({
           snapshot={snapshot}
           onBack={() => {
             setSchedulePrefill(null);
+            setEditingScheduleId(null);
             goHome();
           }}
           onScheduled={() => {
             setSchedulePrefill(null);
+            setEditingScheduleId(null);
             setLocalScreen(null);
             void refreshUpcoming();
           }}
           friends={friends}
           initialMedia={schedulePrefill}
+          editing={
+            editingScheduleId
+              ? (upcoming.find((schedule) => schedule.scheduleId === editingScheduleId) ?? null)
+              : null
+          }
         />
         {debugHudEnabled ? <DebugHud snapshot={snapshot} /> : null}
       </>
@@ -1445,6 +1484,8 @@ function AppShellContent({
         onOpenWatchlist={goWatchlist}
         onOpenDiscover={goDiscover}
         onCancelSchedule={cancelSchedule}
+        onEditSchedule={editSchedule}
+        onDeleteSchedule={deleteSchedule}
         resumeCandidates={resumeCandidates}
         resumingSessionId={resumingSessionId}
         onResume={resumeCandidate}

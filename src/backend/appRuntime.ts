@@ -1456,6 +1456,37 @@ export async function cancelAndBroadcastSchedule(scheduleId: string): Promise<bo
   }
 }
 
+/** MP-068: host edits the movie, start time and preload point of a live
+ * schedule; the host broadcast converges every accepted guest. */
+export async function updateAndBroadcastSchedule(input: {
+  scheduleId: string;
+  mediaId: string;
+  plannedPreloadUtcMs: number;
+  scheduledStartUtcMs: number;
+}): Promise<boolean> {
+  try {
+    await invoke("update_and_broadcast_schedule", input);
+    return true;
+  } catch (error) {
+    const commandError = toBackendCommandError("update_and_broadcast_schedule", error);
+    console.error(commandError.message, commandError);
+    return false;
+  }
+}
+
+/** MP-068: host deletes a live schedule; the tombstone keeps a stale sync
+ * replay from resurrecting it. */
+export async function deleteSchedule(scheduleId: string): Promise<boolean> {
+  try {
+    await invoke("delete_schedule", { scheduleId });
+    return true;
+  } catch (error) {
+    const commandError = toBackendCommandError("delete_schedule", error);
+    console.error(commandError.message, commandError);
+    return false;
+  }
+}
+
 export async function guestAcceptSchedule(
   scheduleId: string,
   accepted: boolean,

@@ -33,6 +33,10 @@ type HomeViewProps = {
   onOpenDiscover: () => void;
   /** F39: cancel a pending schedule. Absent when the caller cannot cancel. */
   onCancelSchedule?: (scheduleId: string) => void;
+  /** MP-068: edit a live schedule (movie, start, preload). */
+  onEditSchedule?: (scheduleId: string) => void;
+  /** MP-068: delete a live schedule (tombstone + broadcast). */
+  onDeleteSchedule?: (scheduleId: string) => void;
   /** M9B: interrupted parties this device recorded, newest first. */
   resumeCandidates?: ResumeView[];
   /** Session id currently being reopened, so its button shows progress. */
@@ -134,6 +138,8 @@ export function HomeView({
   onOpenWatchlist,
   onOpenDiscover,
   onCancelSchedule,
+  onEditSchedule,
+  onDeleteSchedule,
   resumeCandidates = [],
   resumingSessionId = null,
   onResume = () => undefined,
@@ -438,16 +444,42 @@ export function HomeView({
                           schedule was a state nothing could produce. Only
                           offered while there is still something to cancel. */}
                       {onCancelSchedule && canCancelSchedule(schedule.status) ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onCancelSchedule(schedule.scheduleId);
-                          }}
-                          className="shrink-0 text-xs tracking-wider uppercase text-white/50 hover:text-white transition"
-                          data-testid={`cancel-schedule-${schedule.scheduleId}`}
-                        >
-                          Cancel
-                        </button>
+                        <span className="shrink-0 flex items-center gap-3">
+                          {onEditSchedule ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onEditSchedule(schedule.scheduleId);
+                              }}
+                              className="text-xs tracking-wider uppercase text-white/50 hover:text-white transition"
+                              data-testid={`edit-schedule-${schedule.scheduleId}`}
+                            >
+                              Edit
+                            </button>
+                          ) : null}
+                          {onDeleteSchedule ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onDeleteSchedule(schedule.scheduleId);
+                              }}
+                              className="text-xs tracking-wider uppercase text-white/50 hover:text-white transition"
+                              data-testid={`delete-schedule-${schedule.scheduleId}`}
+                            >
+                              Delete
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onCancelSchedule(schedule.scheduleId);
+                            }}
+                            className="text-xs tracking-wider uppercase text-white/50 hover:text-white transition"
+                            data-testid={`cancel-schedule-${schedule.scheduleId}`}
+                          >
+                            Cancel
+                          </button>
+                        </span>
                       ) : null}
                     </div>
                   </li>
