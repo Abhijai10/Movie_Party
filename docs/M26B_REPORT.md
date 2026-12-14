@@ -75,6 +75,12 @@ commits. No workflow definition, dispatch request or older green run is treated
 as evidence for `6532516f028f`. This keeps MP-121 (and the browser-matrix
 execution question, MP-084) blocked on the owner step in §5.
 
+The batch's own push attempt failed as every previous one has:
+`fatal: could not read Username for 'https://github.com': terminal prompts disabled`
+(exit 128; `GITHUB_TOKEN` and `GH_TOKEN` unset; `gh` config unreadable under the
+sandbox). Commits `dc275e2` and `e43b0a5` (and this note's commit) stay local
+until the owner saves a token.
+
 ## 4. Signing status (MP-120–123)
 
 | Item | Status after M26B |
