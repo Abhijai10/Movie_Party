@@ -437,14 +437,20 @@ impl MoviePartyDb {
 
     // ── Schedules ──────────────────────────────────────────────────────────
 
-    /// Insert a new schedule.
+    /// Insert a new schedule. A tombstoned (`Deleted`) or otherwise final id
+    /// is never resurrected: re-inserting the same id after a delete is
+    /// refused, so a stale `ScheduleCreate` replay cannot undo a deletion.
     pub fn insert_schedule(&self, schedule: &StoredSchedule) -> Result<(), StorageError> {
         let conn = lock_mutex(&self.conn)?;
         conn.execute(
             "INSERT OR REPLACE INTO schedules
              (schedule_id, room_id, media_id, scheduled_start_utc_ms, planned_preload_utc_ms,
               guest_device_id, status, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+             WHERE NOT EXISTS (
+               SELECT 1 FROM schedules
+               WHERE schedule_id = ?1 AND status IN ('Deleted', 'Cancelled', 'Completed', 'Failed')
+             )",
             params![
                 schedule.schedule_id,
                 schedule.room_id,
@@ -467,7 +473,9 @@ impl MoviePartyDb {
             .prepare(
                 "SELECT schedule_id, room_id, media_id, scheduled_start_utc_ms,
                         planned_preload_utc_ms, guest_device_id, status, created_at_ms
-                 FROM schedules ORDER BY scheduled_start_utc_ms",
+                 FROM schedules \
+                 WHERE status != 'Deleted' \
+                 ORDER BY scheduled_start_utc_ms",
             )
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         let rows = stmt
@@ -2088,14 +2096,21 @@ impl MoviePartyDb {
     }
 
     /// Delete a schedule by ID.
-    pub fn delete_schedule(&self, schedule_id: &str) -> Result<(), StorageError> {
+    /// Delete a schedule by tombstone: the row is kept with status `Deleted`
+    /// so a later `ScheduleUpdate` for the same id cannot resurrect it (the
+    /// stale-sync guard below refuses updates to anything not pending).
+    /// Returns the number of rows transitioned (0: already gone or final).
+    pub fn delete_schedule(&self, schedule_id: &str) -> Result<usize, StorageError> {
         let conn = lock_mutex(&self.conn)?;
-        conn.execute(
-            "DELETE FROM schedules WHERE schedule_id = ?1",
-            params![schedule_id],
-        )
-        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
-        Ok(())
+        let changed = conn
+            .execute(
+                "UPDATE schedules SET status = 'Deleted' \
+                 WHERE schedule_id = ?1 \
+                   AND status NOT IN ('Deleted', 'Cancelled', 'Completed', 'Failed')",
+                params![schedule_id],
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(changed)
     }
 
     /// Update schedule status.
@@ -2108,7 +2123,9 @@ impl MoviePartyDb {
     ) -> Result<(), StorageError> {
         let conn = lock_mutex(&self.conn)?;
         conn.execute(
-            "UPDATE schedules SET scheduled_start_utc_ms = ?1 WHERE schedule_id = ?2",
+            "UPDATE schedules SET scheduled_start_utc_ms = ?1 \
+             WHERE schedule_id = ?2 \
+               AND status IN ('Planned', 'WaitingForPeer', 'Accepted')",
             rusqlite::params![scheduled_start_utc_ms, schedule_id],
         )
         .map_err(|e| StorageError::Sqlite(e.to_string()))?;
@@ -2122,7 +2139,9 @@ impl MoviePartyDb {
     ) -> Result<(), StorageError> {
         let conn = lock_mutex(&self.conn)?;
         conn.execute(
-            "UPDATE schedules SET status = ?1 WHERE schedule_id = ?2",
+            "UPDATE schedules SET status = ?1 \
+             WHERE schedule_id = ?2 \
+               AND status NOT IN ('Deleted', 'Cancelled', 'Completed', 'Failed')",
             params![status, schedule_id],
         )
         .map_err(|e| StorageError::Sqlite(e.to_string()))?;
@@ -2130,7 +2149,9 @@ impl MoviePartyDb {
     }
 
     /// Atomically claim a due schedule for execution. Returns `true` only
-    /// when this caller won the transition from a pending state to `Claimed`.
+    /// when this caller won the transition from a pending state (or from
+    /// `Accepted`: the guest acknowledged, preload is still owed) to
+    /// `Claimed`.
     pub fn claim_due_schedule(&self, schedule_id: &str, now_ms: i64) -> Result<bool, StorageError> {
         let conn = lock_mutex(&self.conn)?;
         let changed = conn
@@ -2138,7 +2159,7 @@ impl MoviePartyDb {
                 "UPDATE schedules
                  SET status = 'Claimed'
                  WHERE schedule_id = ?1
-                   AND status IN ('Planned', 'WaitingForPeer')
+                   AND status IN ('Planned', 'WaitingForPeer', 'Accepted')
                    AND planned_preload_utc_ms <= ?2",
                 params![schedule_id, now_ms],
             )
@@ -2162,32 +2183,47 @@ impl MoviePartyDb {
     }
 
     /// Update the planned preload deadline of a schedule (rescheduling).
+    /// Conditional on a live state so a stale `ScheduleUpdate` cannot edit a
+    /// cancelled, deleted or finished schedule back into existence.
     pub fn update_schedule_preload(
         &self,
         schedule_id: &str,
         planned_preload_utc_ms: i64,
     ) -> Result<(), StorageError> {
         let conn = lock_mutex(&self.conn)?;
-        conn.execute(
-            "UPDATE schedules SET planned_preload_utc_ms = ?1 WHERE schedule_id = ?2",
-            params![planned_preload_utc_ms, schedule_id],
-        )
-        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let _changed = conn
+            .execute(
+                "UPDATE schedules SET planned_preload_utc_ms = ?1 \
+                 WHERE schedule_id = ?2 \
+                   AND status IN ('Planned', 'WaitingForPeer', 'Accepted')",
+                params![planned_preload_utc_ms, schedule_id],
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        // changed == 0 is a legitimate no-op: the guest applies the host's
+        // updates and a late one may already be terminal. The host-facing
+        // edit path checks editability itself before broadcasting.
         Ok(())
     }
 
-    /// Update the media id of a schedule.
+    /// Update the media id of a schedule, under the same live-state guard as
+    /// `update_schedule_preload`.
     pub fn update_schedule_media(
         &self,
         schedule_id: &str,
         media_id: &str,
     ) -> Result<(), StorageError> {
         let conn = lock_mutex(&self.conn)?;
-        conn.execute(
-            "UPDATE schedules SET media_id = ?1 WHERE schedule_id = ?2",
-            params![media_id, schedule_id],
-        )
-        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let _changed = conn
+            .execute(
+                "UPDATE schedules SET media_id = ?1 \
+                 WHERE schedule_id = ?2 \
+                   AND status IN ('Planned', 'WaitingForPeer', 'Accepted')",
+                params![media_id, schedule_id],
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        // changed == 0 is a legitimate no-op: the guest applies the host's
+        // updates and a late one may already be terminal. The host-facing
+        // edit path checks editability itself before broadcasting.
         Ok(())
     }
 
@@ -4227,6 +4263,44 @@ mod tests {
         db.delete_schedule("sched-1").expect("delete");
         let empty = db.list_schedules().expect("list3");
         assert!(empty.is_empty());
+
+        // M24B: the delete is a tombstone — the row survives with status
+        // `Deleted`, so a stale ScheduleCreate/Update replay cannot resurrect
+        // the schedule.
+        let rows = db
+            .conn
+            .lock()
+            .expect("lock")
+            .query_row(
+                "SELECT status FROM schedules WHERE schedule_id = 'sched-1'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .expect("tombstone row exists");
+        assert_eq!(rows, "Deleted");
+        // A refused re-insert is a silent no-op (the guarded INSERT selects no
+        // row), so assert on the surviving state rather than on an error.
+        db.insert_schedule(&schedule).expect("insert returns ok");
+        let still_empty = db.list_schedules().expect("list4");
+        assert!(
+            still_empty.is_empty(),
+            "re-inserting a deleted id must not resurrect it"
+        );
+        db.update_schedule_status("sched-1", "Planned").ok();
+        db.update_schedule_start("sched-1", 99_999).ok();
+        db.update_schedule_preload("sched-1", 99_999).ok();
+        db.update_schedule_media("sched-1", "media-2").ok();
+        let still_deleted = db
+            .conn
+            .lock()
+            .expect("lock")
+            .query_row(
+                "SELECT status FROM schedules WHERE schedule_id = 'sched-1'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .expect("row after stale writes");
+        assert_eq!(still_deleted, "Deleted", "no stale write may revive a deleted schedule");
     }
 
     #[test]

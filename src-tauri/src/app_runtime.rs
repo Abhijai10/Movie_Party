@@ -3029,7 +3029,44 @@ impl AppRuntime {
         planned_preload_utc_ms: i64,
         scheduled_start_utc_ms: i64,
     ) -> Result<(), String> {
+        // Host authority: only a live schedule is editable. A cancelled,
+        // deleted or already-started id is refused here rather than
+        // resurrected by the broadcast.
+        {
+            let state = self.lock();
+            let db = state
+                .db
+                .clone()
+                .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
+            let live = db
+                .list_schedules()
+                .map_err(|e| format!("MP-STORE-001 {e}"))?
+                .iter()
+                .any(|s| {
+                    s.schedule_id == schedule_id
+                        && matches!(
+                            s.status.as_str(),
+                            "Planned" | "WaitingForPeer" | "Accepted"
+                        )
+                });
+            if !live {
+                return Err(format!(
+                    "MP-SCHEDULE-004 schedule {schedule_id} no longer exists or is finished"
+                ));
+            }
+        }
         self.update_schedule_media(schedule_id, media_id)?;
+        {
+            let state = self.lock();
+            let db = state
+                .db
+                .clone()
+                .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
+            db.update_schedule_start(schedule_id, scheduled_start_utc_ms)
+                .map_err(|e| format!("MP-STORE-001 {e}"))?;
+            db.update_schedule_preload(schedule_id, planned_preload_utc_ms)
+                .map_err(|e| format!("MP-STORE-001 {e}"))?;
+        }
         let mut state = self.lock();
         Self::send_host_event(
             &mut state,
@@ -3038,6 +3075,25 @@ impl AppRuntime {
                 media_id: media_id.to_string(),
                 planned_preload_utc_ms,
                 scheduled_start_utc_ms,
+            },
+        );
+        Ok(())
+    }
+
+    /// (§55): delete a schedule AND broadcast — the guest tombstones its
+    /// copy so a stale update cannot resurrect it. Host-authoritative.
+    pub fn delete_and_broadcast_schedule(&self, schedule_id: &str) -> Result<(), String> {
+        let mut state = self.lock();
+        let db = state
+            .db
+            .clone()
+            .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
+        db.delete_schedule(schedule_id)
+            .map_err(|e| format!("MP-STORE-001 {e}"))?;
+        Self::send_host_event(
+            &mut state,
+            QuicServerEvent::ScheduleCancel {
+                schedule_id: schedule_id.to_string(),
             },
         );
         Ok(())
@@ -3111,7 +3167,8 @@ impl AppRuntime {
             .clone()
             .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
         db.delete_schedule(schedule_id)
-            .map_err(|e| format!("MP-STORE-001 {e}"))
+            .map_err(|e| format!("MP-STORE-001 {e}"))?;
+        Ok(())
     }
 
     // ── M4.3: Real scheduler worker ────────────────────────────────────────
@@ -15323,13 +15380,15 @@ mod scheduling_tests {
     /// Build a runtime with an in-memory-ish temp DB so schedule persistence
     /// is real (not None). Uses a temp dir per test.
     fn runtime_with_db() -> (AppRuntime, std::path::PathBuf) {
+        // Unique per call: a timestamp alone can collide between parallel
+        // test threads, and two tests sharing one database is a false
+        // failure in one and a false pass in the other.
+        static NEXT_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let runtime = AppRuntime::new();
         let dir = std::env::temp_dir().join(format!(
-            "mp-sched-test-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            "mp-sched-test-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
         ));
         std::fs::create_dir_all(&dir).expect("mkdir");
         let db_path = dir.join("mp.db");
@@ -15529,6 +15588,104 @@ mod scheduling_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MP-068: the host can change a live schedule's media, start and preload,
+    /// and the same edit is refused once the schedule is finished, so a late
+    /// request cannot rewrite history.
+    #[test]
+    fn host_schedule_update_edits_media_time_and_preload_and_refuses_finished_ids() {
+        let (runtime, _dir) = runtime_with_db();
+        let schedule = |id: &str| crate::storage::sqlite::StoredSchedule {
+            schedule_id: id.to_string(),
+            room_id: "r".to_string(),
+            media_id: "m".to_string(),
+            scheduled_start_utc_ms: 1_786_811_400_000,
+            planned_preload_utc_ms: 1_786_800_600_000,
+            guest_device_id: "guest-dev".to_string(),
+            status: "Planned".to_string(),
+            created_at_ms: 1,
+        };
+        {
+            let state = runtime.lock();
+            state
+                .db
+                .as_ref()
+                .expect("db")
+                .insert_schedule(&schedule("sched-h3"))
+                .expect("insert");
+        }
+
+        runtime
+            .update_and_broadcast_schedule_media("sched-h3", "m-2", 555, 999)
+            .expect("live edit");
+        {
+            let state = runtime.lock();
+            let row = state.db.as_ref().expect("db").list_schedules().expect("list");
+            assert_eq!(row.len(), 1);
+            assert_eq!(row[0].media_id, "m-2");
+            assert_eq!(row[0].planned_preload_utc_ms, 555);
+            assert_eq!(row[0].scheduled_start_utc_ms, 999);
+        }
+
+        runtime
+            .cancel_and_broadcast_schedule("sched-h3")
+            .expect("cancel");
+        let refused = runtime.update_and_broadcast_schedule_media("sched-h3", "m-3", 1, 2);
+        assert!(refused.is_err(), "a cancelled schedule must not be editable");
+        let state = runtime.lock();
+        let row = state.db.as_ref().expect("db").list_schedules().expect("list");
+        assert_eq!(row.len(), 1);
+        assert_eq!(row[0].status, "Cancelled", "the cancel must stick");
+        assert_eq!(row[0].media_id, "m-2", "the refused edit must change nothing");
+    }
+
+    /// MP-068: the guest's persisted copy follows the host's edit, and a stale
+    /// update or a replayed create after a cancel cannot resurrect the schedule.
+    #[test]
+    fn guest_applies_a_schedule_update_but_a_cancelled_id_is_not_resurrected() {
+        let (runtime, _dir) = runtime_with_db();
+        let inner = runtime.inner_for_events();
+        let create = ServerEvent::ScheduleCreate {
+            schedule_id: "sched-g9".to_string(),
+            scheduled_start_utc_ms: 1_786_811_400_000,
+            media_id: "m-1".to_string(),
+            call_mode: "VIDEO_VOICE".to_string(),
+            planned_preload_utc_ms: 1_786_800_600_000,
+        };
+        super::AppRuntime::apply_peer_event_pub(&inner, envelope(create.clone()), create.clone());
+
+        let update = ServerEvent::ScheduleUpdate {
+            schedule_id: "sched-g9".to_string(),
+            media_id: "m-2".to_string(),
+            planned_preload_utc_ms: 555,
+            scheduled_start_utc_ms: 999,
+        };
+        super::AppRuntime::apply_peer_event_pub(&inner, envelope(update.clone()), update.clone());
+        {
+            let state = runtime.lock();
+            let row = state.db.as_ref().expect("db").list_schedules().expect("list");
+            assert_eq!(row[0].media_id, "m-2");
+            assert_eq!(row[0].planned_preload_utc_ms, 555);
+            assert_eq!(row[0].scheduled_start_utc_ms, 999);
+        }
+
+        let cancel = ServerEvent::ScheduleCancel {
+            schedule_id: "sched-g9".to_string(),
+        };
+        super::AppRuntime::apply_peer_event_pub(&inner, envelope(cancel.clone()), cancel);
+
+        // A stale update and a stale create both arrive after the cancel.
+        super::AppRuntime::apply_peer_event_pub(&inner, envelope(update.clone()), update);
+        super::AppRuntime::apply_peer_event_pub(&inner, envelope(create.clone()), create);
+        let state = runtime.lock();
+        let row = state.db.as_ref().expect("db").list_schedules().expect("list");
+        assert_eq!(row.len(), 1, "a cancelled schedule must not multiply");
+        assert_eq!(
+            row[0].status, "Cancelled",
+            "no stale replay may bring a cancelled schedule back"
+        );
+        assert_eq!(row[0].media_id, "m-2", "no stale edit may overwrite the copy");
     }
 
     /// Host: GuestScheduleAccept flips the stored status to Accepted.
@@ -15748,13 +15905,12 @@ mod friends_tests {
     use super::{AppRuntime, MAX_DISPLAY_NAME_CHARS};
 
     fn runtime_with_db() -> (AppRuntime, std::path::PathBuf) {
+        static NEXT_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let runtime = AppRuntime::new();
         let dir = std::env::temp_dir().join(format!(
-            "mp-friends-rt-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            "mp-friends-rt-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
         ));
         std::fs::create_dir_all(&dir).expect("mkdir");
         runtime.init_db_at_path(&dir.join("mp.db"));

@@ -2115,7 +2115,7 @@ fn delete_schedule(
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
     schedule_id: String,
 ) -> Result<(), String> {
-    runtime.delete_schedule(&schedule_id)
+    runtime.delete_and_broadcast_schedule(&schedule_id)
 }
 
 #[tauri::command]
