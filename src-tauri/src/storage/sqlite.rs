@@ -4303,6 +4303,62 @@ mod tests {
         assert_eq!(still_deleted, "Deleted", "no stale write may revive a deleted schedule");
     }
 
+    /// MP-068: a deletion is durable. Reopening the same database keeps the
+    /// tombstone and keeps the id out of Upcoming, and a `ScheduleCreate`
+    /// replayed after the restart is refused rather than resurrecting it.
+    #[test]
+    fn a_schedule_deletion_survives_a_restart_and_a_replayed_create() {
+        let dir = std::env::temp_dir().join(format!(
+            "mp-sched-restart-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db_path = dir.join("schedules.db");
+        let schedule = StoredSchedule {
+            schedule_id: "sched-restart".to_string(),
+            room_id: "r".to_string(),
+            media_id: "m".to_string(),
+            scheduled_start_utc_ms: 1_786_811_400_000,
+            planned_preload_utc_ms: 1_786_800_600_000,
+            guest_device_id: "guest".to_string(),
+            status: "Planned".to_string(),
+            created_at_ms: 1,
+        };
+        {
+            let db = MoviePartyDb::open(&db_path).expect("open");
+            db.insert_schedule(&schedule).expect("insert");
+            assert_eq!(db.delete_schedule("sched-restart").expect("delete"), 1);
+        }
+        {
+            let db = MoviePartyDb::open(&db_path).expect("reopen");
+            assert!(
+                db.list_schedules().expect("list").is_empty(),
+                "the restart must not bring the screening back"
+            );
+            db.insert_schedule(&schedule).expect("replayed create returns ok");
+            assert!(
+                db.list_schedules().expect("list2").is_empty(),
+                "a replayed create after a restart must not resurrect it"
+            );
+            let status: String = db
+                .conn
+                .lock()
+                .expect("lock")
+                .query_row(
+                    "SELECT status FROM schedules WHERE schedule_id = 'sched-restart'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .expect("tombstone still there");
+            assert_eq!(status, "Deleted");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn claim_due_schedule_is_atomic_and_one_winner_only() {
         let db = MoviePartyDb::open_in_memory().expect("open");
