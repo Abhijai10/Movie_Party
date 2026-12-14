@@ -144,6 +144,19 @@ pub struct LiveQualityReading {
     pub at_ms: u64,
 }
 
+/// M25A: the committed rendition the room is moving to, and the seats that
+/// have not yet proved they applied it. Guests acknowledge the commit like
+/// they acknowledge a prepare; an unacknowledged seat is re-sent the commit,
+/// so a single lost event cannot leave one device on the original file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RenditionCommitRecord {
+    pub switch_id: String,
+    pub media_id: String,
+    pub position_ms: u64,
+    pub was_playing: bool,
+    pub pending: std::collections::BTreeSet<String>,
+}
+
 /// A rendition the host is allowed to build (M20B). Holds the fully planned
 /// job; running it is the caller's step, so nothing is spawned until the UI
 /// has a cancellable job.
@@ -858,6 +871,11 @@ struct AppRuntimeState {
     /// M20B: the rendition this host offers to guests during a room-wide
     /// switch. Served by media id; the active file keeps playing until commit.
     served_rendition: Option<quic::RenditionMediaHandle>,
+    /// M25A: the last committed switch and the seats that have not yet
+    /// acknowledged it. A missing commit is a real packet loss on a healthy
+    /// seat, so the host re-sends until every seat proves it is on the
+    /// committed rendition (or the room moves on).
+    rendition_commit: Option<RenditionCommitRecord>,
     /// M20B: the switch in flight; guest replies land in its coordinator from
     /// the network thread while the host waits for the verdict.
     rendition_switch: Option<
@@ -1357,6 +1375,7 @@ impl AppRuntime {
                     episode_launch: None,
                     served_media: None,
                     served_rendition: None,
+                    rendition_commit: None,
                     rendition_switch: None,
                     prepared_rendition: None,
                     quality_samples: std::collections::VecDeque::new(),
@@ -4553,6 +4572,14 @@ impl AppRuntime {
                     ready,
                     reason,
                 });
+            }
+            QuicHostEvent::GuestRenditionCommitAck {
+                device_id,
+                switch_id,
+                media_id,
+            } => {
+                // M25A: one seat proved it is playing the committed rendition.
+                self.record_rendition_commit_ack(&device_id, &switch_id, &media_id);
             }
             QuicHostEvent::GuestPlayReady {
                 broadcaster_device_id: _,
@@ -9091,6 +9118,16 @@ impl AppRuntime {
             );
             sync_room_snapshot(&mut state);
         }
+        // M25A: the commit is a delivery, not a broadcast hope. Arm the
+        // acknowledgement record and retry until every seat proves it applied
+        // the switch, so no device is left playing the original alone.
+        self.arm_rendition_commit(
+            &announcement.switch_id,
+            &rendition_manifest.media_id,
+            position_ms,
+            was_playing,
+        );
+        self.spawn_commit_retries(announcement.switch_id.clone());
         Ok(RenditionSwitch {
             tier: prepared.tier,
             media_id: rendition_manifest.media_id,
@@ -9535,6 +9572,9 @@ impl AppRuntime {
         state.host_session = None;
         state.client = None;
         state.host_event_tx = None;
+        // M25A: a commit record belongs to the room that armed it. Retaining it
+        // would let a retry after teardown resurrect a dead switch.
+        state.rendition_commit = None;
         state.screen = "PARTY_ENDED".to_string();
         state.room_state = RoomState::Ended;
         state.network.connected = false;

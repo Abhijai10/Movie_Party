@@ -19,7 +19,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{sync_room_snapshot, AppRuntime, QuicServerEvent};
+use super::{sync_room_snapshot, AppRuntime, QuicServerEvent, RenditionCommitRecord};
 use crate::media::manifest::MediaManifest;
 use crate::network::quic::PreparedRenditionMedia;
 use crate::playback::rendition::{
@@ -29,6 +29,12 @@ use crate::playback::rendition::{
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// M25A: how hard the host tries to deliver a commit to a seat that has not
+/// acknowledged it. Four attempts 1.5 s apart covers a transient stall without
+/// letting a dead seat hold the room in a retry loop.
+const RENDITION_COMMIT_RETRIES: usize = 4;
+const RENDITION_COMMIT_RETRY_MS: u64 = 1_500;
 
 impl AppRuntime {
     /// M20B: offer the prepared rendition to the room and decide.
@@ -189,6 +195,117 @@ impl AppRuntime {
         }
     }
 
+    /// M25A: remember a committed switch and which seats still owe proof.
+    ///
+    /// Called once the room-wide commit is sent. Every seat that was present
+    /// at commit time starts unacknowledged, so a single lost event is
+    /// retransmitted instead of silently stranding one device.
+    pub(super) fn arm_rendition_commit(
+        &self,
+        switch_id: &str,
+        media_id: &str,
+        position_ms: u64,
+        was_playing: bool,
+    ) {
+        let mut state = self.lock();
+        let seated: Vec<String> = match state.member_control.as_ref() {
+            Some(control) => control.seated_members(),
+            None => Vec::new(),
+        };
+        let pending: std::collections::BTreeSet<String> = if seated.is_empty() {
+            state
+                .peers
+                .iter()
+                .filter(|participant| participant.role == "GUEST" && participant.connected)
+                .map(|participant| participant.id.clone())
+                .collect()
+        } else {
+            seated.into_iter().collect()
+        };
+        state.rendition_commit = Some(RenditionCommitRecord {
+            switch_id: switch_id.to_string(),
+            media_id: media_id.to_string(),
+            position_ms,
+            was_playing,
+            pending,
+        });
+    }
+
+    /// M25A: a seat proved it is playing the committed rendition.
+    pub(super) fn record_rendition_commit_ack(
+        &self,
+        device_id: &str,
+        switch_id: &str,
+        media_id: &str,
+    ) {
+        let mut state = self.lock();
+        let cleared = match state.rendition_commit.as_mut() {
+            Some(record) if record.switch_id == switch_id && record.media_id == media_id => {
+                record.pending.remove(device_id);
+                record.pending.is_empty()
+            }
+            _ => false,
+        };
+        if cleared {
+            state.rendition_commit = None;
+        }
+    }
+
+    /// The seats that have not yet acknowledged the named commit.
+    fn seats_owing_commit_ack(&self, switch_id: &str) -> Vec<String> {
+        let state = self.lock();
+        match state.rendition_commit.as_ref() {
+            Some(record) if record.switch_id == switch_id => {
+                record.pending.iter().cloned().collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Re-send the commit to every seat that has not acknowledged it.
+    ///
+    /// Returns whether a retransmission went out. A no-op (and `false`) when
+    /// the room moved on or every seat has already acknowledged.
+    pub(super) fn resend_unacknowledged_commit(&self, switch_id: &str) -> bool {
+        if self.seats_owing_commit_ack(switch_id).is_empty() {
+            return false;
+        }
+        let mut state = self.lock();
+        let Some(record) = state.rendition_commit.as_ref() else {
+            return false;
+        };
+        if record.switch_id != switch_id {
+            return false;
+        }
+        let event = QuicServerEvent::RenditionCommit {
+            switch_id: switch_id.to_string(),
+            media_id: record.media_id.clone(),
+            position_ms: record.position_ms,
+            was_playing: record.was_playing,
+        };
+        Self::send_host_event(&mut state, event);
+        true
+    }
+
+    /// M25A: bounded retransmission of a commit until every seat answers.
+    ///
+    /// Late acknowledgements are harmless: a seat already on the rendition
+    /// acknowledges again and the duplicate commit only restores the playhead.
+    pub(super) fn spawn_commit_retries(&self, switch_id: String) {
+        let runtime = self.clone();
+        tauri::async_runtime::spawn(async move {
+            for _ in 0..RENDITION_COMMIT_RETRIES {
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    RENDITION_COMMIT_RETRY_MS,
+                ))
+                .await;
+                if !runtime.resend_unacknowledged_commit(&switch_id) {
+                    return;
+                }
+            }
+        });
+    }
+
     /// Whether this device can play the announced rendition at all.
     ///
     /// A provider page or a device with no local adapter cannot take an
@@ -315,6 +432,7 @@ impl AppRuntime {
         if current.as_deref() == Some(media_id.as_str()) {
             // Already on it (a duplicate commit): restore the playhead only.
             self.restore_local_playhead(position_ms, was_playing);
+            self.acknowledge_rendition_commit(&switch_id, &media_id).await;
             return;
         }
         // The host swapped the served file before this frame, so the ordinary
@@ -326,6 +444,7 @@ impl AppRuntime {
                     state.prepared_rendition = None;
                 }
                 self.restore_local_playhead(position_ms, was_playing);
+                self.acknowledge_rendition_commit(&switch_id, &media_id).await;
             }
             Err(error) => {
                 let mut state = self.lock();
@@ -333,6 +452,23 @@ impl AppRuntime {
                     "{FAILURE_WRONG_RENDITION} the committed rendition would not open ({error}); this device stayed on the original"
                 ));
             }
+        }
+    }
+
+    /// M25A: prove to the host that the committed rendition is playing here.
+    ///
+    /// Without this the host could not tell a delivered commit from a lost
+    /// one, and a seat that missed the event would stay on the original file
+    /// with nobody noticing.
+    async fn acknowledge_rendition_commit(&self, switch_id: &str, media_id: &str) {
+        let client = { self.lock().client.clone() };
+        if let Some(client) = client {
+            // A dropped connection is reported by the room's own error path;
+            // the host's bounded retries cover an acknowledgement that never
+            // arrives.
+            let _ = client
+                .report_rendition_commit_ack(switch_id, media_id)
+                .await;
         }
     }
 
@@ -599,5 +735,79 @@ mod tests {
                 .is_some_and(|error| error.starts_with("MP-RENDITION-006")),
             "the failure is surfaced once it concerns this device's switch"
         );
+    }
+
+    fn connect_guest(runtime: &AppRuntime, device_id: &str) {
+        runtime
+            .lock()
+            .peers
+            .upsert(super::super::ParticipantSnapshot {
+                id: device_id.to_string(),
+                display_name: device_id.to_string(),
+                role: "GUEST".to_string(),
+                connected: true,
+                media_ready: true,
+                camera_enabled: false,
+                microphone_enabled: false,
+                buffer_ahead_ms: 0,
+            });
+    }
+
+    // M25A: a commit is a delivery, not a broadcast hope. One lost event must
+    // strand nobody: the host tracks who has not yet proved it is playing the
+    // committed rendition and re-sends until every seat answers.
+    #[test]
+    fn a_commit_is_retransmitted_until_every_seated_guest_acknowledges_it() {
+        let (runtime, _control) = runtime_with_player();
+        connect_guest(&runtime, "guest-1");
+        connect_guest(&runtime, "guest-2");
+        runtime.arm_rendition_commit("switch-9", "media-9", 12_000, true);
+
+        runtime.record_rendition_commit_ack("guest-1", "switch-9", "media-9");
+        assert!(
+            runtime.resend_unacknowledged_commit("switch-9"),
+            "a seat that has not answered is re-sent the commit"
+        );
+
+        runtime.record_rendition_commit_ack("guest-2", "switch-9", "media-9");
+        assert!(
+            !runtime.resend_unacknowledged_commit("switch-9"),
+            "once every seat proved the commit, the room stops retrying"
+        );
+        assert!(runtime.lock().rendition_commit.is_none());
+    }
+
+    #[test]
+    fn an_ack_for_the_wrong_media_or_switch_cannot_satisfy_the_commit() {
+        let (runtime, _control) = runtime_with_player();
+        connect_guest(&runtime, "guest-1");
+        runtime.arm_rendition_commit("switch-9", "media-9", 12_000, true);
+
+        // A stale acknowledgement from a previous room's switch.
+        runtime.record_rendition_commit_ack("guest-1", "switch-8", "media-9");
+        assert!(runtime.resend_unacknowledged_commit("switch-9"));
+
+        // A commit carrying a different media id is not this switch's proof.
+        runtime.record_rendition_commit_ack("guest-1", "switch-9", "media-8");
+        assert!(runtime.resend_unacknowledged_commit("switch-9"));
+
+        runtime.record_rendition_commit_ack("guest-1", "switch-9", "media-9");
+        assert!(!runtime.resend_unacknowledged_commit("switch-9"));
+    }
+
+    #[test]
+    fn a_newer_commit_supersedes_the_previous_one_and_late_acks_cannot_touch_it() {
+        let (runtime, _control) = runtime_with_player();
+        connect_guest(&runtime, "guest-1");
+        runtime.arm_rendition_commit("switch-9", "media-9", 12_000, true);
+        runtime.arm_rendition_commit("switch-10", "media-10", 13_000, true);
+
+        // A late acknowledgement for the superseded switch changes nothing.
+        runtime.record_rendition_commit_ack("guest-1", "switch-9", "media-9");
+        assert!(
+            runtime.resend_unacknowledged_commit("switch-10"),
+            "the live switch keeps waiting for its own proof"
+        );
+        assert!(runtime.seats_owing_commit_ack("switch-9").is_empty());
     }
 }

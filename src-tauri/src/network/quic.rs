@@ -251,6 +251,16 @@ pub enum ClientRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// M25A: a guest applied a rendition commit and is playing it. The host
+    /// keeps this per-switch so a commit is never assumed delivered: an
+    /// unacknowledged seat is re-sent the commit, and the panel never claims
+    /// a convergence it has not seen.
+    RenditionCommitAck {
+        seq: u64,
+        sender: String,
+        switch_id: String,
+        media_id: String,
+    },
     PlayReady {
         seq: u64,
         sender: String,
@@ -795,6 +805,12 @@ pub enum QuicHostEvent {
         switch_id: String,
         ready: bool,
         reason: Option<String>,
+    },
+    /// M25A: a seated guest applied the committed rendition and is playing it.
+    GuestRenditionCommitAck {
+        device_id: String,
+        switch_id: String,
+        media_id: String,
     },
 }
 
@@ -1830,6 +1846,21 @@ impl QuicClient {
         .await
     }
 
+    /// M25A: confirm this guest is actually playing the committed rendition.
+    pub async fn report_rendition_commit_ack(
+        &self,
+        switch_id: &str,
+        media_id: &str,
+    ) -> Result<ServerResponse, QuicError> {
+        self.send_control(ClientRequest::RenditionCommitAck {
+            seq: self.next_seq(),
+            sender: self.identity.device_id.clone(),
+            switch_id: switch_id.to_string(),
+            media_id: media_id.to_string(),
+        })
+        .await
+    }
+
     /// M3: Fetch the media manifest from the host for Local Perfect transfer.
     pub async fn fetch_local_media_manifest(
         &self,
@@ -2847,6 +2878,27 @@ async fn handle_request(
             }
             Err(code) => ServerResponse::AuthReject { code },
         },
+        ClientRequest::RenditionCommitAck {
+            seq,
+            sender,
+            switch_id,
+            media_id,
+        } => match validate_authenticated_sequence(&session, &sender, seq) {
+            Ok(()) => {
+                if let Some(ref cb) = event_callback {
+                    cb(QuicHostEvent::GuestRenditionCommitAck {
+                        device_id: sender.clone(),
+                        switch_id: switch_id.clone(),
+                        media_id: media_id.clone(),
+                    });
+                }
+                ServerResponse::RenditionAck {
+                    switch_id,
+                    recorded: true,
+                }
+            }
+            Err(code) => ServerResponse::AuthReject { code },
+        },
         ClientRequest::ChatMessage {
             seq,
             sender,
@@ -3595,8 +3647,8 @@ mod tests {
         certificate_fingerprint, ensure_crypto_provider, installed_signature_algorithms,
         loopback_bind_addr, monotonic_us, tailscale_bind_addr, validate_quic_bind_addr,
         AuthReplayGuard, AuthRequest, ClientRequest, EventEnvelope, FingerprintVerifier,
-        HelloPayload, QuicClient, QuicError, QuicServer, RoomCredentials, ServerEvent,
-        ServerResponse, MAX_AUTH_NONCES, MAX_BOUND_IDENTITIES,
+        HelloPayload, QuicClient, QuicError, QuicHostEvent, QuicServer, RoomCredentials,
+        ServerEvent, ServerResponse, MAX_AUTH_NONCES, MAX_BOUND_IDENTITIES,
     };
     use crate::identity::DeviceIdentity;
     use crate::protocol::MAX_CONTROL_MESSAGE_BYTES;
@@ -4936,6 +4988,69 @@ mod tests {
             matches!(earlier, ServerResponse::BufferAck { accepted: true }),
             "the earlier sequence must not be dropped as stale"
         );
+
+        client.wait_idle().await;
+        server_task.abort();
+    }
+
+    // M25A: the commit acknowledgement is a real host-visible event, not a
+    // silent send the host can never correlate. Without this a lost commit
+    // event could not be told apart from a delivered one.
+    #[tokio::test]
+    async fn a_commit_acknowledgement_reaches_the_host_with_its_switch_and_media() {
+        let credentials = RoomCredentials::new_for_tests();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let callback_tx = tx.clone();
+        let server = QuicServer::bind(
+            loopback_bind_addr(),
+            credentials.clone(),
+            "Host".to_string(),
+            TEST_DEVICE_ID.to_string(),
+        )
+        .expect("server")
+        .with_event_callback(std::sync::Arc::new(move |event| {
+            let _ = callback_tx.send(event);
+        }));
+        let addr = server.local_addr().expect("addr");
+        let fingerprint = server.certificate_fingerprint();
+        let server_task = tokio::spawn(server.run(None));
+        let (client, _) = QuicClient::connect(
+            addr,
+            fingerprint,
+            credentials,
+            test_identity(),
+            "Test Guest".to_string(),
+        )
+        .await
+        .expect("client");
+
+        let response = client
+            .report_rendition_commit_ack("switch-11", "media-11")
+            .await
+            .expect("commit ack response");
+        assert!(
+            matches!(response, ServerResponse::RenditionAck { recorded: true, .. }),
+            "the host must record the acknowledgement, got {response:?}"
+        );
+
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match rx.recv().await {
+                    Some(QuicHostEvent::GuestRenditionCommitAck {
+                        device_id,
+                        switch_id,
+                        media_id,
+                    }) => return (device_id, switch_id, media_id),
+                    Some(_) => continue,
+                    None => panic!("the host callback closed before the acknowledgement"),
+                }
+            }
+        })
+        .await
+        .expect("the host must observe the acknowledgement");
+        assert_eq!(event.0, client.identity.device_id);
+        assert_eq!(event.1, "switch-11");
+        assert_eq!(event.2, "media-11");
 
         client.wait_idle().await;
         server_task.abort();

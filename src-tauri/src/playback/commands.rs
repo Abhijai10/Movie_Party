@@ -277,11 +277,16 @@ impl PlaybackAdvancedState {
     }
 
     /// Register a supervised encode so the panel can watch and cancel it.
+    ///
+    /// A switch while another encode is running is a superseded request: the
+    /// caller cancels and drops the old job rather than silently orphaning
+    /// its cancel token (M25A — an orphaned job can never be cancelled).
     pub fn begin_transcode(
         &self,
         tier: QualityTier,
         height: u32,
-    ) -> Arc<std::sync::atomic::AtomicBool> {
+    ) -> (Arc<std::sync::atomic::AtomicBool>, Arc<std::sync::atomic::AtomicU8>) {
+        let _stale = self.take_transcode();
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let progress = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let mut surfaces = self.lock();
@@ -289,9 +294,17 @@ impl PlaybackAdvancedState {
             tier,
             height,
             cancel: cancel.clone(),
-            progress,
+            progress: progress.clone(),
         });
-        cancel
+        (cancel, progress)
+    }
+
+    /// Whether this token still owns the panel's encode job.
+    pub fn is_current_transcode(&self, token: &Arc<std::sync::atomic::AtomicBool>) -> bool {
+        self.lock()
+            .job
+            .as_ref()
+            .is_some_and(|job| Arc::ptr_eq(&job.cancel, token))
     }
 
     pub fn progress_handle(&self) -> Arc<std::sync::atomic::AtomicU8> {
@@ -304,6 +317,51 @@ impl PlaybackAdvancedState {
 
     pub fn finish_transcode(&self) {
         self.lock().job = None;
+    }
+
+    /// Clear the job only if it is still the one the caller started.
+    ///
+    /// Two switches can overlap: the earlier one is cancelled by the later
+    /// `begin_transcode`, and its fenced task must not erase the newer job's
+    /// panel row on the way out.
+    pub fn finish_transcode_owned(&self, token: &Arc<std::sync::atomic::AtomicBool>) {
+        let mut surfaces = self.lock();
+        if surfaces
+            .job
+            .as_ref()
+            .is_some_and(|job| Arc::ptr_eq(&job.cancel, token))
+        {
+            surfaces.job = None;
+        }
+    }
+
+    /// Cancel and clear the job only if it is still the caller's own.
+    pub fn take_transcode_owned(&self, token: &Arc<std::sync::atomic::AtomicBool>) {
+        let mut surfaces = self.lock();
+        if surfaces
+            .job
+            .as_ref()
+            .is_some_and(|job| Arc::ptr_eq(&job.cancel, token))
+        {
+            if let Some(job) = surfaces.job.take() {
+                job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Take the running job out, cancelling it. A switch that fails anywhere
+    /// after the encode began must not leave a zombie job in the panel: the
+    /// caller either finishes it (on success) or takes and drops it (on any
+    /// error path), so the panel always shows a live or absent encode.
+    pub fn take_transcode(&self) -> bool {
+        let job = self.lock().job.take();
+        match job {
+            Some(job) => {
+                job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Stop the running encode. The job itself sees the flag, kills its child
@@ -659,6 +717,12 @@ impl PlaybackAdvancedState {
     pub fn revoke_share(&self) -> PlaybackAdvancedSnapshot {
         let mut surfaces = self.lock();
         surfaces.shares.revoke();
+        // M25A: an encode of a film the host just stopped sharing must not
+        // keep running. The token stops it; the switch also rechecks consent
+        // after the encode in case this revoke raced the final write.
+        if let Some(job) = surfaces.job.as_ref() {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         Self::snapshot_of(&surfaces)
     }
 
@@ -806,21 +870,65 @@ pub async fn set_playback_quality_tier(
         return Ok(state.set_quality_tier(&context, tier));
     }
     // The encode runs for as long as a film takes, so it is a supervised job
-    // with its own cancel token, not a blocking call on the UI thread.
+    // with its own cancel token, not a blocking call on the UI thread. Every
+    // failure after this point takes the job back out: the panel must never
+    // show an encode that no one can cancel or finish (M25A).
     let consent = state.share_covers(&context);
-    let prepared = runtime.prepare_rendition(tier, consent)?;
-    let cancel = state.begin_transcode(tier, prepared.height);
+    let prepared = match runtime.prepare_rendition(tier, consent) {
+        Ok(prepared) => prepared,
+        Err(error) => return Err(error),
+    };
+    let (cancel, progress) = state.begin_transcode(tier, prepared.height);
     let request = prepared.request.clone();
-    let progress = state.progress_handle();
-    let encoded = tauri::async_runtime::spawn_blocking(move || {
-        let run = crate::media::encode::EncodeRun::start(&request, cancel)?;
+    let encode_token = cancel.clone();
+    let encoded = match tauri::async_runtime::spawn_blocking(move || {
+        let run = crate::media::encode::EncodeRun::start(&request, encode_token)?;
         run.wait(|percent| progress.store(percent, std::sync::atomic::Ordering::Relaxed))
     })
     .await
-    .map_err(|error| format!("MP-ENCODE-204 the encoder task failed: {error}"))?
-    .map_err(|error| error.to_string())?;
-    state.finish_transcode();
-    let switched = runtime.apply_rendition(&prepared, &encoded)?;
+    {
+        Ok(Ok(encoded)) => encoded,
+        Ok(Err(error)) => {
+            state.take_transcode_owned(&cancel);
+            return Err(error.to_string());
+        }
+        Err(error) => {
+            state.take_transcode_owned(&cancel);
+            return Err(format!("MP-ENCODE-204 the encoder task failed: {error}"));
+        }
+    };
+    if !state.is_current_transcode(&cancel) {
+        // A newer switch request superseded this one while it encoded. The
+        // encode is thrown away rather than committed over the newer choice.
+        let _ = std::fs::remove_file(&encoded.path);
+        return Err(
+            "MP-ENCODE-205 this switch was superseded by a newer quality request; \
+             the newer request decides the room's rendition"
+                .to_string(),
+        );
+    }
+    if !state.share_covers(&runtime.advanced_context()) {
+        // Consent was revoked while the encode ran. The rendition of a film
+        // the host no longer shares must never be committed: discard it and
+        // leave the room on the original.
+        let _ = std::fs::remove_file(&encoded.path);
+        state.finish_transcode_owned(&cancel);
+        return Err(
+            "MP-QUALITY-001 sharing was revoked while the rendition was encoding; \
+             the rendition was discarded and the original keeps playing"
+                .to_string(),
+        );
+    }
+    state.finish_transcode_owned(&cancel);
+    let switched = match runtime.apply_rendition(&prepared, &encoded) {
+        Ok(switched) => switched,
+        Err(error) => {
+            // apply_rendition restored the original and withdrew the offer;
+            // nothing is encoding any more, so the panel shows no job.
+            state.finish_transcode_owned(&cancel);
+            return Err(error);
+        }
+    };
     Ok(state.note_rendition_applied(&runtime.advanced_context(), switched))
 }
 
@@ -1335,5 +1443,58 @@ mod tests {
         assert!(!gone.subtitles.active);
         assert_eq!(gone.subtitles.format, None);
         assert_eq!(gone.subtitles.language, None);
+    }
+
+    // M25A: a switch while another encode is running is a superseded
+    // request, not two encoders racing for one panel row. The older token is
+    // cancelled and fenced: it can neither clear the newer job's row nor
+    // commit its own rendition.
+    #[test]
+    fn a_superseded_switch_cancels_the_older_job_and_leaves_the_newer_row_alone() {
+        let state = state();
+        let (older, _) = state.begin_transcode(QualityTier::P480, 480);
+        let (newer, _) = state.begin_transcode(QualityTier::P720, 720);
+        assert!(
+            older.load(std::sync::atomic::Ordering::Relaxed),
+            "the superseded encode must receive its cancel token"
+        );
+        assert!(
+            !state.is_current_transcode(&older),
+            "the older switch must see itself fenced out"
+        );
+        assert!(state.is_current_transcode(&newer));
+
+        state.finish_transcode_owned(&older);
+        assert_eq!(
+            state.snapshot().transcode.as_ref().map(|view| view.tier),
+            Some(QualityTier::P720),
+            "the older switch finishing must not erase the newer job"
+        );
+
+        state.finish_transcode_owned(&newer);
+        assert!(state.snapshot().transcode.is_none());
+    }
+
+    #[test]
+    fn a_cancelled_switch_takes_its_own_row_out_of_the_panel() {
+        let state = state();
+        let (token, _) = state.begin_transcode(QualityTier::P480, 480);
+        assert!(state.snapshot().transcode.is_some());
+        state.take_transcode_owned(&token);
+        assert!(state.snapshot().transcode.is_none());
+        assert!(token.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    // M25A: consent revoked while the encode runs stops the encoder at once;
+    // the switch also refuses to commit if the write raced the revoke.
+    #[test]
+    fn revoking_share_cancels_the_running_encode() {
+        let state = state();
+        let (token, _) = state.begin_transcode(QualityTier::P480, 480);
+        state.revoke_share();
+        assert!(
+            token.load(std::sync::atomic::Ordering::Relaxed),
+            "the encoder must see the revocation as a cancel"
+        );
     }
 }
