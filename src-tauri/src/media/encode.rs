@@ -483,20 +483,24 @@ mod tests {
 
     /// Whether the x1.0 realtime budget is decidable on a source:
     /// `Ok(true)` asserts it, `Ok(false)` prints the measurement without an
-    /// assertion (the committed short smoke fixture), and the error names the
-    /// explicitly supplied certification media that is too short to measure
-    /// throughput on. Kept pure so the refusal path is unit-testable without
-    /// spawning avconvert.
+    /// assertion, and the error names the supplied media that is too short to
+    /// measure throughput on. The committed 3 s smoke fixture is the
+    /// documented smoke source, so it stays a printed measurement whether it
+    /// arrives as the default or through `MP_PERF_MEDIA`; any other media
+    /// below the floor is refused, because a certification run must not
+    /// silently skip the assertion it was supplied for. Kept pure so both
+    /// paths are unit-testable without spawning avconvert.
     const ENCODE_THROUGHPUT_FLOOR_MS: u64 = 10_000;
 
     fn encode_budget_decision(
         source_duration_ms: u64,
-        certification_media_supplied: bool,
+        media_supplied: bool,
+        supplied_is_smoke_fixture: bool,
     ) -> Result<bool, String> {
         if source_duration_ms >= ENCODE_THROUGHPUT_FLOOR_MS {
             return Ok(true);
         }
-        if certification_media_supplied {
+        if media_supplied && !supplied_is_smoke_fixture {
             return Err(format!(
                 "MP_PERF_MEDIA is {source_duration_ms} ms, below the \
                  {ENCODE_THROUGHPUT_FLOOR_MS} ms throughput floor: the x1.0 \
@@ -513,14 +517,16 @@ mod tests {
     #[test]
     fn an_explicitly_supplied_short_certification_media_is_refused_not_skipped() {
         // Qualifying sources carry the budget whether supplied or default.
-        assert_eq!(encode_budget_decision(30_000, true), Ok(true));
-        assert_eq!(encode_budget_decision(30_000, false), Ok(true));
+        assert_eq!(encode_budget_decision(30_000, true, false), Ok(true));
+        assert_eq!(encode_budget_decision(30_000, false, false), Ok(true));
         // Exactly at the floor is measurable.
-        assert_eq!(encode_budget_decision(10_000, true), Ok(true));
-        // The committed short smoke fixture stays a printed measurement.
-        assert_eq!(encode_budget_decision(3_000, false), Ok(false));
-        // Explicitly supplied media below the floor must fail the run.
-        let refusal = encode_budget_decision(3_000, true).unwrap_err();
+        assert_eq!(encode_budget_decision(10_000, true, false), Ok(true));
+        // The committed short smoke fixture stays a printed measurement,
+        // whether it is the default source or supplied through MP_PERF_MEDIA.
+        assert_eq!(encode_budget_decision(3_000, false, false), Ok(false));
+        assert_eq!(encode_budget_decision(3_000, true, true), Ok(false));
+        // Any other media below the floor that a run was pointed at fails.
+        let refusal = encode_budget_decision(3_000, true, false).unwrap_err();
         assert!(refusal.contains("MP_PERF_MEDIA"), "{refusal}");
         assert!(refusal.contains("10000"), "{refusal}");
         assert!(refusal.contains("throughput floor"), "{refusal}");
@@ -692,10 +698,11 @@ mod tests {
 
     /// M21B: what a real 1080p → 720p encode costs, measured on this machine.
     ///
-    /// The source is `MP_PERF_MEDIA` when set (the certification media), and
-    /// the committed fixture otherwise. The preset is the one the production
-    /// ladder maps `P720` to; the wall time, output size and measured output
-    /// are printed so the report quotes numbers, not a microbenchmark.
+    /// The source is `MP_PERF_MEDIA` when set (certification media, or the
+    /// committed smoke fixture), and the committed fixture otherwise. The
+    /// preset is the one the production ladder maps `P720` to; the wall time,
+    /// output size and measured output are printed so the report quotes
+    /// numbers, not a microbenchmark.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_real_encode_of_representative_media_reports_its_cost() {
@@ -709,6 +716,17 @@ mod tests {
             .as_deref()
             .map(PathBuf::from)
             .unwrap_or_else(fixture);
+        // Pointing MP_PERF_MEDIA at the committed smoke fixture keeps the
+        // smoke path: it is the same source the default run uses, so its
+        // measurement is printed and never asserted.
+        let supplied_is_smoke_fixture = explicit_media
+            .as_deref()
+            .and_then(|value| {
+                let supplied = PathBuf::from(value).canonicalize().ok()?;
+                let smoke = fixture().canonicalize().ok()?;
+                Some(supplied == smoke)
+            })
+            .unwrap_or(false);
         assert!(source.is_file(), "encode source missing: {source:?}");
         assert_eq!(preset_height(QualityTier::P720), Some(720));
 
@@ -768,15 +786,23 @@ mod tests {
         // setup: the committed 3 s fixture alone takes 2.2-4.2 s of wall time
         // on this machine before any encoding work, so x1.0 on it is decided
         // by spawn cost, not by the encoder. Sources of 10 s or more carry
-        // the budget. Explicitly supplied certification media that is itself
-        // below that floor fails the run instead of silently skipping the
-        // assertion it was supplied for; the short smoke fixture still prints
+        // the budget. Any other media below that floor that a run points
+        // MP_PERF_MEDIA at fails instead of silently skipping the assertion
+        // it was supplied for; the committed short smoke fixture still prints
         // its measurement and must preserve the timeline, height and audio.
-        match encode_budget_decision(source_probe.duration_ms, explicit_media.is_some()) {
+        match encode_budget_decision(
+            source_probe.duration_ms,
+            explicit_media.is_some(),
+            supplied_is_smoke_fixture,
+        ) {
             Err(refusal) => panic!("{refusal}"),
             Ok(true) => assert!(
                 realtime_factor >= 1.0,
                 "the encoder ran at x{realtime_factor:.2} realtime; a rendition that takes longer than the film is not a background job"
+            ),
+            Ok(false) if supplied_is_smoke_fixture => eprintln!(
+                "ENCODE: MP_PERF_MEDIA names the committed {} ms smoke fixture; measurement printed, x1.0 budget not asserted (supply at least 10 s of media to certify)",
+                source_probe.duration_ms
             ),
             Ok(false) => eprintln!(
                 "ENCODE: {} ms smoke fixture is below the 10 s throughput floor; measurement printed, budget not asserted",
