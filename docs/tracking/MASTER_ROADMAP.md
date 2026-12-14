@@ -81,6 +81,14 @@ superficially wired or unverified; it is not a rewrite and not an expansion.
 | **M21A** | Real installed application and multi-device acceptance | BLOCKED (physical rows) | `docs/M21A_REPORT.md`; frozen `.app` verified, every two-device/browser row recorded BLOCKED |
 | **M21B** | Whole-application performance certification and final security review | DONE (software pixel path) | `docs/M21B_REPORT.md`; budgets asserted, 180-minute soak row |
 | **M22A** | Release-candidate closure: artifact, integrity, notices, docs, git | DONE, with named external blockers | `docs/M22A_REPORT.md` |
+| **M23A** | Audit reconciliation and runtime repairs (cancel playback, key-store isolation) | DONE (automated) | `docs/M23A_REPORT.md` |
+| **M23B** | Production dependency audit and report-inspection gate | DONE | `docs/M23B_REPORT.md` |
+| **M24A** | Encode certification: smoke vs certification separated, 30 s 1080p release gate | DONE | `docs/M24A_REPORT.md`; no-exemption rule restored (`3bb4705`) |
+| **M24B** | Schedule edit/delete convergence, phone retry idempotency | AUTOMATED-ONLY | `docs/M24B_REPORT.md`; R-205/R-206 |
+| **M25A** | Advanced playback transactions: commit acks, token-owned encodes, consent recheck | DONE (automated) | `docs/M25A_REPORT.md`; MP-140–142 fixed |
+| **M25B** | Browser matrix, Safari and provider compatibility review | DONE for source/gate; matrix execution BLOCKED on an authorized CI runner (MP-084) | `docs/M25B_REPORT.md` |
+| **M26A** | Final performance certification and whole-application regression audit | DONE; 1080p30 gate 30.0/30 fps, 4K/A-V blocked rows named | `docs/M26A_REPORT.md` |
+| **M26B** | Final verified build and release closure: candidate at `6532516f028f`, signed manifest, reconciliation, per-surface verdicts | DONE for build/integrity; CI, Windows, signing custody and owner acceptance BLOCKED on owner resources | `docs/M26B_REPORT.md` |
 
 Items that remain owner decisions or physical gaps are not closed by this
 cycle: MP-011 (telemetry control), MP-013 (Provider Shared sign-off), MP-020 /
