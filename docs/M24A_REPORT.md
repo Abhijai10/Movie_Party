@@ -71,10 +71,22 @@ transition only fires on playlist end (`m3_m4_e2e` green).
    `state.transfer` without a room-generation check. `join_party` and
    `leave_party` already aborted it; creating now does the same. `s14` pins it.
 3. **MP-135 (Low) — encode cost test measured process startup.** The x1.0
-   budget now applies to sources of 10 s or more and to `MP_PERF_MEDIA`; the
-   3 s fixture still prints its measurement and asserts timeline, height and
-   audio. Standalone `avconvert` on that fixture takes 2.2-4.2 s before it
-   encodes anything. No product code changed.
+   budget now applies to sources of 10 s or more; the 3 s fixture (the test's
+   default source, `MP_PERF_MEDIA` unset) is a smoke run that still prints its
+   measurement and asserts timeline, height and audio. Standalone `avconvert`
+   on that fixture takes 2.2-4.2 s before it encodes anything. No product code
+   changed.
+
+   Follow-up (same day): the first fix let a committed fixture supplied
+   through `MP_PERF_MEDIA` keep the smoke path. That broadened the exemption
+   off the repository — a too-short certification input went green without
+   asserting the budget. Restored: smoke is exactly the default fixture with
+   `MP_PERF_MEDIA` unset; every explicitly supplied source below the 10 s
+   floor is refused, including committed fixtures and copies of them.
+   `an_explicitly_supplied_short_certification_media_is_refused_not_skipped`
+   pins the three modes. The 30 s 1080p certification evidence on this
+   contract stands at `abb8b9c`: 1920x1080 30 s -> 1280x720, wall 10.98 s,
+   x2.74 realtime, exit 0 (release build, quiet machine).
 
 ## Edge-case matrix
 
