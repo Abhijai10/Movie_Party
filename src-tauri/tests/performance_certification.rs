@@ -25,8 +25,10 @@
 //!
 //! Media is supplied with `MP_PERF_MEDIA` (generate one with
 //! `./scripts/make-test-media-macos.sh /tmp/hd.mp4 30 --width 1920 --height 1080
-//! --with-audio --bitrate 10000000`). Without it the committed 320x240 fixture
-//! is measured, which keeps the test self-contained but is not representative.
+//! --with-audio --bitrate 10000000`). Without it the representative-media test
+//! prints `PERF[certification] skipped` and asserts nothing: certification is
+//! opt-in by media, so a run that has to count as evidence must name its
+//! source and quote that prerequisite line with the numbers.
 //!
 //! The multi-hour session is `sustained_playback_is_bounded` (`#[ignore]`,
 //! started explicitly): `MP_PERF_SOAK_MINUTES=180 cargo test --test
