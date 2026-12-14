@@ -3,14 +3,16 @@
 Private desktop cinema app for synchronized local media and provider playback.
 
 Movie Party V1 is governed by the locked specifications in `docs/core_docs/`. The
-current release candidate is `0.9.9` (M22A); what is verified, partial, blocked or
-unsupported at that commit — and the release verdict for each surface — is
-`docs/M22A_REPORT.md`.
+current release candidate is `0.9.9` built at `6532516f028f` (M26B); what is
+verified, partial, blocked or unsupported at that commit — and the release verdict
+for each surface — is `docs/M26B_REPORT.md`. The previous M22A/M24A archives stay
+preserved and checksum-verified in `dist/rc/`.
 
 ## Install (beta)
 
-- **macOS (Apple Silicon)** — the `.dmg` from the latest release, or for the M22A
-  candidate the `Movie Party.app` zip: unzip it into `/Applications`. The build is
+- **macOS (Apple Silicon)** — the `.dmg` from the latest release, or for the M26B
+  candidate (`dist/rc/m26b/Movie-Party-0.9.9-macos-aarch64-m26b.app.zip` on the
+  build machine) the `Movie Party.app` zip: unzip it into `/Applications`. The build is
   ad-hoc signed and **not notarized**, so the first launch asks you to confirm
   (right-click → Open). Never disable Gatekeeper to run any app.
 - **Windows 10/11 x64** — the `-setup.exe` (per-user install), unsigned; check the

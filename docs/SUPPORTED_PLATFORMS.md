@@ -2,14 +2,15 @@
 
 What a release actually runs on today, and what has only been built. Anything not
 listed here is unsupported — not "probably fine". The final release matrix with
-per-surface verdicts is `docs/M22A_REPORT.md`.
+per-surface verdicts are `docs/M22A_REPORT.md` (first RC) and `docs/M26B_REPORT.md`
+(final build at `6532516f028f`, per-surface verdicts).
 
 ## Operating systems
 
 | Platform | Artifact | Status | Evidence |
 | --- | --- | --- | --- |
-| macOS 13+ (Apple Silicon) | `Movie Party.app` (zipped) and, from CI, `Movie Party_<version>_aarch64.dmg` | **Supported and built at the M22A commit** — ad-hoc signed, not notarized; Intel Macs are not supported (no `x86_64` runtime is staged) | M22A RC build: bundle, resources, embedded SHA, codesign and media surface inspected; see `docs/M22A_REPORT.md` |
-| Windows 10/11 x64 | `Movie Party_<version>_x64-setup.exe` (NSIS, per-user install) | **Built by CI only, never exercised** — the M22A commit has no Windows artifact because this machine is macOS-only and the workflow dispatch token is absent | `build.yml`, `rc-build.yml`; no local evidence |
+| macOS 13+ (Apple Silicon) | `Movie Party.app` (zipped) and, from CI, `Movie Party_<version>_aarch64.dmg` | **Supported and built at the final M26B commit `6532516f028f`** — ad-hoc signed, not notarized; Intel Macs are not supported (no `x86_64` runtime is staged) | M26B candidate `dist/rc/m26b/` (signed manifest, SHA-256, embedded SHA, plist, codesign and resources inspected); earlier RCs preserved in `dist/rc/` and `dist/rc/m24a/`; see `docs/M26B_REPORT.md` |
+| Windows 10/11 x64 | `Movie Party_<version>_x64-setup.exe` (NSIS, per-user install) | **Built by CI only, never exercised** — neither the M22A nor the final M26B commit has a Windows artifact because this machine is macOS-only and the workflow dispatch token is absent | `build.yml`, `rc-build.yml`; no local evidence |
 | Linux | none | Not supported | — |
 
 Both artifacts are **unsigned** in the trust-chain sense: macOS builds are ad-hoc

@@ -1,9 +1,10 @@
-# Known limitations (V1 release candidate, M22A)
+# Known limitations (V1 release candidate, M22A; final build M26B)
 
 Written for the person deciding whether to hand this build to a beta tester. Each
 line is a limitation we can point at in the code or in the tracking documents — not
 a bug list, and not a promise that it will be fixed in V1. The release decision and
-per-surface verdicts are in `docs/M22A_REPORT.md`.
+per-surface verdicts are in `docs/M26B_REPORT.md` (final build at `6532516f028f`);
+`docs/M22A_REPORT.md` remains the first RC's record.
 
 ## Distribution and update
 
