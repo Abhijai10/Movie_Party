@@ -481,6 +481,52 @@ mod tests {
         dir
     }
 
+    /// Whether the x1.0 realtime budget is decidable on a source:
+    /// `Ok(true)` asserts it, `Ok(false)` prints the measurement without an
+    /// assertion (the committed short smoke fixture), and the error names the
+    /// explicitly supplied certification media that is too short to measure
+    /// throughput on. Kept pure so the refusal path is unit-testable without
+    /// spawning avconvert.
+    const ENCODE_THROUGHPUT_FLOOR_MS: u64 = 10_000;
+
+    fn encode_budget_decision(
+        source_duration_ms: u64,
+        certification_media_supplied: bool,
+    ) -> Result<bool, String> {
+        if source_duration_ms >= ENCODE_THROUGHPUT_FLOOR_MS {
+            return Ok(true);
+        }
+        if certification_media_supplied {
+            return Err(format!(
+                "MP_PERF_MEDIA is {source_duration_ms} ms, below the \
+                 {ENCODE_THROUGHPUT_FLOOR_MS} ms throughput floor: the x1.0 \
+                 realtime budget cannot be measured on it, and a certification \
+                 run must not silently skip the assertion it was supplied for. \
+                 Supply at least 10 s of media, e.g. \
+                 swift scripts/make-test-media-macos.swift /tmp/hd-1080p-30s.mp4 30 \
+                 --width 1920 --height 1080 --with-audio"
+            ));
+        }
+        Ok(false)
+    }
+
+    #[test]
+    fn an_explicitly_supplied_short_certification_media_is_refused_not_skipped() {
+        // Qualifying sources carry the budget whether supplied or default.
+        assert_eq!(encode_budget_decision(30_000, true), Ok(true));
+        assert_eq!(encode_budget_decision(30_000, false), Ok(true));
+        // Exactly at the floor is measurable.
+        assert_eq!(encode_budget_decision(10_000, true), Ok(true));
+        // The committed short smoke fixture stays a printed measurement.
+        assert_eq!(encode_budget_decision(3_000, false), Ok(false));
+        // Explicitly supplied media below the floor must fail the run.
+        let refusal = encode_budget_decision(3_000, true).unwrap_err();
+        assert!(refusal.contains("MP_PERF_MEDIA"), "{refusal}");
+        assert!(refusal.contains("10000"), "{refusal}");
+        assert!(refusal.contains("throughput floor"), "{refusal}");
+        assert!(refusal.contains("make-test-media"), "{refusal}");
+    }
+
     #[test]
     fn progress_lines_are_parsed_from_the_encoder() {
         assert_eq!(
@@ -656,9 +702,11 @@ mod tests {
         use crate::media::quality::QualityTier;
         use crate::media::transcode::preset_height;
 
-        let source = std::env::var("MP_PERF_MEDIA")
+        let explicit_media = std::env::var("MP_PERF_MEDIA")
             .ok()
-            .filter(|value| !value.trim().is_empty())
+            .filter(|value| !value.trim().is_empty());
+        let source = explicit_media
+            .as_deref()
             .map(PathBuf::from)
             .unwrap_or_else(fixture);
         assert!(source.is_file(), "encode source missing: {source:?}");
@@ -719,20 +767,21 @@ mod tests {
         // long enough to amortise avconvert's process and export-session
         // setup: the committed 3 s fixture alone takes 2.2-4.2 s of wall time
         // on this machine before any encoding work, so x1.0 on it is decided
-        // by spawn cost, not by the encoder. The certification media
-        // (`MP_PERF_MEDIA`) and any source of 10 s or more carry the budget;
-        // the short fixture still prints its measurement and must preserve
-        // the timeline, height and audio.
-        if source_probe.duration_ms >= 10_000 {
-            assert!(
+        // by spawn cost, not by the encoder. Sources of 10 s or more carry
+        // the budget. Explicitly supplied certification media that is itself
+        // below that floor fails the run instead of silently skipping the
+        // assertion it was supplied for; the short smoke fixture still prints
+        // its measurement and must preserve the timeline, height and audio.
+        match encode_budget_decision(source_probe.duration_ms, explicit_media.is_some()) {
+            Err(refusal) => panic!("{refusal}"),
+            Ok(true) => assert!(
                 realtime_factor >= 1.0,
                 "the encoder ran at x{realtime_factor:.2} realtime; a rendition that takes longer than the film is not a background job"
-            );
-        } else {
-            eprintln!(
-                "ENCODE: {} ms source is below the 10 s throughput floor; measurement printed, budget not asserted",
+            ),
+            Ok(false) => eprintln!(
+                "ENCODE: {} ms smoke fixture is below the 10 s throughput floor; measurement printed, budget not asserted",
                 source_probe.duration_ms
-            );
+            ),
         }
         assert_eq!(encoded.height, 720.min(source_probe.height));
         let duration_delta = encoded.duration_ms as i64 - source_probe.duration_ms as i64;
