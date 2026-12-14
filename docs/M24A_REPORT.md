@@ -84,9 +84,26 @@ transition only fires on playlist end (`m3_m4_e2e` green).
    `MP_PERF_MEDIA` unset; every explicitly supplied source below the 10 s
    floor is refused, including committed fixtures and copies of them.
    `an_explicitly_supplied_short_certification_media_is_refused_not_skipped`
-   pins the three modes. The 30 s 1080p certification evidence on this
-   contract stands at `abb8b9c`: 1920x1080 30 s -> 1280x720, wall 10.98 s,
-   x2.74 realtime, exit 0 (release build, quiet machine).
+   pins the three modes.
+
+   Certification evidence is kept per contract revision. Under the superseded
+   `abb8b9c` contract (fixture exemption, since removed): 1920x1080 30 s ->
+   1280x720, wall 10.98 s, x2.74 realtime, exit 0 (release build, quiet
+   machine). On the corrected no-exemption contract (`65fb1d7`, source
+   identical through `911d74c`), 2026-12-14:
+
+   - 30 s 1080p release gate, `MP_PERF_MEDIA=target/mp-cert-1080p-30s.mp4`:
+     `a_real_encode_of_representative_media_reports_its_cost` ok — 1 passed,
+     0 failed, test wall 8.88 s for the 30 s source (an at-least x3.4
+     realtime bound from runner timing; the x1.0 budget itself is asserted
+     inside the test), exit 0. Release build compiled from the corrected
+     tree. The runner captured the internal measurement print, so the
+     passing x1.0 assertion is the recorded evidence.
+   - Default 3 s smoke, `MP_PERF_MEDIA` unset: `ENCODE: source 320x240
+     3000 ms ... wall 2.73 s (x1.10 realtime)`, reported as "measurement
+     printed, x1.0 budget not asserted" — ok.
+   - `an_explicitly_supplied_short_certification_media_is_refused_not_skipped`
+     — ok. Both targeted tests: 2 passed, 0 failed, exit 0.
 
 ## Edge-case matrix
 
