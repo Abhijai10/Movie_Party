@@ -160,6 +160,14 @@ readings, and `encode.rs` changed afterwards.
   (the worktree has no staged `libmpv.dylib`). The failure families overlap and
   shift between runs, so the parallel-suite flakiness predates M24B; no M24B
   regression was confirmed and no assertion was changed.
+- Deterministic baseline re-run (2026-12-14, later): the same full-suite
+  command at `427a704`, with the harness forced serial (`RUST_TEST_THREADS=1`
+  via the worktree's `.cargo/config.toml`) and the worktree-local environment
+  fixes in place (quoted fake-browser pid path, staged `mpv_runtime` dylibs),
+  passes under a loaded machine — load 12.8 at start — with **1357 passed,
+  0 failed, 15 ignored, exit 0** in 177 s (`baseline-serial-2143.log`). This
+  confirms the parallel-suite failures are execution interference between
+  paced tests, not defects in either revision; no assertion changed.
 - `18d9e8a` fixes the one deterministic failure found: the fake Chrome stand-in
   wrote its pid with unquoted redirection, and the mandated T7 `TMPDIR` contains
   a space, so both launch tests saw an empty pid list. Quoting the path makes
