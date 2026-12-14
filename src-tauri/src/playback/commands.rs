@@ -608,6 +608,15 @@ impl PlaybackAdvancedState {
         Self::snapshot_of(&surfaces)
     }
 
+    /// M26A: the room these surfaces described is over. An encode still running
+    /// belongs to a room nobody is in any more, so it is cancelled and taken out
+    /// of the panel here — otherwise it finished into a detached runtime and the
+    /// quality panel kept advertising a job no room owned.
+    pub fn forget_room(&self) -> PlaybackAdvancedSnapshot {
+        let _cancelled = self.take_transcode();
+        self.forget_media_tracks()
+    }
+
     /// Enter or leave picture-in-picture for the playing surface.
     pub fn set_picture_in_picture(
         &self,
@@ -1495,6 +1504,28 @@ mod tests {
         assert!(
             token.load(std::sync::atomic::Ordering::Relaxed),
             "the encoder must see the revocation as a cancel"
+        );
+    }
+
+    // M26A: ending the room is an abort, not a finish. An encode still running
+    // when the party ends used to be left in the panel and to complete into a
+    // detached runtime; it must be cancelled and taken out instead.
+    #[test]
+    fn leaving_the_room_cancels_a_running_encode_and_takes_its_row_out() {
+        let state = state();
+        let (token, _) = state.begin_transcode(QualityTier::P480, 480);
+        assert!(
+            state.snapshot().transcode.is_some(),
+            "the panel shows the encode while the room owns it"
+        );
+        state.forget_room();
+        assert!(
+            token.load(std::sync::atomic::Ordering::Relaxed),
+            "the encoder must see room teardown as a cancel"
+        );
+        assert!(
+            state.snapshot().transcode.is_none(),
+            "a job from a room that ended must not stay in the panel"
         );
     }
 }

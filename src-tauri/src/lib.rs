@@ -483,7 +483,7 @@ async fn create_local_party(
             start_position_ms,
         )
         .await?;
-    advanced.forget_media_tracks();
+    advanced.forget_room();
     Ok(snapshot)
 }
 
@@ -499,7 +499,7 @@ async fn join_party(
     invite_code: String,
 ) -> Result<app_runtime::AppSnapshot, String> {
     let snapshot = runtime.join_party(invite_code).await?;
-    advanced.forget_media_tracks();
+    advanced.forget_room();
     Ok(snapshot)
 }
 
@@ -630,7 +630,7 @@ fn leave_party(
     advanced: tauri::State<'_, playback::commands::PlaybackAdvancedState>,
 ) -> app_runtime::AppSnapshot {
     let snapshot = runtime.leave_party();
-    advanced.forget_media_tracks();
+    advanced.forget_room();
     snapshot
 }
 
