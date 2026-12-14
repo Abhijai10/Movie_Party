@@ -170,9 +170,40 @@ the read/broadcast path.
   the owner confirm whether that session ever held a provider key; the decision to
   rewrite history stays with the owner. MP-052 stays OPEN for that decision.
 - `cargo audit` (root `Cargo.lock`): no vulnerabilities, 10 yanked-crate warnings
-  (allowed). The JS tree has no `package-lock.json` and pnpm is not on `PATH` in
-  this environment, so the locked JS audit (`pnpm audit --prod`) was not run here;
-  the last recorded clean run is from the M16B audit.
+  (allowed). The JS tree has no `package-lock.json`; it is a pnpm project pinned
+  by `packageManager: pnpm@11.10.0` in `package.json` and `pnpm-lock.yaml`
+  (lockfileVersion 9.0).
+
+### Locked JS production advisory check (M23B follow-up)
+
+This check was recorded as open because pnpm was not on the agent `PATH`. It has
+now been run against the checked-in lockfile, with no install step and no
+lockfile write:
+
+- Revision: `427a704` on `integration/m0a-baseline`. The report was first
+  written at `f626e2e`; no dependency, manifest or lockfile change sits between
+  those commits, so the result applies to the audited tree.
+- Tool: `$HOME/.local/bin/pnpm` 11.10.0, matching `packageManager` in
+  `package.json`, with registry `https://registry.npmjs.org/`.
+- Lockfile: `pnpm-lock.yaml`, sha256
+  `a62f464f4011a7e69c165a06bb78e0af5cdde2e007240b2afa0b3d2f70a2d9e5`, identical
+  before and after the run.
+- Command: `pnpm audit --prod` and `pnpm audit --prod --json`. Exit code 0;
+  stdout `No known vulnerabilities found`.
+- Advisory summary (redacted JSON, no per-package entries because there were
+  none): 0 info, 0 low, 0 moderate, 0 high, 0 critical, across 24 production
+  dependencies (7 direct: `@react-three/fiber`, `@tauri-apps/api`,
+  `framer-motion`, `lucide-react`, `react`, `react-dom`, `three`).
+- Reachability control: a `POST` to
+  `https://registry.npmjs.org/-/npm/v1/security/advisories/bulk` for a pinned
+  known-vulnerable version (`lodash@4.17.11`) returned HTTP 200 with a real
+  advisory, so the clean result is a database answer rather than a blocked
+  network being read as green.
+- Consequence: no advisory was confirmed, so no dependency was changed and the
+  manifest and lockfile stay byte-identical. `--prod` covers runtime
+  dependencies only; dev-dependency advisories are outside this check.
+- Regression evidence on the same revision: `npx vitest run` passed 748 tests in
+  62 files (exit 0).
 
 ## Verification
 
@@ -183,6 +214,7 @@ the read/broadcast path.
 | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` | exit 0, no warnings |
 | `npx vitest run`, `npx tsc --noEmit`, `npx eslint . --max-warnings=0`, `npm run build` | 743 passed, exit 0 on all four |
 | `cargo audit` (root `Cargo.lock`) | 0 vulnerabilities, 10 yanked warnings |
+| `pnpm audit --prod` (lockfile sha256 `a62f46…`, revision `427a704`) | exit 0, `No known vulnerabilities found`; 0 advisories in 24 production dependencies |
 | `gitleaks detect --redact` (525 commits) | 17 hits, all 8-char generic-rule false positives |
 
 Load-sensitive flake, recorded rather than explained away: `real_episode_end_to_end`
