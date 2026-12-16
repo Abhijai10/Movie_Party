@@ -48,3 +48,5 @@ M23A (2026-12-14) re-read this matrix against HEAD and ran no physical row: no
 second device, no Safari build (no Xcode), and the project's Keychain/browser
 rule bars launching the installed app or a browser here. Every row therefore
 stays at its recorded state; nothing was upgraded by inference.
+
+M29A (2026-12-17): no physical row ran. The ten-scenario browser matrix, Safari extension, provider live sessions and two-device rows remain BLOCKED as recorded in `docs/M29A_REPORT.md`; no row was closed or upgraded by inference.

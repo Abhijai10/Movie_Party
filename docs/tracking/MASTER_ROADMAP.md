@@ -97,6 +97,7 @@ superficially wired or unverified; it is not a rewrite and not an expansion.
 | **M26B** | Final verified build and release closure: candidate at `6532516f028f`, signed manifest, reconciliation, per-surface verdicts | DONE for build/integrity; CI, Windows, signing custody and owner acceptance BLOCKED on owner resources | `docs/M26B_REPORT.md` |
 | **M27A** | Main-branch integration closure: branch audit, serialized test config committed, verified public key custody, batch record | DONE for integration on `main`; owner acceptance, CI/Windows artifacts and public-key commit remain owner actions | `docs/M27A_REPORT.md` |
 | **M27B** | Call capture, camera/mic sender and peer-mesh lifecycle hardening; callSession replaceTrack rollback; signaling hygiene | DONE (automated, synthetic WebRTC; physical call and visual check BLOCKED) | `docs/M27B_REPORT.md`; MP-CALL-013/017/018 tests |
+| **M29A** | Browser destination security, MP-084 real-browser matrix hardening, HLS case evaluation/labels, Safari audit, per-provider live validation matrix | BLOCKED (fixes/tests/docs complete; real CI run, Safari build and provider live runs owner-blocked) | `docs/M29A_REPORT.md`; MP-084/085/086 |
 
 Items that remain owner decisions or physical gaps are not closed by this
 cycle: MP-011 (telemetry control), MP-013 (Provider Shared sign-off), MP-020 /
