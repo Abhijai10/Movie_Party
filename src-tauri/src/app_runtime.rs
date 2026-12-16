@@ -6267,6 +6267,9 @@ impl AppRuntime {
                     return;
                 }
                 QuicServerEvent::RenditionPrepare { announcement } => {
+                    if state.host_session.is_some() {
+                        return;
+                    }
                     // M20B: only the room's host names the rendition. The
                     // guest reaches the host over the connection it already
                     // holds, so the fetch runs on its own task; a caller with
@@ -8836,7 +8839,7 @@ impl AppRuntime {
             .map(|transfer| transfer.goodput_bps)
             .unwrap_or(0);
         AdvancedContext {
-            is_host: snapshot.room.role == "Host",
+            is_host: snapshot.room.role.eq_ignore_ascii_case("host"),
             adapter: snapshot.playback.adapter,
             lifecycle: snapshot.playback.lifecycle,
             playing: snapshot.playback.lifecycle == playback::PlaybackLifecycle::Playing,
