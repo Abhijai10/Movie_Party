@@ -7,6 +7,8 @@ import {
   type PeerMesh,
 } from "./peerMesh";
 import type { CallMode } from "./webrtc";
+import type { CameraTierState } from "./callSession";
+import { DEFAULT_CALL_DEVICE_PREFERENCES } from "./mediaDevices";
 
 /**
  * A synthetic WebRTC network: real signalling routing (each mesh sends a
@@ -21,10 +23,40 @@ class FakeTrack {
   enabled = true;
   readyState: "live" | "ended" = "live";
   stopCount = 0;
+  private readonly endedListeners: Array<() => void> = [];
 
   constructor(kind: "audio" | "video") {
     this.kind = kind;
     this.id = `${kind}-${String(FakeTrack.nextId++)}`;
+  }
+
+  addEventListener(
+    type: string,
+    listener: () => void,
+    options?: { once?: boolean },
+  ): void {
+    if (type !== "ended") {
+      return;
+    }
+    const once = Boolean(options?.once);
+    const entry = () => {
+      if (once) {
+        const index = this.endedListeners.indexOf(entry);
+        if (index >= 0) {
+          this.endedListeners.splice(index, 1);
+        }
+      }
+      listener();
+    };
+    this.endedListeners.push(entry);
+  }
+
+  /** M27B: simulate the platform withdrawing the device (permission revoked). */
+  endExternally(): void {
+    this.readyState = "ended";
+    for (const listener of [...this.endedListeners]) {
+      listener();
+    }
   }
 
   stop(): void {
@@ -68,12 +100,19 @@ class FakeSender {
   parameters: { encodings: Array<{ maxBitrate?: number; scaleResolutionDownBy?: number }> } = {
     encodings: [{}],
   };
+  /** M27B: injected to prove a failed replacement surfaces, never swallows. */
+  replaceTrackFailure: Error | null = null;
+  replaceTrackCalls: Array<FakeTrack | null> = [];
 
   constructor(track: FakeTrack) {
     this.track = track;
   }
 
   replaceTrack(track: FakeTrack | null): Promise<void> {
+    this.replaceTrackCalls.push(track);
+    if (this.replaceTrackFailure) {
+      return Promise.reject(this.replaceTrackFailure);
+    }
     this.track = track;
     return Promise.resolve();
   }
@@ -114,8 +153,10 @@ class FakePeerConnection {
     FakePeerConnection.instances.push(this);
   }
 
-  addTrack(track: FakeTrack): void {
-    this.senders.push(new FakeSender(track));
+  addTrack(track: FakeTrack): FakeSender {
+    const sender = new FakeSender(track);
+    this.senders.push(sender);
+    return sender;
   }
 
   getSenders(): FakeSender[] {
@@ -156,6 +197,16 @@ class FakePeerConnection {
   }
 
   addIceCandidate(candidate: unknown): Promise<void> {
+    // Faithful ordering: a browser rejects candidates before its remote
+    // description exists, so the mesh must hold them until the SDP lands.
+    if (this.closed) {
+      return Promise.reject(new Error("InvalidStateError: connection closed"));
+    }
+    if (this.remoteDescription === null) {
+      return Promise.reject(
+        new Error("InvalidStateError: remote description is not set"),
+      );
+    }
     this.appliedCandidates.push(candidate);
     return Promise.resolve();
   }
@@ -599,6 +650,430 @@ describe("M19C group call mesh", () => {
     // 0.5 s of encode across a 2 s window is a quarter of one core.
     expect(stats?.encodeUtilization).toBeCloseTo(0.25);
     expect(stats?.packetsLost).toBe(3);
+  });
+});
+
+describe("M27B — capture ownership, sender identity and signaling hygiene", () => {
+  beforeEach(() => {
+    FakePeerConnection.instances = [];
+    FakePeerConnection.nextId = 1;
+    FakeTrack.nextId = 1;
+    createConnection.mockClear();
+    acquireMedia.mockReset();
+    stopStream.mockClear();
+    clock = 1;
+    vi.stubGlobal("MediaStream", FakeStream);
+    acquireMedia.mockImplementation(() =>
+      Promise.resolve({
+        stream: localStream("both") as unknown as MediaStream,
+        usedRealMedia: true,
+        errorCode: null,
+        deviceFallback: false,
+      }),
+    );
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.clearAllMocks();
+  });
+
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((never) => {
+      resolve = never;
+    });
+    return { promise, resolve };
+  }
+
+  const tier = (enabled: boolean): CameraTierState => ({
+    enabled,
+    tier: "B",
+    width: 1280,
+    height: 720,
+    fps: 30,
+    targetBitrateBps: 2_500_000,
+  });
+
+  const acquisition = (stream: FakeStream) => ({
+    stream: stream as unknown as MediaStream,
+    usedRealMedia: true,
+    errorCode: null,
+    deviceFallback: false,
+  });
+
+  it("an acquisition that resolves after close() is discarded and stopped", async () => {
+    const mesh = await startPeerMesh({
+      selfId: "device-host",
+      role: "HOST",
+      mode: "VIDEO_VOICE",
+      cameraEnabled: true,
+      microphoneEnabled: true,
+      onSignal: () => undefined,
+    });
+    const pending = deferred<ReturnType<typeof acquisition>>();
+    acquireMedia.mockImplementationOnce(() => pending.promise as never);
+    const swap = mesh.setPreferences({ ...DEFAULT_CALL_DEVICE_PREFERENCES });
+    mesh.close();
+    const late = localStream("both");
+    pending.resolve(acquisition(late));
+    await swap;
+    await settle();
+    // The late acquisition must never install and never leak: every track it
+    // obtained was stopped, and the local stream is still the closed one.
+    expect(late.getTracks().every((track) => track.stopCount >= 1)).toBe(true);
+    expect(mesh.localStream.getTracks()).not.toContain(late.getTracks()[0]);
+  });
+
+  it("two racing device swaps: the obsolete acquisition is stopped, the newer wins", async () => {
+    const call = await startCall([
+      { id: "device-host", role: "HOST" },
+      { id: "device-a", role: "GUEST" },
+    ]);
+    const host = required(call.meshes.get("device-host"), "host mesh");
+    const first = deferred<ReturnType<typeof acquisition>>();
+    const second = deferred<ReturnType<typeof acquisition>>();
+    acquireMedia.mockImplementationOnce(() => first.promise as never);
+    acquireMedia.mockImplementationOnce(() => second.promise as never);
+    const swapA = host.setPreferences({ ...DEFAULT_CALL_DEVICE_PREFERENCES });
+    const swapB = host.setPreferences({ ...DEFAULT_CALL_DEVICE_PREFERENCES });
+    const streamB = localStream("both");
+    second.resolve(acquisition(streamB));
+    await swapB;
+    await settle();
+    const streamA = localStream("both");
+    first.resolve(acquisition(streamA));
+    await swapA;
+    await settle();
+    // B installed; A arrived after a newer generation and was thrown away.
+    expect(
+      streamA.getTracks().every((track) => track.stopCount >= 1),
+    ).toBe(true);
+    expect(streamB.getTracks().every((track) => track.stopCount === 0)).toBe(true);
+    expect(host.localStream.getTracks()).toEqual(streamB.getTracks());
+  });
+
+  it("a device swap installs the new tracks on the existing senders of every pair", async () => {
+    const call = await startCall([
+      { id: "device-host", role: "HOST" },
+      { id: "device-a", role: "GUEST" },
+      { id: "device-b", role: "GUEST" },
+    ]);
+    const host = required(call.meshes.get("device-host"), "host mesh");
+    const hostConnections = FakePeerConnection.instances.filter((pc) =>
+      pc.appliedDescriptions.includes("local:offer"),
+    );
+    const sendersBefore = hostConnections.map((pc) => pc.senders);
+    await host.setPreferences({ ...DEFAULT_CALL_DEVICE_PREFERENCES });
+    await settle();
+    // Same sender objects, new track objects: a swap never adds senders.
+    for (const [index, pc] of hostConnections.entries()) {
+      expect(pc.senders).toBe(sendersBefore[index]);
+      expect(new Set(pc.senders.map((sender) => sender.track?.id)).size).toBe(2);
+    }
+  });
+
+  it("a failed replaceTrack surfaces as MP-CALL-017 instead of a silent swap", async () => {
+    const call = await startCall([
+      { id: "device-host", role: "HOST" },
+      { id: "device-a", role: "GUEST" },
+    ]);
+    for (const pc of FakePeerConnection.instances) {
+      for (const sender of pc.senders) {
+        sender.replaceTrackFailure = new Error("replaceTrack refused");
+      }
+    }
+    const host = required(call.meshes.get("device-host"), "host mesh");
+    await host.setPreferences({ ...DEFAULT_CALL_DEVICE_PREFERENCES });
+    await settle();
+    const peer = host.peer("device-a");
+    expect(peer?.errorCode).toBe("MP-CALL-017");
+    expect(peer?.diagnostic).toContain("replaceTrack");
+  });
+
+  it("camera release detaches via replaceTrack(null); re-enable reuses the same sender", async () => {
+    const call = await startCall([
+      { id: "device-host", role: "HOST" },
+      { id: "device-a", role: "GUEST" },
+    ]);
+    const host = required(call.meshes.get("device-host"), "host mesh");
+    const pc = required(
+      FakePeerConnection.instances.find((candidate) =>
+        candidate.appliedDescriptions.includes("local:offer"),
+      ),
+      "host pair",
+    );
+    const videoSender = required(
+      pc.senders.find((sender) => sender.track?.kind === "video"),
+      "video sender",
+    );
+    await host.applyCameraTier(tier(false));
+    expect(videoSender.replaceTrackCalls).toContain(null);
+    expect(host.localStream.getVideoTracks()).toHaveLength(0);
+
+    await host.applyCameraTier(tier(true));
+    await settle();
+    // The replacement was attached to the SAME sender, and no extra sender
+    // was added: the audio m-line was never renegotiated.
+    expect(pc.senders).toHaveLength(2);
+    expect(pc.senders).toContain(videoSender);
+    expect(videoSender.track?.kind).toBe("video");
+    expect(videoSender.track?.id).not.toBe("");
+    expect(host.localStream.getVideoTracks()).toHaveLength(1);
+  });
+
+  it("voice-only mode strips any video the acquisition returned and ignores camera toggles", async () => {
+    const mesh = await startPeerMesh({
+      selfId: "device-host",
+      role: "HOST",
+      mode: "VOICE_ONLY",
+      cameraEnabled: true,
+      microphoneEnabled: true,
+      onSignal: () => undefined,
+    });
+    mesh.reconcile([{ deviceId: "device-a", role: "GUEST" }]);
+    await settle();
+    expect(mesh.localStream.getVideoTracks()).toHaveLength(0);
+    for (const pc of FakePeerConnection.instances) {
+      expect(pc.senders.every((sender) => sender.track?.kind === "audio")).toBe(true);
+    }
+    mesh.setCameraEnabled(true);
+    await mesh.applyCameraTier(tier(true));
+    await settle();
+    expect(mesh.localStream.getVideoTracks()).toHaveLength(0);
+    expect(acquireMedia).toHaveBeenCalledTimes(1);
+  });
+
+  it("a voice-only device swap never adds a camera", async () => {
+    const mesh = await startPeerMesh({
+      selfId: "device-host",
+      role: "HOST",
+      mode: "VOICE_ONLY",
+      cameraEnabled: false,
+      microphoneEnabled: true,
+      onSignal: () => undefined,
+    });
+    mesh.reconcile([{ deviceId: "device-a", role: "GUEST" }]);
+    await settle();
+    await mesh.setPreferences({ ...DEFAULT_CALL_DEVICE_PREFERENCES });
+    await settle();
+    expect(mesh.localStream.getVideoTracks()).toHaveLength(0);
+    for (const pc of FakePeerConnection.instances) {
+      expect(pc.senders.every((sender) => sender.track?.kind === "audio")).toBe(true);
+    }
+  });
+
+  it("an aborted signal stops the initial acquisition before any connection opens", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const stream = localStream("both");
+    acquireMedia.mockImplementationOnce(() => Promise.resolve(acquisition(stream)) as never);
+    const mesh = await startPeerMesh({
+      selfId: "device-host",
+      role: "HOST",
+      mode: "VIDEO_VOICE",
+      cameraEnabled: true,
+      microphoneEnabled: true,
+      signal: controller.signal,
+      onSignal: () => undefined,
+    });
+    expect(stream.getTracks().every((track) => track.stopCount >= 1)).toBe(true);
+    expect(mesh.localStream.getTracks()).toHaveLength(0);
+    mesh.reconcile([{ deviceId: "device-a", role: "GUEST" }]);
+    await settle();
+    expect(mesh.peers()).toHaveLength(0);
+  });
+
+  it("an externally ended track revokes capture, detaches senders and blocks restore", async () => {
+    const call = await startCall([
+      { id: "device-host", role: "HOST" },
+      { id: "device-a", role: "GUEST" },
+    ]);
+    const host = required(call.meshes.get("device-host"), "host mesh");
+    const video = required(host.localStream.getVideoTracks()[0], "video track") as unknown as FakeTrack;
+    const hostPc = required(
+      FakePeerConnection.instances.find((pc) => pc.appliedDescriptions.includes("local:offer")),
+      "host pair",
+    );
+    const videoSender = required(
+      hostPc.senders.find((sender) => sender.track?.kind === "video"),
+      "video sender",
+    );
+    video.endExternally();
+    await settle();
+    // The revoked track is gone from the call and detached from the sender.
+    expect(host.localStream.getVideoTracks()).toHaveLength(0);
+    expect(videoSender.track).toBeNull();
+    // Re-enabling the camera must not restore a device the platform withdrew.
+    const acquiresBefore = acquireMedia.mock.calls.length;
+    await host.applyCameraTier(tier(true));
+    await settle();
+    expect(acquireMedia.mock.calls.length).toBe(acquiresBefore);
+    expect(host.localStream.getVideoTracks()).toHaveLength(0);
+  });
+
+  it("repeated renegotiation pokes are rate limited (MP-CALL-013 after the window budget)", async () => {
+    const call = await startCall([
+      { id: "device-host", role: "HOST" },
+      { id: "device-a", role: "GUEST" },
+    ]);
+    const host = required(call.meshes.get("device-host"), "host mesh");
+    const nowSpy = vi.spyOn(performance, "now").mockReturnValue(10_000);
+    for (let index = 0; index < 6; index += 1) {
+      host.applySignal({
+        signalType: "RENEGOTIATE",
+        data: JSON.stringify({ marker: `poke-${String(index)}`, generation: index + 1 }),
+        fromDeviceId: "device-a",
+        createdHostTimeUs: clock++,
+      });
+      await settle();
+    }
+    const peer = host.peer("device-a");
+    expect(peer?.errorCode).toBe("MP-CALL-013");
+    expect(peer?.state).toBe("failed");
+    nowSpy.mockRestore();
+  });
+
+  it("signals arriving before reconciliation are buffered, then applied in order", async () => {
+    const signals: Array<[string, MeshSignal]> = [];
+    const guest = await startPeerMesh({
+      selfId: "device-a",
+      role: "GUEST",
+      mode: "VIDEO_VOICE",
+      cameraEnabled: true,
+      microphoneEnabled: true,
+      onSignal: (to, signal) => {
+        signals.push([to, signal]);
+      },
+    });
+    guest.applySignal({
+      signalType: "ICE",
+      data: JSON.stringify({ candidate: "candidate:1", __mp: { session: "s1", generation: 0 } }),
+      fromDeviceId: "device-host",
+      createdHostTimeUs: clock++,
+    });
+    guest.applySignal({
+      signalType: "OFFER",
+      data: JSON.stringify({ type: "offer", sdp: "offer:pc-1:1", __mp: { session: "s1", generation: 0 } }),
+      fromDeviceId: "device-host",
+      createdHostTimeUs: clock++,
+    });
+    guest.reconcile([
+      { deviceId: "device-a", role: "GUEST" },
+      { deviceId: "device-host", role: "HOST" },
+    ]);
+    await settle();
+    const guestPc = required(FakePeerConnection.instances[0], "guest pair");
+    // The candidate that arrived before the offer was flushed after the
+    // remote description, not rejected as InvalidStateError.
+    expect(guestPc.appliedDescriptions).toContain("remote:offer");
+    expect(guestPc.appliedCandidates).toHaveLength(1);
+    expect(guest.peer("device-host")?.errorCode).toBeNull();
+    expect(signals.some(([, signal]) => signal.signalType === "ANSWER")).toBe(true);
+  });
+
+  it("buffered signals for a member that is never seated are dropped", async () => {
+    const signals: Array<[string, MeshSignal]> = [];
+    const guest = await startPeerMesh({
+      selfId: "device-a",
+      role: "GUEST",
+      mode: "VIDEO_VOICE",
+      cameraEnabled: true,
+      microphoneEnabled: true,
+      onSignal: (to, signal) => {
+        signals.push([to, signal]);
+      },
+    });
+    guest.applySignal({
+      signalType: "OFFER",
+      data: JSON.stringify({ type: "offer", sdp: "offer:pc-1:1" }),
+      fromDeviceId: "device-gone",
+      createdHostTimeUs: clock++,
+    });
+    guest.reconcile([{ deviceId: "device-a", role: "GUEST" }]);
+    await settle();
+    guest.reconcile([
+      { deviceId: "device-a", role: "GUEST" },
+      { deviceId: "device-gone", role: "GUEST" },
+    ]);
+    await settle();
+    // The removed member's stale offer must not come back to life.
+    expect(FakePeerConnection.instances).toHaveLength(1);
+    expect(FakePeerConnection.instances[0]?.appliedDescriptions).not.toContain("remote:offer");
+    expect(signals.filter(([, signal]) => signal.signalType === "ANSWER")).toHaveLength(0);
+  });
+
+  it("an ANSWER with no local offer is ignored, and a duplicate ANSWER is applied once", async () => {
+    const call = await startCall([
+      { id: "device-host", role: "HOST" },
+      { id: "device-a", role: "GUEST" },
+    ]);
+    const hostPc = required(
+      FakePeerConnection.instances.find((pc) => pc.appliedDescriptions.includes("local:offer")),
+      "host pair",
+    );
+    const host = required(call.meshes.get("device-host"), "host mesh");
+    const answersBefore = hostPc.appliedDescriptions.filter((entry) => entry === "remote:answer")
+      .length;
+    host.applySignal({
+      signalType: "ANSWER",
+      data: JSON.stringify({ type: "answer", sdp: "answer:pc-2" }),
+      fromDeviceId: "device-a",
+      createdHostTimeUs: clock++,
+    });
+    await settle();
+    expect(
+      hostPc.appliedDescriptions.filter((entry) => entry === "remote:answer").length,
+    ).toBe(answersBefore);
+    expect(host.peer("device-a")?.errorCode).toBeNull();
+  });
+
+  it("signals from a retired session are ignored after a restart", async () => {
+    const call = await startCall([
+      { id: "device-host", role: "HOST" },
+      { id: "device-a", role: "GUEST" },
+    ]);
+    const guestPc = required(
+      FakePeerConnection.instances.find((pc) => pc.appliedDescriptions.includes("local:answer")),
+      "guest pair",
+    );
+    const guest = required(call.meshes.get("device-a"), "guest mesh");
+    const offersBefore = guestPc.appliedDescriptions.filter((entry) => entry === "remote:offer")
+      .length;
+    const firstOffer = required(
+      call.signals.find(
+        ([from, to, signal]) =>
+          from === "device-host" && to === "device-a" && signal.signalType === "OFFER",
+      ),
+      "host offer",
+    );
+    const retiredSession = (JSON.parse(firstOffer[2].data) as { __mp?: { session?: string } }).__mp
+      ?.session;
+    expect(retiredSession).toBeTruthy();
+    // Restart: the host's new session supersedes the old one.
+    guest.applySignal({
+      signalType: "RENEGOTIATE",
+      data: JSON.stringify({ marker: "restart", generation: 1, session: "host-session-new" }),
+      fromDeviceId: "device-host",
+      createdHostTimeUs: clock++,
+    });
+    await settle();
+    // A late OFFER from the retired session arrives with fresh bytes.
+    guest.applySignal({
+      signalType: "OFFER",
+      data: JSON.stringify({
+        type: "offer",
+        sdp: "offer:pc-1:9",
+        __mp: { session: retiredSession, generation: 0 },
+      }),
+      fromDeviceId: "device-host",
+      createdHostTimeUs: clock++,
+    });
+    await settle();
+    expect(guest.peer("device-host")?.diagnostic).toBe("stale signal ignored");
+    expect(
+      guestPc.appliedDescriptions.filter((entry) => entry === "remote:offer").length,
+    ).toBe(offersBefore);
   });
 });
 
