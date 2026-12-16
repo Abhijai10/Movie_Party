@@ -114,6 +114,168 @@ pub fn next_higher(current: QualityTier, ladder: &[QualityTier]) -> Option<Quali
     })
 }
 
+// ── MP-118: an adaptive switch must buy real bandwidth ──────────────────────
+//
+// A lower-resolution rendition can be *larger* than an efficient original
+// (a 480p encode of a low-bitrate source). A switch asked for as a bandwidth
+// saving is only allowed when the timeline-normalized bitrates prove a real
+// saving; a decode-cost reduction is a separate, manual decision the user
+// sees as such, never silently sold as adaptive.
+
+/// A bandwidth-saving switch must cut at least this share of the bitrate.
+pub const MP_118_MIN_SAVING_PERCENT: f64 = 10.0;
+/// …and at least this many bits per second, so tiny files cannot pass.
+pub const MP_118_MIN_SAVING_BPS: u64 = 250_000;
+/// How long a tier stays rejected after a no-benefit measurement (MP-118).
+pub const EFFECTIVE_RENDITION_REJECTION_TTL_MS: u64 = 10 * 60 * 1000;
+/// Minimum spacing between opposite tier changes, so the ladder cannot
+/// oscillate A↔B faster than this (MP-118).
+pub const TIER_OSCILLATION_COOLDOWN_MS: u64 = 30_000;
+
+/// Why the room asked for a rendition switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SwitchJustification {
+    /// Adaptive policy: the switch must prove a bandwidth saving.
+    BandwidthSaving,
+    /// The host picked a tier to cut decode cost; shown to users as such.
+    ManualDecodeCost,
+}
+
+/// The measured case for (or against) one rendition switch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BenefitAssessment {
+    pub source_bitrate_bps: u64,
+    pub rendition_bitrate_bps: u64,
+    pub saving_bps: u64,
+    pub saving_percent: f64,
+    pub justification: SwitchJustification,
+    /// Set when the switch is allowed for a reason other than bandwidth, so
+    /// the UI can say what the user actually chose.
+    pub user_message: Option<String>,
+}
+
+/// Bits per second a file of `size_bytes` over `duration_ms` actually needs.
+/// `None` when either side is unmeasured: a guess never triggers a switch.
+pub fn normalized_bitrate_bps(size_bytes: u64, duration_ms: u64) -> Option<u64> {
+    if size_bytes == 0 || duration_ms == 0 {
+        return None;
+    }
+    Some(
+        size_bytes
+            .saturating_mul(8)
+            .saturating_mul(1_000)
+            .checked_div(duration_ms)?,
+    )
+}
+
+/// MP-118 gate: is this rendition actually worth switching to?
+pub fn assess_rendition_benefit(
+    source_size_bytes: u64,
+    source_duration_ms: u64,
+    rendition_size_bytes: u64,
+    rendition_duration_ms: u64,
+    justification: SwitchJustification,
+) -> Result<BenefitAssessment, String> {
+    let Some(source_bps) = normalized_bitrate_bps(source_size_bytes, source_duration_ms) else {
+        return Err(
+            "MP-QUALITY-118 the source bitrate is not measured, so no adaptive switch is decided"
+                .to_string(),
+        );
+    };
+    let Some(rendition_bps) = normalized_bitrate_bps(rendition_size_bytes, rendition_duration_ms)
+    else {
+        return Err(
+            "MP-QUALITY-118 the rendition bitrate is not measured, so the switch is refused"
+                .to_string(),
+        );
+    };
+    let mut assessment = BenefitAssessment {
+        source_bitrate_bps: source_bps,
+        rendition_bitrate_bps: rendition_bps,
+        saving_bps: source_bps.saturating_sub(rendition_bps),
+        saving_percent: 0.0,
+        justification,
+        user_message: None,
+    };
+    assessment.saving_percent = if source_bps == 0 {
+        0.0
+    } else {
+        assessment.saving_bps as f64 / source_bps as f64 * 100.0
+    };
+    match justification {
+        SwitchJustification::BandwidthSaving => {
+            let profitable = rendition_bps < source_bps
+                && assessment.saving_percent >= MP_118_MIN_SAVING_PERCENT
+                && assessment.saving_bps >= MP_118_MIN_SAVING_BPS;
+            if !profitable {
+                return Err(format!(
+                    "MP-QUALITY-118 the rendition needs {} bps against the source's {} bps; \
+                     keeping the original saves more than switching",
+                    rendition_bps, source_bps
+                ));
+            }
+            Ok(assessment)
+        }
+        SwitchJustification::ManualDecodeCost => {
+            // A manual tier exists to cut decode cost, never because the room
+            // claimed a bandwidth saving. Say so even when the stream happens
+            // to be lighter or heavier than the original.
+            assessment.user_message = Some(if rendition_bps >= source_bps {
+                "Manual decode-cost reduction: this tier decodes lighter but does not \
+                 save bandwidth"
+                    .to_string()
+            } else {
+                format!(
+                    "Manual decode-cost reduction: chosen by the host; bandwidth also \
+                     drops by {:.0}%",
+                    assessment.saving_percent
+                )
+            });
+            Ok(assessment)
+        }
+    }
+}
+
+/// Room-side memory that keeps a measured-worthless tier from being encoded
+/// again, and keeps the ladder from oscillating between two tiers (MP-118).
+#[derive(Debug, Clone, Default)]
+pub struct RenditionBenefitGuard {
+    rejected_tiers: BTreeMap<QualityTier, u64>,
+    last_change: Option<(QualityTier, QualityTier, u64)>,
+}
+
+impl RenditionBenefitGuard {
+    pub fn record_rejection(&mut self, tier: QualityTier, at_ms: u64) {
+        self.rejected_tiers.insert(tier, at_ms);
+    }
+
+    /// Whether `tier` was measured worthless recently enough to still matter.
+    pub fn is_tier_rejected(&mut self, tier: QualityTier, now_ms: u64) -> bool {
+        self.rejected_tiers.retain(|_rejected, at| {
+            now_ms.saturating_sub(*at) < EFFECTIVE_RENDITION_REJECTION_TTL_MS
+        });
+        self.rejected_tiers.contains_key(&tier)
+    }
+
+    /// Record an applied tier change so an immediate move back to the tier we
+    /// just left counts as oscillation, not as progress.
+    pub fn record_applied(&mut self, from: QualityTier, to: QualityTier, at_ms: u64) {
+        self.last_change = Some((from, to, at_ms));
+    }
+
+    /// Whether `from → to` reverses the previous change inside the cooldown.
+    pub fn is_oscillation(&mut self, from: QualityTier, to: QualityTier, now_ms: u64) -> bool {
+        let Some((previous_from, previous_to, at)) = self.last_change else {
+            return false;
+        };
+        now_ms.saturating_sub(at) < TIER_OSCILLATION_COOLDOWN_MS
+            && previous_from == to
+            && previous_to == from
+    }
+}
+
 /// What the host asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -792,5 +954,125 @@ mod tests {
             .expect("transcode entry");
         assert!(entry.enabled_by_default);
         assert_eq!(entry.evidence.as_ref(), Some(&evidence));
+    }
+
+    #[test]
+    fn mp_118_adaptive_switch_needs_real_measured_bandwidth_saving() {
+        // 100 s source: bytes / 100_000 ms * 8 * 1_000 = bps.
+        let duration_ms = 100_000;
+        let source_bytes = 30_000_000u64; // 2_400_000 bps
+        let source_bps = normalized_bitrate_bps(source_bytes, duration_ms).unwrap();
+        assert_eq!(source_bps, 2_400_000);
+
+        // Same source duration, 80% of the bytes: 20% saved, accepted.
+        let accepted = assess_rendition_benefit(
+            source_bytes,
+            duration_ms,
+            source_bytes * 8 / 10,
+            duration_ms,
+            SwitchJustification::BandwidthSaving,
+        )
+        .expect("a 20% saving is profitable");
+        assert_eq!(accepted.saving_percent, 20.0);
+        assert!(accepted.saving_bps >= MP_118_MIN_SAVING_BPS);
+        assert!(accepted.user_message.is_none());
+
+        // A lower-resolution rendition that is *larger* than the efficient
+        // original must be rejected for bandwidth.
+        let larger = assess_rendition_benefit(
+            source_bytes,
+            duration_ms,
+            source_bytes * 12 / 10,
+            duration_ms,
+            SwitchJustification::BandwidthSaving,
+        );
+        assert!(larger.unwrap_err().starts_with("MP-QUALITY-118"));
+
+        // 5% saving fails the percentage threshold even though it clears the
+        // absolute floor on this large source.
+        let source_hd = 100_000_000u64; // 8_000_000 bps
+        let too_small_percent = assess_rendition_benefit(
+            source_hd,
+            duration_ms,
+            source_hd * 95 / 100,
+            duration_ms,
+            SwitchJustification::BandwidthSaving,
+        );
+        assert!(too_small_percent.unwrap_err().contains("MP-QUALITY-118"));
+
+        // Exactly the percentage but below the absolute bps floor must fail.
+        // Pick source bps so 10% = 240_000 < 250_000.
+        let floor_fail = assess_rendition_benefit(
+            source_bytes,
+            duration_ms,
+            source_bytes * 90 / 100,
+            duration_ms,
+            SwitchJustification::BandwidthSaving,
+        );
+        assert!(floor_fail.unwrap_err().contains("MP-QUALITY-118"));
+
+        // Unmeasured duration can never justify a bandwidth switch.
+        assert!(assess_rendition_benefit(
+            source_bytes,
+            0,
+            source_bytes * 8 / 10,
+            duration_ms,
+            SwitchJustification::BandwidthSaving,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn mp_118_manual_decode_cost_is_allowed_but_never_claims_a_bandwidth_win() {
+        let duration_ms = 100_000;
+        let source_bytes = 30_000_000u64;
+        let heavier = assess_rendition_benefit(
+            source_bytes,
+            duration_ms,
+            source_bytes * 11 / 10,
+            duration_ms,
+            SwitchJustification::ManualDecodeCost,
+        )
+        .expect("manual decode-cost reduction is allowed");
+        let message = heavier.user_message.expect("explicit user semantics");
+        assert!(message.contains("Manual decode-cost reduction"));
+        assert!(message.contains("does not save bandwidth"));
+
+        let lighter = assess_rendition_benefit(
+            source_bytes,
+            duration_ms,
+            source_bytes * 7 / 10,
+            duration_ms,
+            SwitchJustification::ManualDecodeCost,
+        )
+        .expect("manual decode-cost reduction is allowed");
+        let message = lighter.user_message.expect("explicit user semantics");
+        assert!(message.contains("Manual decode-cost reduction"));
+        assert!(message.contains("chosen by the host"));
+    }
+
+    #[test]
+    fn mp_118_guard_remembers_ineffective_tiers_and_stops_oscillation() {
+        let mut guard = RenditionBenefitGuard::default();
+        assert!(!guard.is_tier_rejected(QualityTier::P480, 1_000));
+        guard.record_rejection(QualityTier::P480, 1_000);
+        assert!(guard.is_tier_rejected(QualityTier::P480, 1_000 + 1));
+        assert!(guard.is_tier_rejected(
+            QualityTier::P480,
+            1_000 + EFFECTIVE_RENDITION_REJECTION_TTL_MS - 1
+        ));
+        assert!(!guard.is_tier_rejected(
+            QualityTier::P480,
+            1_000 + EFFECTIVE_RENDITION_REJECTION_TTL_MS
+        ));
+
+        guard.record_applied(QualityTier::Original, QualityTier::P720, 5_000);
+        assert!(guard.is_oscillation(QualityTier::P720, QualityTier::Original, 5_000 + 1));
+        assert!(!guard.is_oscillation(
+            QualityTier::P720,
+            QualityTier::Original,
+            5_000 + TIER_OSCILLATION_COOLDOWN_MS
+        ));
+        assert!(!guard.is_oscillation(QualityTier::P720, QualityTier::P480, 5_000 + 1));
     }
 }

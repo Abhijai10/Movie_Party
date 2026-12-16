@@ -879,14 +879,21 @@ pub async fn set_playback_quality_tier(
     drain_runtime_quality(&state, &runtime);
     let context = runtime.advanced_context();
     if tier == QualityTier::Original {
+        runtime.note_original_tier_selected();
         return Ok(state.set_quality_tier(&context, tier));
     }
+    let justification = match state.lock().playback.quality().mode() {
+        crate::media::quality::QualityMode::Adaptive => {
+            crate::media::quality::SwitchJustification::BandwidthSaving
+        }
+        _ => crate::media::quality::SwitchJustification::ManualDecodeCost,
+    };
     // The encode runs for as long as a film takes, so it is a supervised job
     // with its own cancel token, not a blocking call on the UI thread. Every
     // failure after this point takes the job back out: the panel must never
     // show an encode that no one can cancel or finish (M25A).
     let consent = state.share_covers(&context);
-    let prepared = match runtime.prepare_rendition(tier, consent) {
+    let prepared = match runtime.prepare_rendition(tier, consent, justification) {
         Ok(prepared) => prepared,
         Err(error) => return Err(error),
     };
@@ -932,6 +939,21 @@ pub async fn set_playback_quality_tier(
         );
     }
     state.finish_transcode_owned(&cancel);
+    // MP-118: judge the actual encoded file, not the planning estimate. A
+    // rendition that saves no meaningful bandwidth as an adaptive switch is
+    // discarded, recorded so the same tier is not encoded again, and the
+    // original keeps playing. A manually chosen decode-cost tier is allowed
+    // with explicit user-facing semantics.
+    let encoded_size = std::fs::metadata(&encoded.path)
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    if let Err(error) =
+        runtime.check_rendition_benefit(tier, justification, encoded_size, encoded.duration_ms)
+    {
+        let _ = std::fs::remove_file(&encoded.path);
+        state.finish_transcode_owned(&cancel);
+        return Err(error);
+    }
     let switched = match runtime.apply_rendition(&prepared, &encoded) {
         Ok(switched) => switched,
         Err(error) => {
