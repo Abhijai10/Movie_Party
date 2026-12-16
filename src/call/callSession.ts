@@ -352,6 +352,10 @@ export async function startRealCallSession(
   const localStream = media.stream;
   const remoteStream = new MediaStream();
   let closed = false;
+  // Reading both through a call keeps TypeScript from narrowing the
+  // connection state across the awaits below.
+  const isTornDown = (): boolean =>
+    closed || peerConnection.connectionState === "closed";
 
   /**
    * MP-03: the acquired camera/mic tracks are owned by THIS function until the
@@ -655,34 +659,50 @@ export async function startRealCallSession(
         }
         return;
 
-      case "acquire":
+      case "acquire": {
+        const devices = typeof navigator === "undefined" ? undefined : navigator.mediaDevices;
+        if (!devices?.getUserMedia) {
+          return;
+        }
+        let fresh: MediaStream;
         try {
-          const devices = typeof navigator === "undefined" ? undefined : navigator.mediaDevices;
-          if (!devices?.getUserMedia) {
-            return;
+          fresh = await devices.getUserMedia(buildVideoOnlyConstraints(preferences));
+        } catch {
+          // Denied or unavailable — the camera stays off, honestly.
+          return;
+        }
+        const track = fresh.getVideoTracks()[0];
+        // `track === undefined` covers a device that yielded no video; the
+        // session check covers the call ending while the permission prompt
+        // was still open. Either way, release instead of leaking a camera.
+        if (track === undefined || isTornDown()) {
+          for (const opened of fresh.getTracks()) {
+            opened.stop();
           }
-          const fresh = await devices.getUserMedia(buildVideoOnlyConstraints(preferences));
-          const freshVideo = fresh.getVideoTracks();
-          const track = freshVideo[0];
-          // `track === undefined` covers a device that yielded no video; the
-          // connection check covers the call ending while the permission prompt
-          // was still open. Either way, release instead of leaking a camera.
-          if (track === undefined || peerConnection.connectionState === "closed") {
-            for (const opened of fresh.getTracks()) {
-              opened.stop();
-            }
-            return;
-          }
-          localStream.addTrack(track);
+          return;
+        }
+        localStream.addTrack(track);
+        watchForDeviceLoss(track);
+        try {
           if (videoSender) {
             await videoSender.replaceTrack(track);
           } else {
             videoSender = peerConnection.addTrack(track, localStream);
           }
         } catch {
-          // Denied or unavailable — the camera stays off, honestly.
+          // The sender refused the track: never leave a live camera in the
+          // local stream that the peer cannot see. Release it and say so.
+          localStream.removeTrack(track);
+          stopLocalTrack(track);
+          events.onDeviceLost?.("camera");
+          return;
+        }
+        if (isTornDown()) {
+          localStream.removeTrack(track);
+          stopLocalTrack(track);
         }
         return;
+      }
 
       case "release":
         // Off: release the device so the OS indicator goes out.
@@ -726,31 +746,47 @@ export async function startRealCallSession(
         }
         return;
 
-      case "acquire":
+      case "acquire": {
+        const devices = typeof navigator === "undefined" ? undefined : navigator.mediaDevices;
+        if (!devices?.getUserMedia) {
+          return;
+        }
+        let fresh: MediaStream;
         try {
-          const devices = typeof navigator === "undefined" ? undefined : navigator.mediaDevices;
-          if (!devices?.getUserMedia) {
-            return;
+          fresh = await devices.getUserMedia(buildAudioOnlyConstraints(preferences));
+        } catch {
+          // Denied or unavailable — the microphone stays off, honestly.
+          return;
+        }
+        const track = fresh.getAudioTracks()[0];
+        if (track === undefined || isTornDown()) {
+          for (const opened of fresh.getTracks()) {
+            opened.stop();
           }
-          const fresh = await devices.getUserMedia(buildAudioOnlyConstraints(preferences));
-          const track = fresh.getAudioTracks()[0];
-          if (track === undefined || peerConnection.connectionState === "closed") {
-            for (const opened of fresh.getTracks()) {
-              opened.stop();
-            }
-            return;
-          }
-          localStream.addTrack(track);
-          watchForDeviceLoss(track);
+          return;
+        }
+        localStream.addTrack(track);
+        watchForDeviceLoss(track);
+        try {
           if (audioSender) {
             await audioSender.replaceTrack(track);
           } else {
             audioSender = peerConnection.addTrack(track, localStream);
           }
         } catch {
-          // Denied or unavailable — the microphone stays off, honestly.
+          // The sender refused the track: release it rather than leaving a
+          // live microphone attached to nothing, and report the mute.
+          localStream.removeTrack(track);
+          stopLocalTrack(track);
+          events.onDeviceLost?.("microphone");
+          return;
+        }
+        if (isTornDown()) {
+          localStream.removeTrack(track);
+          stopLocalTrack(track);
         }
         return;
+      }
 
       case "release":
         for (const track of localStream.getAudioTracks()) {
@@ -824,10 +860,23 @@ export async function startRealCallSession(
         // used by the next acquire.
         return;
       }
+      let fresh: MediaStream | null = null;
       try {
-        const fresh = await devices.getUserMedia(constraints);
+        fresh = await devices.getUserMedia(constraints);
         const track = trackOf(fresh);
-        if (track === undefined || peerConnection.connectionState === "closed") {
+        if (track === undefined || isTornDown()) {
+          for (const opened of fresh.getTracks()) {
+            opened.stop();
+          }
+          return;
+        }
+        if (sender) {
+          // Attach the replacement BEFORE releasing the working device: a
+          // refused replacement must leave the call with the old capture,
+          // not with none at all.
+          await sender.replaceTrack(track);
+        }
+        if (isTornDown()) {
           for (const opened of fresh.getTracks()) {
             opened.stop();
           }
@@ -839,11 +888,12 @@ export async function startRealCallSession(
         }
         localStream.addTrack(track);
         watchForDeviceLoss(track);
-        if (sender) {
-          await sender.replaceTrack(track);
-        }
       } catch {
-        // The chosen device is gone: keep the working one and report it.
+        // The chosen device is gone or refused: release anything freshly
+        // opened, keep the working capture, and report the failure.
+        for (const opened of fresh?.getTracks() ?? []) {
+          opened.stop();
+        }
         preferences = previous;
         events.onDeviceLost?.(kind);
       }

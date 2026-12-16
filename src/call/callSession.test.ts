@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { isWellFormedSignal, nextPendingSignals, startRealCallSession } from "./callSession";
+import { DEFAULT_CALL_DEVICE_PREFERENCES } from "./mediaDevices";
 
 const offer = (data = '{"type":"offer","sdp":"v=0\\r\\n"}') => ({
   signalType: "OFFER",
@@ -274,12 +275,16 @@ class FakeMediaTrack {
 
 class FakeSender {
   track: FakeMediaTrack | null;
+  replaceTrackFailure: Error | null = null;
 
   constructor(track: FakeMediaTrack | null) {
     this.track = track;
   }
 
   replaceTrack(next: FakeMediaTrack | null): Promise<void> {
+    if (this.replaceTrackFailure) {
+      return Promise.reject(this.replaceTrackFailure);
+    }
     this.track = next;
     return Promise.resolve();
   }
@@ -515,5 +520,68 @@ describe("M8A — toggles release hardware and device loss is honest", () => {
 
     session.close();
     expect(lost).toEqual([]);
+  });
+
+  // M27B: a refused replaceTrack is a real failure, never a silent swap or a
+  // leaked capture device.
+  it("keeps the working camera when a device swap's replaceTrack is refused", async () => {
+    const video = new FakeMediaTrack("video");
+    const audio = new FakeMediaTrack("audio");
+    const freshVideo = new FakeMediaTrack("video");
+    stubCallEnvironment(new FakeMediaStream([video, audio]), new FakeMediaStream([freshVideo]));
+    const lost: string[] = [];
+    const session = await startRealCallSession("HOST", "VIDEO_VOICE", true, true, {
+      onSignal: () => Promise.resolve(),
+      onStatusChange: () => undefined,
+      onDeviceLost: (kind) => lost.push(kind),
+    });
+    (
+      session.peerConnection.getSenders()[0] as unknown as FakeSender
+    ).replaceTrackFailure = new Error("refused");
+
+    await session.applyDevicePreferences({
+      ...DEFAULT_CALL_DEVICE_PREFERENCES,
+      cameraId: "camera-2",
+    });
+
+    expect(video.stopped).toBe(false);
+    expect(session.localStream.getVideoTracks()).toEqual([video]);
+    expect(freshVideo.stopped).toBe(true);
+    expect(session.peerConnection.getSenders()[0]?.track).toBe(video);
+    expect(session.devicePreferences().cameraId).toBe(DEFAULT_CALL_DEVICE_PREFERENCES.cameraId);
+    expect(lost).toEqual(["camera"]);
+    session.close();
+  });
+
+  it("rolls back a re-acquired camera when the sender refuses the replacement", async () => {
+    const video = new FakeMediaTrack("video");
+    const audio = new FakeMediaTrack("audio");
+    const freshVideo = new FakeMediaTrack("video");
+    stubCallEnvironment(new FakeMediaStream([video, audio]), new FakeMediaStream([freshVideo]));
+    const lost: string[] = [];
+    const session = await startRealCallSession("HOST", "VIDEO_VOICE", true, true, {
+      onSignal: () => Promise.resolve(),
+      onStatusChange: () => undefined,
+      onDeviceLost: (kind) => lost.push(kind),
+    });
+    session.setLocalTracksEnabled(false, true);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(video.stopped).toBe(true);
+    (
+      session.peerConnection.getSenders()[0] as unknown as FakeSender
+    ).replaceTrackFailure = new Error("refused");
+
+    session.setLocalTracksEnabled(true, true);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // The fresh camera was stopped and removed: the indicator goes out and
+    // the snapshot stops claiming a camera the peer cannot see.
+    expect(freshVideo.stopped).toBe(true);
+    expect(session.localStream.getVideoTracks()).toHaveLength(0);
+    expect(session.peerConnection.getSenders()[0]?.track).toBe(null);
+    expect(lost).toEqual(["camera"]);
+    session.close();
   });
 });
