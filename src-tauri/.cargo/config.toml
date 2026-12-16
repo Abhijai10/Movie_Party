@@ -1,0 +1,8 @@
+# The paced QUIC loopback tests (media/local_perfect.rs) and the bounded
+# range-server tests starve under full-suite parallelism on a loaded machine
+# and the suite reports load-dependent failures (documented in
+# docs/M24B_REPORT.md and media/local_perfect.rs). Run the libtest harness
+# serially so suite results are deterministic, not load-dependent. Individual
+# tests still exercise concurrency through their own tokio runtimes.
+[env]
+RUST_TEST_THREADS = "1"
