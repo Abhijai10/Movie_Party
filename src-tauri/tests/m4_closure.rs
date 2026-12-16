@@ -733,7 +733,13 @@ async fn schedule_deleted_while_preload_starts_is_not_announced_as_transferring(
     let preload_ms = now_ms + 200;
     let scheduled_ms = now_ms + 3_600_000;
     let id = runtime
-        .create_schedule("room-1", "media-delete", scheduled_ms, preload_ms, "guest-1")
+        .create_schedule(
+            "room-1",
+            "media-delete",
+            scheduled_ms,
+            preload_ms,
+            "guest-1",
+        )
         .expect("create");
 
     runtime.spawn_scheduler_worker_for_test(now_utc_ms(), 60);
@@ -746,7 +752,10 @@ async fn schedule_deleted_while_preload_starts_is_not_announced_as_transferring(
         "the tombstone must stick"
     );
     assert!(
-        db.list_schedules().expect("list").iter().all(|s| s.schedule_id != id),
+        db.list_schedules()
+            .expect("list")
+            .iter()
+            .all(|s| s.schedule_id != id),
         "a deleted schedule must not be offered as live"
     );
     assert_eq!(

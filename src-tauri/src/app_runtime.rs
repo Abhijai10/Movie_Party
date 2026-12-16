@@ -3099,7 +3099,9 @@ impl AppRuntime {
             return Err("MP-SCHEDULE-002 media id must not be empty".to_string());
         }
         if planned_preload_utc_ms > scheduled_start_utc_ms {
-            return Err("MP-SCHEDULE-002 preload deadline must precede scheduled start".to_string());
+            return Err(
+                "MP-SCHEDULE-002 preload deadline must precede scheduled start".to_string(),
+            );
         }
         // Host authority: only a live schedule is editable. The edit is one
         // conditional UPDATE, so a delete or cancel racing this call leaves

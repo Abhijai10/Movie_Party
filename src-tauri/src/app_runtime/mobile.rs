@@ -393,7 +393,9 @@ fn canonical_command_payload(action: MobileAction, command: &CommandRequest) -> 
         MobileAction::Pause => json!(["pause"]).to_string(),
         MobileAction::Seek => json!([
             "seek",
-            command.delta_ms.clamp(-MAX_SEEK_DELTA_MS, MAX_SEEK_DELTA_MS)
+            command
+                .delta_ms
+                .clamp(-MAX_SEEK_DELTA_MS, MAX_SEEK_DELTA_MS)
         ])
         .to_string(),
         MobileAction::Chat => json!(["chat", command.text.trim()]).to_string(),
@@ -1109,13 +1111,9 @@ impl AppRuntime {
     }
 
     fn prune_completed_commands(state: &mut AppRuntimeState, now: Instant) {
-        state
-            .mobile
-            .applied_commands
-            .retain(|_, record| {
-                record.in_flight
-                    || now.saturating_duration_since(record.at) < COMMAND_DEDUP_TTL
-            });
+        state.mobile.applied_commands.retain(|_, record| {
+            record.in_flight || now.saturating_duration_since(record.at) < COMMAND_DEDUP_TTL
+        });
         while state.mobile.applied_commands.len() >= APPLIED_COMMANDS_CAP {
             let oldest = state
                 .mobile
@@ -1149,13 +1147,11 @@ impl AppRuntime {
         loop {
             let now = Instant::now();
             Self::prune_completed_commands(&mut state, now);
-            let existing = state.mobile.applied_commands.get(key).map(|record| {
-                (
-                    record.payload.clone(),
-                    record.generation,
-                    record.in_flight,
-                )
-            });
+            let existing = state
+                .mobile
+                .applied_commands
+                .get(key)
+                .map(|record| (record.payload.clone(), record.generation, record.in_flight));
             match existing {
                 Some((stored_payload, _, _)) if stored_payload != payload => {
                     return Err(MobileError::with_message(
@@ -1324,8 +1320,7 @@ impl AppRuntime {
             .ok_or_else(|| MobileError::new(ErrorCode::Unauthorized))?;
         // An expired token must not spend a grant (or read an earlier cached
         // response) even if expiry crossed between authentication and here.
-        if wall_now_ms().saturating_sub(current.last_seen_at_ms) >= DEVICE_IDLE.as_millis() as i64
-        {
+        if wall_now_ms().saturating_sub(current.last_seen_at_ms) >= DEVICE_IDLE.as_millis() as i64 {
             let gate = self.lock_mobile_commit_gate();
             bump_device_grant(&mut self.lock(), &device.device_id, true);
             drop(gate);
@@ -3033,7 +3028,10 @@ mod tests {
         assert_eq!(runtime.snapshot().player.position_ms, 0);
 
         let (status, body) = call(port, "POST", "/api/command", Some(&token), Some(&original));
-        assert_eq!(status, 200, "the original retry is still a duplicate: {body}");
+        assert_eq!(
+            status, 200,
+            "the original retry is still a duplicate: {body}"
+        );
         let chat = runtime.snapshot().chat;
         assert_eq!(
             chat.iter()
@@ -3097,7 +3095,10 @@ mod tests {
         let (status, response) = call(port, "GET", "/api/state", Some(&token), None);
         assert_eq!(status, 200, "{response}");
         let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&body));
-        assert_eq!(status, 200, "the restored grant can still read the room: {response}");
+        assert_eq!(
+            status, 200,
+            "the restored grant can still read the room: {response}"
+        );
 
         runtime.mobile_revoke_device(&device_id).expect("revoke");
         let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&body));
@@ -3202,7 +3203,8 @@ mod tests {
             "a tombstone is hidden from list_schedules"
         );
         // A stale update must not resurrect the tombstone.
-        db.update_schedule_status("sched-del", "Planned").expect("stale update");
+        db.update_schedule_status("sched-del", "Planned")
+            .expect("stale update");
         assert!(
             db.list_schedules()
                 .expect("read")
@@ -3210,13 +3212,16 @@ mod tests {
                 .all(|s| s.schedule_id != "sched-del"),
             "a tombstone cannot be resurrected by a status update"
         );
-        db.update_schedule_status("sched-can", "Cancelled").expect("cancel");
+        db.update_schedule_status("sched-can", "Cancelled")
+            .expect("cancel");
         assert!(
-            !db.claim_due_schedule("sched-del", 100_000).expect("claim deleted"),
+            !db.claim_due_schedule("sched-del", 100_000)
+                .expect("claim deleted"),
             "a deleted tombstone must not be claimed"
         );
         assert!(
-            !db.claim_due_schedule("sched-can", 100_000).expect("claim cancelled"),
+            !db.claim_due_schedule("sched-can", 100_000)
+                .expect("claim cancelled"),
             "a cancelled schedule must not be claimed"
         );
         assert!(

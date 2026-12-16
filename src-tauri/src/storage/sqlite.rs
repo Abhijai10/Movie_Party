@@ -2255,9 +2255,7 @@ impl MoviePartyDb {
             .query_map(params![schedule_id], |row| row.get::<_, String>(0))
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         match rows.next() {
-            Some(row) => Ok(Some(
-                row.map_err(|e| StorageError::Sqlite(e.to_string()))?,
-            )),
+            Some(row) => Ok(Some(row.map_err(|e| StorageError::Sqlite(e.to_string()))?)),
             None => Ok(None),
         }
     }
@@ -5527,7 +5525,11 @@ mod tests {
         }
     }
 
-    fn test_watchlist_entry(id: &str, title: &str, updated_at_ms: i64) -> crate::watchlist::WatchlistEntry {
+    fn test_watchlist_entry(
+        id: &str,
+        title: &str,
+        updated_at_ms: i64,
+    ) -> crate::watchlist::WatchlistEntry {
         crate::watchlist::WatchlistEntry {
             entry_id: id.to_string(),
             title: title.to_string(),
@@ -5552,27 +5554,37 @@ mod tests {
         let db = MoviePartyDb::open_in_memory().expect("open");
         db.insert_schedule(&test_schedule("s-del")).expect("insert");
         assert_eq!(db.delete_schedule("s-del").expect("delete"), 1);
-        assert_eq!(db.schedule_status("s-del").expect("status").as_deref(), Some("Deleted"));
+        assert_eq!(
+            db.schedule_status("s-del").expect("status").as_deref(),
+            Some("Deleted")
+        );
         assert_eq!(
             db.edit_schedule("s-del", "media-2", 1, 2)
                 .expect("edit returns rows"),
             0,
             "an edit racing a delete must change no row"
         );
-        assert_eq!(db.schedule_status("s-del").expect("status").as_deref(), Some("Deleted"));
+        assert_eq!(
+            db.schedule_status("s-del").expect("status").as_deref(),
+            Some("Deleted")
+        );
     }
 
     #[test]
     fn failed_schedule_edit_commit_returns_error_and_preserves_the_row() {
         let db = MoviePartyDb::open_in_memory().expect("open");
-        db.insert_schedule(&test_schedule("s-fail")).expect("insert");
+        db.insert_schedule(&test_schedule("s-fail"))
+            .expect("insert");
         db.execute_sql_for_test(
             "CREATE TRIGGER fail_schedule_update BEFORE UPDATE ON schedules
              BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
         )
         .expect("trigger");
         let result = db.edit_schedule("s-fail", "media-2", 555, 999);
-        assert!(result.is_err(), "a failed durable commit must not be acknowledged");
+        assert!(
+            result.is_err(),
+            "a failed durable commit must not be acknowledged"
+        );
         let rows = db.list_schedules().expect("list");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].media_id, "media-1");
@@ -5590,7 +5602,10 @@ mod tests {
         )
         .expect("trigger");
         let result = db.upsert_watchlist_entry(&test_watchlist_entry("w-fail", "Changed", 2_000));
-        assert!(result.is_err(), "a failed durable commit must not be acknowledged");
+        assert!(
+            result.is_err(),
+            "a failed durable commit must not be acknowledged"
+        );
         let rows = db.list_watchlist_entries().expect("list");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].title, "Dune");
@@ -5604,13 +5619,14 @@ mod tests {
         let mut removed = test_watchlist_entry("w-del", "Alien", 2_000);
         removed.deleted = true;
         db.upsert_watchlist_entry(&removed).expect("tombstone");
-        assert!(db
-            .list_watchlist_entries()
-            .expect("list")
-            .iter()
-            .find(|entry| entry.entry_id == "w-del")
-            .expect("tombstone visible")
-            .deleted);
+        assert!(
+            db.list_watchlist_entries()
+                .expect("list")
+                .iter()
+                .find(|entry| entry.entry_id == "w-del")
+                .expect("tombstone visible")
+                .deleted
+        );
         // A peer still holding the older live copy pushes it again: the
         // tombstone must remain.
         db.upsert_watchlist_entry(&test_watchlist_entry("w-del", "Alien", 1_500))
@@ -5620,7 +5636,10 @@ mod tests {
             .iter()
             .find(|entry| entry.entry_id == "w-del")
             .expect("row");
-        assert!(row.deleted, "stale offline state must not resurrect a deletion");
+        assert!(
+            row.deleted,
+            "stale offline state must not resurrect a deletion"
+        );
         // A genuinely newer restore is allowed.
         db.upsert_watchlist_entry(&test_watchlist_entry("w-del", "Alien", 3_000))
             .expect("newer restore");
