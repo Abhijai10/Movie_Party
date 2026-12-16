@@ -144,6 +144,16 @@ pub struct LiveQualityReading {
     pub at_ms: u64,
 }
 
+/// M28A §4: injectable real-preflight seam (production opens a real player).
+pub(crate) type GuestPreflightHook = Arc<
+    dyn Fn(
+            &crate::playback::rendition::RenditionAnnouncement,
+            &MediaManifest,
+        ) -> Result<crate::playback::rendition::RenditionPreflight, String>
+        + Send
+        + Sync,
+>;
+
 /// M25A: the committed rendition the room is moving to, and the seats that
 /// have not yet proved they applied it. Guests acknowledge the commit like
 /// they acknowledge a prepare; an unacknowledged seat is re-sent the commit,
@@ -883,6 +893,25 @@ struct AppRuntimeState {
     /// seat, so the host re-sends until every seat proves it is on the
     /// committed rendition (or the room moves on).
     rendition_commit: Option<RenditionCommitRecord>,
+    /// M28A §3: the last rendition the host committed, kept after all seats
+    /// acknowledged it so a reconnecting guest can discover the canonical
+    /// media identity and switch even after every retry was exhausted.
+    last_rendition_commit: Option<RenditionCommitRecord>,
+    /// M28A §4: production preflight opens a real player; tests inject a
+    /// deterministic probe through this seam.
+    rendition_preflight_hook: Option<GuestPreflightHook>,
+    /// M28A §1: the newest rendition switches this seat actually applied,
+    /// newest last, bounded so replay state can never grow with the session.
+    applied_rendition_switches: Option<Vec<crate::playback::rendition::AppliedRenditionSwitch>>,
+    /// M28A §2: ownership epoch for asynchronous guest rendition preparation.
+    /// Each offer (and each abort/generation move) advances it; a late result
+    /// that does not own the latest epoch is discarded without touching state.
+    rendition_prepare_epoch: u64,
+    /// M28A §5 (MP-118): prevents re-encoding a measured-worthless tier and
+    /// keeps the ladder from oscillating between two tiers.
+    rendition_benefit_guard: crate::media::quality::RenditionBenefitGuard,
+    /// The tier currently applied on the host, for oscillation detection.
+    applied_quality_tier: crate::media::quality::QualityTier,
     /// M20B: the switch in flight; guest replies land in its coordinator from
     /// the network thread while the host waits for the verdict.
     rendition_switch: Option<
@@ -1386,6 +1415,13 @@ impl AppRuntime {
                     served_media: None,
                     served_rendition: None,
                     rendition_commit: None,
+                    last_rendition_commit: None,
+                    rendition_preflight_hook: None,
+                    applied_rendition_switches: None,
+                    rendition_prepare_epoch: 0,
+                    rendition_benefit_guard: crate::media::quality::RenditionBenefitGuard::default(
+                    ),
+                    applied_quality_tier: crate::media::quality::QualityTier::Original,
                     rendition_switch: None,
                     prepared_rendition: None,
                     quality_samples: std::collections::VecDeque::new(),
@@ -4491,6 +4527,12 @@ impl AppRuntime {
                 // just verified. A tailnet status entry is not this.
                 drop(state);
                 self.record_host_side_handshake(&device_id);
+                if let Some(switch_id) = self.pending_commit_for_device(&device_id) {
+                    // M28A §3: a seat that missed the commit (including after
+                    // retries exhausted while it was gone) gets it again on
+                    // reconnect; the room never pauses waiting for that seat.
+                    self.resend_unacknowledged_commit(&switch_id);
+                }
                 let mut state = self.lock();
                 // Mirror the coordinator: a reconnecting room must NOT jump to
                 // LOBBY and resume blindly — the room stays RECONNECTING until
@@ -5224,6 +5266,11 @@ impl AppRuntime {
             state.error = None;
             sync_room_snapshot(&mut state);
         }
+        // M28A §3: after transport recovery, discover the host's authoritative
+        // served media identity and reconcile to it (or enter an explicit
+        // recoverable failure state). The room stays RECONNECTING until the
+        // host runs recovery; this only prevents a silent split-brain.
+        let _ = self.reconcile_guest_canonical_media().await;
         self.spawn_provider_selection_worker();
         self.spawn_guest_peer_event_listener();
         self.spawn_clock_calibration();
@@ -8890,6 +8937,7 @@ impl AppRuntime {
         &self,
         tier: crate::media::quality::QualityTier,
         consent_granted: bool,
+        justification: crate::media::quality::SwitchJustification,
     ) -> Result<PreparedRendition, String> {
         use crate::media::encode::EncodeRequest;
         use crate::media::transcode::{
@@ -8928,6 +8976,21 @@ impl AppRuntime {
         if !consent_granted {
             return Err(
                 "MP-TRANSCODE-001 Confirm sharing this film with the room before building a lighter rendition."
+                    .to_string(),
+            );
+        }
+        // MP-118: refuse an adaptive switch whose planned rendition would not
+        // save meaningful bandwidth before spending an encode on it.
+        let duration_hint = { self.lock().player_snapshot.duration_ms.unwrap_or(0) };
+        if duration_hint > 0 {
+            let estimated_bytes = tier
+                .planning_bitrate_bps()
+                .saturating_mul(duration_hint)
+                .saturating_div(8_000);
+            self.check_rendition_benefit(tier, justification, estimated_bytes, duration_hint)?;
+        } else if justification == crate::media::quality::SwitchJustification::BandwidthSaving {
+            return Err(
+                "MP-QUALITY-118 the source duration is not measured yet, so no adaptive bandwidth switch is decided; the original keeps playing"
                     .to_string(),
             );
         }
@@ -8986,6 +9049,94 @@ impl AppRuntime {
                 ),
             },
         })
+    }
+
+    /// MP-118 gate used before and after the encode: compare the actual
+    /// timeline-normalized bitrates and enforce rejection memory/anti-oscillation.
+    pub(crate) fn check_rendition_benefit(
+        &self,
+        tier: crate::media::quality::QualityTier,
+        justification: crate::media::quality::SwitchJustification,
+        rendition_size_bytes: u64,
+        rendition_duration_ms: u64,
+    ) -> Result<crate::media::quality::BenefitAssessment, String> {
+        use crate::media::quality::{assess_rendition_benefit, SwitchJustification};
+        let now = crate::media::transcode::now_ms();
+        let (source_manifest, source_duration, current_tier) = {
+            let state = self.lock();
+            (
+                state.media.clone(),
+                state.player_snapshot.duration_ms.unwrap_or(0),
+                state.applied_quality_tier,
+            )
+        };
+        let mut state = self.lock();
+        if state
+            .rendition_benefit_guard
+            .is_oscillation(current_tier, tier, now)
+        {
+            return Err(format!(
+                "MP-QUALITY-118 switching back to {tier:?} so soon after leaving it would oscillate; the original/current tier keeps playing"
+            ));
+        }
+        if justification == SwitchJustification::BandwidthSaving
+            && state.rendition_benefit_guard.is_tier_rejected(tier, now)
+        {
+            return Err(format!(
+                "MP-QUALITY-118 {tier:?} was measured to save no meaningful bandwidth recently, so it is not encoded again; the original keeps playing"
+            ));
+        }
+        let Some(source_manifest) = source_manifest else {
+            return Err(
+                "MP-QUALITY-118 no measured local source is loaded, so no rendition benefit can be proven"
+                    .to_string(),
+            );
+        };
+        if source_duration == 0 || rendition_duration_ms == 0 {
+            return Err(
+                "MP-QUALITY-118 the timeline is not measured, so no rendition benefit can be proven"
+                    .to_string(),
+            );
+        }
+        let result = assess_rendition_benefit(
+            source_manifest.file_size,
+            source_duration,
+            rendition_size_bytes,
+            rendition_duration_ms,
+            justification,
+        );
+        if result.is_err() && justification == SwitchJustification::BandwidthSaving {
+            state.rendition_benefit_guard.record_rejection(tier, now);
+        }
+        result
+    }
+
+    /// Record a successful tier change for MP-118 anti-oscillation.
+    pub(crate) fn note_rendition_tier_applied(&self, tier: crate::media::quality::QualityTier) {
+        let now = crate::media::transcode::now_ms();
+        let mut state = self.lock();
+        let previous = state.applied_quality_tier;
+        if previous != tier {
+            state
+                .rendition_benefit_guard
+                .record_applied(previous, tier, now);
+            state.applied_quality_tier = tier;
+        }
+    }
+
+    /// Returning to original quality is always allowed and resets the ladder.
+    pub(crate) fn note_original_tier_selected(&self) {
+        let now = crate::media::transcode::now_ms();
+        let mut state = self.lock();
+        let previous = state.applied_quality_tier;
+        if previous != crate::media::quality::QualityTier::Original {
+            state.rendition_benefit_guard.record_applied(
+                previous,
+                crate::media::quality::QualityTier::Original,
+                now,
+            );
+            state.applied_quality_tier = crate::media::quality::QualityTier::Original;
+        }
     }
 
     /// Put a validated rendition in front of the room at the same playhead.
@@ -9076,6 +9227,28 @@ impl AppRuntime {
             let _ = std::fs::remove_file(&encoded.path);
             return Err(error);
         }
+        // M28A §2: the host's pending coordinator and served file must still
+        // belong to the room/media the prepare started for. If the room moved
+        // while guests were preparing, do not swap the host's player.
+        let still_owner = {
+            let state = self.lock();
+            state.session_generation == announcement.room_generation
+                && state.media.as_ref().map(|media| media.media_id.as_str())
+                    == Some(prepared.media_id.as_str())
+        };
+        if !still_owner {
+            if self.lock().session_generation == announcement.room_generation {
+                self.withdraw_rendition(
+                    announcement.switch_id.as_str(),
+                    rendition_manifest.media_id.as_str(),
+                );
+            }
+            let _ = std::fs::remove_file(&encoded.path);
+            return Err(format!(
+                "{} the host room or source changed while the rendition was being prepared; the original keeps playing",
+                crate::playback::rendition::FAILURE_STALE_SWITCH
+            ));
+        }
         let opened = {
             let mut state = self.lock();
             self.pause_for_switch(&mut state);
@@ -9141,6 +9314,7 @@ impl AppRuntime {
             was_playing,
         );
         self.spawn_commit_retries(announcement.switch_id.clone());
+        self.note_rendition_tier_applied(prepared.tier);
         Ok(RenditionSwitch {
             tier: prepared.tier,
             media_id: rendition_manifest.media_id,
@@ -10861,6 +11035,13 @@ fn party_capacity_snapshot(state: &AppRuntimeState) -> PartyCapacitySnapshot {
 fn bump_session_generation(state: &mut AppRuntimeState) {
     state.session_generation = state.session_generation.wrapping_add(1);
     state.chrome_generation = state.chrome_generation.wrapping_add(1);
+    // M28A §1: an applied-switch proof belongs to the room generation it was
+    // applied under; a new generation must never replay the old acknowledgement.
+    state.applied_rendition_switches = None;
+    state.rendition_prepare_epoch = state.rendition_prepare_epoch.wrapping_add(1);
+    // M28A §3: canonical commitment belongs to the old room generation.
+    state.last_rendition_commit = None;
+    state.rendition_commit = None;
 }
 
 /// Bump only the Chrome/provider lifecycle identity (MP-08). Used when a

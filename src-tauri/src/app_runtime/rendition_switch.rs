@@ -23,9 +23,11 @@ use super::{sync_room_snapshot, AppRuntime, QuicServerEvent, RenditionCommitReco
 use crate::media::manifest::MediaManifest;
 use crate::network::quic::PreparedRenditionMedia;
 use crate::playback::rendition::{
-    verify_guest_rendition, GuestSwitchCheck, RenditionAnnouncement, RenditionReply,
-    RenditionVerdict, SwitchCoordinator, FAILURE_PREPARE_REJECTED, FAILURE_PREPARE_TIMEOUT,
-    FAILURE_STALE_SWITCH, FAILURE_WRONG_RENDITION,
+    inspect_open_local_player, verify_guest_rendition, AppliedRenditionSwitch, GuestSwitchCheck,
+    RenditionAnnouncement, RenditionReply, RenditionVerdict, SwitchCoordinator,
+    FAILURE_GUEST_OPEN_FAILED, FAILURE_PREPARE_REJECTED, FAILURE_PREPARE_TIMEOUT,
+    FAILURE_RECONCILE_FAILED, FAILURE_STALE_SWITCH, FAILURE_WRONG_RENDITION,
+    MAX_APPLIED_RENDITION_SWITCHES,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -54,6 +56,13 @@ impl AppRuntime {
         if guests.is_empty() {
             return Ok(());
         }
+        let (room_generation, source_media_id) = {
+            let state = self.lock();
+            (
+                state.session_generation,
+                state.media.as_ref().map(|media| media.media_id.clone()),
+            )
+        };
         let switch = Arc::new(std::sync::Mutex::new(Some(SwitchCoordinator::new(
             announcement.clone(),
             guests,
@@ -78,9 +87,35 @@ impl AppRuntime {
             );
         }
         let verdict = self.await_rendition_verdict(&switch, &announcement, timeout_ms);
-        {
+        // M28A §2: only the switch that still owns the coordinator may clear
+        // it. A superseded preparation completing late must never tear down a
+        // newer switch or write its verdict into the current room.
+        let ownership = {
             let mut state = self.lock();
-            state.rendition_switch = None;
+            if state
+                .rendition_switch
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &switch))
+            {
+                state.rendition_switch = None;
+            }
+            if state.session_generation != room_generation {
+                Err(format!(
+                    "{FAILURE_STALE_SWITCH} the room generation changed while preparing rendition {}",
+                    announcement.media_id
+                ))
+            } else if state.media.as_ref().map(|media| media.media_id.clone()) != source_media_id {
+                Err(format!(
+                    "{FAILURE_STALE_SWITCH} the source media changed while preparing rendition {}",
+                    announcement.media_id
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        if let Err(error) = ownership {
+            self.clear_served_rendition(rendition_manifest.media_id.as_str());
+            return Err(error);
         }
         match verdict {
             RenditionVerdict::Commit { .. } => Ok(()),
@@ -90,6 +125,20 @@ impl AppRuntime {
                     rendition_manifest.media_id.as_str(),
                 );
                 Err(format!("{code} {reason}"))
+            }
+        }
+    }
+
+    /// Drop an offered rendition slot without announcing an abort for a switch
+    /// that no longer owns the room (M28A §2).
+    fn clear_served_rendition(&self, media_id: &str) {
+        if let Some(handle) = self.lock().served_rendition.clone() {
+            let mut slot = handle.lock().unwrap_or_else(|error| error.into_inner());
+            if slot
+                .as_ref()
+                .is_some_and(|prepared| prepared.media_id == media_id)
+            {
+                *slot = None;
             }
         }
     }
@@ -229,6 +278,9 @@ impl AppRuntime {
             was_playing,
             pending,
         });
+        // M28A §3: keep the canonical commitment after every ack too, so a
+        // reconnecting seat can discover what the room settled on.
+        state.last_rendition_commit = state.rendition_commit.clone();
     }
 
     /// M25A: a seat proved it is playing the committed rendition.
@@ -249,6 +301,17 @@ impl AppRuntime {
         if cleared {
             state.rendition_commit = None;
         }
+    }
+
+    /// M28A §3: switch to re-send when `device_id` authenticates again, even
+    /// after the bounded retry loop exhausted for a disconnected seat.
+    pub(super) fn pending_commit_for_device(&self, device_id: &str) -> Option<String> {
+        let state = self.lock();
+        state
+            .rendition_commit
+            .as_ref()
+            .filter(|record| record.pending.contains(device_id))
+            .map(|record| record.switch_id.clone())
     }
 
     /// The seats that have not yet acknowledged the named commit.
@@ -284,6 +347,31 @@ impl AppRuntime {
             was_playing: record.was_playing,
         };
         Self::send_host_event(&mut state, event);
+        true
+    }
+
+    /// M28A §2: apply a guest preparation outcome only when it still owns the
+    /// latest epoch, room generation and source media. Returns whether applied.
+    fn apply_guest_prepare_result(
+        &self,
+        generation: u64,
+        epoch: u64,
+        current_media_id: Option<String>,
+        announcement: &RenditionAnnouncement,
+        outcome: &Result<(), String>,
+    ) -> bool {
+        let mut state = self.lock();
+        if state.session_generation != generation
+            || state.rendition_prepare_epoch != epoch
+            || state.media.as_ref().map(|media| media.media_id.clone()) != current_media_id
+        {
+            return false;
+        }
+        state.prepared_rendition = outcome.is_ok().then(|| announcement.clone());
+        if let Err(reason) = outcome {
+            state.error = Some(reason.clone());
+        }
+        sync_room_snapshot(&mut state);
         true
     }
 
@@ -323,12 +411,15 @@ impl AppRuntime {
     /// do that refuses, and the host keeps the original instead of switching.
     pub async fn guest_prepare_rendition(&self, announcement: RenditionAnnouncement) {
         let height_supported = self.rendition_height_supported();
-        let (client, current_media_id, generation) = {
-            let state = self.lock();
+        let (client, current_media_id, generation, epoch) = {
+            let mut state = self.lock();
+            let epoch = state.rendition_prepare_epoch.wrapping_add(1);
+            state.rendition_prepare_epoch = epoch;
             (
                 state.client.clone(),
                 state.media.as_ref().map(|media| media.media_id.clone()),
                 state.session_generation,
+                epoch,
             )
         };
         let outcome = match &client {
@@ -347,13 +438,17 @@ impl AppRuntime {
             }
         };
         let prepared = outcome.is_ok();
-        {
-            let mut state = self.lock();
-            state.prepared_rendition = prepared.then(|| announcement.clone());
-            if let Err(reason) = &outcome {
-                state.error = Some(reason.clone());
-            }
-            sync_room_snapshot(&mut state);
+        let applied = self.apply_guest_prepare_result(
+            generation,
+            epoch,
+            current_media_id.clone(),
+            &announcement,
+            &outcome,
+        );
+        if !applied {
+            // M28A §2: the offer or room moved while the network work was in
+            // flight; discard the result without touching state or replying.
+            return;
         }
         if let Some(client) = client {
             // A dropped connection is reported by the room's own error path;
@@ -399,6 +494,21 @@ impl AppRuntime {
                     manifest.media_id
                 )
             })?;
+        // M28A §4: one readable chunk is capability proof, not playback
+        // readiness. Production uses a capability/commit split: prepare proves
+        // the bytes exist, and the commit preflight runs the real player
+        // check (open/decode/audio/timeline/seek/buffer) after staging the
+        // file, before this seat applies the switch or acknowledges it. The
+        // hook lets tests inject a player report at prepare time as well.
+        let hook = { self.lock().rendition_preflight_hook.clone() };
+        if let Some(hook) = hook {
+            let report = hook(announcement, &manifest)?;
+            crate::playback::rendition::validate_rendition_preflight(
+                &report,
+                announcement.height,
+                announcement.duration_ms,
+            )?;
+        }
         Ok(())
     }
 
@@ -410,49 +520,316 @@ impl AppRuntime {
         position_ms: u64,
         was_playing: bool,
     ) {
-        let prepared = { self.lock().prepared_rendition.clone() };
-        let Some(prepared) = prepared
-            .filter(|prepared| prepared.switch_id == switch_id && prepared.media_id == media_id)
-        else {
+        let (prepared, generation, current) = {
+            let state = self.lock();
+            (
+                state.prepared_rendition.clone(),
+                state.session_generation,
+                state.media.as_ref().map(|media| media.media_id.clone()),
+            )
+        };
+        if current.as_deref() == Some(media_id.as_str()) {
+            // Already on it. If this switch is in the bounded applied ledger
+            // this is a replay: acknowledge only, never seek or restart. If it
+            // is not (canonical reconciliation loaded the served media before
+            // the host's commit arrived), adopt the authoritative position and
+            // then acknowledge.
+            let replay = self.applied_switch_matches(&generation, &media_id, &switch_id);
+            self.record_applied_switch(&generation, &media_id, &switch_id);
+            if !replay {
+                self.restore_local_playhead(position_ms, was_playing);
+            }
+            self.acknowledge_rendition_commit(&switch_id, &media_id)
+                .await;
+            return;
+        }
+        if prepared
+            .as_ref()
+            .is_none_or(|prepared| prepared.switch_id != switch_id || prepared.media_id != media_id)
+        {
+            // Idempotent replay (M28A §1): a commit that arrives again after
+            // this seat already applied it is answered with the same
+            // acknowledgement and nothing else. It must not reload the movie,
+            // seek to the historical position, restart playback or raise a
+            // misleading stale-switch error.
+            if self.applied_switch_matches(&generation, &media_id, &switch_id) {
+                self.acknowledge_rendition_commit(&switch_id, &media_id)
+                    .await;
+                return;
+            }
             let mut state = self.lock();
             state.error = Some(format!(
                 "{FAILURE_STALE_SWITCH} the commit does not match the rendition this device prepared"
             ));
             return;
-        };
-        let _ = prepared;
-        let current = {
-            self.lock()
-                .media
-                .as_ref()
-                .map(|media| media.media_id.clone())
-        };
-        if current.as_deref() == Some(media_id.as_str()) {
-            // Already on it (a duplicate commit): restore the playhead only.
-            self.restore_local_playhead(position_ms, was_playing);
-            self.acknowledge_rendition_commit(&switch_id, &media_id)
-                .await;
-            return;
         }
+        let original_media = prepared
+            .as_ref()
+            .map(|_| self.lock().media.clone())
+            .flatten();
         // The host swapped the served file before this frame, so the ordinary
-        // guest load path fetches exactly the committed rendition.
+        // guest load path fetches exactly the committed rendition. Real
+        // readiness is proven after open, before this seat is called
+        // playback-ready or acknowledges the commit (M28A §4).
         match self.guest_prepare_media(false).await {
             Ok(_) => {
-                {
+                let unchanged = {
                     let mut state = self.lock();
-                    state.prepared_rendition = None;
+                    let unchanged = state.session_generation == generation
+                        && state
+                            .media
+                            .as_ref()
+                            .is_some_and(|media| media.media_id == media_id);
+                    if unchanged {
+                        state.prepared_rendition = None;
+                    }
+                    unchanged
+                };
+                if !unchanged {
+                    // The room moved while the open was in flight; never apply
+                    // or acknowledge into an unrelated generation/media (M28A §2).
+                    return;
                 }
+                let readiness = self.preflight_open_rendition(prepared.as_ref());
+                match readiness {
+                    Err(error) => {
+                        self.restore_guest_original_session(
+                            original_media,
+                            generation,
+                            position_ms,
+                            was_playing,
+                        )
+                        .await;
+                        let mut state = self.lock();
+                        state.error = Some(error);
+                        sync_room_snapshot(&mut state);
+                        return;
+                    }
+                    Ok(()) => {}
+                }
+                if self.applied_switch_matches(&generation, &media_id, &switch_id) {
+                    self.acknowledge_rendition_commit(&switch_id, &media_id)
+                        .await;
+                    return;
+                }
+                self.record_applied_switch(&generation, &media_id, &switch_id);
                 self.restore_local_playhead(position_ms, was_playing);
                 self.acknowledge_rendition_commit(&switch_id, &media_id)
                     .await;
             }
             Err(error) => {
+                self.restore_guest_original_session(
+                    original_media,
+                    generation,
+                    position_ms,
+                    was_playing,
+                )
+                .await;
                 let mut state = self.lock();
                 state.error = Some(format!(
-                    "{FAILURE_WRONG_RENDITION} the committed rendition would not open ({error}); this device stayed on the original"
+                    "{FAILURE_GUEST_OPEN_FAILED} the committed rendition would not open ({error}); the original keeps playing"
                 ));
+                sync_room_snapshot(&mut state);
             }
         }
+    }
+
+    /// M28A §4: prove the freshly opened rendition really plays here — open,
+    /// decode, audio, timeline, seek and buffer — before acknowledging.
+    fn preflight_open_rendition(
+        &self,
+        prepared: Option<&RenditionAnnouncement>,
+    ) -> Result<(), String> {
+        let Some(announcement) = prepared else {
+            return Err(format!(
+                "{FAILURE_GUEST_OPEN_FAILED} the committed switch has no prepared announcement to preflight"
+            ));
+        };
+        let hook = { self.lock().rendition_preflight_hook.clone() };
+        if let Some(hook) = hook {
+            let manifest = self
+                .lock()
+                .media
+                .clone()
+                .ok_or_else(|| format!("{FAILURE_GUEST_OPEN_FAILED} no opened media"))?;
+            let report = hook(announcement, &manifest)?;
+            return crate::playback::rendition::validate_rendition_preflight(
+                &report,
+                announcement.height,
+                announcement.duration_ms,
+            );
+        }
+        let player = self
+            .lock()
+            .player
+            .clone()
+            .ok_or_else(|| format!("{FAILURE_GUEST_OPEN_FAILED} no player was created"))?;
+        let mut guard = player
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let report = inspect_open_local_player(&mut *guard, announcement.duration_ms);
+        crate::playback::rendition::validate_rendition_preflight(
+            &report,
+            announcement.height,
+            announcement.duration_ms,
+        )
+    }
+
+    /// M28A §4: a guest that fails to open the committed rendition keeps the
+    /// original movie: reopen the original source from the sparse cache (the
+    /// host now serves only the rendition) and restore its playhead.
+    async fn restore_guest_original_session(
+        &self,
+        original: Option<MediaManifest>,
+        generation: u64,
+        position_ms: u64,
+        was_playing: bool,
+    ) {
+        use crate::media::cache::SparseCache;
+        use crate::media::stream::range_server::{
+            start_range_server, ChunkWake, RangeServerConfig,
+        };
+        use crate::media::transfer::ChunkDemandHandle;
+        let Some(manifest) = original else {
+            return;
+        };
+        if self.lock().session_generation != generation {
+            return;
+        }
+        let cache_root = {
+            let mut state = self.lock();
+            if let Some(task) = state.transfer_task.take() {
+                task.abort();
+                state.old_transfer_task = Some(task);
+            }
+            if let Some(task) = state.player_event_task.take() {
+                task.abort();
+            }
+            if let Some(task) = state.player_render_task.take() {
+                task.abort();
+            }
+            if let Some(range) = state.range_server_handle.take() {
+                range.shutdown();
+            }
+            if let Some(player) = state.player.take() {
+                player
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .close();
+            }
+            state.player_tracks = None;
+            state.guest_cache = None;
+            state
+                .cache_root
+                .get_or_insert_with(|| std::env::temp_dir().join("MoviePartyCache"))
+                .clone()
+        };
+        let Ok(cache) = SparseCache::open(&cache_root, manifest.clone()) else {
+            return;
+        };
+        let demand = ChunkDemandHandle::new();
+        let session_token = {
+            use base64::Engine as _;
+            let mut buf = [0u8; 32];
+            rand::RngCore::fill_bytes(&mut rand::rng(), &mut buf);
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
+        };
+        let range_handle = match start_range_server(RangeServerConfig {
+            manifest: manifest.clone(),
+            cache: Arc::new(tokio::sync::Mutex::new(cache)),
+            session_token,
+            chunk_wake: Arc::new(ChunkWake::new()),
+            demand,
+            wait_timeout_ms: 1_500,
+            connection_timeout_ms:
+                crate::media::stream::range_server::DEFAULT_CONNECTION_TIMEOUT_MS,
+            max_response_bytes: crate::media::stream::range_server::MAX_RESPONSE_BYTES,
+        })
+        .await
+        {
+            Ok(handle) => handle,
+            Err(_) => return,
+        };
+        let media_url = range_handle.media_url.clone();
+        {
+            let mut state = self.lock();
+            if state.session_generation != generation {
+                range_handle.shutdown();
+                return;
+            }
+            state.media = Some(manifest);
+            state.range_server_handle = Some(range_handle);
+            state.local_participant.media_ready = true;
+            #[cfg(feature = "mpv")]
+            {
+                use super::{LocalPlayer, PlayerSnapshot};
+                let mut player = crate::media::player::MpvPlayer::new();
+                if player.open(std::path::Path::new(&media_url)).is_ok() {
+                    if let Some(surface_handle) = state.native_surface_handle {
+                        let _ = player.attach_native_surface(surface_handle);
+                    }
+                    state.player_snapshot = PlayerSnapshot::from_player(&player);
+                    state.player = Some(Arc::new(std::sync::Mutex::new(player)));
+                }
+            }
+            #[cfg(not(feature = "mpv"))]
+            {
+                use super::{LocalPlayer, PlayerSnapshot};
+                let mut player = crate::media::player::LibMpvPlayer::new();
+                if player.open(std::path::Path::new(&media_url)).is_ok() {
+                    if let Some(surface_handle) = state.native_surface_handle {
+                        let _ = player.attach_native_surface(surface_handle);
+                    }
+                    state.player_snapshot = PlayerSnapshot::from_player(&player);
+                    state.player = Some(Arc::new(std::sync::Mutex::new(player)));
+                }
+            }
+        }
+        self.restore_local_playhead(position_ms, was_playing);
+    }
+
+    /// Whether this seat already applied the named switch (M28A §1).
+    fn applied_switch_matches(&self, generation: &u64, media_id: &str, switch_id: &str) -> bool {
+        let state = self.lock();
+        let on_media = state
+            .media
+            .as_ref()
+            .is_some_and(|media| media.media_id == media_id);
+        on_media
+            && state
+                .applied_rendition_switches
+                .as_ref()
+                .is_some_and(|applied| {
+                    applied.iter().any(|record| {
+                        record.room_generation == *generation
+                            && record.media_id == media_id
+                            && record.switch_id == switch_id
+                    })
+                })
+    }
+
+    /// Remember one applied switch, newest-wins and bounded (M28A §1).
+    ///
+    /// The record is cleared when the room generation advances (leave, eject,
+    /// a new session identity, a media replacement that changes generation) or
+    /// when the bounded list forgets it; a replayed commit from an older
+    /// generation is stale, not idempotent.
+    fn record_applied_switch(&self, generation: &u64, media_id: &str, switch_id: &str) {
+        let mut state = self.lock();
+        let mut applied = state.applied_rendition_switches.take().unwrap_or_default();
+        applied.retain(|applied| {
+            applied.room_generation == *generation
+                && !(applied.media_id == media_id && applied.switch_id == switch_id)
+        });
+        applied.push(AppliedRenditionSwitch {
+            room_generation: *generation,
+            media_id: media_id.to_string(),
+            switch_id: switch_id.to_string(),
+        });
+        while applied.len() > MAX_APPLIED_RENDITION_SWITCHES {
+            applied.remove(0);
+        }
+        state.applied_rendition_switches = Some(applied);
     }
 
     /// M25A: prove to the host that the committed rendition is playing here.
@@ -479,6 +856,17 @@ impl AppRuntime {
     /// must not clear a newer rendition the host is already preparing.
     pub(crate) fn guest_abort_rendition(&self, switch_id: &str, code: &str, reason: &str) {
         let mut state = self.lock();
+        state.rendition_prepare_epoch = state.rendition_prepare_epoch.wrapping_add(1);
+        // An abort for a switch this seat already applied is a stale replay:
+        // it must not clear the applied proof or raise a switch error.
+        if !switch_id.is_empty()
+            && state
+                .applied_rendition_switches
+                .as_ref()
+                .is_some_and(|applied| applied.iter().any(|record| record.switch_id == switch_id))
+        {
+            return;
+        }
         if let Some(prepared) = state.prepared_rendition.as_ref() {
             if !switch_id.is_empty() && prepared.switch_id != switch_id {
                 return;
@@ -491,6 +879,103 @@ impl AppRuntime {
 
     /// Put the local player at the committed playhead without re-negotiating
     /// the room: the host's commit is already the room's decision.
+    /// M28A §3: a reconnecting guest learns the host's canonical served media
+    /// and switches to it, or records an explicit recoverable error instead of
+    /// silently playing a different source.
+    fn record_reconcile_failure(&self, reason: String) {
+        let mut state = self.lock();
+        state.error = Some(reason);
+        sync_room_snapshot(&mut state);
+    }
+
+    pub(super) async fn reconcile_guest_canonical_media(&self) -> Result<(), String> {
+        let Some(client) = self.lock().client.clone() else {
+            let reason = format!(
+                "{FAILURE_RECONCILE_FAILED} no room connection; rejoin to recover the room's media"
+            );
+            self.record_reconcile_failure(reason.clone());
+            return Err(reason);
+        };
+        let manifest = match client.fetch_local_media_manifest().await {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                let reason = format!(
+                    "{FAILURE_RECONCILE_FAILED} canonical media could not be read: {error}"
+                );
+                self.record_reconcile_failure(reason.clone());
+                return Err(reason);
+            }
+        };
+        let (current_media, current_id, generation, position_ms, was_playing) = {
+            let state = self.lock();
+            (
+                state.media.clone(),
+                state.media.as_ref().map(|media| media.media_id.clone()),
+                state.session_generation,
+                state.sync.position_ms,
+                !state.sync.strict_sync_paused,
+            )
+        };
+        if current_id.as_deref() == Some(manifest.media_id.as_str()) {
+            let mut state = self.lock();
+            if state
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains(FAILURE_RECONCILE_FAILED))
+            {
+                state.error = None;
+            }
+            sync_room_snapshot(&mut state);
+            return Ok(());
+        }
+        // The room moved on without this seat. Bring up the canonical served
+        // media; if that fails keep the original manifest named and post the
+        // explicit recoverable failure instead of silently diverging.
+        match self.guest_prepare_media(false).await {
+            Ok(_) => {
+                let on_canonical = {
+                    let state = self.lock();
+                    state.session_generation == generation
+                        && state
+                            .media
+                            .as_ref()
+                            .is_some_and(|media| media.media_id == manifest.media_id)
+                };
+                if !on_canonical {
+                    let mut state = self.lock();
+                    state.media = current_media;
+                    state.error = Some(format!(
+                        "{FAILURE_RECONCILE_FAILED} the room changed while recovering the canonical media; rejoin to recover"
+                    ));
+                    sync_room_snapshot(&mut state);
+                    return Err(format!(
+                        "{FAILURE_RECONCILE_FAILED} generation changed during recovery"
+                    ));
+                }
+                self.restore_local_playhead(position_ms, was_playing);
+                let mut state = self.lock();
+                if state
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains(FAILURE_RECONCILE_FAILED))
+                {
+                    state.error = None;
+                }
+                sync_room_snapshot(&mut state);
+                Ok(())
+            }
+            Err(error) => {
+                let mut state = self.lock();
+                state.media = current_media;
+                state.error = Some(format!(
+                    "{FAILURE_RECONCILE_FAILED} could not recover the canonical rendition ({error}); the original is kept and rejoin is required"
+                ));
+                sync_room_snapshot(&mut state);
+                Err(error)
+            }
+        }
+    }
+
     fn restore_local_playhead(&self, position_ms: u64, was_playing: bool) {
         let mut state = self.lock();
         state.sync.position_ms = position_ms;
@@ -512,6 +997,7 @@ mod tests {
     use crate::media::player::{
         LocalPlayer, PlayerError, PlayerSnapshot, PlayerState, PlayerTracks,
     };
+    use crate::playback::rendition::RenditionPreflight;
     use crate::sync::state_machine::RoomState;
     use std::path::Path;
     use std::sync::Mutex;
@@ -809,5 +1295,473 @@ mod tests {
             "the live switch keeps waiting for its own proof"
         );
         assert!(runtime.seats_owing_commit_ack("switch-9").is_empty());
+    }
+
+    // ── M28A regressions ────────────────────────────────────────────────────
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(future)
+    }
+
+    fn temp_manifest(tag: &str) -> (MediaManifest, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "mp-m28a-{tag}-{}-{}",
+            std::process::id(),
+            crate::media::transcode::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("movie.mp4");
+        std::fs::write(&path, format!("media-bytes-{tag}")).unwrap();
+        let mut manifest = crate::media::manifest::build_manifest(&path).unwrap();
+        manifest.media_id = format!("media-{tag}");
+        (manifest, path)
+    }
+
+    #[test]
+    fn replayed_applied_commit_acknowledges_without_seeking_or_reloading() {
+        let (runtime, control) = runtime_with_player();
+        let (manifest, path) = temp_manifest("m28a-replay");
+        let (generation, switch_id) = {
+            let mut state = runtime.lock();
+            state.media = Some(manifest);
+            state.room_state = RoomState::Playing;
+            state.prepared_rendition = Some(announcement("switch-replay", "media-m28a-replay"));
+            let generation = state.session_generation;
+            (generation, "switch-replay")
+        };
+        runtime.record_applied_switch(&generation, "media-m28a-replay", switch_id);
+        runtime.lock().error = None;
+
+        block_on(runtime.guest_commit_rendition(
+            switch_id.to_string(),
+            "media-m28a-replay".to_string(),
+            42_000,
+            true,
+        ));
+
+        let control = control.lock().unwrap();
+        assert!(
+            control.seeks.is_empty(),
+            "a replayed commit must not seek to the historical commit position"
+        );
+        assert_eq!(control.plays, 0, "and must not restart playback");
+        assert_eq!(control.pauses, 0);
+        drop(control);
+        {
+            let state = runtime.lock();
+            assert!(
+                state
+                    .error
+                    .as_deref()
+                    .is_none_or(|error| !error.contains("MP-RENDITION-001")),
+                "a replay must not raise a misleading stale-switch error"
+            );
+            assert_eq!(
+                state.media.as_ref().map(|media| media.media_id.as_str()),
+                Some("media-m28a-replay")
+            );
+        }
+        // Second delivery stays idempotent and bounded.
+        block_on(runtime.guest_commit_rendition(
+            switch_id.to_string(),
+            "media-m28a-replay".to_string(),
+            42_000,
+            true,
+        ));
+        let applied = runtime
+            .lock()
+            .applied_rendition_switches
+            .clone()
+            .unwrap_or_default();
+        assert_eq!(
+            applied.len(),
+            1,
+            "deduped switch identity, not appended per replay"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn applied_switch_state_is_bounded_and_scoped_to_generation_and_media() {
+        let (runtime, _control) = runtime_with_player();
+        let (manifest, path) = temp_manifest("m28a-scope");
+        let generation = {
+            let mut state = runtime.lock();
+            state.media = Some(manifest);
+            state.session_generation = 11;
+            11
+        };
+        for index in 0..(MAX_APPLIED_RENDITION_SWITCHES + 5) {
+            runtime.record_applied_switch(
+                &generation,
+                "media-m28a-scope",
+                &format!("switch-{index}"),
+            );
+        }
+        {
+            let state = runtime.lock();
+            let applied = state.applied_rendition_switches.as_ref().unwrap();
+            assert_eq!(applied.len(), MAX_APPLIED_RENDITION_SWITCHES);
+            assert_eq!(
+                applied.last().map(|record| record.switch_id.as_str()),
+                Some(format!("switch-{}", MAX_APPLIED_RENDITION_SWITCHES + 4).as_str())
+            );
+        }
+        assert!(runtime.applied_switch_matches(&generation, "media-m28a-scope", "switch-12"));
+        assert!(!runtime.applied_switch_matches(&12, "media-m28a-scope", "switch-12"));
+        assert!(!runtime.applied_switch_matches(&generation, "other-media", "switch-12"));
+        runtime.lock().media = None;
+        assert!(!runtime.applied_switch_matches(&generation, "media-m28a-scope", "switch-12"));
+        // A generation bump clears replay state entirely.
+        let mut state = runtime.lock();
+        super::super::bump_session_generation(&mut state);
+        assert!(state.applied_rendition_switches.is_none());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn stale_preparation_results_cannot_replace_a_newer_offer_or_write_an_error() {
+        let (runtime, _control) = runtime_with_player();
+        let (manifest, path) = temp_manifest("m28a-stale");
+        let (generation, media_id, current_epoch) = {
+            let mut state = runtime.lock();
+            state.media = Some(manifest);
+            state.prepared_rendition = Some(announcement("switch-new", "rendition-new"));
+            state.error = None;
+            state.rendition_prepare_epoch = 2;
+            (
+                state.session_generation,
+                state.media.as_ref().unwrap().media_id.clone(),
+                state.rendition_prepare_epoch,
+            )
+        };
+        let newer = announcement("switch-new", "rendition-new");
+        let old = announcement("switch-old", "rendition-old");
+        let applied = runtime.apply_guest_prepare_result(
+            generation,
+            current_epoch.wrapping_sub(1),
+            Some(media_id.clone()),
+            &old,
+            &Err("MP-RENDITION-999 old preparation failed".to_string()),
+        );
+        assert!(!applied, "a superseded preparation is discarded");
+        {
+            let state = runtime.lock();
+            assert_eq!(
+                state
+                    .prepared_rendition
+                    .as_ref()
+                    .map(|p| p.switch_id.as_str()),
+                Some("switch-new"),
+                "the newer prepared rendition is untouched"
+            );
+            assert!(state.error.is_none(), "and no stale error is written");
+        }
+        // Same epoch but room generation moved: also discarded.
+        let applied = runtime.apply_guest_prepare_result(
+            generation.wrapping_add(1),
+            current_epoch,
+            Some(media_id.clone()),
+            &newer,
+            &Ok(()),
+        );
+        assert!(!applied);
+        assert!(runtime.lock().error.is_none());
+        // The owning result applies.
+        let applied = runtime.apply_guest_prepare_result(
+            generation,
+            current_epoch,
+            Some(media_id),
+            &newer,
+            &Ok(()),
+        );
+        assert!(applied);
+        assert_eq!(
+            runtime
+                .lock()
+                .prepared_rendition
+                .as_ref()
+                .map(|p| p.switch_id.clone()),
+            Some("switch-new".to_string())
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn guest_open_failure_keeps_the_original_media_and_surfaces_explicit_error() {
+        let (runtime, _control) = runtime_with_player();
+        let (original, original_path) = temp_manifest("m28a-original");
+        let cache_dir = std::env::temp_dir().join(format!(
+            "mp-m28a-cache-{}-{}",
+            std::process::id(),
+            crate::media::transcode::now_ms()
+        ));
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        {
+            let mut state = runtime.lock();
+            state.media = Some(original.clone());
+            state.cache_root = Some(cache_dir.clone());
+            state.room_state = RoomState::Playing;
+            state.prepared_rendition = Some(RenditionAnnouncement {
+                switch_id: "switch-open-fail".to_string(),
+                media_id: "rendition-missing".to_string(),
+                source_media_id: original.media_id.clone(),
+                height: 720,
+                duration_ms: 90_000,
+                position_ms: 12_000,
+                was_playing: false,
+                room_generation: state.session_generation,
+            });
+            state.error = None;
+        }
+        // No room connection: opening the committed rendition fails. The
+        // original manifest must be kept and the failure explicit.
+        block_on(runtime.guest_commit_rendition(
+            "switch-open-fail".to_string(),
+            "rendition-missing".to_string(),
+            12_000,
+            false,
+        ));
+        let state = runtime.lock();
+        assert_eq!(
+            state.media.as_ref().map(|media| media.media_id.as_str()),
+            Some(original.media_id.as_str()),
+            "the original media identity is preserved after a failed open"
+        );
+        assert!(
+            state
+                .error
+                .as_deref()
+                .is_some_and(|error| error.starts_with(FAILURE_GUEST_OPEN_FAILED)),
+            "the failure is explicit: {:?}",
+            state.error
+        );
+        let _ = std::fs::remove_file(original_path);
+        let _ = std::fs::remove_dir_all(cache_dir);
+    }
+
+    #[test]
+    fn preflight_rejects_a_rendition_that_opened_but_is_not_ready() {
+        let (runtime, _control) = runtime_with_player();
+        let (manifest, path) = temp_manifest("m28a-preflight");
+        runtime.lock().media = Some(manifest);
+        let prepared = announcement("switch-pf", "media-m28a-preflight");
+        runtime.lock().rendition_preflight_hook = Some(Arc::new(|_announcement, _manifest| {
+            let mut report = RenditionPreflight::ready(720, 7_200_000, Some(1));
+            report.buffer_ok = false;
+            Ok(report)
+        }));
+        let error = runtime
+            .preflight_open_rendition(Some(&prepared))
+            .expect_err("one readable chunk is not playback readiness");
+        assert!(error.starts_with(FAILURE_GUEST_OPEN_FAILED));
+        assert!(error.contains("buffer"));
+        runtime.lock().rendition_preflight_hook = Some(Arc::new(|_announcement, _manifest| {
+            Ok(RenditionPreflight::ready(720, 7_200_000, Some(1)))
+        }));
+        runtime
+            .preflight_open_rendition(Some(&prepared))
+            .expect("a complete preflight passes");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn retry_exhaustion_keeps_canonical_commit_for_reconnect_without_blocking_others() {
+        let (runtime, _control) = runtime_with_player();
+        connect_guest(&runtime, "guest-1");
+        connect_guest(&runtime, "guest-2");
+        runtime.arm_rendition_commit("switch-reconnect", "media-canon", 22_000, true);
+        runtime.record_rendition_commit_ack("guest-1", "switch-reconnect", "media-canon");
+        // Exhaust every bounded retransmission while guest-2 is away.
+        for _ in 0..4 {
+            assert!(
+                runtime.resend_unacknowledged_commit("switch-reconnect"),
+                "the missing seat is re-sent the bounded retry"
+            );
+        }
+        assert_eq!(
+            runtime.pending_commit_for_device("guest-2").as_deref(),
+            Some("switch-reconnect"),
+            "the canonical commit is retained for the reconnecting seat"
+        );
+        runtime.record_rendition_commit_ack("guest-2", "switch-reconnect", "media-canon");
+        let state = runtime.lock();
+        assert!(
+            state.rendition_commit.is_none(),
+            "retries stop after the ack"
+        );
+        let canonical = state
+            .last_rendition_commit
+            .as_ref()
+            .expect("canonical record stays available after all acks");
+        assert_eq!(canonical.media_id, "media-canon");
+        assert_eq!(canonical.switch_id, "switch-reconnect");
+        assert_eq!(
+            canonical.position_ms, 22_000,
+            "canonical playback position survives exhaustion"
+        );
+        assert!(
+            canonical.was_playing,
+            "canonical play/pause state survives exhaustion"
+        );
+    }
+
+    #[test]
+    fn reconnecting_guest_applies_the_canonical_commit_without_a_stale_switch_error() {
+        let (runtime, control) = runtime_with_player();
+        let (manifest, path) = temp_manifest("m28a-reconnect");
+        {
+            let mut state = runtime.lock();
+            state.media = Some(manifest);
+            state.room_state = RoomState::Paused;
+            state.error = None;
+        }
+        // The reconnecting seat already reconciled to the host's canonical
+        // media before the resend arrives. No prepared_rendition entry exists
+        // for it in this new session, yet the commit must apply cleanly.
+        block_on(runtime.guest_commit_rendition(
+            "switch-reconnect".to_string(),
+            "media-m28a-reconnect".to_string(),
+            22_000,
+            true,
+        ));
+        let generation = {
+            let state = runtime.lock();
+            assert!(
+                state
+                    .error
+                    .as_deref()
+                    .is_none_or(|error| !error.contains(FAILURE_STALE_SWITCH)),
+                "canonical commit is not a stale switch: {:?}",
+                state.error
+            );
+            state.session_generation
+        };
+        assert!(runtime.applied_switch_matches(
+            &generation,
+            "media-m28a-reconnect",
+            "switch-reconnect"
+        ));
+        let control = control.lock().unwrap();
+        assert_eq!(
+            control.seeks,
+            vec![22_000],
+            "canonical playhead is restored once"
+        );
+        assert_eq!(control.plays, 1);
+        drop(control);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn failed_canonical_reconciliation_is_explicit_and_preserves_the_original_media() {
+        let (runtime, _control) = runtime_with_player();
+        let (original, path) = temp_manifest("m28a-reconcile-fail");
+        {
+            let mut state = runtime.lock();
+            state.media = Some(original.clone());
+            state.error = None;
+        }
+        let error = block_on(runtime.reconcile_guest_canonical_media())
+            .expect_err("no room connection means no canonical recovery");
+        assert!(error.starts_with(FAILURE_RECONCILE_FAILED));
+        let state = runtime.lock();
+        assert_eq!(
+            state.media.as_ref().map(|media| media.media_id.as_str()),
+            Some(original.media_id.as_str()),
+            "the original media is preserved for safe fallback"
+        );
+        assert!(
+            state
+                .error
+                .as_deref()
+                .is_some_and(|error| error.starts_with(FAILURE_RECONCILE_FAILED)),
+            "the recoverable failure is surfaced, not silent: {:?}",
+            state.error
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn host_clear_served_rendition_only_clears_the_slot_it_owns() {
+        let runtime = AppRuntime::new_without_emitter();
+        let handle = Arc::new(Mutex::new(Some(PreparedRenditionMedia {
+            media_id: "rendition-a".to_string(),
+            path: "/renditions/a.mp4".to_string(),
+        })));
+        runtime.lock().served_rendition = Some(handle.clone());
+        runtime.clear_served_rendition("rendition-b");
+        assert!(
+            handle.lock().unwrap().is_some(),
+            "another switch's slot is not cleared"
+        );
+        runtime.clear_served_rendition("rendition-a");
+        assert!(handle.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn mp_118_blocks_ineffective_adaptive_tier_and_allows_manual_decode_choice() {
+        let (runtime, _control) = runtime_with_player();
+        let (manifest, path) = temp_manifest("m28a-mp118");
+        {
+            let mut state = runtime.lock();
+            let mut source = manifest;
+            source.file_size = 1_000_000_000; // 1 GB over 100 s ≈ 80 Mbps
+            state.media = Some(source);
+            state.player_snapshot.duration_ms = Some(100_000);
+        }
+        // A 480p rendition that encodes larger than the efficient original.
+        let huge = 1_250_000_000u64;
+        let error = runtime
+            .check_rendition_benefit(
+                crate::media::quality::QualityTier::P480,
+                crate::media::quality::SwitchJustification::BandwidthSaving,
+                huge,
+                100_000,
+            )
+            .expect_err("MP-118 rejects a larger rendition");
+        assert!(
+            error.contains("MP-QUALITY-118"),
+            "error carries the issue code"
+        );
+        let repeated = runtime
+            .check_rendition_benefit(
+                crate::media::quality::QualityTier::P480,
+                crate::media::quality::SwitchJustification::BandwidthSaving,
+                huge,
+                100_000,
+            )
+            .expect_err("a rejected tier is not encoded again");
+        assert!(repeated.contains("MP-QUALITY-118"));
+        // A manual decode-cost reduction is still allowed, with semantics.
+        let manual = runtime
+            .check_rendition_benefit(
+                crate::media::quality::QualityTier::P480,
+                crate::media::quality::SwitchJustification::ManualDecodeCost,
+                huge,
+                100_000,
+            )
+            .expect("manual decode-cost reduction allowed");
+        assert!(manual
+            .user_message
+            .as_deref()
+            .is_some_and(|message| message.contains("decode-cost")));
+        // Oscillation guard: Original→P480→P720→P480 inside cooldown refuses.
+        runtime.note_rendition_tier_applied(crate::media::quality::QualityTier::P480);
+        runtime.note_rendition_tier_applied(crate::media::quality::QualityTier::P720);
+        let oscillating = runtime
+            .check_rendition_benefit(
+                crate::media::quality::QualityTier::P480,
+                crate::media::quality::SwitchJustification::ManualDecodeCost,
+                400_000_000,
+                100_000,
+            )
+            .expect_err("oscillation is refused");
+        assert!(oscillating.contains("oscillate"));
+        let _ = std::fs::remove_file(path);
     }
 }
