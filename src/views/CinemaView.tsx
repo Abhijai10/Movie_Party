@@ -596,6 +596,10 @@ export function CinemaView({
     let cancelled = false;
     // F30: the single scheduled retry timer, cleared with the effect.
     let retryTimer: number | null = null;
+    // M27B: teardown aborts an initial getUserMedia that is still in flight,
+    // so its tracks are released the moment they arrive instead of leaking a
+    // live capture after the room or call is gone.
+    const captureAbort = new AbortController();
     void startPeerMesh({
       selfId: selfDeviceId,
       role: isHost ? "HOST" : "GUEST",
@@ -603,6 +607,7 @@ export function CinemaView({
       cameraEnabled: effectiveCameraEnabled,
       microphoneEnabled: localMicrophoneEnabled,
       preferences: readCallDevicePreferences(window.localStorage),
+      signal: captureAbort.signal,
       onSignal: (toDeviceId, signal) => {
         void (async () => {
           const next = await submitCallSignal(signal, toDeviceId);
@@ -697,6 +702,7 @@ export function CinemaView({
     return () => {
       cancelled = true;
       callSessionStartingRef.current = false;
+      captureAbort.abort();
       if (retryTimer != null) {
         window.clearTimeout(retryTimer);
       }

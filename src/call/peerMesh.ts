@@ -53,6 +53,8 @@ export type PeerCallView = {
   offerer: boolean;
   stream: MediaStream;
   errorCode: string | null;
+  /** Safe, SDP-free description of the last per-pair failure. */
+  diagnostic: string | null;
   stats: PeerCallStats | null;
 };
 
@@ -72,6 +74,8 @@ export type PeerMeshOptions = {
   cameraEnabled: boolean;
   microphoneEnabled: boolean;
   preferences?: CallDevicePreferences;
+  /** Aborts an initial capture that outlives the room or call. */
+  signal?: AbortSignal;
   /** Send one signal to exactly this member. */
   onSignal: (toDeviceId: string, signal: MeshSignal) => void;
   onPeersChange?: () => void;
@@ -175,9 +179,70 @@ function numberOr(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
+const MAX_PENDING_CANDIDATES = 32;
+const MAX_PENDING_SIGNALS_PER_PEER = 32;
+const MAX_PENDING_SIGNAL_PEERS = 32;
+const MAX_SEEN_SIGNALS = 64;
+const MAX_RETIRED_SESSIONS = 8;
+const MAX_SESSION_STATES = 64;
+const RENEGOTIATE_WINDOW_MS = 30_000;
+const RENEGOTIATE_LIMIT = 5;
+
+/** Metadata carried on the SDP/ICE JSON object, opaque to the Rust relay. */
+type SignalMeta = { session: string; generation: number };
+
+type ParsedPayload = {
+  payload: Record<string, unknown>;
+  meta: SignalMeta | null;
+};
+
+type PeerSessionState = {
+  current: string | null;
+  generation: number;
+  retired: Set<string>;
+};
+
+function parsePayload(data: string): ParsedPayload | null {
+  try {
+    const parsed: unknown = JSON.parse(data);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return null;
+    }
+    const record = parsed as Record<string, unknown>;
+    const rawMeta = record.__mp;
+    let meta: SignalMeta | null = null;
+    if (typeof rawMeta === "object" && rawMeta !== null) {
+      const candidate = rawMeta as Record<string, unknown>;
+      if (
+        typeof candidate.session === "string" &&
+        typeof candidate.generation === "number" &&
+        Number.isFinite(candidate.generation)
+      ) {
+        meta = { session: candidate.session, generation: candidate.generation };
+      }
+    }
+    const payload: Record<string, unknown> = { ...record };
+    delete payload.__mp;
+    return { payload, meta };
+  } catch {
+    return null;
+  }
+}
+
+function encodePayload(payload: Record<string, unknown>, meta: SignalMeta): string {
+  return JSON.stringify({ ...payload, __mp: meta });
+}
+
+function errorName(error: unknown): string {
+  if (error instanceof Error && error.name) {
+    return error.name;
+  }
+  return "Error";
+}
+
 /** Marker carried inside a RENEGOTIATE payload so a repeat is idempotent. */
-function renegotiatePayload(markerId: string, generation: number): string {
-  return JSON.stringify({ marker: markerId, generation });
+function renegotiatePayload(markerId: string, generation: number, session: string): string {
+  return JSON.stringify({ marker: markerId, generation, session });
 }
 
 type LinkDeps = {
@@ -185,6 +250,8 @@ type LinkDeps = {
   deviceId: string;
   offerer: boolean;
   localStream: MediaStream;
+  sessionId: string;
+  peerSessions: PeerSessionState;
   now: () => number;
   onSignal: (signal: MeshSignal) => void;
   onChange: () => void;
@@ -202,19 +269,27 @@ class PeerLink {
   readonly remoteStream: MediaStream;
   state: PeerCallState = "connecting";
   errorCode: string | null = null;
+  diagnostic: string | null = null;
   stats: PeerCallStats | null = null;
 
   private readonly connection: RTCPeerConnection;
   private readonly localStream: MediaStream;
+  private readonly sessionId: string;
+  private readonly peerSessions: PeerSessionState;
   private readonly now: () => number;
   private readonly onSignal: (signal: MeshSignal) => void;
   private readonly onChange: () => void;
+  private readonly sendersByKind = new Map<"audio" | "video", RTCRtpSender>();
   private queue: Promise<void> = Promise.resolve();
   private generation = 0;
   private lastOfferSdp: string | null = null;
   private lastAnswerSdp: string | null = null;
-  private lastAppliedAt = -1;
+  private seenSignals: string[] = [];
+  private pendingCandidates: Array<{ candidate: RTCIceCandidateInit; meta: SignalMeta | null }> = [];
+  private remoteDescriptionApplied = false;
+  private renegotiateOffers: number[] = [];
   private iceRestartAttempted = false;
+  private failureLocked = false;
   private previousCounters: {
     bytesSent: number;
     bytesReceived: number;
@@ -228,13 +303,27 @@ class PeerLink {
     this.deviceId = deps.deviceId;
     this.offerer = deps.offerer;
     this.localStream = deps.localStream;
+    this.sessionId = deps.sessionId;
+    this.peerSessions = deps.peerSessions;
     this.now = deps.now;
     this.onSignal = deps.onSignal;
     this.onChange = deps.onChange;
     this.remoteStream = new MediaStream();
 
     for (const track of this.localStream.getTracks()) {
-      this.connection.addTrack(track, this.localStream);
+      const sender = this.connection.addTrack(track, this.localStream) as
+        | RTCRtpSender
+        | undefined;
+      if (sender && (track.kind === "audio" || track.kind === "video")) {
+        this.sendersByKind.set(track.kind, sender);
+      }
+    }
+    // Older/stub RTCPeerConnections may return undefined from addTrack.
+    for (const sender of this.connection.getSenders()) {
+      const kind = sender.track?.kind;
+      if ((kind === "audio" || kind === "video") && !this.sendersByKind.has(kind)) {
+        this.sendersByKind.set(kind, sender);
+      }
     }
     this.connection.ontrack = (event: RTCTrackEvent) => {
       for (const track of event.streams[0]?.getTracks() ?? [event.track]) {
@@ -245,10 +334,11 @@ class PeerLink {
       this.onChange();
     };
     this.connection.onicecandidate = (event) => {
-      if (event.candidate) {
+      if (event.candidate && !this.closed) {
+        const raw = event.candidate.toJSON();
         this.onSignal({
           signalType: "ICE",
-          data: JSON.stringify(event.candidate.toJSON()),
+          data: encodePayload(raw as unknown as Record<string, unknown>, this.localMeta()),
         });
       }
     };
@@ -263,7 +353,10 @@ class PeerLink {
     }
     // The marker makes a restarted peer re-offer without waiting for a stale
     // exchange to time out; the peer answers the poke with a fresh offer.
-    this.onSignal({ signalType: "RENEGOTIATE", data: renegotiatePayload(this.marker(), 0) });
+    this.onSignal({
+      signalType: "RENEGOTIATE",
+      data: renegotiatePayload(this.marker(), 0, this.sessionId),
+    });
     this.enqueue(() => this.publishOffer(false));
   }
 
@@ -271,34 +364,174 @@ class PeerLink {
     return `${this.deviceId}:${String(this.generation)}`;
   }
 
-  private enqueue(work: () => Promise<void>): void {
-    const generation = this.generation;
+  private localMeta(): SignalMeta {
+    return { session: this.sessionId, generation: this.generation };
+  }
+
+  private retireCurrentSession(): void {
+    const state = this.peerSessions;
+    if (!state.current) {
+      return;
+    }
+    state.retired.add(state.current);
+    if (state.retired.size > MAX_RETIRED_SESSIONS) {
+      const oldest = state.retired.values().next().value;
+      if (oldest !== undefined) {
+        state.retired.delete(oldest);
+      }
+    }
+    state.current = null;
+    state.generation = 0;
+  }
+
+  /**
+   * Adopt a remote session/generation identity and reject signals from a
+   * negotiation that has already been superseded. Legacy payloads without
+   * metadata are accepted so older peers are not cut off.
+   */
+  private isStaleMeta(meta: SignalMeta | null): boolean {
+    if (!meta) {
+      return false;
+    }
+    const state = this.peerSessions;
+    if (state.retired.has(meta.session)) {
+      return true;
+    }
+    if (state.current === null) {
+      state.current = meta.session;
+      state.generation = meta.generation;
+      return false;
+    }
+    if (meta.session === state.current) {
+      if (meta.generation < state.generation) {
+        return true;
+      }
+      state.generation = Math.max(state.generation, meta.generation);
+      return false;
+    }
+    this.retireCurrentSession();
+    state.current = meta.session;
+    state.generation = meta.generation;
+    return false;
+  }
+
+  private enqueue(work: () => Promise<void>, generation = this.generation): void {
     this.queue = this.queue
       .then(async () => {
-        if (this.closed || generation !== this.generation) {
+        if (this.isStale(generation)) {
           // Stale generation: the peer restarted after this work was queued.
           return;
         }
         await work();
       })
-      .catch(() => undefined);
+      .catch((error: unknown) => {
+        this.fail("MP-CALL-018", `signaling step failed (${errorName(error)})`);
+      });
   }
 
   /** Queue an incoming signal for this pair. */
-  apply(signal: MeshSignal, createdAtMs: number): void {
+  apply(signal: MeshSignal): void {
     if (this.closed) {
       return;
     }
-    if (createdAtMs <= this.lastAppliedAt) {
-      // Duplicate delivery or an event older than one already applied.
+    const key = `${signal.signalType}|${signal.data}`;
+    if (this.seenSignals.includes(key)) {
       return;
     }
-    this.lastAppliedAt = createdAtMs;
-    this.enqueue(() => this.applyNow(signal));
+    this.seenSignals.push(key);
+    if (this.seenSignals.length > MAX_SEEN_SIGNALS) {
+      this.seenSignals.shift();
+    }
+    if (signal.signalType === "RENEGOTIATE") {
+      // Generation bumps synchronously so every signal queued after this one
+      // does not belong to the superseded negotiation.
+      this.handleRenegotiate(signal.data);
+      this.reflectState();
+      return;
+    }
+    const generation = this.generation;
+    this.enqueue(() => this.applyNow(signal, generation), generation);
   }
 
-  async applyNow(signal: MeshSignal): Promise<void> {
-    if (this.closed) {
+  private handleRenegotiate(data: string): void {
+    let session: string | null = null;
+    let generation: number | null = null;
+    try {
+      const parsed: unknown = JSON.parse(data);
+      if (typeof parsed === "object" && parsed !== null) {
+        const record = parsed as Record<string, unknown>;
+        if (typeof record.session === "string" && record.session.length > 0) {
+          session = record.session;
+        }
+        if (typeof record.generation === "number" && Number.isFinite(record.generation)) {
+          generation = record.generation;
+        }
+      }
+    } catch {
+      // Malformed marker: treat as a legacy poke below rather than crashing.
+    }
+    const state = this.peerSessions;
+    if (session) {
+      if (state.retired.has(session)) {
+        this.diagnostic = "stale renegotiation ignored";
+        return;
+      }
+      if (state.current === null) {
+        state.current = session;
+        state.generation = generation ?? 0;
+      } else if (session === state.current) {
+        if (generation !== null && generation < state.generation) {
+          this.diagnostic = "stale renegotiation ignored";
+          return;
+        }
+        if (generation !== null) {
+          state.generation = Math.max(state.generation, generation);
+        }
+      } else {
+        this.retireCurrentSession();
+        state.current = session;
+        state.generation = generation ?? 0;
+      }
+    } else if (generation !== null) {
+      if (generation < state.generation) {
+        this.diagnostic = "stale renegotiation ignored";
+        return;
+      }
+      state.generation = Math.max(state.generation, generation);
+    }
+    if (this.errorCode === "MP-CALL-018" || this.errorCode === "MP-CALL-013") {
+      this.failureLocked = false;
+      this.errorCode = null;
+      this.diagnostic = null;
+      this.iceRestartAttempted = false;
+    }
+    this.generation += 1;
+    this.remoteDescriptionApplied = false;
+    if (this.offerer) {
+      const now = this.now();
+      this.renegotiateOffers = this.renegotiateOffers.filter(
+        (at) => now - at < RENEGOTIATE_WINDOW_MS,
+      );
+      if (this.renegotiateOffers.length >= RENEGOTIATE_LIMIT) {
+        this.fail("MP-CALL-013", "renegotiation limit exceeded");
+        return;
+      }
+      this.renegotiateOffers.push(now);
+      this.enqueue(() => this.publishOffer(true));
+    }
+  }
+
+  async applyNow(signal: MeshSignal, generation: number): Promise<void> {
+    if (this.isStale(generation)) {
+      return;
+    }
+    const parsed = parsePayload(signal.data);
+    if (!parsed) {
+      this.fail("MP-CALL-018", `${signal.signalType} payload was not valid JSON`);
+      return;
+    }
+    if (this.isStaleMeta(parsed.meta)) {
+      this.diagnostic = "stale signal ignored";
       return;
     }
     switch (signal.signalType) {
@@ -308,51 +541,102 @@ class PeerLink {
           // from before a restart.
           return;
         }
-        if (signal.data === this.lastOfferSdp) {
+        const sdpText = JSON.stringify(parsed.payload);
+        if (sdpText === this.lastOfferSdp) {
           return;
         }
-        this.lastOfferSdp = signal.data;
-        if (this.connection.signalingState === "have-local-offer") {
+        const signalingState = this.connection.signalingState;
+        if (signalingState === "have-remote-offer") {
+          // Duplicate negotiation already in progress; never apply twice.
+          return;
+        }
+        if (signalingState === "have-local-offer") {
           // Glare safety net: the answerer never offers, so this is a restore
           // path — roll our own offer back and answer theirs.
           await this.connection.setLocalDescription({ type: "rollback" });
         }
-        await this.connection.setRemoteDescription(JSON.parse(signal.data) as RTCSessionDescriptionInit);
+        this.lastOfferSdp = sdpText;
+        await this.connection.setRemoteDescription(
+          parsed.payload as unknown as RTCSessionDescriptionInit,
+        );
+        if (this.isStale(generation)) {
+          return;
+        }
+        this.remoteDescriptionApplied = true;
+        await this.flushPendingCandidates();
+        if (this.isStale(generation)) {
+          return;
+        }
         const answer = await this.connection.createAnswer();
         await this.connection.setLocalDescription(answer);
-        this.onSignal({ signalType: "ANSWER", data: JSON.stringify(answer) });
+        if (this.isStale(generation)) {
+          return;
+        }
+        this.onSignal({
+          signalType: "ANSWER",
+          data: encodePayload(
+            answer as unknown as Record<string, unknown>,
+            this.localMeta(),
+          ),
+        });
         break;
       }
       case "ANSWER": {
-        if (signal.data === this.lastAnswerSdp) {
+        const sdpText = JSON.stringify(parsed.payload);
+        if (sdpText === this.lastAnswerSdp) {
           return;
         }
         if (this.connection.signalingState !== "have-local-offer") {
           return;
         }
-        this.lastAnswerSdp = signal.data;
+        this.lastAnswerSdp = sdpText;
         await this.connection.setRemoteDescription(
-          JSON.parse(signal.data) as RTCSessionDescriptionInit,
+          parsed.payload as unknown as RTCSessionDescriptionInit,
         );
+        if (this.isStale(generation)) {
+          return;
+        }
+        this.remoteDescriptionApplied = true;
+        await this.flushPendingCandidates();
         break;
       }
       case "ICE": {
-        const candidate = JSON.parse(signal.data) as RTCIceCandidateInit;
-        await this.connection.addIceCandidate(candidate);
-        break;
-      }
-      case "RENEGOTIATE": {
-        // A peer restart bumps this pair's generation, which drops every
-        // queued signal from before it, and the side that offers produces a
-        // fresh offer for the new generation.
-        this.generation += 1;
-        if (this.offerer) {
-          this.enqueue(() => this.publishOffer(true));
+        const candidate = parsed.payload as unknown as RTCIceCandidateInit;
+        if (!this.remoteDescriptionApplied) {
+          if (this.pendingCandidates.length >= MAX_PENDING_CANDIDATES) {
+            this.pendingCandidates.shift();
+            this.diagnostic = "pending ICE queue overflow";
+          }
+          this.pendingCandidates.push({ candidate, meta: parsed.meta });
+          break;
         }
+        await this.addCandidateChecked(candidate);
         break;
       }
     }
     this.reflectState();
+  }
+
+  private async flushPendingCandidates(): Promise<void> {
+    const pending = this.pendingCandidates;
+    this.pendingCandidates = [];
+    for (const entry of pending) {
+      if (this.closed) {
+        return;
+      }
+      if (this.isStaleMeta(entry.meta)) {
+        continue;
+      }
+      await this.addCandidateChecked(entry.candidate);
+    }
+  }
+
+  private async addCandidateChecked(candidate: RTCIceCandidateInit): Promise<void> {
+    try {
+      await this.connection.addIceCandidate(candidate);
+    } catch (error) {
+      this.fail("MP-CALL-018", `ICE candidate rejected (${errorName(error)})`);
+    }
   }
 
   private async publishOffer(iceRestart: boolean): Promise<void> {
@@ -364,36 +648,86 @@ class PeerLink {
     );
     await this.connection.setLocalDescription(offer);
     this.lastOfferSdp = JSON.stringify(offer);
-    this.onSignal({ signalType: "OFFER", data: this.lastOfferSdp });
+    this.onSignal({
+      signalType: "OFFER",
+      data: encodePayload(offer as unknown as Record<string, unknown>, this.localMeta()),
+    });
   }
 
-  /** Re-publish the local track set after a device swap. */
+  /**
+   * Re-publish the local track set after a device swap or camera release.
+   * Senders are tracked per kind so a released kind can be re-attached later
+   * even when its sender's current track is null.
+   */
   async replaceTracks(stream: MediaStream): Promise<void> {
-    const senders = this.connection.getSenders();
-    for (const sender of senders) {
-      const kind = sender.track?.kind;
-      if (!kind) {
+    if (this.closed) {
+      return;
+    }
+    const desired: Record<"audio" | "video", MediaStreamTrack | null> = {
+      audio: stream.getAudioTracks()[0] ?? null,
+      video: stream.getVideoTracks()[0] ?? null,
+    };
+    const failed: string[] = [];
+    for (const kind of ["audio", "video"] as const) {
+      const replacement = desired[kind];
+      const sender = this.sendersByKind.get(kind);
+      if (!sender) {
+        if (!replacement) {
+          continue;
+        }
+        try {
+          const added = this.connection.addTrack(replacement, stream) as
+            | RTCRtpSender
+            | undefined;
+          if (added) {
+            this.sendersByKind.set(kind, added);
+            continue;
+          }
+          const found = this.connection
+            .getSenders()
+            .find((candidate) => candidate.track?.kind === kind);
+          if (found) {
+            this.sendersByKind.set(kind, found);
+            continue;
+          }
+          failed.push(kind);
+        } catch {
+          failed.push(kind);
+        }
         continue;
       }
-      const replacement = stream.getTracks().find((track) => track.kind === kind) ?? null;
-      if (sender.track !== replacement) {
-        await sender.replaceTrack(replacement).catch(() => undefined);
+      if (sender.track === replacement) {
+        continue;
       }
+      try {
+        await sender.replaceTrack(replacement);
+      } catch {
+        failed.push(kind);
+      }
+    }
+    if (failed.length > 0) {
+      this.fail("MP-CALL-017", `replaceTrack failed for ${failed.join(", ")} sender(s)`);
     }
   }
 
   async applySenderParameters(camera: CameraTierState): Promise<void> {
-    for (const sender of this.connection.getSenders()) {
-      if (sender.track?.kind !== "video") {
-        continue;
-      }
-      try {
-        const parameters = sender.getParameters();
-        await sender.setParameters(senderParametersForTier(camera, parameters));
-      } catch {
-        // A stack that refuses setParameters keeps the negotiated caps; the
-        // camera tier is a preference, not a correctness requirement.
-      }
+    if (this.closed) {
+      return;
+    }
+    const sender =
+      this.sendersByKind.get("video") ??
+      this.connection.getSenders().find((candidate) => candidate.track?.kind === "video");
+    if (!sender) {
+      return;
+    }
+    try {
+      const parameters = sender.getParameters();
+      await sender.setParameters(senderParametersForTier(camera, parameters));
+    } catch {
+      // A stack that refuses setParameters keeps the negotiated caps; the
+      // camera tier is a preference, not a correctness requirement.
+      this.diagnostic = "camera tier parameters rejected";
+      this.onChange();
     }
   }
 
@@ -415,14 +749,39 @@ class PeerLink {
     this.onChange();
   }
 
+  private isStale(generation: number): boolean {
+    return this.closed || generation !== this.generation;
+  }
+
+  private fail(code: string, diagnostic: string): void {
+    if (this.closed) {
+      return;
+    }
+    this.failureLocked = true;
+    this.state = "failed";
+    this.errorCode = code;
+    this.diagnostic = diagnostic;
+    this.onChange();
+  }
+
   private reflectState(): void {
     if (this.closed) {
       return;
     }
     const wire = this.connection.connectionState;
+    if (wire === "closed") {
+      this.state = "closed";
+      this.onChange();
+      return;
+    }
+    if (this.failureLocked) {
+      this.onChange();
+      return;
+    }
     if (wire === "connected") {
       this.state = "connected";
       this.errorCode = null;
+      this.diagnostic = null;
       this.iceRestartAttempted = false;
     } else if (wire === "failed") {
       // Explicit fallback: one ICE restart offer, then this pair is reported
@@ -434,11 +793,10 @@ class PeerLink {
       } else {
         this.state = "failed";
         this.errorCode = "MP-CALL-013";
+        this.diagnostic = "pair failed after one ICE restart";
       }
     } else if (wire === "disconnected") {
       this.state = "reconnecting";
-    } else if (wire === "closed") {
-      this.state = "closed";
     } else if (this.state !== "connected") {
       this.state = "connecting";
     }
@@ -451,6 +809,9 @@ class PeerLink {
     }
     this.closed = true;
     this.state = "closed";
+    this.pendingCandidates = [];
+    this.seenSignals = [];
+    this.sendersByKind.clear();
     this.connection.ontrack = null;
     this.connection.onicecandidate = null;
     this.connection.onconnectionstatechange = null;
@@ -487,6 +848,22 @@ function countersOf(
   return { bytesSent, bytesReceived, encodeSeconds };
 }
 
+function meshSessionId(): string {
+  const cryptoObj = globalThis.crypto as { randomUUID?: () => string } | undefined;
+  if (cryptoObj && typeof cryptoObj.randomUUID === "function") {
+    return cryptoObj.randomUUID();
+  }
+  return `session-${Math.random().toString(36).slice(2)}`;
+}
+
+type EndableTrack = MediaStreamTrack & {
+  addEventListener?: (
+    type: string,
+    listener: () => void,
+    options?: AddEventListenerOptions,
+  ) => void;
+};
+
 /**
  * Start the group session. Capture happens once, here; connections are opened
  * per member by `reconcile`, so the same manager serves a two-person call (one
@@ -501,18 +878,140 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
     preferences,
   );
 
+  const intentionallyStopped = new WeakSet();
+  const stopOwnedTrack = (track: MediaStreamTrack) => {
+    intentionallyStopped.add(track);
+    track.stop();
+  };
+  const stopOwnedStream = (stream: MediaStream) => {
+    for (const track of stream.getTracks()) {
+      intentionallyStopped.add(track);
+    }
+    stopCallStream(stream);
+  };
+  const stripTracks = (
+    stream: MediaStream,
+    predicate: (track: MediaStreamTrack) => boolean,
+  ) => {
+    for (const track of stream.getTracks()) {
+      if (predicate(track)) {
+        stream.removeTrack(track);
+        stopOwnedTrack(track);
+      }
+    }
+  };
+
+  let closed = Boolean(options.signal?.aborted);
+  let localStream: MediaStream;
+  if (closed) {
+    stopOwnedStream(acquisition.stream);
+    localStream = new MediaStream();
+  } else {
+    localStream = acquisition.stream;
+    if (options.mode !== "VIDEO_VOICE") {
+      // Audio-only calls never acquire or keep a camera track, even if a
+      // synthetic acquisition returned one.
+      stripTracks(localStream, (track) => track.kind === "video");
+    }
+  }
+
   let capture: LocalCaptureSummary = {
     usedRealMedia: acquisition.usedRealMedia,
     mediaErrorCode: acquisition.errorCode,
     deviceFallback: acquisition.deviceFallback,
   };
-  let localStream = acquisition.stream;
   let preferencesNow = preferences;
-  let closed = false;
+  let captureGeneration = 0;
+  const isStaleCapture = (generation: number): boolean =>
+    closed || generation !== captureGeneration;
+  const captureRevoked = { video: false, audio: false };
+  const isRevoked = (kind: "audio" | "video"): boolean => captureRevoked[kind];
+  const localSessionId = meshSessionId();
   const links = new Map<string, PeerLink>();
+  const pendingSignals = new Map<
+    string,
+    Array<MeshSignal & { fromDeviceId: string; createdHostTimeUs: number }>
+  >();
+  const peerSessionStates = new Map<string, PeerSessionState>();
 
   const notifyCapture = () => options.onLocalCaptureChange?.(capture);
   const notifyPeers = () => options.onPeersChange?.();
+
+  const sessionStateFor = (deviceId: string): PeerSessionState => {
+    let state = peerSessionStates.get(deviceId);
+    if (!state) {
+      state = { current: null, generation: 0, retired: new Set<string>() };
+      peerSessionStates.set(deviceId, state);
+      if (peerSessionStates.size > MAX_SESSION_STATES) {
+        for (const [id] of peerSessionStates) {
+          if (id !== deviceId && !links.has(id)) {
+            peerSessionStates.delete(id);
+            break;
+          }
+        }
+      }
+    }
+    return state;
+  };
+
+  const retirePeerSession = (deviceId: string) => {
+    const state = peerSessionStates.get(deviceId);
+    if (!state?.current) {
+      return;
+    }
+    state.retired.add(state.current);
+    if (state.retired.size > MAX_RETIRED_SESSIONS) {
+      const oldest = state.retired.values().next().value;
+      if (oldest !== undefined) {
+        state.retired.delete(oldest);
+      }
+    }
+    state.current = null;
+    state.generation = 0;
+  };
+
+  const syncLinks = async () => {
+    const current = localStream;
+    await Promise.all([...links.values()].map((link) => link.replaceTracks(current)));
+  };
+
+  const handleTrackEnded = (track: MediaStreamTrack) => {
+    if (closed || intentionallyStopped.has(track)) {
+      return;
+    }
+    if (track.kind === "video") {
+      captureRevoked.video = true;
+    } else if (track.kind === "audio") {
+      captureRevoked.audio = true;
+    }
+    // Cancel any acquisition still in flight: it must not restore a device the
+    // user or platform just withdrew.
+    captureGeneration += 1;
+    if (localStream.getTracks().includes(track)) {
+      localStream.removeTrack(track);
+      void syncLinks();
+    }
+    notifyPeers();
+  };
+
+  const watchTrack = (track: MediaStreamTrack) => {
+    const target = track as EndableTrack;
+    if (typeof target.addEventListener === "function") {
+      target.addEventListener(
+        "ended",
+        () => {
+          handleTrackEnded(track);
+        },
+        { once: true },
+      );
+    }
+  };
+
+  if (!closed) {
+    for (const track of localStream.getTracks()) {
+      watchTrack(track);
+    }
+  }
 
   const mesh: PeerMesh = {
     selfId: options.selfId,
@@ -533,6 +1032,7 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
             offerer: link.offerer,
             stream: link.remoteStream,
             errorCode: link.errorCode,
+            diagnostic: link.diagnostic,
             stats: link.stats,
           }),
         );
@@ -548,6 +1048,7 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
         offerer: link.offerer,
         stream: link.remoteStream,
         errorCode: link.errorCode,
+        diagnostic: link.diagnostic,
         stats: link.stats,
       };
     },
@@ -560,11 +1061,14 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
           .filter((member) => member.deviceId !== options.selfId)
           .map((member) => [member.deviceId, member]),
       );
-      // Removed members: close only that pair, never the others.
+      // Removed members: close only that pair, never the others. Pending
+      // signals and negotiation identity for a removed member are dropped too.
       for (const [deviceId, link] of links) {
         if (!wanted.has(deviceId)) {
           link.close();
           links.delete(deviceId);
+          pendingSignals.delete(deviceId);
+          retirePeerSession(deviceId);
         }
       }
       for (const [deviceId, member] of wanted) {
@@ -583,12 +1087,21 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
             { deviceId: member.deviceId, role: member.role },
           ),
           localStream,
+          sessionId: localSessionId,
+          peerSessions: sessionStateFor(deviceId),
           now: () => performance.now(),
           onSignal: (signal) => { options.onSignal(deviceId, signal); },
           onChange: notifyPeers,
         });
         links.set(deviceId, link);
         link.start();
+        const buffered = pendingSignals.get(deviceId);
+        if (buffered) {
+          pendingSignals.delete(deviceId);
+          for (const signal of buffered) {
+            link.apply(signal);
+          }
+        }
       }
       notifyPeers();
     },
@@ -598,27 +1111,52 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
       }
       const link = links.get(signal.fromDeviceId);
       if (!link) {
-        // A signal from a member that is no longer seated is stale by
-        // definition; it must not open a connection.
+        // A signal that arrives before local participant reconciliation (or
+        // from a member that is no longer seated) is buffered without ever
+        // opening a connection. It is applied only if a later reconcile seats
+        // that member, and dropped when the member is removed.
+        if (
+          !pendingSignals.has(signal.fromDeviceId) &&
+          pendingSignals.size >= MAX_PENDING_SIGNAL_PEERS
+        ) {
+          return;
+        }
+        const queue = pendingSignals.get(signal.fromDeviceId) ?? [];
+        if (queue.length >= MAX_PENDING_SIGNALS_PER_PEER) {
+          queue.shift();
+        }
+        queue.push(signal);
+        pendingSignals.set(signal.fromDeviceId, queue);
         return;
       }
-      link.apply(signal, signal.createdHostTimeUs);
+      link.apply(signal);
     },
     setCameraEnabled(enabled: boolean) {
+      if (closed || options.mode !== "VIDEO_VOICE") {
+        return;
+      }
       for (const track of localStream.getVideoTracks()) {
         track.enabled = enabled;
       }
       notifyPeers();
     },
     setMicrophoneEnabled(enabled: boolean) {
+      if (closed) {
+        return;
+      }
       for (const track of localStream.getAudioTracks()) {
         track.enabled = enabled;
       }
       notifyPeers();
     },
     setLocalTracksEnabled(cameraEnabled: boolean, microphoneEnabled: boolean) {
-      for (const track of localStream.getVideoTracks()) {
-        track.enabled = cameraEnabled;
+      if (closed) {
+        return;
+      }
+      if (options.mode === "VIDEO_VOICE") {
+        for (const track of localStream.getVideoTracks()) {
+          track.enabled = cameraEnabled;
+        }
       }
       for (const track of localStream.getAudioTracks()) {
         track.enabled = microphoneEnabled;
@@ -630,18 +1168,27 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
         return;
       }
       preferencesNow = next;
-      const hasVideo = localStream.getVideoTracks().length > 0;
-      const hasAudio = localStream.getAudioTracks().length > 0;
+      const videoTracks = localStream
+        .getVideoTracks()
+        .filter((track) => track.readyState === "live");
+      const audioTracks = localStream
+        .getAudioTracks()
+        .filter((track) => track.readyState === "live");
+      const hasVideo =
+        options.mode === "VIDEO_VOICE" &&
+        !captureRevoked.video &&
+        videoTracks.length > 0;
+      const hasAudio = !captureRevoked.audio && audioTracks.length > 0;
       if (!hasVideo && !hasAudio) {
         return;
       }
-      const cameraWasEnabled = localStream.getVideoTracks().every((track) => track.enabled);
-      const microphoneWasEnabled = localStream.getAudioTracks().every(
-        (track) => track.enabled,
-      );
+      const cameraWasEnabled = hasVideo && videoTracks.every((track) => track.enabled);
+      const microphoneWasEnabled =
+        audioTracks.length > 0 && audioTracks.every((track) => track.enabled);
       // Device changes are a fresh acquisition with the SAME constraints as
       // the call, then one replaceTrack per connection — an audio-only swap
       // must not silently add a camera nobody asked for.
+      const generation = ++captureGeneration;
       const { acquireRealCallMedia: acquire } = { acquireRealCallMedia };
       const next_ = await acquire(
         hasVideo ? "VIDEO_VOICE" : "VOICE_ONLY",
@@ -649,7 +1196,19 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
         microphoneWasEnabled,
         preferencesNow,
       );
+      if (isStaleCapture(generation)) {
+        // An obsolete acquisition releases everything it obtained.
+        stopOwnedStream(next_.stream);
+        return;
+      }
+      if (options.mode !== "VIDEO_VOICE" || captureRevoked.video) {
+        stripTracks(next_.stream, (track) => track.kind === "video");
+      }
+      if (captureRevoked.audio) {
+        stripTracks(next_.stream, (track) => track.kind === "audio");
+      }
       if (next_.stream.getTracks().length === 0) {
+        stopOwnedStream(next_.stream);
         capture = {
           usedRealMedia: false,
           mediaErrorCode: next_.errorCode,
@@ -660,32 +1219,48 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
       }
       const previousStream = localStream;
       localStream = next_.stream;
+      for (const track of localStream.getTracks()) {
+        watchTrack(track);
+      }
       capture = {
         usedRealMedia: next_.usedRealMedia,
         mediaErrorCode: next_.errorCode,
         deviceFallback: next_.deviceFallback,
       };
-      stopCallStream(previousStream);
-      await Promise.all([...links.values()].map((link) => link.replaceTracks(localStream)));
+      await syncLinks();
+      stopOwnedStream(previousStream);
       notifyCapture();
       notifyPeers();
     },
     async applyCameraTier(camera: CameraTierState) {
-      if (closed) {
+      if (closed || options.mode !== "VIDEO_VOICE") {
         return;
       }
+      const generation = ++captureGeneration;
       const tracks = localStream.getVideoTracks();
       for (const track of tracks) {
+        if (track.readyState !== "live" && !intentionallyStopped.has(track)) {
+          captureRevoked.video = true;
+          localStream.removeTrack(track);
+          continue;
+        }
         const action = cameraToggleAction(track.readyState === "live", camera.enabled);
         if (action === "release") {
           localStream.removeTrack(track);
-          track.stop();
+          stopOwnedTrack(track);
         } else if (action === "enable-existing") {
           track.enabled = true;
           await track.applyConstraints(trackConstraintsForTier(camera)).catch(() => undefined);
         }
       }
-      if (camera.enabled && localStream.getVideoTracks().length === 0) {
+      if (isStaleCapture(generation)) {
+        return;
+      }
+      if (
+        camera.enabled &&
+        !captureRevoked.video &&
+        localStream.getVideoTracks().length === 0
+      ) {
         // A disabled tier released the track; a re-enabled tier needs a fresh
         // camera, and every connection gets it by replaceTrack (no rollback of
         // the connection, no renegotiation of the audio m-line).
@@ -693,18 +1268,34 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
         const fresh = await acquire(
           "VIDEO_VOICE",
           true,
-          localStream.getAudioTracks().length > 0,
+          localStream.getAudioTracks().length > 0 && !captureRevoked.audio,
           preferencesNow,
         );
+        if (isStaleCapture(generation) || isRevoked("video")) {
+          stopOwnedStream(fresh.stream);
+          return;
+        }
         const video = fresh.stream.getVideoTracks()[0];
         if (video) {
+          video.enabled = true;
           localStream.addTrack(video);
-          for (const track of fresh.stream.getAudioTracks()) {
-            track.stop();
+          watchTrack(video);
+          for (const other of fresh.stream.getTracks()) {
+            if (other !== video) {
+              fresh.stream.removeTrack(other);
+              stopOwnedTrack(other);
+            }
           }
+        } else {
+          stopOwnedStream(fresh.stream);
         }
       }
-      await Promise.all([...links.values()].map((link) => link.applySenderParameters(camera)));
+      // Release detaches via replaceTrack(null); re-enable re-attaches the
+      // replacement track to the existing video sender on every pair.
+      await syncLinks();
+      await Promise.all(
+        [...links.values()].map((link) => link.applySenderParameters(camera)),
+      );
       notifyPeers();
     },
     async sampleStats() {
@@ -715,12 +1306,17 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
         return;
       }
       closed = true;
+      captureGeneration += 1;
       for (const link of links.values()) {
         link.close();
       }
       links.clear();
+      pendingSignals.clear();
       // Local capture is released exactly once, after every connection that
       // was using it is closed.
+      for (const track of localStream.getTracks()) {
+        intentionallyStopped.add(track);
+      }
       stopCallStream(localStream);
       notifyPeers();
     },
