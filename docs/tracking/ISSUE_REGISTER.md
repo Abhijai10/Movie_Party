@@ -302,3 +302,19 @@ Audited with no gap found: `media/encode.rs` never writes the original source
 or a path outside the cache; token-owned cancel and consent re-check from M25A
 remain intact. Real bundled libmpv was not launched in this batch (project
 Keychain/browser isolation rule); preflight tests use a synthetic `LocalPlayer`.
+
+
+## M28B — Mobile request safety and schedule persistence
+
+Recorded by M28B on `main` (base `8322f57`). M24B request-ID support, schedule
+editing and tombstones are preserved.
+
+| ID | Severity | Area | Status | Finding | Acceptance evidence |
+| --- | --- | --- | --- | --- | --- |
+| MP-159 | High | Mobile command dedup | FIXED (M28B) | `dispatch_mobile_command` checked `applied_commands.contains_key` before authorization recheck and inserted after the commit gate, so simultaneous requests with one device/request id both executed; duplicates were answered without rechecking current grant or expiry and ids were not bound to payload or session generation | `simultaneous_requests_with_one_request_id_execute_once` (fails on check-then-insert), `reusing_a_request_id_with_a_different_payload_is_refused_over_http`, `reusing_a_request_id_in_a_replacement_room_is_refused`, `a_narrowed_or_revoked_device_cannot_read_a_cached_success`, `completed_request_ids_expire_and_stay_bounded`; 300 s TTL, 256 cap, 64 in-flight, in-memory only |
+| MP-160 | Medium | Mobile read-side privacy | FIXED (M28B) | `mobile_room` projected Deleted schedule tombstones, passed raw error strings (paths/provider URLs) to the phone and turned schedule/watchlist read errors into empty lists | `the_phone_projection_hides_deleted_tombstones_and_private_diagnostics`; live-status filter, `phone_safe_diagnostic`, `Result` projection with 409 on read failure |
+| MP-161 | High | Schedule edit/preload race | FIXED (M28B) | Schedule edit was a check-then-three-writes sequence that could report success against a delete racing it; scheduler could start/announce a transfer for a schedule deleted or cancelled after claim or during executor start | `edit_schedule_never_reports_success_on_a_tombstone`, `schedule_deleted_while_preload_starts_is_not_announced_as_transferring`, `deleted_and_cancelled_schedules_cannot_be_claimed_for_preload`; conditional `edit_schedule` UPDATE and post-claim/post-start status checks |
+| MP-162 | Medium | Storage durability / tombstones | FIXED (M28B) | Stale live watchlist upsert could overwrite a newer deleted tombstone; durable write failures lacked regression coverage | `failed_schedule_edit_commit_returns_error_and_preserves_the_row`, `failed_watchlist_commit_returns_error_and_keeps_the_durable_row`, `stale_offline_watchlist_copy_cannot_resurrect_a_deleted_entry` |
+
+Open: physical iOS/Android runs and real two-device schedule synchronization
+rows remain owner-operated; no browser or packaged app was launched.
