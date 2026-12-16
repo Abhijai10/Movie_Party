@@ -23,6 +23,208 @@ pub const FAILURE_WRONG_RENDITION: &str = "MP-RENDITION-003";
 pub const FAILURE_UNUSABLE_RENDITION: &str = "MP-RENDITION-004";
 pub const FAILURE_PREPARE_TIMEOUT: &str = "MP-RENDITION-005";
 pub const FAILURE_PREPARE_REJECTED: &str = "MP-RENDITION-006";
+pub const FAILURE_GUEST_OPEN_FAILED: &str = "MP-RENDITION-007";
+pub const FAILURE_RECONCILE_FAILED: &str = "MP-RENDITION-008";
+
+/// How many applied switches a guest remembers for idempotent commit replay.
+pub const MAX_APPLIED_RENDITION_SWITCHES: usize = 8;
+
+/// Bounded proof that a rendition was actually applied on this device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedRenditionSwitch {
+    pub room_generation: u64,
+    pub media_id: String,
+    pub switch_id: String,
+}
+
+/// What a real readiness preflight observed before a guest reports ready.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenditionPreflight {
+    pub opened: bool,
+    pub decode_ok: bool,
+    pub audio_tracks: Option<usize>,
+    pub video_height: Option<u32>,
+    pub timeline_ms: Option<u64>,
+    pub seek_ok: bool,
+    pub buffer_ok: bool,
+    pub error: Option<String>,
+}
+
+impl RenditionPreflight {
+    pub fn ready(video_height: u32, timeline_ms: u64, audio_tracks: Option<usize>) -> Self {
+        Self {
+            opened: true,
+            decode_ok: true,
+            audio_tracks,
+            video_height: Some(video_height),
+            timeline_ms: Some(timeline_ms),
+            seek_ok: true,
+            buffer_ok: true,
+            error: None,
+        }
+    }
+}
+
+/// Check every readiness dimension; one successful chunk read is not proof.
+pub fn validate_rendition_preflight(
+    report: &RenditionPreflight,
+    expected_height: u32,
+    expected_duration_ms: u64,
+) -> Result<(), String> {
+    if let Some(error) = &report.error {
+        return Err(format!(
+            "{FAILURE_GUEST_OPEN_FAILED} preflight failed: {error}"
+        ));
+    }
+    if !report.opened {
+        return Err(format!(
+            "{FAILURE_GUEST_OPEN_FAILED} the rendition would not open"
+        ));
+    }
+    if !report.decode_ok {
+        return Err(format!(
+            "{FAILURE_GUEST_OPEN_FAILED} the rendition opened but did not decode"
+        ));
+    }
+    let Some(height) = report.video_height.filter(|height| *height > 0) else {
+        return Err(format!(
+            "{FAILURE_GUEST_OPEN_FAILED} the rendition decoded no video picture"
+        ));
+    };
+    if expected_height > 0
+        && (height > expected_height.saturating_add(16) || height + 16 < expected_height)
+    {
+        return Err(format!(
+            "{FAILURE_GUEST_OPEN_FAILED} the rendition decoded {height}p, not the committed {expected_height}p"
+        ));
+    }
+    if let Some(audio_tracks) = report.audio_tracks {
+        if audio_tracks == 0 {
+            return Err(format!(
+                "{FAILURE_GUEST_OPEN_FAILED} the rendition decoded no audio track"
+            ));
+        }
+    }
+    let Some(timeline_ms) = report.timeline_ms.filter(|duration| *duration > 0) else {
+        return Err(format!(
+            "{FAILURE_GUEST_OPEN_FAILED} the rendition reported no timeline"
+        ));
+    };
+    if expected_duration_ms > 0 {
+        let tolerance = (expected_duration_ms / 20).max(1_000);
+        let differs = timeline_ms.abs_diff(expected_duration_ms);
+        if differs > tolerance {
+            return Err(format!(
+                "{FAILURE_GUEST_OPEN_FAILED} the rendition timeline {timeline_ms}ms does not match the committed {expected_duration_ms}ms"
+            ));
+        }
+    }
+    if !report.seek_ok {
+        return Err(format!(
+            "{FAILURE_GUEST_OPEN_FAILED} the rendition timeline would not seek"
+        ));
+    }
+    if !report.buffer_ok {
+        return Err(format!(
+            "{FAILURE_GUEST_OPEN_FAILED} the rendition did not deliver playable buffer"
+        ));
+    }
+    Ok(())
+}
+
+/// Open a player target and prove open, decode, audio, timeline, seek and
+/// buffer before it may be called playback-ready (M28A).
+pub fn preflight_local_player<P: crate::media::player::LocalPlayer>(
+    player: &mut P,
+    target: &str,
+    _expected_height: u32,
+    expected_duration_ms: u64,
+) -> Result<RenditionPreflight, String> {
+    player
+        .open(std::path::Path::new(target))
+        .map_err(|error| format!("{FAILURE_GUEST_OPEN_FAILED} open failed: {error}"))?;
+    Ok(inspect_open_local_player(player, expected_duration_ms))
+}
+
+/// M28A §4: inspect a player that is already open (the guest's staged
+/// rendition) and report open/decode/audio/timeline/seek/buffer readiness.
+pub fn inspect_open_local_player(
+    player: &mut dyn crate::media::player::LocalPlayer,
+    expected_duration_ms: u64,
+) -> RenditionPreflight {
+    inspect_open_local_player_with_budget(
+        player,
+        expected_duration_ms,
+        std::time::Duration::from_millis(3_000),
+    )
+}
+
+fn inspect_open_local_player_with_budget(
+    player: &mut dyn crate::media::player::LocalPlayer,
+    expected_duration_ms: u64,
+    budget: std::time::Duration,
+) -> RenditionPreflight {
+    use crate::media::player::PlayerState;
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + budget;
+    let mut snapshot = player.snapshot();
+    while snapshot.duration_ms.is_none() && Instant::now() < deadline {
+        if snapshot.state == PlayerState::Error {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        snapshot = player.snapshot();
+    }
+    if let Some(error) = snapshot.error_message.clone() {
+        return RenditionPreflight {
+            opened: true,
+            decode_ok: false,
+            audio_tracks: None,
+            video_height: player.video_height(),
+            timeline_ms: snapshot.duration_ms,
+            seek_ok: false,
+            buffer_ok: false,
+            error: Some(error),
+        };
+    }
+    let audio_tracks = player.tracks().ok().map(|tracks| tracks.audio.len());
+    let video_height = player.video_height();
+    let duration = snapshot.duration_ms.unwrap_or(expected_duration_ms);
+    let seek_target = (duration / 10).clamp(100, duration.max(100));
+    let decode_ok = snapshot.state != PlayerState::Error && snapshot.duration_ms.is_some();
+    let seek_ok = player.seek(seek_target).is_ok();
+    let before = player.snapshot();
+    let play_ok = player.play().is_ok();
+    let mut after = player.snapshot();
+    while after.buffered_ahead_ms.is_none()
+        && after.position_ms <= before.position_ms
+        && Instant::now() < deadline
+        && after.error_message.is_none()
+    {
+        std::thread::sleep(Duration::from_millis(25));
+        after = player.snapshot();
+    }
+    let _ = player.pause();
+    let seek_ok = seek_ok
+        && after.error_message.is_none()
+        && (before.position_ms.abs_diff(seek_target) <= 750
+            || after.position_ms.abs_diff(seek_target) <= 2_000);
+    let buffer_ok = play_ok
+        && after.error_message.is_none()
+        && (after.buffered_ahead_ms.is_some() || after.position_ms > before.position_ms);
+    let timeline_ms = player.duration().or(after.duration_ms);
+    RenditionPreflight {
+        opened: true,
+        decode_ok,
+        audio_tracks,
+        video_height,
+        timeline_ms,
+        seek_ok,
+        buffer_ok,
+        error: after.error_message,
+    }
+}
 
 /// How long guests get to prove they can read the announced rendition.
 ///
@@ -512,5 +714,216 @@ mod tests {
         assert!(verify_guest_rendition(unsupported)
             .unwrap_err()
             .starts_with(FAILURE_UNUSABLE_RENDITION));
+    }
+
+    #[test]
+    fn preflight_validation_rejects_each_unready_dimension() {
+        let ready = RenditionPreflight::ready(720, 90_000, Some(1));
+        assert_eq!(validate_rendition_preflight(&ready, 720, 90_000), Ok(()));
+
+        let mut cases: Vec<(RenditionPreflight, &str)> = Vec::new();
+        let mut report = ready.clone();
+        report.error = Some("decoder failed".into());
+        cases.push((report, "preflight failed"));
+        let mut report = ready.clone();
+        report.opened = false;
+        cases.push((report, "would not open"));
+        let mut report = ready.clone();
+        report.decode_ok = false;
+        cases.push((report, "did not decode"));
+        let mut report = ready.clone();
+        report.video_height = None;
+        cases.push((report, "no video picture"));
+        let mut report = ready.clone();
+        report.video_height = Some(0);
+        cases.push((report, "no video picture"));
+        let mut report = ready.clone();
+        report.video_height = Some(480);
+        cases.push((report, "not the committed 720p"));
+        let mut report = ready.clone();
+        report.audio_tracks = Some(0);
+        cases.push((report, "no audio track"));
+        let mut report = ready.clone();
+        report.timeline_ms = None;
+        cases.push((report, "no timeline"));
+        let mut report = ready.clone();
+        report.timeline_ms = Some(1_000);
+        cases.push((report, "does not match the committed"));
+        let mut report = ready.clone();
+        report.seek_ok = false;
+        cases.push((report, "seek"));
+        let mut report = ready.clone();
+        report.buffer_ok = false;
+        cases.push((report, "playable buffer"));
+
+        for (report, expected) in cases {
+            let error = validate_rendition_preflight(&report, 720, 90_000)
+                .expect_err("an unready rendition must be refused");
+            assert!(
+                error.starts_with(FAILURE_GUEST_OPEN_FAILED),
+                "unexpected code: {error}"
+            );
+            assert!(
+                error.contains(expected),
+                "expected {expected:?} in {error:?}"
+            );
+        }
+    }
+
+    struct FakePreflightPlayer {
+        snapshot: crate::media::player::PlayerSnapshot,
+        height: Option<u32>,
+        audio: usize,
+        seek_ok: bool,
+        play_ok: bool,
+        advance_on_play: bool,
+    }
+
+    impl FakePreflightPlayer {
+        fn ready() -> Self {
+            Self {
+                snapshot: crate::media::player::PlayerSnapshot {
+                    state: crate::media::player::PlayerState::Playing,
+                    position_ms: 0,
+                    duration_ms: Some(90_000),
+                    volume: 1.0,
+                    playback_rate: 1.0,
+                    buffered_ahead_ms: Some(4_000),
+                    error_message: None,
+                },
+                height: Some(720),
+                audio: 1,
+                seek_ok: true,
+                play_ok: true,
+                advance_on_play: true,
+            }
+        }
+    }
+
+    impl crate::media::player::LocalPlayer for FakePreflightPlayer {
+        fn open(
+            &mut self,
+            _path: &std::path::Path,
+        ) -> Result<(), crate::media::player::PlayerError> {
+            Ok(())
+        }
+        fn play(&mut self) -> Result<(), crate::media::player::PlayerError> {
+            if !self.play_ok {
+                return Err(crate::media::player::PlayerError::NotReady);
+            }
+            if self.advance_on_play {
+                self.snapshot.position_ms = self.snapshot.position_ms.saturating_add(500);
+            }
+            Ok(())
+        }
+        fn pause(&mut self) -> Result<(), crate::media::player::PlayerError> {
+            Ok(())
+        }
+        fn seek(&mut self, position_ms: u64) -> Result<(), crate::media::player::PlayerError> {
+            if !self.seek_ok {
+                return Err(crate::media::player::PlayerError::NotReady);
+            }
+            self.snapshot.position_ms = position_ms;
+            Ok(())
+        }
+        fn set_volume(&mut self, _volume: f32) -> Result<(), crate::media::player::PlayerError> {
+            Ok(())
+        }
+        fn set_playback_rate(
+            &mut self,
+            _rate: f32,
+        ) -> Result<(), crate::media::player::PlayerError> {
+            Ok(())
+        }
+        fn snapshot(&self) -> crate::media::player::PlayerSnapshot {
+            self.snapshot.clone()
+        }
+        fn tracks(
+            &mut self,
+        ) -> Result<crate::media::player::PlayerTracks, crate::media::player::PlayerError> {
+            let audio = (0..self.audio)
+                .map(|index| crate::media::player::PlayerTrack {
+                    id: index as i64,
+                    kind: crate::media::player::TrackKind::Audio,
+                    language: Some("eng".into()),
+                    title: None,
+                    codec: Some("aac".into()),
+                })
+                .collect();
+            Ok(crate::media::player::PlayerTracks {
+                audio,
+                subtitles: Vec::new(),
+                selected_audio: (self.audio > 0).then_some(0),
+                selected_subtitle: None,
+            })
+        }
+        fn duration(&self) -> Option<u64> {
+            self.snapshot.duration_ms
+        }
+        fn video_height(&self) -> Option<u32> {
+            self.height
+        }
+        fn buffered_ahead_ms(&self) -> Option<u64> {
+            self.snapshot.buffered_ahead_ms
+        }
+        fn error_message(&self) -> Option<String> {
+            self.snapshot.error_message.clone()
+        }
+        fn close(&mut self) {}
+    }
+
+    #[test]
+    fn inspect_open_local_player_proves_all_readiness_dimensions() {
+        let mut player = FakePreflightPlayer::ready();
+        let report = inspect_open_local_player_with_budget(
+            &mut player,
+            90_000,
+            std::time::Duration::from_millis(50),
+        );
+        assert!(report.opened && report.decode_ok && report.seek_ok && report.buffer_ok);
+        assert_eq!(report.audio_tracks, Some(1));
+        assert_eq!(report.video_height, Some(720));
+        assert_eq!(report.timeline_ms, Some(90_000));
+        assert_eq!(validate_rendition_preflight(&report, 720, 90_000), Ok(()));
+    }
+
+    #[test]
+    fn inspect_open_local_player_refuses_error_seek_and_starved_buffer() {
+        let mut errored = FakePreflightPlayer::ready();
+        errored.snapshot.error_message = Some("MP-MEDIA-006 decode failed".into());
+        let report = inspect_open_local_player_with_budget(
+            &mut errored,
+            90_000,
+            std::time::Duration::from_millis(50),
+        );
+        assert!(validate_rendition_preflight(&report, 720, 90_000).is_err());
+
+        let mut no_seek = FakePreflightPlayer::ready();
+        no_seek.seek_ok = false;
+        let report = inspect_open_local_player_with_budget(
+            &mut no_seek,
+            90_000,
+            std::time::Duration::from_millis(50),
+        );
+        assert!(!report.seek_ok);
+        assert!(validate_rendition_preflight(&report, 720, 90_000)
+            .unwrap_err()
+            .contains("seek"));
+
+        // Cache exhaustion / partial transfer: the file opened and decoded,
+        // but play never delivers buffer or advances the positions.
+        let mut starved = FakePreflightPlayer::ready();
+        starved.snapshot.buffered_ahead_ms = None;
+        starved.advance_on_play = false;
+        let report = inspect_open_local_player_with_budget(
+            &mut starved,
+            90_000,
+            std::time::Duration::from_millis(50),
+        );
+        assert!(report.decode_ok);
+        assert!(!report.buffer_ok);
+        assert!(validate_rendition_preflight(&report, 720, 90_000)
+            .unwrap_err()
+            .contains("playable buffer"));
     }
 }
