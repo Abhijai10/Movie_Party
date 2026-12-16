@@ -164,3 +164,24 @@ Residual risks accepted in this batch: permissive TLS on the friendship channel
 stored as a contact's `ip` is not cryptographically bound to the peer name and is
 used only for reachability; a record already held by another device cannot be
 recalled from it, and the protocol makes no remote-erasure claim.
+
+## M27B — call capture, sender and peer-mesh lifecycle (2026-12-16)
+
+Re-audited the live call path at `ee43073` (the M19C mesh in
+`src/call/peerMesh.ts`, the single-pair `src/call/callSession.ts`, device
+helpers and `CinemaView` wiring) plus the QUIC/call-signal boundary. Findings
+and fixes are recorded in `docs/M27B_REPORT.md`.
+
+| Surface | STRIDE | Control (verified in code and tests) |
+|---|---|---|
+| Camera/microphone capture ownership | Information disclosure (indicator left on), Elevation of capture | Capture generations in `peerMesh.ts`: a superseded, closed or aborted acquisition stops every returned track and never installs a stream or updates a sender; `CinemaView` passes an `AbortSignal` and aborts it on cleanup; `callSession.ts` attaches a replacement only after `replaceTrack` succeeds and rolls back a refused fresh track |
+| Sender identity across release/re-enable | Tampering (silent loss of media) | Per-kind `RTCRtpSender` tracking: release detaches with `replaceTrack(null)`; re-enable re-attaches the fresh track to the same sender; a refused `replaceTrack` is `MP-CALL-017` with a safe diagnostic, never swallowed |
+| Voice-only / privacy controls | Elevation (camera opened unasked) | `VOICE_ONLY` forces audio-only acquisition, strips any returned video track and ignores camera toggles; device swaps keep the call's mode |
+| Peer-mesh signaling hygiene | Spoofing, Replay, Denial of service | Bounded dedupe on type+data, per-peer session retirement (`MAX_RETIRED_SESSIONS = 8`), generation metadata, stale-session rejection, same-timestamp signals both applied, bounded pre-reconcile buffer, RENEGOTIATE budget → `MP-CALL-013`, explicit `MP-CALL-018` |
+| ICE / negotiation ordering | Tampering | Pre-remote-description ICE queue (`MAX_PENDING_CANDIDATES = 32`) flushed after `setRemoteDescription`; ICE rejections surface `MP-CALL-018` instead of being swallowed |
+| QUIC call-signal sender authorization | Spoofing, Elevation | Unchanged and re-verified: `validate_authenticated_sequence` refuses a sender claim that differs from the authenticated device (`SENDER_MISMATCH`) and the `CallSignalLedger` refuses untargeted/unknown-target/stale answers |
+| Rust/QUIC room events | Information disclosure | Unchanged and re-verified: an unauthenticated peer never receives room events |
+
+Residual risk accepted in this batch: real-browser/real-device behavior is not
+verified here (no installed browser launch and no physical two-device call on
+this machine); the mesh semantics are pinned by synthetic WebRTC tests.

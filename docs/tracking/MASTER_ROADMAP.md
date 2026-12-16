@@ -96,6 +96,7 @@ superficially wired or unverified; it is not a rewrite and not an expansion.
 | **M26A** | Final performance certification and whole-application regression audit | DONE; 1080p30 gate 30.0/30 fps, 4K/A-V blocked rows named | `docs/M26A_REPORT.md` |
 | **M26B** | Final verified build and release closure: candidate at `6532516f028f`, signed manifest, reconciliation, per-surface verdicts | DONE for build/integrity; CI, Windows, signing custody and owner acceptance BLOCKED on owner resources | `docs/M26B_REPORT.md` |
 | **M27A** | Main-branch integration closure: branch audit, serialized test config committed, verified public key custody, batch record | DONE for integration on `main`; owner acceptance, CI/Windows artifacts and public-key commit remain owner actions | `docs/M27A_REPORT.md` |
+| **M27B** | Call capture, camera/mic sender and peer-mesh lifecycle hardening; callSession replaceTrack rollback; signaling hygiene | DONE (automated, synthetic WebRTC; physical call and visual check BLOCKED) | `docs/M27B_REPORT.md`; MP-CALL-013/017/018 tests |
 
 Items that remain owner decisions or physical gaps are not closed by this
 cycle: MP-011 (telemetry control), MP-013 (Provider Shared sign-off), MP-020 /
