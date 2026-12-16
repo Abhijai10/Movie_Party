@@ -71,12 +71,22 @@ MP-086 (Safari). Physical two-device acceptance (R-202/R-203) remains unrun.
 
 ## 5. Git state and verdict
 
-- Initial SHA: `70261d66cb88cedb03a44c8b50dd1d5d9466bfd1`
-- Commits this batch: `62e1df3` (serialized test config) + this report's commit.
+- Initial SHA: `70261d66cb88cedb03a44c8b50dd1d5d9466bfd1` (verified on
+  `origin/main` via `git ls-remote origin refs/heads/main` both at start and
+  after the push attempt).
+- Commits this batch: `62e1df3` (serialized test config), `dd79fca` (this
+  report and tracking updates), plus the follow-up note commit recording the
+  push result.
+- Remote state: **push not performed** — `git push origin main` failed with
+  `fatal: could not read Username for 'https://github.com': terminal prompts
+  disabled` (exit 128; `GITHUB_TOKEN` and `GH_TOKEN` unset; `gh` config
+  unreadable under the sandbox). Per the master block the push was not
+  retried; all commits remain local on `main` (`origin/main` = `70261d6`).
 - Working tree: clean except the owner-blocked untracked
   `docs/release-public-key.pem`.
 - Branch: `main` (no new branches created; historical archive branch not
-  deleted).
+  deleted). Local scratch/build cache created during verification lives under
+  the gitignored `target/tmp/m27a*` on the T7.
 
 Batch verdict: **CONDITIONAL GO** for the private two-person beta — integration
 is complete on `main`, with the owner-only acceptance, signing-key custody and
