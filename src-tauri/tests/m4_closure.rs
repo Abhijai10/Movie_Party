@@ -767,3 +767,159 @@ async fn schedule_deleted_while_preload_starts_is_not_announced_as_transferring(
     runtime.stop_scheduler_for_test();
     let _ = std::fs::remove_dir_all(db_path.parent().expect("parent"));
 }
+
+// ──────────────────────────────────────────────────────────────────────────────
+// M28B follow-up — real cancellation boundary for a running preload worker.
+// The delete-during-preload test above only proves the row, visibility and
+// execution counter. This one observes the worker task itself: a real tokio
+// task whose drop guard marks the moment its in-flight state is released.
+// ──────────────────────────────────────────────────────────────────────────────
+
+struct WorkerReleaseGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+impl Drop for WorkerReleaseGuard {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+struct RunningWorker {
+    started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    released: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl RunningWorker {
+    fn spawn() -> (Self, tokio::task::JoinHandle<()>) {
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started_task = started.clone();
+        let released_task = released.clone();
+        let handle = tokio::spawn(async move {
+            let _guard = WorkerReleaseGuard(released_task);
+            started_task.store(true, std::sync::atomic::Ordering::SeqCst);
+            // Stand-in for an in-flight transfer: awaits like a real worker,
+            // so abort() cancels it and runs the guard's Drop.
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+        });
+        (Self { started, released }, handle)
+    }
+
+    async fn wait_started(&self) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !self.started.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the worker task never started"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn wait_released(&self, what: &str) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !self.released.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the running preload worker was not stopped/released: {what}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    fn is_released(&self) -> bool {
+        self.released.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_delete_and_cancel_abort_a_running_preload_worker_and_release_it() {
+    let _guard = env_lock().lock().await;
+    let db_path = temp_db_path("preload_cancel_boundary");
+    let runtime = test_runtime();
+    runtime.init_db_at_path(&db_path);
+    let now_ms = now_utc_ms();
+    let preload_ms = now_ms + 200;
+    let scheduled_ms = now_ms + 3_600_000;
+    let create = |media: &str| {
+        runtime
+            .create_schedule("room-1", media, scheduled_ms, preload_ms, "guest-1")
+            .expect("create schedule")
+    };
+
+    // 1. Host delete while the worker for that schedule is already running.
+    let delete_id = create("media-delete-running");
+    let (delete_worker, handle1) = RunningWorker::spawn();
+    delete_worker.wait_started().await;
+    runtime.track_preload_worker_for_test(&delete_id, handle1);
+    assert_eq!(
+        runtime.preload_worker_schedule_for_test().as_deref(),
+        Some(delete_id.as_str())
+    );
+    runtime
+        .delete_and_broadcast_schedule(&delete_id)
+        .expect("delete");
+    delete_worker
+        .wait_released("delete must abort the already-running transfer worker")
+        .await;
+    assert_eq!(
+        runtime.preload_worker_schedule_for_test(),
+        None,
+        "delete must clear the worker ownership marker"
+    );
+
+    // 2. Host cancel while the worker for that schedule is already running.
+    let cancel_id = create("media-cancel-running");
+    let (cancel_worker, handle2) = RunningWorker::spawn();
+    cancel_worker.wait_started().await;
+    runtime.track_preload_worker_for_test(&cancel_id, handle2);
+    runtime
+        .cancel_and_broadcast_schedule(&cancel_id)
+        .expect("cancel");
+    cancel_worker
+        .wait_released("cancel must abort the already-running transfer worker")
+        .await;
+    assert_eq!(runtime.preload_worker_schedule_for_test(), None);
+
+    // 3. Deleting a different schedule must not kill the live worker.
+    let live_id = create("media-live");
+    let other_id = create("media-other");
+    let (live_worker, handle3) = RunningWorker::spawn();
+    live_worker.wait_started().await;
+    runtime.track_preload_worker_for_test(&live_id, handle3);
+    runtime
+        .delete_and_broadcast_schedule(&other_id)
+        .expect("delete other");
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert!(
+        !live_worker.is_released(),
+        "deleting an unrelated schedule must leave the running worker alone"
+    );
+    assert_eq!(
+        runtime.preload_worker_schedule_for_test().as_deref(),
+        Some(live_id.as_str())
+    );
+    // Party-level teardown still aborts it regardless of owner.
+    runtime.stop_scheduler_for_test();
+    live_worker
+        .wait_released("party teardown must release the worker")
+        .await;
+    assert_eq!(runtime.preload_worker_schedule_for_test(), None);
+
+    // 4. Delete races the spawn: the row is tombstoned before the executor
+    // records ownership, so the post-record status check must stop it.
+    let race_id = create("media-race");
+    runtime
+        .delete_and_broadcast_schedule(&race_id)
+        .expect("delete race");
+    let (race_worker, handle4) = RunningWorker::spawn();
+    race_worker.wait_started().await;
+    runtime.track_preload_worker_for_test(&race_id, handle4);
+    race_worker
+        .wait_released("a worker recorded after its schedule went terminal must stop immediately")
+        .await;
+    assert_eq!(runtime.preload_worker_schedule_for_test(), None);
+
+    runtime.stop_scheduler_for_test();
+    let _ = std::fs::remove_dir_all(db_path.parent().expect("parent"));
+}

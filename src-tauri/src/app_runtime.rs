@@ -1121,6 +1121,10 @@ struct AppRuntimeState {
     provider_watch_task: Option<tokio::task::JoinHandle<()>>,
     /// Scheduled preload preparation task, cancelled with the active party.
     preload_task: Option<tokio::task::JoinHandle<()>>,
+    /// Schedule that owns the running `preload_task`, so deleting or
+    /// cancelling just that schedule can stop its transfer. Party-level
+    /// teardown aborts the worker regardless of owner.
+    preload_schedule_id: Option<String>,
     /// Last offline-preload notice per schedule, preventing scheduler spam.
     preload_wait_notified_at: HashMap<String, Instant>,
     // ── M4: Persistent storage ──────────────────────────────────────────
@@ -1576,6 +1580,7 @@ impl AppRuntime {
                     buffer_status_task: None,
                     provider_watch_task: None,
                     preload_task: None,
+                    preload_schedule_id: None,
                     preload_wait_notified_at: HashMap::new(),
                     db: None,
                     cache_root: None,
@@ -3138,6 +3143,67 @@ impl AppRuntime {
         Ok(())
     }
 
+    /// Record `task` as the running preload worker owned by `schedule_id`,
+    /// aborting any worker it replaces. A delete/cancel that raced the spawn
+    /// (between the scheduler's claim and this call) must still win, so the
+    /// row is re-checked after ownership is recorded and a worker whose
+    /// schedule went terminal in the meantime is stopped here.
+    fn record_preload_worker(&self, schedule_id: &str, task: tokio::task::JoinHandle<()>) {
+        let mut state = self.lock();
+        if let Some(old) = state.preload_task.replace(task) {
+            old.abort();
+        }
+        state.preload_schedule_id = Some(schedule_id.to_string());
+        let terminal = state
+            .db
+            .as_ref()
+            .and_then(|db| db.schedule_status(schedule_id).ok().flatten())
+            .map(|status| {
+                matches!(
+                    status.as_str(),
+                    "Deleted" | "Cancelled" | "Completed" | "Failed"
+                )
+            })
+            .unwrap_or(false);
+        if terminal {
+            state.preload_schedule_id = None;
+            if let Some(task) = state.preload_task.take() {
+                task.abort();
+            }
+        }
+    }
+
+    /// Test hook: record a running worker through the production ownership
+    /// path (including the post-record terminal-status check).
+    #[doc(hidden)]
+    pub fn track_preload_worker_for_test(
+        &self,
+        schedule_id: &str,
+        task: tokio::task::JoinHandle<()>,
+    ) {
+        self.record_preload_worker(schedule_id, task);
+    }
+
+    /// Test hook: which schedule owns the running preload worker, if any.
+    #[doc(hidden)]
+    pub fn preload_worker_schedule_for_test(&self) -> Option<String> {
+        self.lock().preload_schedule_id.clone()
+    }
+
+    /// Abort the preload worker if it is running for `schedule_id`. Party-level
+    /// teardown aborts the worker regardless of owner; only deleting or
+    /// cancelling the owning schedule needs the ownership marker.
+    fn cancel_preload_for_schedule(&self, schedule_id: &str) {
+        let mut state = self.lock();
+        if state.preload_schedule_id.as_deref() != Some(schedule_id) {
+            return;
+        }
+        state.preload_schedule_id = None;
+        if let Some(task) = state.preload_task.take() {
+            task.abort();
+        }
+    }
+
     /// (§55): delete a schedule AND broadcast — the guest tombstones its
     /// copy so a stale update cannot resurrect it. Host-authoritative.
     pub fn delete_and_broadcast_schedule(&self, schedule_id: &str) -> Result<(), String> {
@@ -3148,6 +3214,15 @@ impl AppRuntime {
             .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
         db.delete_schedule(schedule_id)
             .map_err(|e| format!("MP-STORE-001 {e}"))?;
+        // M28B follow-up: the tombstone wins over a transfer already in
+        // flight — stop the worker this schedule owns, so its bytes stop
+        // moving and the range server it holds is torn down with the task.
+        if state.preload_schedule_id.as_deref() == Some(schedule_id) {
+            state.preload_schedule_id = None;
+            if let Some(task) = state.preload_task.take() {
+                task.abort();
+            }
+        }
         Self::send_host_event(
             &mut state,
             QuicServerEvent::ScheduleCancel {
@@ -3167,6 +3242,14 @@ impl AppRuntime {
             .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
         db.update_schedule_status(schedule_id, "Cancelled")
             .map_err(|e| format!("MP-STORE-001 {e}"))?;
+        // Same boundary as delete: a cancelled schedule must not leave its
+        // already-starting transfer running.
+        if state.preload_schedule_id.as_deref() == Some(schedule_id) {
+            state.preload_schedule_id = None;
+            if let Some(task) = state.preload_task.take() {
+                task.abort();
+            }
+        }
         Self::send_host_event(
             &mut state,
             QuicServerEvent::ScheduleCancel {
@@ -3226,6 +3309,7 @@ impl AppRuntime {
             .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
         db.delete_schedule(schedule_id)
             .map_err(|e| format!("MP-STORE-001 {e}"))?;
+        self.cancel_preload_for_schedule(schedule_id);
         Ok(())
     }
 
@@ -3455,6 +3539,7 @@ impl AppRuntime {
         if let Some(task) = state.scheduler_task.take() {
             task.abort();
         }
+        state.preload_schedule_id = None;
         if let Some(task) = state.preload_task.take() {
             task.abort();
         }
@@ -3831,6 +3916,7 @@ impl AppRuntime {
             if let Some(task) = state.calibration_task.take() {
                 task.abort();
             }
+            state.preload_schedule_id = None;
             if let Some(task) = state.preload_task.take() {
                 task.abort();
             }
@@ -4258,6 +4344,7 @@ impl AppRuntime {
             if let Some(task) = state.provider_watch_task.take() {
                 task.abort();
             }
+            state.preload_schedule_id = None;
             if let Some(task) = state.preload_task.take() {
                 task.abort();
             }
@@ -9686,6 +9773,7 @@ impl AppRuntime {
         if let Some(task) = state.provider_watch_task.take() {
             task.abort();
         }
+        state.preload_schedule_id = None;
         if let Some(task) = state.preload_task.take() {
             task.abort();
         }
@@ -10977,6 +11065,7 @@ impl crate::scheduling::preload::PreloadExecutor for AppRuntimePreloadExecutor {
         }
         let runtime = self.runtime.clone();
         let schedule = schedule.clone();
+        let schedule_id = schedule.schedule_id.clone();
         let task = tokio::spawn(async move {
             // Real preload preparation for the scheduled session: fetch the
             // manifest, open the sparse cache, start the demand-driven range
@@ -10984,10 +11073,11 @@ impl crate::scheduling::preload::PreloadExecutor for AppRuntimePreloadExecutor {
             let _ = runtime.guest_prepare_media(true).await;
             let _ = schedule;
         });
-        let mut state = self.runtime.lock();
-        if let Some(old) = state.preload_task.replace(task) {
-            old.abort();
-        }
+        // Record which schedule owns the running worker, so deleting or
+        // cancelling that schedule can stop the transfer it started (and a
+        // delete/cancel that raced the spawn still wins, via the post-record
+        // terminal-status check inside this call).
+        self.runtime.record_preload_worker(&schedule_id, task);
         Ok(crate::scheduling::preload::PreloadOutcome::Started)
     }
 }
