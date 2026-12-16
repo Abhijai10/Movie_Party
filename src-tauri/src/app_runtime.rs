@@ -3095,40 +3095,33 @@ impl AppRuntime {
         planned_preload_utc_ms: i64,
         scheduled_start_utc_ms: i64,
     ) -> Result<(), String> {
-        // Host authority: only a live schedule is editable. A cancelled,
-        // deleted or already-started id is refused here rather than
-        // resurrected by the broadcast.
-        {
-            let state = self.lock();
-            let db = state
-                .db
-                .clone()
-                .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
-            let live = db
-                .list_schedules()
-                .map_err(|e| format!("MP-STORE-001 {e}"))?
-                .iter()
-                .any(|s| {
-                    s.schedule_id == schedule_id
-                        && matches!(s.status.as_str(), "Planned" | "WaitingForPeer" | "Accepted")
-                });
-            if !live {
-                return Err(format!(
-                    "MP-SCHEDULE-004 schedule {schedule_id} no longer exists or is finished"
-                ));
-            }
+        if media_id.trim().is_empty() {
+            return Err("MP-SCHEDULE-002 media id must not be empty".to_string());
         }
-        self.update_schedule_media(schedule_id, media_id)?;
-        {
-            let state = self.lock();
-            let db = state
-                .db
-                .clone()
-                .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
-            db.update_schedule_start(schedule_id, scheduled_start_utc_ms)
-                .map_err(|e| format!("MP-STORE-001 {e}"))?;
-            db.update_schedule_preload(schedule_id, planned_preload_utc_ms)
-                .map_err(|e| format!("MP-STORE-001 {e}"))?;
+        if planned_preload_utc_ms > scheduled_start_utc_ms {
+            return Err("MP-SCHEDULE-002 preload deadline must precede scheduled start".to_string());
+        }
+        // Host authority: only a live schedule is editable. The edit is one
+        // conditional UPDATE, so a delete or cancel racing this call leaves
+        // the tombstone untouched and this returns an error instead of
+        // broadcasting an edit that never landed.
+        let db = self
+            .lock()
+            .db
+            .clone()
+            .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
+        let changed = db
+            .edit_schedule(
+                schedule_id,
+                media_id,
+                planned_preload_utc_ms,
+                scheduled_start_utc_ms,
+            )
+            .map_err(|e| format!("MP-STORE-001 {e}"))?;
+        if changed == 0 {
+            return Err(format!(
+                "MP-SCHEDULE-004 schedule {schedule_id} no longer exists or is finished"
+            ));
         }
         let mut state = self.lock();
         Self::send_host_event(
@@ -3317,6 +3310,14 @@ impl AppRuntime {
                             continue;
                         }
                     }
+                    // M28B: a delete or cancel that landed between the due scan
+                    // and the atomic claim must not start an obsolete transfer.
+                    if !matches!(
+                        db.schedule_status(&schedule.schedule_id),
+                        Ok(Some(status)) if status == "Claimed"
+                    ) {
+                        continue;
+                    }
 
                     // Invoke the REAL preload executor.
                     let executor = match inner.preload_executor.lock() {
@@ -3332,6 +3333,16 @@ impl AppRuntime {
                                 eprintln!(
                                     "MovieParty: scheduler status transition failed: {error}"
                                 );
+                                continue;
+                            }
+                            // M28B: a delete or cancel while the executor was
+                            // starting leaves the row terminal, so the guarded
+                            // status update did not land. Do not notify or
+                            // broadcast a transfer for a dead schedule.
+                            if !matches!(
+                                db.schedule_status(&schedule.schedule_id),
+                                Ok(Some(status)) if status == "Transferring"
+                            ) {
                                 continue;
                             }
                             inner

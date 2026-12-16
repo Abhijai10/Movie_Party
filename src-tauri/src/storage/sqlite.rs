@@ -510,6 +510,23 @@ impl MoviePartyDb {
         let payload =
             serde_json::to_string(entry).map_err(|e| StorageError::Sqlite(e.to_string()))?;
         let conn = lock_mutex(&self.conn)?;
+        // A live copy that is stale relative to an existing tombstone must not
+        // resurrect the row. Only a newer restore (higher LWW stamp) wins.
+        if !entry.deleted {
+            let existing: Option<(i64, i64)> = conn
+                .query_row(
+                    "SELECT updated_at_ms, deleted FROM watchlist_entries WHERE entry_id = ?1",
+                    params![entry.entry_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            if let Some((updated_at_ms, deleted)) = existing {
+                if deleted != 0 && entry.updated_at_ms <= updated_at_ms {
+                    return Ok(());
+                }
+            }
+        }
         conn.execute(
             "INSERT INTO watchlist_entries
                 (entry_id, payload, priority, watched, deleted, updated_at_ms, created_at_ms)
@@ -2225,6 +2242,55 @@ impl MoviePartyDb {
         // updates and a late one may already be terminal. The host-facing
         // edit path checks editability itself before broadcasting.
         Ok(())
+    }
+
+    /// Current status of one schedule row, including tombstones. `None` when
+    /// the id has never existed.
+    pub fn schedule_status(&self, schedule_id: &str) -> Result<Option<String>, StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        let mut stmt = conn
+            .prepare("SELECT status FROM schedules WHERE schedule_id = ?1")
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let mut rows = stmt
+            .query_map(params![schedule_id], |row| row.get::<_, String>(0))
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        match rows.next() {
+            Some(row) => Ok(Some(
+                row.map_err(|e| StorageError::Sqlite(e.to_string()))?,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    /// Atomically edit a live schedule's media, preload deadline and start
+    /// time in one UPDATE. Returns the number of rows changed: 0 when the id
+    /// was deleted, cancelled or finished, so an edit racing a delete can
+    /// never report success against a tombstone.
+    pub fn edit_schedule(
+        &self,
+        schedule_id: &str,
+        media_id: &str,
+        planned_preload_utc_ms: i64,
+        scheduled_start_utc_ms: i64,
+    ) -> Result<usize, StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        let changed = conn
+            .execute(
+                "UPDATE schedules
+                 SET media_id = ?1,
+                     planned_preload_utc_ms = ?2,
+                     scheduled_start_utc_ms = ?3
+                 WHERE schedule_id = ?4
+                   AND status IN ('Planned', 'WaitingForPeer', 'Accepted')",
+                params![
+                    media_id,
+                    planned_preload_utc_ms,
+                    scheduled_start_utc_ms,
+                    schedule_id
+                ],
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(changed)
     }
 
     // ── Cache Entries ──────────────────────────────────────────────────────
@@ -5446,5 +5512,123 @@ mod tests {
                 ),
             }
         }
+    }
+
+    fn test_schedule(id: &str) -> StoredSchedule {
+        StoredSchedule {
+            schedule_id: id.to_string(),
+            room_id: "room".to_string(),
+            media_id: "media-1".to_string(),
+            scheduled_start_utc_ms: 20_000,
+            planned_preload_utc_ms: 10_000,
+            guest_device_id: "guest".to_string(),
+            status: "Planned".to_string(),
+            created_at_ms: 1,
+        }
+    }
+
+    fn test_watchlist_entry(id: &str, title: &str, updated_at_ms: i64) -> crate::watchlist::WatchlistEntry {
+        crate::watchlist::WatchlistEntry {
+            entry_id: id.to_string(),
+            title: title.to_string(),
+            year: Some(2021),
+            tmdb_id: None,
+            poster_path: None,
+            source_kind: "localFile".to_string(),
+            media_id: None,
+            priority: 1,
+            watched: false,
+            added_by_device_id: "device-a".to_string(),
+            added_by_name: "Ada".to_string(),
+            created_at_ms: 1_000,
+            updated_at_ms,
+            updated_by_device_id: "device-a".to_string(),
+            deleted: false,
+        }
+    }
+
+    #[test]
+    fn edit_schedule_never_reports_success_on_a_tombstone() {
+        let db = MoviePartyDb::open_in_memory().expect("open");
+        db.insert_schedule(&test_schedule("s-del")).expect("insert");
+        assert_eq!(db.delete_schedule("s-del").expect("delete"), 1);
+        assert_eq!(db.schedule_status("s-del").expect("status").as_deref(), Some("Deleted"));
+        assert_eq!(
+            db.edit_schedule("s-del", "media-2", 1, 2)
+                .expect("edit returns rows"),
+            0,
+            "an edit racing a delete must change no row"
+        );
+        assert_eq!(db.schedule_status("s-del").expect("status").as_deref(), Some("Deleted"));
+    }
+
+    #[test]
+    fn failed_schedule_edit_commit_returns_error_and_preserves_the_row() {
+        let db = MoviePartyDb::open_in_memory().expect("open");
+        db.insert_schedule(&test_schedule("s-fail")).expect("insert");
+        db.execute_sql_for_test(
+            "CREATE TRIGGER fail_schedule_update BEFORE UPDATE ON schedules
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .expect("trigger");
+        let result = db.edit_schedule("s-fail", "media-2", 555, 999);
+        assert!(result.is_err(), "a failed durable commit must not be acknowledged");
+        let rows = db.list_schedules().expect("list");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].media_id, "media-1");
+        assert_eq!(rows[0].scheduled_start_utc_ms, 20_000);
+    }
+
+    #[test]
+    fn failed_watchlist_commit_returns_error_and_keeps_the_durable_row() {
+        let db = MoviePartyDb::open_in_memory().expect("open");
+        db.upsert_watchlist_entry(&test_watchlist_entry("w-fail", "Dune", 1_000))
+            .expect("insert");
+        db.execute_sql_for_test(
+            "CREATE TRIGGER fail_watchlist_update BEFORE UPDATE ON watchlist_entries
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .expect("trigger");
+        let result = db.upsert_watchlist_entry(&test_watchlist_entry("w-fail", "Changed", 2_000));
+        assert!(result.is_err(), "a failed durable commit must not be acknowledged");
+        let rows = db.list_watchlist_entries().expect("list");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "Dune");
+    }
+
+    #[test]
+    fn stale_offline_watchlist_copy_cannot_resurrect_a_deleted_entry() {
+        let db = MoviePartyDb::open_in_memory().expect("open");
+        db.upsert_watchlist_entry(&test_watchlist_entry("w-del", "Alien", 1_000))
+            .expect("insert");
+        let mut removed = test_watchlist_entry("w-del", "Alien", 2_000);
+        removed.deleted = true;
+        db.upsert_watchlist_entry(&removed).expect("tombstone");
+        assert!(db
+            .list_watchlist_entries()
+            .expect("list")
+            .iter()
+            .find(|entry| entry.entry_id == "w-del")
+            .expect("tombstone visible")
+            .deleted);
+        // A peer still holding the older live copy pushes it again: the
+        // tombstone must remain.
+        db.upsert_watchlist_entry(&test_watchlist_entry("w-del", "Alien", 1_500))
+            .expect("stale upsert is accepted but ignored");
+        let after_stale = db.list_watchlist_entries().expect("list");
+        let row = after_stale
+            .iter()
+            .find(|entry| entry.entry_id == "w-del")
+            .expect("row");
+        assert!(row.deleted, "stale offline state must not resurrect a deletion");
+        // A genuinely newer restore is allowed.
+        db.upsert_watchlist_entry(&test_watchlist_entry("w-del", "Alien", 3_000))
+            .expect("newer restore");
+        let after_restore = db.list_watchlist_entries().expect("list");
+        let row = after_restore
+            .iter()
+            .find(|entry| entry.entry_id == "w-del")
+            .expect("row");
+        assert!(!row.deleted, "a newer restore wins by LWW");
     }
 }

@@ -697,3 +697,64 @@ fn now_utc_ms() -> i64 {
         .expect("clock")
         .as_millis() as i64
 }
+
+#[derive(Debug)]
+struct DeleteDuringPreload {
+    runtime: AppRuntime,
+    invocations: std::sync::atomic::AtomicU64,
+}
+
+impl movie_party_lib::scheduling::preload::PreloadExecutor for DeleteDuringPreload {
+    fn execute(
+        &self,
+        schedule: &movie_party_lib::storage::sqlite::StoredSchedule,
+    ) -> Result<movie_party_lib::scheduling::preload::PreloadOutcome, String> {
+        self.invocations
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.runtime.delete_schedule(&schedule.schedule_id);
+        Ok(movie_party_lib::scheduling::preload::PreloadOutcome::Started)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn schedule_deleted_while_preload_starts_is_not_announced_as_transferring() {
+    let _guard = env_lock().lock().await;
+    let db_path = temp_db_path("sched_delete_during_preload");
+    let runtime = test_runtime();
+    runtime.init_db_at_path(&db_path);
+
+    let executor = std::sync::Arc::new(DeleteDuringPreload {
+        runtime: runtime.clone(),
+        invocations: std::sync::atomic::AtomicU64::new(0),
+    });
+    runtime.install_preload_executor_for_test(executor.clone());
+
+    let now_ms = now_utc_ms();
+    let preload_ms = now_ms + 200;
+    let scheduled_ms = now_ms + 3_600_000;
+    let id = runtime
+        .create_schedule("room-1", "media-delete", scheduled_ms, preload_ms, "guest-1")
+        .expect("create");
+
+    runtime.spawn_scheduler_worker_for_test(now_utc_ms(), 60);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    let db = MoviePartyDb::open(&db_path).expect("open");
+    assert_eq!(
+        db.schedule_status(&id).expect("status").as_deref(),
+        Some("Deleted"),
+        "the tombstone must stick"
+    );
+    assert!(
+        db.list_schedules().expect("list").iter().all(|s| s.schedule_id != id),
+        "a deleted schedule must not be offered as live"
+    );
+    assert_eq!(
+        runtime.preload_execution_count(),
+        0,
+        "a transfer for a dead schedule must not be counted or announced"
+    );
+
+    runtime.stop_scheduler_for_test();
+    let _ = std::fs::remove_dir_all(db_path.parent().expect("parent"));
+}
