@@ -6,6 +6,12 @@ master instructions require; every claim here links to evidence in
 `docs/tracking/ISSUE_REGISTER.md`, `docs/tracking/PHYSICAL_VALIDATION_MATRIX.md`
 or one of the audit reports listed at the bottom of this file.
 
+**Active development branch (since M27A, 2026-12-16): `main`.** New batches
+commit to `main` and push to `origin/main`. The historical
+`integration/m0a-baseline` branch named below is retained for provenance; its
+name in earlier rows describes where that batch was built, not where current
+development lands.
+
 **Product vision (unchanged, from `docs/core_docs/MASTER_PRD.md`):** a
 decentralized, two-person private cinema. Tauri + React + TypeScript + Rust.
 Tailscale + QUIC networking. Local SQLite. No cloud backend, no relay server, no

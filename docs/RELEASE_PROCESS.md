@@ -431,5 +431,5 @@ next manifest with the new key — old manifests then fail verification, which i
 | --- | --- | --- |
 | Windows x64 installer at this SHA | macOS-only host; NSIS cross-build is unsupported by Tauri | `gh workflow run rc-build.yml --ref <sha>` (needs `GITHUB_TOKEN`) |
 | DMG | `hdiutil` is denied by the OS sandbox | `release.yml` on Actions, or run the same `npx tauri build` on an unsandboxed Mac |
-| CI/RC runs at this SHA | The workspace has no GitHub token | Push, then `gh workflow run ci.yml --ref integration/m0a-baseline` and `rc-build.yml` with the same ref, and read the run for that SHA |
+| CI/RC runs at this SHA | The workspace has no GitHub token | Push, then `gh workflow run ci.yml --ref main` and `rc-build.yml` with the same ref, and read the run for that SHA |
 | Installed-app acceptance | Installing into `/Applications` and launching the packaged app are blocked by this project's testing rule (Keychain/browser rule) unless the owner explicitly authorizes the install and launch | Owner-run install from the verified zip, using `docs/RELEASE_INTEGRITY.md` and the rollback note in `docs/M22A_REPORT.md` |

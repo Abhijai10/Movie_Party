@@ -2,7 +2,9 @@
 
 Created 2026-12-12 by batch M16A during the M16–M22 closure cycle.
 Branch: `integration/m0a-baseline`. Baseline audited: `5d75501`; ledger built
-from the current tree at `e06ac8e` plus the M16 provenance fix.
+from the current tree at `e06ac8e` plus the M16 provenance fix. Since M27A
+(2026-12-16) the active development branch is `main`; the branch named here is
+the historical baseline and no longer receives new work.
 
 This file supersedes milestone numbering in `MASTER_ROADMAP.md` wherever the two
 disagree. The roadmap's M0–M11 ladder is the canonical *V1* milestone naming;
@@ -203,7 +205,7 @@ requirement earns a status" says.
 | R-201 | CI/RC workflows run on the release SHA | M22A | `ci.yml`, `rc-build.yml` | — | — | — | none | BLOCKED | push + `gh workflow run --ref <sha>` (needs token) | M22A; M26B: `GITHUB_TOKEN` still unset, nothing dispatched on `6532516f028f` |
 | R-202 | Two-device and provider acceptance at the release SHA | M21A/M22A | physical procedure | — | — | — | none | BLOCKED | two machines + provider accounts + browser permission | M22A; M26B: six-step owner confirmation in `docs/M26B_REPORT.md` §5, unrun |
 | R-203 | Installed-app acceptance (Applications install, launch, playback) | M22A | owner Mac | — | — | — | none | BLOCKED | owner authorisation under the Keychain/browser rule | M22A; M26B: procedure §5, unrun |
-| R-204 | The final commit is on the remote and the working tree is clean | M22A | git | — | — | — | `git status`, `git ls-remote` | BLOCKED | M22A: local tree clean; push needs `GITHUB_TOKEN`. M23: commits `617f183`, `42f404b`, `052f4b8`, `8316031`, `f4678f3` and the batch's docs corrections remain local; one push attempt returned `fatal: could not read Username for 'https://github.com': terminal prompts disabled`. M23A: local commits `2fd8559` and `54f278b` sit on top of `77e374e`; `git fetch` succeeds (public read) but `git push origin integration/m0a-baseline` fails identically (`terminal prompts disabled`); `GITHUB_TOKEN` is unset and the credential helper is `osxkeychain`, which the project rule forbids using. The remote tip is still `7302396`. Owner saves `GITHUB_TOKEN` in the Vault, then pushes. | M22A; M23; M23A; M26B (M24A–M26B commits remain local; push re-attempted, see report) |
+| R-204 | The final commit is on the remote and the working tree is clean | M22A | git | — | — | — | `git status`, `git ls-remote` | BLOCKED | M22A: local tree clean; push needs `GITHUB_TOKEN`. M23: commits `617f183`, `42f404b`, `052f4b8`, `8316031`, `f4678f3` and the batch's docs corrections remain local; one push attempt returned `fatal: could not read Username for 'https://github.com': terminal prompts disabled`. M23A: local commits `2fd8559` and `54f278b` sit on top of `77e374e`; `git fetch` succeeds (public read) but `git push origin integration/m0a-baseline` fails identically (`terminal prompts disabled`); `GITHUB_TOKEN` is unset and the credential helper is `osxkeychain`, which the project rule forbids using. The remote tip is still `7302396`. Owner saves `GITHUB_TOKEN` in the Vault, then pushes. M27A: `origin/main` and `origin/integration/m0a-baseline` are both at `70261d6` and both are ancestors of local `main` (`bdd53da5` plus the batch's docs commit), so both are fast-forwardable with no conflict; the push failed with `terminal prompts disabled` again (`GITHUB_TOKEN` unset, `credential.helper=osxkeychain` unused per the Keychain rule); all commits remain local and untracked `docs/release-public-key.pem` keeps the tree non-clean. Owner: save `GITHUB_TOKEN` in the Vault, then `git push origin main` and `git push origin main:integration/m0a-baseline`. | M22A; M23; M23A; M26B; M27A (M24A–M27A commits remain local; push blocked on token, see `docs/M27A_REPORT.md`) |
 
 ## 8. M24B remediation rows (added by M24B)
 

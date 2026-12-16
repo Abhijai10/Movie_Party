@@ -40,8 +40,13 @@ Findings:
 None. Files changed in this batch:
 
 - `src-tauri/.cargo/config.toml` — test harness environment only (new tracked file).
-- `docs/M27A_REPORT.md`, `docs/tracking/MASTER_ROADMAP.md`,
-  `docs/tracking/ISSUE_REGISTER.md` — records only.
+- `README.md` — states `main` as the active development branch and corrects the
+  stale serial-test comment (no suite launches Chrome or touches the Keychain).
+- `docs/RELEASE_PROCESS.md` — current workflow dispatch example now uses
+  `--ref main` instead of the historical integration branch.
+- `docs/M27A_REPORT.md`, `docs/tracking/README.md`,
+  `docs/tracking/MASTER_ROADMAP.md`, `docs/tracking/ISSUE_REGISTER.md`,
+  `docs/tracking/REQUIREMENTS_LEDGER.md` — records and active-branch wording only.
 
 ## 3. Verification (exact results run this batch)
 
@@ -56,10 +61,13 @@ None. Files changed in this batch:
 - One targeted lib test executed with the config active:
   `cargo test --lib --offline storage::sqlite::tests::corrupt_identity_row_surfaces_read_error`
   → `1 passed; 0 failed; 1381 filtered out; finished in 0.10s`.
-- Not rerun (per master block, no product code changed): the full Rust, Vitest
-  and Playwright suites, encode-budget gate and release build. Their M26A/M26B
-  results on `6532516f028f` stand unchanged; no claim is made that they were
-  re-executed on `70261d6`.
+- Vitest rerun in the documentation reconciliation pass on `bdd53da` plus the
+  docs edits, with `TMPDIR` under the project-local T7 path `target/tmp`:
+  `npx vitest run` → **62 files passed, 748 tests passed, 0 failed** (2.24 s).
+- Not rerun (no product code changed): the full Rust suite, Playwright suites,
+  encode-budget gate and release build. Their M26A/M26B results on
+  `6532516f028f` stand unchanged; no claim is made that they were re-executed
+  on `70261d6`.
 
 ## 4. Remaining physical and external blockers
 
@@ -87,8 +95,61 @@ MP-086 (Safari). Physical two-device acceptance (R-202/R-203) remains unrun.
 - Branch: `main` (no new branches created; historical archive branch not
   deleted). Local scratch/build cache created during verification lives under
   the gitignored `target/tmp/m27a*` on the T7.
+- `git fetch origin` during the reconciliation pass succeeded; `origin/main`
+  and `origin/integration/m0a-baseline` both resolve to
+  `70261d66cb88cedb03a44c8b50dd1d5d9466bfd1`, and both are ancestors of local
+  `main` (`git merge-base --is-ancestor` exit 0 for each), so both remote refs
+  are fast-forwardable with no conflict.
+- Upstream: local `main` tracks `origin/main` (`main...origin/main [ahead 3]`
+  at the start of the reconciliation pass, plus its docs commit). Unpushed
+  commits: `62e1df3`, `dd79fca`, `bdd53da`, and the reconciliation docs commit.
+  No force-push, branch deletion or history rewrite was performed.
+- Push blocker: unchanged. `GITHUB_TOKEN` and `GH_TOKEN` are unset;
+  `credential.helper=osxkeychain` and the project rule forbids touching the
+  Keychain, so no further push attempt was made (the first attempt failed with
+  `terminal prompts disabled`). Owner command once a token is in the Vault:
+  `git push origin main && git push origin main:integration/m0a-baseline`.
+
+## 6. Latest exact evidence for each test category
+
+| Category | Latest evidence | Source / date |
+| --- | --- | --- |
+| Rust library suite | 1367 passed, 0 failed, 15 ignored, 173.4 s, exit 0 (`cargo test --lib -- --test-threads=1`) | M26A at `6532516f028f`, 2026-12-14 |
+| Rust library inventory | `cargo test --lib -- --list` exit 0, 1382 tests listed (1367 + 15 ignored) | M27A on `70261d6`, 2026-12-16 |
+| Performance-certification binary | 4 passed, 0 failed, 1 ignored (`sustained_playback_is_bounded` soak) | M26A at `6532516f028f`, 2026-12-14 |
+| 1080p30 encode/playback gate | 1 passed, exit 0 (`plays_representative_media_within_budget`) | M26A at `6532516f028f`, 2026-12-14 |
+| Frontend suite (Vitest) | **62 files, 748 tests passed, 0 failed**, 2.24 s | rerun in M27A reconciliation on `bdd53da` + docs, 2026-12-16 |
+| Extension suite | 48 passed in 7 files, exit 0 (`npx vitest run extension/`) | M26A at `6532516f028f`, 2026-12-14 |
+| Companion-host entry point | 1 passed, exit 0 (`cargo test --test entry_point`) | M26A at `6532516f028f`, 2026-12-14 |
+| Type check / lint / build | `npx tsc --noEmit`, `npx eslint .`, `npm run build` all exit 0 | M26A at `6532516f028f`, 2026-12-14 |
+| Rust format / clippy | `cargo fmt --check` and strict clippy under pinned 1.98.0 exit 0 | M26A at `6532516f028f`, 2026-12-14 |
+| Dependency audits | `pnpm audit --prod` no known vulnerabilities; `cargo audit` exit 0 (10 allowed yanked notices) | M26A at `6532516f028f`, 2026-12-14 |
+| Release artifact / manifest | macOS candidate `6532516f028f` archived in `dist/rc/m26b/`; checksum and Ed25519 manifest verified, tamper refusal proven | M26B, 2026-12-15 |
+| CI / Windows RC / Playwright matrix | BLOCKED — no `GITHUB_TOKEN` for workflow dispatch; browser checks forbidden by the Keychain/browser rule (MP-084, MP-120, MP-121) | unchanged from M26B |
+| Physical two-device / installed-app acceptance | BLOCKED — owner-operated (MP-123, R-202/R-203) | unchanged from M26B |
+
+M23–M26 fix presence verified in the current tree by commit history and source
+markers: M23 test isolation (`src-tauri/src/app_runtime.rs:1340`,
+`new_with_emitter_for_test`), M24A encode smoke floor
+(`src-tauri/src/media/encode.rs:797`), M25A consent/source-change failure
+(`src-tauri/src/media/encode.rs:43`), M26A's teardown/encode and pinned
+formatting commits (`1185adb`, `1810ae7`), M26B's candidate and report
+(`dc275e2`, `6532516f028f`), all ancestors of `main`; `git log main` also
+contains `617f183`, `42f404b`, `9d1379e`, `8b1dc19`, `9b955c4`, and `70261d6`.
+
+## 7. Acceptance state
+
+| Item | State |
+| --- | --- |
+| Local active branch | `main` (tracks `origin/main`) |
+| Local HEAD before reconciliation commit | `bdd53da6da45bffe3d6e0446b21eb2a551b69fb3`; this report's commit sits on top |
+| `origin/main` SHA | `70261d66cb88cedb03a44c8b50dd1d5d9466bfd1` |
+| `origin/integration/m0a-baseline` SHA | `70261d66cb88cedb03a44c8b50dd1d5d9466bfd1` |
+| Fast-forwardable | Yes — both remote refs are ancestors of local `main` |
+| Working tree | Only untracked `docs/release-public-key.pem` (owner-blocked, MP-122); otherwise clean |
+| Complete intended history on remote `main` | **NOT YET** — push blocked on missing GitHub credentials (see §5) |
 
 Batch verdict: **CONDITIONAL GO** for the private two-person beta — integration
-is complete on `main`, with the owner-only acceptance, signing-key custody and
-CI/Windows artifact blockers unchanged and named above. **NO-GO** for public
-release, unchanged from M26B.
+is complete on local `main`, with the remote sync, owner-only acceptance,
+signing-key custody and CI/Windows artifact blockers unchanged and named above.
+**NO-GO** for public release, unchanged from M26B.

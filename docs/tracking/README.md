@@ -1,6 +1,8 @@
 # Movie Party — Master Tracking System
 
-Created by batch M0A (2026-12-09). Start here for "where are we".
+Created by batch M0A (2026-12-09). Start here for "where are we". Active
+development branch since M27A (2026-12-16): `main`; `integration/m0a-baseline`
+is the historical baseline branch.
 
 | Document | Question it answers |
 |---|---|

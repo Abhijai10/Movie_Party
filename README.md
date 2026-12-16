@@ -8,6 +8,10 @@ verified, partial, blocked or unsupported at that commit — and the release ver
 for each surface — is `docs/M26B_REPORT.md`. The previous M22A/M24A archives stay
 preserved and checksum-verified in `dist/rc/`.
 
+**Active development branch: `main`** (since M27A, 2026-12-16). The historical
+`integration/m0a-baseline` branch is retained as the pre-M27A baseline and no
+longer receives new work.
+
 ## Install (beta)
 
 - **macOS (Apple Silicon)** — the `.dmg` from the latest release, or for the M26B
@@ -58,8 +62,9 @@ Rust validation lives in `src-tauri/`:
 ```bash
 cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
-# Serial on purpose: several suites exercise real Keychain entries and launch
-# real Chrome, and running them in parallel produces false failures.
+# Serial on purpose: the paced QUIC loopback tests and the bounded range-server
+# tests starve under full-suite parallelism and report load-dependent failures.
+# The tracked src-tauri/.cargo/config.toml sets RUST_TEST_THREADS=1 for this.
 cargo test -- --test-threads=1
 ```
 
