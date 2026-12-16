@@ -9,13 +9,21 @@
 	  - network.client (outbound only): the bridge dials Movie Party's
 	    loopback listener. There is no network.server: the containing app
 	    never listens, so nothing on the network can dial it.
-	  No file access, no user-selected files, no Apple Events, no
-	  camera/microphone. The extension's own access is bounded by its
-	  manifest (activeTab + provider hosts), not by this file.
+	  - home-relative read-only exception for exactly the desktop app's local
+	    data directory: SafariWebExtensionHandler reads the loopback
+	    companion-endpoint.json written there. Nothing else under the home
+	    directory is readable, and no writes are allowed.
+	  No user-selected files, no Apple Events, no camera/microphone. The
+	  extension's own access is bounded by its manifest (activeTab + provider
+	  hosts), not by this file.
 	-->
 	<key>com.apple.security.app-sandbox</key>
 	<true/>
 	<key>com.apple.security.network.client</key>
 	<true/>
+	<key>com.apple.security.temporary-exception.files.home-relative-path.read-only</key>
+	<array>
+		<string>/Library/Application Support/app.movieparty.desktop/</string>
+	</array>
 </dict>
 </plist>
