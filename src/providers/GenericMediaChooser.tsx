@@ -5,7 +5,7 @@ import {
   type AppSnapshot,
 } from "../backend/appRuntime";
 import { CinemaButton } from "../components/mp/CinemaButton";
-import { genericCandidateLabel } from "./genericMediaLabel";
+import { genericCandidateLabel, websiteSupportLabel } from "./genericMediaLabel";
 
 /**
  * M6A: the generic room's page exposes one or more media elements; this panel
@@ -44,6 +44,7 @@ export function GenericMediaChooser({
   const phase = media?.phase ?? "SEARCHING";
   const searching = busy || phase === "SEARCHING";
   const message = media?.message ?? null;
+  const websiteCopy = websiteSupportLabel(media?.website);
 
   return (
     <section aria-label="Website playback" className="space-y-3 text-sm text-white/80">
@@ -60,6 +61,12 @@ export function GenericMediaChooser({
       ) : (
         <p role="status">
           {message ?? "This page does not report a playable video or audio element."}
+        </p>
+      )}
+
+      {websiteCopy && (
+        <p className="text-white/60" data-testid="website-support-label">
+          {websiteCopy}
         </p>
       )}
 

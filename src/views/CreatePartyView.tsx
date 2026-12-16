@@ -503,7 +503,9 @@ export function CreatePartyView({
                     data-testid="link-url-input"
                   />
                   <p className="mt-5 text-white/40 text-xs leading-relaxed">
-                    Supports direct-play formats. HLS (.m3u8) and MP4 preferred.
+                    Direct MP4 and WebM play in Chromium. HLS (.m3u8) plays only where this browser
+                    supports it natively (for example Safari), or when the page supplies its own
+                    player; Chromium HLS without a page player stays manual.
                   </p>
                 </div>
               </motion.div>

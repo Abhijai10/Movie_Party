@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { genericCandidateLabel } from "../providers/genericMediaLabel";
+import { genericCandidateLabel, websiteSupportLabel } from "../providers/genericMediaLabel";
 
 /**
  * The provider and YouTube surfaces must speak with one control voice.
@@ -157,6 +157,22 @@ describe("generic page playback surface (M6A)", () => {
     expect(source).toContain("Start the movie on the page, then check again");
     expect(source).toContain("Check the page again");
     expect(source).toContain('role="alert"');
+  });
+
+  it("labels native, unsupported and page-owned HLS honestly", () => {
+    expect(websiteSupportLabel("hlsUnsupported")).toContain("stays manual");
+    expect(websiteSupportLabel("hlsUnsupported")).toContain("does not bundle");
+    expect(websiteSupportLabel("nativeHls")).toContain("native HLS");
+    expect(websiteSupportLabel("directMedia")).toContain("Direct media");
+    expect(websiteSupportLabel("playerUnsupported")).toContain("stays manual");
+    expect(websiteSupportLabel(null)).toBeNull();
+    const chooser = code(readFileSync("src/providers/GenericMediaChooser.tsx", "utf8"));
+    const panel = code(readFileSync("src/providers/GenericSourcePanel.tsx", "utf8"));
+    expect(chooser).toContain("websiteSupportLabel(media?.website)");
+    expect(panel).toContain("websiteSupportLabel(media?.website)");
+    expect(readFileSync("src/views/CreatePartyView.tsx", "utf8")).not.toContain(
+      "HLS (.m3u8) and MP4 preferred",
+    );
   });
 
   it("labels candidates from measurable facts, not page text", () => {

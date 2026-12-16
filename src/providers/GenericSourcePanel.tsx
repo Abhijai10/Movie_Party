@@ -10,6 +10,7 @@ import {
 } from "../backend/appRuntime";
 import { CinemaButton } from "../components/mp/CinemaButton";
 import { shareableAddress } from "./genericOpening";
+import { websiteSupportLabel } from "./genericMediaLabel";
 
 /**
  * M18A: the guest's own view of the source the host published.
@@ -38,6 +39,7 @@ export function GenericSourcePanel({
   const source = media?.source ?? null;
   const negotiation = media?.negotiation ?? null;
   const shareable = shareableAddress(source);
+  const websiteCopy = websiteSupportLabel(media?.website);
 
   if (!source) {
     return isHost ? (
@@ -80,6 +82,7 @@ export function GenericSourcePanel({
             This player cannot be fully driven, so the room runs in limited synchronization.
           </p>
         )}
+        {websiteCopy && <p className="text-white/60">{websiteCopy}</p>}
         <CinemaButton
           variant="ghost"
           className="px-6 py-2 text-xs"
@@ -104,6 +107,8 @@ export function GenericSourcePanel({
         The other participant is watching <span className="text-white/90">{source.destination.host}</span>
         {source.title ? ` · ${source.title}` : ""}
       </p>
+
+      {websiteCopy && <p className="text-white/60">{websiteCopy}</p>}
 
       <Verdict negotiation={negotiation} source={source} />
 
