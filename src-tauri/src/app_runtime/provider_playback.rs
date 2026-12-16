@@ -1141,9 +1141,8 @@ impl AppRuntime {
         // lock, and the approval commits only once the page actually opened.
         if intent == OpenIntent::Shared {
             if let Some(address) = host.destination.shareable_address() {
-                if self.open_guest_page(address).is_err() {
-                    return self
-                        .record_generic_guest_reason(Some(GenericSourceError::PageNotOpened));
+                if let Err(error) = self.open_shared_guest_page(address) {
+                    return self.record_generic_guest_reason(Some(error));
                 }
             }
         }
@@ -1203,6 +1202,25 @@ impl AppRuntime {
     /// here; the address was validated before it arrived.
     fn open_guest_page(&self, url: &str) -> Result<(), String> {
         self.with_generic_page(|page| page.navigate(url).map(|_| ()))
+    }
+
+    /// Open an address suggested by the host. A literal public host is not
+    /// enough: every resolved address must be public, and an unresolvable or
+    /// non-public destination is refused without navigating anywhere.
+    fn open_shared_guest_page(&self, url: &str) -> Result<(), GenericSourceError> {
+        let browser_ready = {
+            let mut state = self.lock();
+            state
+                .chrome_session
+                .as_mut()
+                .is_some_and(|session| session.is_alive())
+        };
+        if !browser_ready {
+            return Err(GenericSourceError::PageNotOpened);
+        }
+        crate::providers::destination::verify_remote_url(url)?;
+        self.open_guest_page(url)
+            .map_err(|_| GenericSourceError::PageNotOpened)
     }
 
     /// Guest: answer the metadata-match prompt. A known mismatch is refused by

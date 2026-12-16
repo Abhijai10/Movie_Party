@@ -1,5 +1,6 @@
 pub mod chrome;
 pub mod content;
+pub mod destination;
 pub mod generic;
 #[cfg(test)]
 mod generic_browser_matrix;

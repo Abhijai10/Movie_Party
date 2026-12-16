@@ -211,39 +211,56 @@ fn shareable_address(url: &url::Url) -> Option<String> {
         return None;
     }
     let host = url.host_str()?.to_ascii_lowercase();
-    if is_private_host(&host) {
+    if !crate::providers::destination::is_public_host(&host) {
         return None;
     }
-    if url.path_segments()?.any(looks_opaque) {
+    if url
+        .path_segments()?
+        .any(|segment| looks_opaque(segment) || looks_sensitive(segment))
+    {
         return None;
     }
     Some(url.as_str().to_string())
 }
 
-/// Loopback, link-local and private-range hosts, plus the local names mDNS
-/// hands out. `localhost` from a peer points at the guest's own machine.
-fn is_private_host(host: &str) -> bool {
-    if host == "localhost"
-        || host.ends_with(".localhost")
-        || host.ends_with(".local")
-        || host.ends_with(".internal")
-    {
-        return true;
-    }
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => {
-            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
-        }
-        Ok(std::net::IpAddr::V6(v6)) => {
-            let segments = v6.segments();
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || segments[0] & 0xfe00 == 0xfc00
-                || segments[0] & 0xffc0 == 0xfe80
-        }
-        Err(_) => false,
-    }
+/// Credential-bearing or session-like path segments. A query and fragment are
+/// already dropped; this is a second layer for sites that put tokens in the
+/// path itself.
+fn looks_sensitive(segment: &str) -> bool {
+    matches!(
+        segment.to_ascii_lowercase().as_str(),
+        "token"
+            | "tokens"
+            | "access_token"
+            | "id_token"
+            | "session"
+            | "sessions"
+            | "sessionid"
+            | "session_id"
+            | "auth"
+            | "oauth"
+            | "authorize"
+            | "login"
+            | "signin"
+            | "sign-in"
+            | "logout"
+            | "signout"
+            | "password"
+            | "passwd"
+            | "secret"
+            | "signature"
+            | "sig"
+            | "key"
+            | "apikey"
+            | "api_key"
+            | "credential"
+            | "credentials"
+            | "invite"
+            | "reset"
+            | "verify"
+            | "expires"
+            | "expiration"
+    )
 }
 
 /// A path segment that reads like a session id, signature or UUID rather than a
@@ -914,6 +931,13 @@ pub struct GenericSourceLifecycle {
     /// The host's element was replaced, the page reloaded or navigated: the
     /// guest must re-inspect before anything is commanded again.
     pub needs_reinspection: bool,
+    /// The destination and media identity the current generation was first
+    /// published with. A same-generation change invalidates the offer.
+    pub host_identity: Option<(SafeDestination, Option<String>)>,
+    /// The destination and media identity the guest approved. Changed values
+    /// invalidate the stale approval instead of silently following them.
+    pub approved_destination: Option<SafeDestination>,
+    pub approved_fingerprint: Option<String>,
     pub reason: Option<GenericSourceError>,
 }
 
@@ -927,8 +951,20 @@ impl GenericSourceLifecycle {
             opened_by_guest: false,
             open_intent: None,
             needs_reinspection: false,
+            host_identity: None,
+            approved_destination: None,
+            approved_fingerprint: None,
             reason: None,
         }
+    }
+
+    fn withdraw_stale_approval(&mut self, reason: GenericSourceError) {
+        self.opened_by_guest = false;
+        self.open_intent = None;
+        self.phase = GenericSourcePhase::Offered;
+        self.negotiation = None;
+        self.needs_reinspection = true;
+        self.reason = Some(reason);
     }
 
     /// A descriptor arrived. A new generation always invalidates the previous
@@ -941,11 +977,27 @@ impl GenericSourceLifecycle {
         if descriptor.generation < self.generation {
             return Err(GenericSourceError::StaleGeneration);
         }
+        let identity = (
+            descriptor.destination.clone(),
+            descriptor.fingerprint.clone(),
+        );
+        if descriptor.generation == self.generation
+            && self
+                .host_identity
+                .as_ref()
+                .is_some_and(|published| published != &identity)
+        {
+            self.withdraw_stale_approval(GenericSourceError::StaleGeneration);
+            return Err(GenericSourceError::StaleGeneration);
+        }
         let replaced = descriptor.generation != self.generation;
         self.generation = descriptor.generation;
+        self.host_identity = Some(identity);
         if replaced {
             self.opened_by_guest = false;
             self.open_intent = None;
+            self.approved_destination = None;
+            self.approved_fingerprint = None;
             self.needs_reinspection = true;
         }
         if self.phase != GenericSourcePhase::Ready && self.phase != GenericSourcePhase::Limited {
@@ -973,6 +1025,8 @@ impl GenericSourceLifecycle {
                 }
                 self.opened_by_guest = true;
                 self.open_intent = Some(intent);
+                self.approved_destination = Some(host.destination.clone());
+                self.approved_fingerprint = host.fingerprint.clone();
                 self.phase = GenericSourcePhase::Opened;
                 self.reason = None;
                 Ok(())
@@ -994,6 +1048,30 @@ impl GenericSourceLifecycle {
         host.validate(&self.room_id)?;
         if host.generation != self.generation {
             return Err(GenericSourceError::StaleGeneration);
+        }
+        let host_changed = self
+            .host_identity
+            .as_ref()
+            .is_some_and(|(destination, fingerprint)| {
+                destination != &host.destination || fingerprint != &host.fingerprint
+            });
+        let approval_changed = self.approved_destination.is_some()
+            && (self
+                .approved_destination
+                .as_ref()
+                .is_some_and(|destination| destination != &host.destination)
+                || self.approved_fingerprint != host.fingerprint);
+        if host_changed || approval_changed {
+            self.withdraw_stale_approval(GenericSourceError::StaleGeneration);
+            return Err(GenericSourceError::StaleGeneration);
+        }
+        if guest
+            .destination
+            .as_ref()
+            .is_some_and(|destination| destination != &host.destination)
+        {
+            self.withdraw_stale_approval(GenericSourceError::ContentMismatch);
+            return Err(GenericSourceError::ContentMismatch);
         }
         let negotiation = negotiate(host, guest);
         self.phase = match negotiation.compatibility {
@@ -1117,9 +1195,13 @@ impl GenericSourceLifecycle {
         self.phase = GenericSourcePhase::Idle;
         self.negotiation = None;
         self.opened_by_guest = false;
+        self.open_intent = None;
         self.needs_reinspection = false;
         self.reason = None;
         self.generation = 0;
+        self.host_identity = None;
+        self.approved_destination = None;
+        self.approved_fingerprint = None;
     }
 }
 
@@ -1151,6 +1233,24 @@ mod tests {
                 duration_ms: Some(5_400_000),
                 live: false,
                 generation,
+            },
+            caps(true, true),
+            false,
+        )
+        .expect("descriptor")
+    }
+
+    fn shareable_host(room: &str, generation: u64) -> GenericSourceDescriptor {
+        GenericSourceDescriptor::new(
+            room,
+            &SourceFacts {
+                url: "https://cinema.example/film/42".into(),
+                title: Some("The Long Night".into()),
+                media_path: Some("/media/42/master.m3u8".into()),
+                duration_ms: Some(5_400_000),
+                live: false,
+                generation,
+                ..Default::default()
             },
             caps(true, true),
             false,
@@ -1750,5 +1850,160 @@ mod tests {
         };
         assert_eq!(website_support(&probe), WebsiteSupport::DirectMedia);
         assert_eq!(website_support(&probe).limit(), None);
+    }
+
+    #[test]
+    fn m29a_shareable_address_refuses_cgnat_multicast_reserved_and_mapped_ipv6() {
+        for url in [
+            "https://100.64.0.7/watch/42",
+            "https://100.127.255.254/watch/42",
+            "https://[::ffff:100.64.0.7]/watch/42",
+            "https://[::ffff:127.0.0.1]/watch/42",
+            "https://[::ffff:10.0.0.1]/watch/42",
+            "https://[::127.0.0.1]/watch/42",
+            "https://[ff02::1]/watch/42",
+            "https://224.0.0.1/watch/42",
+            "https://239.255.255.250/watch/42",
+            "https://240.0.0.1/watch/42",
+            "https://198.18.0.1/watch/42",
+            "https://192.0.0.1/watch/42",
+            "https://[2001:db8::1]/watch/42",
+            "https://[64:ff9b::7f00:1]/watch/42",
+            "https://[2002:7f00:1::]/watch/42",
+            "https://router.internal/watch/42",
+            "https://intranet/watch/42",
+        ] {
+            let destination = SafeDestination::parse(url).expect("structurally a page");
+            assert_eq!(destination.shareable_address(), None, "{url}");
+        }
+        let mapped_public =
+            SafeDestination::parse("https://[::ffff:93.184.216.34]/watch/42").expect("page");
+        assert!(mapped_public.shareable_address().is_some());
+    }
+
+    #[test]
+    fn m29a_shareable_address_refuses_credential_bearing_path_segments() {
+        for url in [
+            "https://cinema.example/token/abc",
+            "https://cinema.example/film/session/42",
+            "https://cinema.example/film/reset/42",
+            "https://cinema.example/oauth/authorize",
+            "https://cinema.example/auth/42",
+            "https://cinema.example/film/key/42",
+            "https://cinema.example/film/signature/42",
+        ] {
+            let destination = SafeDestination::parse(url).expect("structurally a page");
+            assert_eq!(destination.shareable_address(), None, "{url}");
+        }
+        let ordinary =
+            SafeDestination::parse("https://cinema.example/film/the-long-night").expect("page");
+        assert!(ordinary.shareable_address().is_some());
+    }
+
+    #[test]
+    fn m29a_remote_destination_verification_checks_every_resolved_address() {
+        use crate::providers::destination::remote_destination_is_public;
+        use std::net::IpAddr;
+
+        let public: IpAddr = "93.184.216.34".parse().expect("ip");
+        let cgnat: IpAddr = "100.64.0.7".parse().expect("ip");
+        let mapped_private: IpAddr = "::ffff:127.0.0.1".parse().expect("ip");
+        let remote = url::Url::parse("https://cdn.cinema.example/film/42").expect("url");
+        for (resolved, expected) in [
+            (vec![public], true),
+            (vec![cgnat], false),
+            (vec![public, cgnat], false),
+            (vec![mapped_private], false),
+            (Vec::new(), false),
+        ] {
+            assert_eq!(
+                remote_destination_is_public(&remote, &|_, _| resolved.clone()),
+                expected,
+                "resolved {resolved:?}"
+            );
+        }
+        let userinfo = url::Url::parse("https://user@cinema.example/film/42").expect("url");
+        assert!(!remote_destination_is_public(&userinfo, &|_, _| vec![public]));
+        let literal_private = url::Url::parse("http://127.0.0.1/film/42").expect("url");
+        assert!(!remote_destination_is_public(&literal_private, &|_, _| vec![public]));
+        let literal_mapped =
+            url::Url::parse("http://[::ffff:100.64.0.1]/film/42").expect("url");
+        assert!(!remote_destination_is_public(&literal_mapped, &|_, _| vec![public]));
+    }
+
+    #[test]
+    fn m29a_changed_destination_or_fingerprint_invalidates_approval() {
+        let mut lifecycle = GenericSourceLifecycle::new("room-a");
+        let original = shareable_host("room-a", 1);
+        lifecycle.offer(&original).expect("offer");
+        lifecycle
+            .approve_open(&original, OpenIntent::Shared)
+            .expect("approve");
+        lifecycle
+            .observe(&original, &guest_for(&original))
+            .expect("observe");
+
+        let mut changed_destination = original.clone();
+        changed_destination.destination =
+            SafeDestination::parse("https://cinema.example/film/43").expect("destination");
+        assert_eq!(
+            lifecycle.offer(&changed_destination),
+            Err(GenericSourceError::StaleGeneration)
+        );
+        assert!(!lifecycle.opened_by_guest);
+        assert_eq!(lifecycle.open_intent, None);
+        assert_eq!(lifecycle.phase, GenericSourcePhase::Offered);
+        assert!(lifecycle.authorize(1).is_err());
+
+        let mut fingerprint_lifecycle = GenericSourceLifecycle::new("room-a");
+        fingerprint_lifecycle.offer(&original).expect("offer");
+        fingerprint_lifecycle
+            .approve_open(&original, OpenIntent::Shared)
+            .expect("approve");
+        fingerprint_lifecycle
+            .observe(&original, &guest_for(&original))
+            .expect("observe");
+        let mut changed_fingerprint = original.clone();
+        changed_fingerprint.fingerprint = Some("different-media-identity".into());
+        assert_eq!(
+            fingerprint_lifecycle.offer(&changed_fingerprint),
+            Err(GenericSourceError::StaleGeneration)
+        );
+        assert!(!fingerprint_lifecycle.opened_by_guest);
+
+        let mut new_generation = original.clone();
+        new_generation.generation = 2;
+        new_generation.destination =
+            SafeDestination::parse("https://cinema.example/film/44").expect("destination");
+        fingerprint_lifecycle
+            .offer(&new_generation)
+            .expect("new generation may replace the page");
+        assert_eq!(fingerprint_lifecycle.approved_destination, None);
+        assert_eq!(fingerprint_lifecycle.approved_fingerprint, None);
+        assert!(!fingerprint_lifecycle.opened_by_guest);
+    }
+
+    #[test]
+    fn m29a_guest_navigation_to_another_destination_withdraws_approval() {
+        let mut lifecycle = GenericSourceLifecycle::new("room-a");
+        let original = shareable_host("room-a", 1);
+        lifecycle.offer(&original).expect("offer");
+        lifecycle
+            .approve_open(&original, OpenIntent::Shared)
+            .expect("approve");
+        lifecycle
+            .observe(&original, &guest_for(&original))
+            .expect("observe");
+        let mut redirected = guest_for(&original);
+        redirected.destination =
+            Some(SafeDestination::parse("https://elsewhere.example/film/42").expect("destination"));
+        assert_eq!(
+            lifecycle.observe(&original, &redirected),
+            Err(GenericSourceError::ContentMismatch)
+        );
+        assert!(!lifecycle.opened_by_guest);
+        assert_eq!(lifecycle.open_intent, None);
+        assert_eq!(lifecycle.phase, GenericSourcePhase::Offered);
+        assert!(lifecycle.authorize(1).is_err());
     }
 }

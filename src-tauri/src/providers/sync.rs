@@ -543,55 +543,11 @@ fn is_public_destination(host: &url::Host<&str>) -> bool {
 
 /// True when `name` is a public DNS name.
 fn is_public_domain(name: &str) -> bool {
-    let bare = name.trim_end_matches('.');
-    if bare.is_empty() {
-        return false;
-    }
-
-    let lowered = bare.to_ascii_lowercase();
-    if lowered == "localhost" || lowered.ends_with(".localhost") || lowered.ends_with(".local") {
-        return false;
-    }
-    // A public destination is a dotted name. A single-label name is an
-    // intranet or mDNS host, never a provider destination.
-    if !lowered.contains('.') {
-        return false;
-    }
-    // Belt and braces. The URL parser already normalises numeric shorthands to
-    // an `Ipv4` host, so an all-digits-and-dots *domain* should be
-    // unreachable — but if one ever appears, refuse it rather than trust that.
-    !lowered
-        .chars()
-        .all(|character| character.is_ascii_digit() || character == '.')
+    crate::providers::destination::is_public_domain(name)
 }
 
 fn is_public_address(address: std::net::IpAddr) -> bool {
-    match address {
-        std::net::IpAddr::V4(v4) => {
-            let octets = v4.octets();
-            // 100.64.0.0/10 — RFC 6598 shared address space, which is also the
-            // range Tailscale hands out; never a provider destination.
-            let carrier_grade_nat = octets[0] == 100 && (64..128).contains(&octets[1]);
-            !(v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_documentation()
-                || carrier_grade_nat
-                || octets[0] >= 240)
-        }
-        std::net::IpAddr::V6(v6) => {
-            // `::ffff:a.b.c.d` must be judged as the IPv4 address it carries.
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_public_address(std::net::IpAddr::V4(mapped));
-            }
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_unique_local()
-                || v6.is_unicast_link_local())
-        }
-    }
+    crate::providers::destination::is_public_ip(address)
 }
 
 /// Parse an absolute `http`/`https` URL with a real URL parser.
@@ -1518,6 +1474,42 @@ mod tests {
             assert!(
                 !generic_link_accepts_url(url),
                 "{url} is a private/local destination and must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn m29a_generic_link_refuses_cgnat_multicast_reserved_and_mapped_ipv6() {
+        for url in [
+            "http://100.127.255.254/",
+            "http://[::ffff:100.64.0.7]/",
+            "http://[::127.0.0.1]/",
+            "http://[ff02::1]/",
+            "http://224.0.0.1/",
+            "http://[2001:db8::1]/",
+            "http://198.18.0.1/",
+            "http://192.0.0.1/",
+            "http://192.0.2.1/",
+            "http://[64:ff9b::7f00:1]/",
+            "http://[2002:7f00:1::]/",
+            "http://router.internal/",
+            "http://intranet/",
+        ] {
+            assert!(
+                !generic_link_accepts_url(url),
+                "{url} is not a public destination and must be refused"
+            );
+        }
+        for url in [
+            "https://example.com/watch/42",
+            "http://[::ffff:8.8.8.8]/",
+            "http://100.63.255.255/",
+            "http://100.128.0.0/",
+            "http://198.20.0.1/",
+        ] {
+            assert!(
+                generic_link_accepts_url(url),
+                "{url} is a public destination and must stay accepted"
             );
         }
     }
