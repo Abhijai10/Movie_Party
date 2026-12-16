@@ -1075,6 +1075,171 @@ describe("M27B — capture ownership, sender identity and signaling hygiene", ()
       guestPc.appliedDescriptions.filter((entry) => entry === "remote:offer").length,
     ).toBe(offersBefore);
   });
+
+  it("Privacy Mode or call end abort during pending startup stops late tracks and cannot restart", async () => {
+    const controller = new AbortController();
+    const pending = deferred<ReturnType<typeof acquisition>>();
+    const late = localStream("both");
+    acquireMedia.mockImplementationOnce(() => pending.promise);
+    const starting = startPeerMesh({
+      selfId: "device-host",
+      role: "HOST",
+      mode: "VIDEO_VOICE",
+      cameraEnabled: true,
+      microphoneEnabled: true,
+      signal: controller.signal,
+      onSignal: () => undefined,
+    });
+    controller.abort();
+    pending.resolve(acquisition(late));
+    const mesh = await starting;
+
+    expect(late.getTracks().every((track) => track.stopCount >= 1)).toBe(true);
+    expect(mesh.localStream.getTracks()).toHaveLength(0);
+    mesh.reconcile([{ deviceId: "device-a", role: "GUEST" }]);
+    await settle();
+    expect(FakePeerConnection.instances).toHaveLength(0);
+    expect(mesh.peers()).toHaveLength(0);
+
+    const acquiresBefore = acquireMedia.mock.calls.length;
+    await mesh.setPreferences(DEFAULT_CALL_DEVICE_PREFERENCES);
+    await mesh.applyCameraTier(tier(true));
+    mesh.setLocalTracksEnabled(true, true);
+    await settle();
+    expect(acquireMedia).toHaveBeenCalledTimes(acquiresBefore);
+    expect(mesh.localStream.getTracks()).toHaveLength(0);
+    expect(FakePeerConnection.instances).toHaveLength(0);
+  });
+
+  it("camera and microphone disabled during a pending device swap keep late tracks disabled on existing senders", async () => {
+    const call = await startCall([
+      { id: "device-host", role: "HOST" },
+      { id: "device-a", role: "GUEST" },
+    ]);
+    const host = required(call.meshes.get("device-host"), "host mesh");
+    const hostPc = required(
+      FakePeerConnection.instances.find((pc) => pc.appliedDescriptions.includes("local:offer")),
+      "host pair",
+    );
+    const videoSender = required(
+      hostPc.senders.find((sender) => sender.track?.kind === "video"),
+      "video sender",
+    );
+    const audioSender = required(
+      hostPc.senders.find((sender) => sender.track?.kind === "audio"),
+      "audio sender",
+    );
+    const pending = deferred<ReturnType<typeof acquisition>>();
+    acquireMedia.mockImplementationOnce(() => pending.promise);
+    const swap = host.setPreferences(DEFAULT_CALL_DEVICE_PREFERENCES);
+    host.setLocalTracksEnabled(false, false);
+    const late = localStream("both");
+    pending.resolve(acquisition(late));
+    await swap;
+    await settle();
+
+    const lateVideo = required(late.getVideoTracks()[0], "late video");
+    const lateAudio = required(late.getAudioTracks()[0], "late audio");
+    expect(lateVideo.enabled).toBe(false);
+    expect(lateAudio.enabled).toBe(false);
+    expect(host.localStream.getVideoTracks()[0]).toBe(lateVideo);
+    expect(host.localStream.getAudioTracks()[0]).toBe(lateAudio);
+    expect(videoSender.track).toBe(lateVideo);
+    expect(audioSender.track).toBe(lateAudio);
+    expect(videoSender.track?.enabled).toBe(false);
+    expect(audioSender.track?.enabled).toBe(false);
+  });
+
+  it("turning camera and microphone off during pending tier re-enable keeps the late track disabled", async () => {
+    const call = await startCall([
+      { id: "device-host", role: "HOST" },
+      { id: "device-a", role: "GUEST" },
+    ]);
+    const host = required(call.meshes.get("device-host"), "host mesh");
+    const hostPc = required(
+      FakePeerConnection.instances.find((pc) => pc.appliedDescriptions.includes("local:offer")),
+      "host pair",
+    );
+    const videoSender = required(
+      hostPc.senders.find((sender) => sender.track?.kind === "video"),
+      "video sender",
+    );
+    const audioSender = required(
+      hostPc.senders.find((sender) => sender.track?.kind === "audio"),
+      "audio sender",
+    );
+    const originalAudio = audioSender.track;
+    await host.applyCameraTier(tier(false));
+    const pending = deferred<ReturnType<typeof acquisition>>();
+    acquireMedia.mockImplementationOnce(() => pending.promise);
+    const reenable = host.applyCameraTier(tier(true));
+    host.setLocalTracksEnabled(false, false);
+    const late = localStream("both");
+    const lateVideo = required(late.getVideoTracks()[0], "late video");
+    const lateAudio = required(late.getAudioTracks()[0], "late audio");
+    pending.resolve(acquisition(late));
+    await reenable;
+    await settle();
+
+    expect(lateVideo.enabled).toBe(false);
+    expect(host.localStream.getVideoTracks()[0]).toBe(lateVideo);
+    expect(videoSender.track).toBe(lateVideo);
+    expect(videoSender.track?.enabled).toBe(false);
+    expect(lateAudio.stopCount).toBeGreaterThanOrEqual(1);
+    expect(audioSender.track).toBe(originalAudio);
+    expect(audioSender.track?.enabled).toBe(false);
+  });
+
+  it("a tier release or call end during pending re-enable stops late tracks and cannot restart", async () => {
+    const call = await startCall([
+      { id: "device-host", role: "HOST" },
+      { id: "device-a", role: "GUEST" },
+    ]);
+    const host = required(call.meshes.get("device-host"), "host mesh");
+    const hostPc = required(
+      FakePeerConnection.instances.find((pc) => pc.appliedDescriptions.includes("local:offer")),
+      "host pair",
+    );
+    const videoSender = required(
+      hostPc.senders.find((sender) => sender.track?.kind === "video"),
+      "video sender",
+    );
+    await host.applyCameraTier(tier(false));
+
+    const superseded = deferred<ReturnType<typeof acquisition>>();
+    acquireMedia.mockImplementationOnce(() => superseded.promise);
+    const firstReenable = host.applyCameraTier(tier(true));
+    const release = host.applyCameraTier(tier(false));
+    const lateSuperseded = localStream("both");
+    superseded.resolve(acquisition(lateSuperseded));
+    await firstReenable;
+    await release;
+    await settle();
+    expect(lateSuperseded.getTracks().every((track) => track.stopCount >= 1)).toBe(true);
+    expect(host.localStream.getVideoTracks()).toHaveLength(0);
+    expect(videoSender.track).toBeNull();
+
+    const closing = deferred<ReturnType<typeof acquisition>>();
+    acquireMedia.mockImplementationOnce(() => closing.promise);
+    const secondReenable = host.applyCameraTier(tier(true));
+    host.close();
+    const lateClosed = localStream("both");
+    closing.resolve(acquisition(lateClosed));
+    await secondReenable;
+    await settle();
+    expect(lateClosed.getTracks().every((track) => track.stopCount >= 1)).toBe(true);
+    expect(host.localStream.getTracks().every((track) => track.readyState === "ended")).toBe(true);
+    expect(host.peers()).toHaveLength(0);
+
+    const acquiresBefore = acquireMedia.mock.calls.length;
+    await host.setPreferences(DEFAULT_CALL_DEVICE_PREFERENCES);
+    await host.applyCameraTier(tier(true));
+    host.setLocalTracksEnabled(true, true);
+    await settle();
+    expect(acquireMedia).toHaveBeenCalledTimes(acquiresBefore);
+    expect(host.localStream.getTracks().every((track) => track.readyState === "ended")).toBe(true);
+    expect(hostPc.closed).toBe(true);
+  });
 });
 
 describe("pair offerer rule", () => {

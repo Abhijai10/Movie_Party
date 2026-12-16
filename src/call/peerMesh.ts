@@ -926,6 +926,12 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
     closed || generation !== captureGeneration;
   const captureRevoked = { video: false, audio: false };
   const isRevoked = (kind: "audio" | "video"): boolean => captureRevoked[kind];
+  let desiredCameraEnabled =
+    options.mode === "VIDEO_VOICE" &&
+    localStream.getVideoTracks().some((track) => track.enabled);
+  let desiredMicrophoneEnabled = localStream
+    .getAudioTracks()
+    .some((track) => track.enabled);
   const localSessionId = meshSessionId();
   const links = new Map<string, PeerLink>();
   const pendingSignals = new Map<
@@ -1135,6 +1141,7 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
       if (closed || options.mode !== "VIDEO_VOICE") {
         return;
       }
+      desiredCameraEnabled = enabled;
       for (const track of localStream.getVideoTracks()) {
         track.enabled = enabled;
       }
@@ -1144,6 +1151,7 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
       if (closed) {
         return;
       }
+      desiredMicrophoneEnabled = enabled;
       for (const track of localStream.getAudioTracks()) {
         track.enabled = enabled;
       }
@@ -1154,10 +1162,12 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
         return;
       }
       if (options.mode === "VIDEO_VOICE") {
+        desiredCameraEnabled = cameraEnabled;
         for (const track of localStream.getVideoTracks()) {
           track.enabled = cameraEnabled;
         }
       }
+      desiredMicrophoneEnabled = microphoneEnabled;
       for (const track of localStream.getAudioTracks()) {
         track.enabled = microphoneEnabled;
       }
@@ -1182,9 +1192,8 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
       if (!hasVideo && !hasAudio) {
         return;
       }
-      const cameraWasEnabled = hasVideo && videoTracks.every((track) => track.enabled);
-      const microphoneWasEnabled =
-        audioTracks.length > 0 && audioTracks.every((track) => track.enabled);
+      const cameraWasEnabled = hasVideo && desiredCameraEnabled;
+      const microphoneWasEnabled = hasAudio && desiredMicrophoneEnabled;
       // Device changes are a fresh acquisition with the SAME constraints as
       // the call, then one replaceTrack per connection — an audio-only swap
       // must not silently add a camera nobody asked for.
@@ -1206,6 +1215,13 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
       }
       if (captureRevoked.audio) {
         stripTracks(next_.stream, (track) => track.kind === "audio");
+      }
+      for (const track of next_.stream.getTracks()) {
+        if (track.kind === "video") {
+          track.enabled = desiredCameraEnabled;
+        } else if (track.kind === "audio") {
+          track.enabled = desiredMicrophoneEnabled;
+        }
       }
       if (next_.stream.getTracks().length === 0) {
         stopOwnedStream(next_.stream);
@@ -1249,7 +1265,7 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
           localStream.removeTrack(track);
           stopOwnedTrack(track);
         } else if (action === "enable-existing") {
-          track.enabled = true;
+          track.enabled = desiredCameraEnabled;
           await track.applyConstraints(trackConstraintsForTier(camera)).catch(() => undefined);
         }
       }
@@ -1267,8 +1283,10 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
         const { acquireRealCallMedia: acquire } = { acquireRealCallMedia };
         const fresh = await acquire(
           "VIDEO_VOICE",
-          true,
-          localStream.getAudioTracks().length > 0 && !captureRevoked.audio,
+          desiredCameraEnabled,
+          desiredMicrophoneEnabled &&
+            localStream.getAudioTracks().length > 0 &&
+            !captureRevoked.audio,
           preferencesNow,
         );
         if (isStaleCapture(generation) || isRevoked("video")) {
@@ -1277,7 +1295,7 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
         }
         const video = fresh.stream.getVideoTracks()[0];
         if (video) {
-          video.enabled = true;
+          video.enabled = desiredCameraEnabled;
           localStream.addTrack(video);
           watchTrack(video);
           for (const other of fresh.stream.getTracks()) {

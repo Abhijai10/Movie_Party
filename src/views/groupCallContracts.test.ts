@@ -44,6 +44,12 @@ describe("M19C — the group call is wired, not just available", () => {
     expect(STRIP).toContain("element.srcObject = stream");
   });
 
+  it("aborts a pending capture startup when the call tears down for Privacy Mode", () => {
+    expect(CINEMA).toContain("signal: captureAbort.signal");
+    expect(CINEMA).toContain("captureAbort.abort()");
+    expect(CINEMA).toContain("const isPrivacyMode = snapshot.privacyMode");
+  });
+
   it("names the failing pair instead of failing the party", () => {
     expect(CINEMA).toContain("The rest of the party continues");
     expect(MESH).toContain('"MP-CALL-013"');
