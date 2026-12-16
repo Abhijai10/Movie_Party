@@ -43,16 +43,35 @@ const TOUCH_INTERVAL_MS: i64 = 5_000;
 /// Bounds on what the phone may ask for in one seek.
 const MAX_SEEK_DELTA_MS: i64 = 10 * 60 * 1000;
 
-/// How many applied phone command ids are remembered for retry deduplication.
-/// A phone sends a handful of commands a minute; 256 covers any realistic
-/// retry window without growing without bound.
+/// How many phone command ids are remembered for retry deduplication. A phone
+/// sends a handful of commands a minute; 256 covers any realistic retry
+/// window without growing without bound.
 const APPLIED_COMMANDS_CAP: usize = 256;
+/// How long a completed command id is remembered. A retry or a reloaded tab
+/// inside this window is answered without running the effect again; after it
+/// the id is forgotten. This is a live-process cache, not a durable log: after
+/// a desktop restart the table is empty, so a retry that outlives a restart can
+/// apply again. Schedule and watchlist changes are constrained by durable rows.
+const COMMAND_DEDUP_TTL: Duration = Duration::from_secs(300);
+/// Commands allowed to be in flight at once across all devices. Past this a
+/// new command is refused with 429 rather than growing the table.
+const MAX_IN_FLIGHT_COMMANDS: usize = 64;
+/// How long a duplicate waits for the in-flight original to finish before it
+/// is told to retry.
+const COMMAND_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn applied_at_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis().min(i64::MAX as u128) as i64)
-        .unwrap_or(0)
+/// One remembered phone command, keyed by device and request id.
+///
+/// `in_flight` distinguishes a running command from a finished one so that a
+/// second request with the same id can wait for the first instead of racing
+/// it. The canonical payload and session generation are stored so that reusing
+/// an id for a different intent, or in a replacement room, is refused rather
+/// than answered as a duplicate.
+pub(super) struct CommandRecord {
+    pub payload: String,
+    pub generation: Option<u64>,
+    pub at: Instant,
+    pub in_flight: bool,
 }
 
 /// Connections answered at once. The page polls a few times a minute, so four
@@ -92,11 +111,15 @@ pub(super) struct MobileState {
     /// critical section that would apply it. Only one command can be committing
     /// at a time (the commit gate), so a single slot is enough.
     commit_room: Option<RoomStamp>,
-    /// Applied command ids, keyed `device_id` + `request_id`, with the wall
-    /// clock they were applied at. A retry that lost its response finds its id
-    /// here and is answered without the effect running a second time. Bounded
-    /// and pruned on insert, so a phone that never retries cannot grow it.
-    pub applied_commands: HashMap<String, i64>,
+    /// Remembered command ids, keyed `device_id` + `request_id`. A request
+    /// reserves its slot atomically before its effect can run, so two
+    /// simultaneous requests with one id cannot both execute; the second waits
+    /// for the first and is then answered as a duplicate. Bounded and pruned on
+    /// reservation, so a phone that never retries cannot grow it.
+    pub applied_commands: HashMap<String, CommandRecord>,
+    /// Woken whenever an in-flight command finishes, so duplicates waiting on
+    /// it re-check the table.
+    pub commands_done: Arc<std::sync::Condvar>,
 }
 
 /// One phone's authorization, versioned.
@@ -359,6 +382,38 @@ fn require(capabilities: u8, capability: Capability) -> Result<(), MobileError> 
             }
         ),
     ))
+}
+
+/// Canonical form of the parts of a phone command that determine its effect,
+/// excluding the request id itself. Reusing an id with different canonical
+/// fields is refused rather than answered as a duplicate.
+fn canonical_command_payload(action: MobileAction, command: &CommandRequest) -> String {
+    match action {
+        MobileAction::Play => json!(["play"]).to_string(),
+        MobileAction::Pause => json!(["pause"]).to_string(),
+        MobileAction::Seek => json!([
+            "seek",
+            command.delta_ms.clamp(-MAX_SEEK_DELTA_MS, MAX_SEEK_DELTA_MS)
+        ])
+        .to_string(),
+        MobileAction::Chat => json!(["chat", command.text.trim()]).to_string(),
+        MobileAction::React => json!(["react", command.text.trim()]).to_string(),
+        MobileAction::WatchlistWatched => json!([
+            "watchlist.watched",
+            command.entry_id.trim(),
+            command.watched
+        ])
+        .to_string(),
+        MobileAction::ScheduleCancel => {
+            json!(["schedule.cancel", command.schedule_id.trim()]).to_string()
+        }
+        MobileAction::ScheduleRespond => json!([
+            "schedule.respond",
+            command.schedule_id.trim(),
+            command.accepted
+        ])
+        .to_string(),
+    }
 }
 
 /// Reads the request while holding it to one absolute deadline. Each socket
@@ -795,6 +850,10 @@ impl AppRuntime {
         bump_device_grant(&mut state, &device.device_id, false);
         drop(state);
 
+        let state = match self.mobile_room(&device) {
+            Ok(state) => state,
+            Err(error) => return mobile_error(error),
+        };
         http::json(
             200,
             &json!({
@@ -803,7 +862,7 @@ impl AppRuntime {
                 "deviceName": device.name,
                 "capabilities": capabilities_from_mask(device.capabilities),
                 "protocolVersion": PROTOCOL_VERSION,
-                "state": self.mobile_room(&device),
+                "state": state,
             }),
         )
     }
@@ -816,9 +875,18 @@ impl AppRuntime {
         if let Err(error) = require(device.capabilities, Capability::ViewRoom) {
             return mobile_error(error);
         }
+        // M28B: read-side authorization is re-checked immediately before the
+        // protected projection is built and returned.
+        if let Err(error) = self.recheck_mobile_command(&device, Capability::ViewRoom, None) {
+            return mobile_error(error);
+        }
+        let room = match self.mobile_room(&device) {
+            Ok(room) => room,
+            Err(error) => return mobile_error(error),
+        };
         http::json(
             200,
-            &json!({ "state": self.mobile_room(&device), "device": device_view(&device) }),
+            &json!({ "state": room, "device": device_view(&device) }),
         )
     }
 
@@ -846,9 +914,17 @@ impl AppRuntime {
         if let Some(reason) = snapshot.error.clone() {
             return mobile_error(MobileError::with_message(ErrorCode::RoomRefused, reason));
         }
+        // M28B: re-check before serving the protected state after the effect.
+        if let Err(error) = self.recheck_mobile_command(&device, Capability::ViewRoom, None) {
+            return mobile_error(error);
+        }
+        let state = match self.mobile_room(&device) {
+            Ok(state) => state,
+            Err(error) => return mobile_error(error),
+        };
         http::json(
             200,
-            &json!({ "state": self.mobile_room(&device), "device": device_view(&device) }),
+            &json!({ "state": state, "device": device_view(&device) }),
         )
     }
 
@@ -860,66 +936,51 @@ impl AppRuntime {
     ) -> Result<AppSnapshot, MobileError> {
         let action = MobileAction::parse(&command.action)?;
         require(device.capabilities, action.capability())?;
-        // A lost response is retried with the same requestId, and a retry must
-        // not chat twice, seek twice or answer an invitation twice. Checked
-        // here, before the effect; a duplicate gets the room as it stands so
-        // the phone can re-render from a real answer.
+        // M28B: a lost response is retried with the same requestId, and a
+        // retry must not chat twice, seek twice or answer an invitation twice.
+        // The id is reserved atomically before any effect can run, bound to
+        // the canonical command payload and (for room actions) to the session
+        // generation it was authorized against. A simultaneous duplicate waits
+        // for the first request; a completed duplicate is answered from here.
         let request_id = command.request_id.trim().to_string();
-        if !request_id.is_empty() {
-            let key = format!("{}:{request_id}", device.device_id);
-            let applied = self.lock().mobile.applied_commands.contains_key(&key);
-            if applied {
-                return Ok(self.snapshot());
-            }
-        }
-        // M16B R-04 / MP-083: the check above reads the device as it was when
-        // the request arrived. Re-read it here, immediately before anything is
-        // applied, so a capability narrowed or a device revoked inside that
-        // window cannot be spent by the request already in flight.
-        //
-        // The grant is captured first and re-verified under the commit gate, so
-        // a change that lands between that SQLite read and the effect is caught
-        // rather than raced.
-        let authorization = MobileAuthorization::capture(
-            &self.lock(),
-            &device.device_id,
-            action.acts_on_room().then_some(room),
-        );
-        self.recheck_mobile_command(
-            device,
-            action.capability(),
-            action.acts_on_room().then_some(room),
-        )?;
-        #[cfg(test)]
-        self.run_mobile_commit_hook();
-        // Record the id so a retry finds it, and roll the record back when the
-        // effect did not land: a retry must be able to try again, and a failed
-        // command must never be answered with a success it did not produce.
         let record = if request_id.is_empty() {
             None
         } else {
             let key = format!("{}:{request_id}", device.device_id);
-            {
-                let _commit = self.begin_mobile_commit(&authorization)?;
-                let mut state = self.lock();
-                if state.mobile.applied_commands.len() >= APPLIED_COMMANDS_CAP {
-                    let oldest = state
-                        .mobile
-                        .applied_commands
-                        .values()
-                        .copied()
-                        .min()
-                        .unwrap_or(0);
-                    state.mobile.applied_commands.retain(|_, at| *at > oldest);
-                }
-                state
-                    .mobile
-                    .applied_commands
-                    .insert(key.clone(), applied_at_ms());
+            let payload = canonical_command_payload(action, command);
+            let generation = action.acts_on_room().then_some(room.0);
+            if !self.reserve_mobile_command(&key, &payload, generation)? {
+                // M16B R-04 / M28B: authorization is re-checked before a cached
+                // success is served, so a revoked, expired or narrowed device
+                // cannot read an earlier protected response.
+                self.recheck_mobile_command(
+                    device,
+                    action.capability(),
+                    action.acts_on_room().then_some(room),
+                )?;
+                return Ok(self.snapshot());
             }
             Some(key)
         };
         let outcome = (|| -> Result<AppSnapshot, MobileError> {
+            // M16B R-04 / MP-083: re-read the device immediately before
+            // anything is applied, so a capability narrowed or a device revoked
+            // inside the arrival window cannot be spent. The grant is captured
+            // first and re-verified under the commit gate, so a change landing
+            // between the SQLite read and the effect is caught rather than
+            // raced.
+            let authorization = MobileAuthorization::capture(
+                &self.lock(),
+                &device.device_id,
+                action.acts_on_room().then_some(room),
+            );
+            self.recheck_mobile_command(
+                device,
+                action.capability(),
+                action.acts_on_room().then_some(room),
+            )?;
+            #[cfg(test)]
+            self.run_mobile_commit_hook();
             match action {
                 MobileAction::Play => {
                     let _commit = self.begin_mobile_commit(&authorization)?;
@@ -1038,12 +1099,130 @@ impl AppRuntime {
                 }
             }
         })();
-        if outcome.is_err() {
-            if let Some(key) = record {
-                self.lock().mobile.applied_commands.remove(&key);
-            }
+        if let Some(key) = record {
+            // A failed command releases its reservation so a later retry can
+            // be validated and attempted again; a success stays recorded so a
+            // retry is answered without running the effect a second time.
+            self.finish_mobile_command(&key, outcome.is_ok());
         }
         outcome
+    }
+
+    fn prune_completed_commands(state: &mut AppRuntimeState, now: Instant) {
+        state
+            .mobile
+            .applied_commands
+            .retain(|_, record| {
+                record.in_flight
+                    || now.saturating_duration_since(record.at) < COMMAND_DEDUP_TTL
+            });
+        while state.mobile.applied_commands.len() >= APPLIED_COMMANDS_CAP {
+            let oldest = state
+                .mobile
+                .applied_commands
+                .iter()
+                .filter(|(_, record)| !record.in_flight)
+                .min_by_key(|(_, record)| record.at)
+                .map(|(key, _)| key.clone());
+            match oldest {
+                Some(key) => {
+                    state.mobile.applied_commands.remove(&key);
+                }
+                None => break,
+            }
+        }
+    }
+
+    /// Reserve `key` for a fresh command, or report that the same request has
+    /// already completed. `Ok(true)` means the caller owns the slot and must
+    /// call [`Self::finish_mobile_command`]; `Ok(false)` is a completed
+    /// duplicate. Reusing an id with a different payload, or for a room that
+    /// has moved on, is refused before anything runs.
+    fn reserve_mobile_command(
+        &self,
+        key: &str,
+        payload: &str,
+        generation: Option<u64>,
+    ) -> Result<bool, MobileError> {
+        let started = Instant::now();
+        let mut state = self.lock();
+        loop {
+            let now = Instant::now();
+            Self::prune_completed_commands(&mut state, now);
+            let existing = state.mobile.applied_commands.get(key).map(|record| {
+                (
+                    record.payload.clone(),
+                    record.generation,
+                    record.in_flight,
+                )
+            });
+            match existing {
+                Some((stored_payload, _, _)) if stored_payload != payload => {
+                    return Err(MobileError::with_message(
+                        ErrorCode::BadRequest,
+                        "This request id was already used for a different command.",
+                    ));
+                }
+                Some((_, stored_generation, _)) if stored_generation != generation => {
+                    return Err(MobileError::with_message(
+                        ErrorCode::RoomRefused,
+                        "The room changed before this command was applied.",
+                    ));
+                }
+                Some((_, _, true)) => {
+                    let elapsed = now.saturating_duration_since(started);
+                    if elapsed >= COMMAND_WAIT_TIMEOUT {
+                        return Err(MobileError::with_message(
+                            ErrorCode::RoomRefused,
+                            "The desktop is still answering that command; try again.",
+                        ));
+                    }
+                    let done = state.mobile.commands_done.clone();
+                    let (guard, _) = done
+                        .wait_timeout(state, COMMAND_WAIT_TIMEOUT - elapsed)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state = guard;
+                }
+                Some((_, _, false)) => return Ok(false),
+                None => {
+                    let in_flight = state
+                        .mobile
+                        .applied_commands
+                        .values()
+                        .filter(|record| record.in_flight)
+                        .count();
+                    if in_flight >= MAX_IN_FLIGHT_COMMANDS {
+                        return Err(MobileError::with_message(
+                            ErrorCode::RateLimited,
+                            "The desktop is busy with earlier commands; try again.",
+                        ));
+                    }
+                    state.mobile.applied_commands.insert(
+                        key.to_string(),
+                        CommandRecord {
+                            payload: payload.to_string(),
+                            generation,
+                            at: now,
+                            in_flight: true,
+                        },
+                    );
+                    return Ok(true);
+                }
+            }
+        }
+    }
+
+    fn finish_mobile_command(&self, key: &str, applied: bool) {
+        let mut state = self.lock();
+        if applied {
+            if let Some(record) = state.mobile.applied_commands.get_mut(key) {
+                record.in_flight = false;
+                record.at = Instant::now();
+            }
+        } else {
+            state.mobile.applied_commands.remove(key);
+        }
+        state.mobile.commands_done.notify_all();
     }
 
     /// The room a command arriving now would be authorized against.
@@ -1143,6 +1322,16 @@ impl AppRuntime {
             .into_iter()
             .find(|row| row.device_id == device.device_id)
             .ok_or_else(|| MobileError::new(ErrorCode::Unauthorized))?;
+        // An expired token must not spend a grant (or read an earlier cached
+        // response) even if expiry crossed between authentication and here.
+        if wall_now_ms().saturating_sub(current.last_seen_at_ms) >= DEVICE_IDLE.as_millis() as i64
+        {
+            let gate = self.lock_mobile_commit_gate();
+            bump_device_grant(&mut self.lock(), &device.device_id, true);
+            drop(gate);
+            let _ = db.delete_mobile_device(&device.device_id);
+            return Err(MobileError::new(ErrorCode::Unauthorized));
+        }
         require(current.capabilities, capability)?;
         if room.is_some_and(|stamp| stamp.0 != generation) {
             return Err(MobileError::with_message(
@@ -1190,11 +1379,30 @@ impl AppRuntime {
     }
 
     /// The projection the phone renders. Only what the page shows: no tokens,
-    /// no file paths, no peer addresses.
-    pub(super) fn mobile_room(&self, device: &PairedDevice) -> serde_json::Value {
+    /// no file paths, no peer addresses and no provider URLs.
+    ///
+    /// Read access is gated by `ViewRoom` at the HTTP layer; mutation is gated
+    /// per action (chat, reactions, watchlist, schedule, playback). A read or
+    /// write failure on the database is reported as an error rather than as an
+    /// empty collection, so the phone never mistakes an unreadable desktop for
+    /// an empty schedule or watchlist.
+    pub(super) fn mobile_room(
+        &self,
+        device: &PairedDevice,
+    ) -> Result<serde_json::Value, MobileError> {
         let snapshot = self.snapshot();
-        let watchlist = self.list_watchlist().unwrap_or_default();
-        let schedules = self.list_schedules().unwrap_or_default();
+        let watchlist = self.list_watchlist().map_err(|_| {
+            MobileError::with_message(
+                ErrorCode::RoomRefused,
+                "The desktop could not read its watchlist.",
+            )
+        })?;
+        let schedules = self.list_schedules().map_err(|_| {
+            MobileError::with_message(
+                ErrorCode::RoomRefused,
+                "The desktop could not read its schedules.",
+            )
+        })?;
         let chat = snapshot
             .chat
             .iter()
@@ -1257,7 +1465,12 @@ impl AppRuntime {
         schedules.sort_by_key(|schedule| schedule.scheduled_start_utc_ms);
         let schedules = schedules
             .iter()
-            .filter(|schedule| !schedule.status.eq_ignore_ascii_case("cancelled"))
+            .filter(|schedule| {
+                matches!(
+                    schedule.status.to_ascii_lowercase().as_str(),
+                    "planned" | "waitingforpeer" | "accepted" | "transferring"
+                )
+            })
             .take(5)
             .map(|schedule| {
                 json!({
@@ -1289,7 +1502,7 @@ impl AppRuntime {
                 })
             });
 
-        json!({
+        Ok(json!({
             "serverTimeMs": wall_now_ms(),
             "protocolVersion": PROTOCOL_VERSION,
             "screen": snapshot.screen,
@@ -1303,7 +1516,11 @@ impl AppRuntime {
                 "positionMs": snapshot.player.position_ms,
                 "durationMs": snapshot.player.duration_ms,
                 "bufferedAheadMs": snapshot.player.buffered_ahead_ms,
-                "error": snapshot.player.error_message,
+                "error": snapshot
+                    .player
+                    .error_message
+                    .as_deref()
+                    .and_then(phone_safe_diagnostic),
             },
             "participants": participants,
             "chat": chat,
@@ -1313,8 +1530,33 @@ impl AppRuntime {
             "schedules": schedules,
             "pendingSchedule": pending_schedule,
             "device": device_view(device),
-            "error": snapshot.error,
-        })
+            "error": snapshot.error.as_deref().and_then(phone_safe_diagnostic),
+        }))
+    }
+}
+
+/// Diagnostics sent to the phone must not carry local paths, provider URLs or
+/// credential-bearing strings. Such a message is replaced with a generic note;
+/// other messages are kept to a readable length.
+fn phone_safe_diagnostic(message: &str) -> Option<String> {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    let sensitive = lowered.contains("://")
+        || lowered.contains("file:")
+        || lowered.contains("magnet:")
+        || lowered.contains("/users/")
+        || lowered.contains("/volumes/")
+        || lowered.contains("/private/")
+        || lowered.contains("token=")
+        || lowered.contains("secret=")
+        || lowered.contains("password=");
+    if sensitive {
+        Some("The desktop reported an error. Check the desktop for details.".to_string())
+    } else {
+        Some(trimmed.chars().take(240).collect())
     }
 }
 
@@ -2069,7 +2311,7 @@ mod tests {
                 });
             }
         }
-        let room = runtime.mobile_room(&device);
+        let room = runtime.mobile_room(&device).expect("projection");
         let chat = room["chat"].as_array().expect("chat");
         assert_eq!(chat.len(), 30);
         assert_eq!(chat[0]["body"], "line 10");
@@ -2679,13 +2921,310 @@ mod tests {
         );
         assert_eq!(retry_body["error"]["code"], "MP-MOB-010");
         assert!(
-            !runtime
-                .lock()
-                .mobile
-                .applied_commands
-                .contains_key("empty-1"),
+            runtime.lock().mobile.applied_commands.is_empty(),
             "nothing was applied, so nothing may be remembered"
         );
         runtime.mobile_stop();
+    }
+
+    fn response_status(response: &[u8]) -> u16 {
+        String::from_utf8_lossy(response)
+            .split_whitespace()
+            .nth(1)
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0)
+    }
+
+    /// M28B: two simultaneous requests carrying the same device id and request
+    /// id must execute at most once. The commit hook holds the first request in
+    /// the window where the old check-then-insert code had already passed its
+    /// duplicate check but not yet recorded the id, so both requests ran there.
+    #[test]
+    fn simultaneous_requests_with_one_request_id_execute_once() {
+        let runtime = runtime_with_db();
+        let (token, _) = paired_phone(&runtime, Capability::default_grant());
+        let barrier = StdArc::new(std::sync::Barrier::new(2));
+        let runtime_ref = &runtime;
+        let statuses = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..2 {
+                let token = token.clone();
+                let barrier = barrier.clone();
+                handles.push(scope.spawn(move || {
+                    COMMIT_HOOK.with(|slot| {
+                        *slot.borrow_mut() = Some(Box::new(|_runtime: &AppRuntime| {
+                            std::thread::sleep(Duration::from_millis(250));
+                        }));
+                    });
+                    barrier.wait();
+                    let response = runtime_ref.command_from_mobile(&command_request(
+                        &token,
+                        json!({
+                            "action": "chat",
+                            "text": "exactly once",
+                            "requestId": "race-1",
+                        }),
+                    ));
+                    response_status(&response)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("thread"))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(statuses, vec![200, 200], "{statuses:?}");
+        let count = runtime
+            .snapshot()
+            .chat
+            .iter()
+            .filter(|line| line.body == "exactly once")
+            .count();
+        assert_eq!(count, 1, "one request id must apply once");
+    }
+
+    /// The dedup key is the canonical payload, not just the id: reusing an id
+    /// for a chat, a seek or another body is refused before anything runs.
+    #[test]
+    fn reusing_a_request_id_with_a_different_payload_is_refused_over_http() {
+        let runtime = runtime_with_db();
+        let port = start_server(&runtime);
+        let (token, _) = pair(port, &runtime, "Ann's iPhone");
+        let original = json!({
+            "action": "chat",
+            "text": "the first payload",
+            "requestId": "bound-1",
+        })
+        .to_string();
+        let (status, body) = call(port, "POST", "/api/command", Some(&token), Some(&original));
+        assert_eq!(status, 200, "{body}");
+
+        let changed_text = json!({
+            "action": "chat",
+            "text": "the second payload",
+            "requestId": "bound-1",
+        })
+        .to_string();
+        let (status, body) = call(
+            port,
+            "POST",
+            "/api/command",
+            Some(&token),
+            Some(&changed_text),
+        );
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(body["error"]["code"], "MP-MOB-010");
+
+        let changed_action = json!({
+            "action": "seek",
+            "deltaMs": 5_000,
+            "requestId": "bound-1",
+        })
+        .to_string();
+        let (status, body) = call(
+            port,
+            "POST",
+            "/api/command",
+            Some(&token),
+            Some(&changed_action),
+        );
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(body["error"]["code"], "MP-MOB-010");
+        assert_eq!(runtime.snapshot().player.position_ms, 0);
+
+        let (status, body) = call(port, "POST", "/api/command", Some(&token), Some(&original));
+        assert_eq!(status, 200, "the original retry is still a duplicate: {body}");
+        let chat = runtime.snapshot().chat;
+        assert_eq!(
+            chat.iter()
+                .filter(|line| line.body == "the first payload")
+                .count(),
+            1
+        );
+        runtime.mobile_stop();
+    }
+
+    /// A request id belongs to the room generation it was applied in: reusing
+    /// it after the room ended must not replay or mutate the replacement room.
+    #[test]
+    fn reusing_a_request_id_in_a_replacement_room_is_refused() {
+        let runtime = runtime_with_db();
+        let port = start_server(&runtime);
+        let (token, _) = pair(port, &runtime, "Ann's iPhone");
+        let body = json!({
+            "action": "chat",
+            "text": "room one only",
+            "requestId": "room-bound-1",
+        })
+        .to_string();
+        let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&body));
+        assert_eq!(status, 200, "{response}");
+
+        runtime.leave_party();
+        let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&body));
+        assert_eq!(status, 409, "{response}");
+        assert_eq!(response["error"]["code"], "MP-MOB-009");
+        runtime.mobile_stop();
+    }
+
+    /// Before a completed duplicate is answered, authorization is re-read: a
+    /// narrowed grant or a revoked device cannot receive the earlier protected
+    /// response.
+    #[test]
+    fn a_narrowed_or_revoked_device_cannot_read_a_cached_success() {
+        let runtime = runtime_with_db();
+        let port = start_server(&runtime);
+        let (token, device_id) = pair(port, &runtime, "Ann's iPhone");
+        let body = json!({
+            "action": "chat",
+            "text": "before narrowing",
+            "requestId": "auth-bound-1",
+        })
+        .to_string();
+        let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&body));
+        assert_eq!(status, 200, "{response}");
+
+        runtime
+            .mobile_set_device_capabilities(&device_id, vec![Capability::ViewRoom])
+            .expect("narrow");
+        let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&body));
+        assert_eq!(status, 403, "{response}");
+        assert_eq!(response["error"]["code"], "MP-MOB-007");
+
+        runtime
+            .mobile_set_device_capabilities(&device_id, Capability::ALL.to_vec())
+            .expect("restore");
+        let (status, response) = call(port, "GET", "/api/state", Some(&token), None);
+        assert_eq!(status, 200, "{response}");
+        let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&body));
+        assert_eq!(status, 200, "the restored grant can still read the room: {response}");
+
+        runtime.mobile_revoke_device(&device_id).expect("revoke");
+        let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&body));
+        assert_eq!(status, 401, "{response}");
+        let (status, response) = call(port, "GET", "/api/state", Some(&token), None);
+        assert_eq!(status, 401, "{response}");
+        runtime.mobile_stop();
+    }
+
+    /// Completed request ids expire after their documented window and the
+    /// table stays bounded; in-flight entries are never pruned.
+    #[test]
+    fn completed_request_ids_expire_and_stay_bounded() {
+        let runtime = runtime_with_db();
+        let now = Instant::now();
+        {
+            let mut state = runtime.lock();
+            state.mobile.applied_commands.insert(
+                "dev:old".into(),
+                CommandRecord {
+                    payload: "[]".into(),
+                    generation: None,
+                    at: now - COMMAND_DEDUP_TTL - Duration::from_secs(1),
+                    in_flight: false,
+                },
+            );
+            state.mobile.applied_commands.insert(
+                "dev:running".into(),
+                CommandRecord {
+                    payload: "[]".into(),
+                    generation: None,
+                    at: now - COMMAND_DEDUP_TTL - Duration::from_secs(1),
+                    in_flight: true,
+                },
+            );
+            for index in 0..APPLIED_COMMANDS_CAP {
+                state.mobile.applied_commands.insert(
+                    format!("dev:recent-{index}"),
+                    CommandRecord {
+                        payload: "[]".into(),
+                        generation: None,
+                        at: now,
+                        in_flight: false,
+                    },
+                );
+            }
+            AppRuntime::prune_completed_commands(&mut state, now);
+            assert!(!state.mobile.applied_commands.contains_key("dev:old"));
+            assert!(state.mobile.applied_commands.contains_key("dev:running"));
+            assert!(state.mobile.applied_commands.len() < APPLIED_COMMANDS_CAP);
+        }
+    }
+
+    /// M28B: the phone projection hides Deleted tombstones as well as
+    /// cancelled rows, and strips paths and provider URLs from diagnostics.
+    #[test]
+    fn the_phone_projection_hides_deleted_tombstones_and_private_diagnostics() {
+        let runtime = runtime_with_db();
+        insert_schedule(&runtime, "sched-live", "media-1", "Planned", 10_000);
+        insert_schedule(&runtime, "sched-deleted", "media-2", "Deleted", 20_000);
+        insert_schedule(&runtime, "sched-cancelled", "media-3", "Cancelled", 30_000);
+        {
+            let mut state = runtime.lock();
+            state.player_snapshot.error_message =
+                Some("failed to open file:///Users/owner/private/movie.mkv".into());
+            state.error = Some("provider https://private.example/signed?token=secret".into());
+        }
+        let device = PairedDevice {
+            device_id: "dev".into(),
+            name: "Phone".into(),
+            platform: "iOS".into(),
+            token_hash: crate::mobile::token_hash("t"),
+            capabilities: Capability::default_grant(),
+            created_at_ms: 1,
+            last_seen_at_ms: wall_now_ms(),
+        };
+        let room = runtime.mobile_room(&device).expect("projection");
+        let schedules = room["schedules"].as_array().expect("schedules");
+        assert_eq!(schedules.len(), 1, "{room}");
+        assert_eq!(schedules[0]["scheduleId"], "sched-live");
+        let text = room.to_string();
+        assert!(!text.contains("/Users/owner"), "{text}");
+        assert!(!text.contains("private.example"), "{text}");
+        assert!(!text.contains("secret"), "{text}");
+    }
+
+    /// A Deleted or Cancelled schedule cannot win the preload claim, so a
+    /// tombstone never starts a movie transfer.
+    #[test]
+    fn deleted_and_cancelled_schedules_cannot_be_claimed_for_preload() {
+        let runtime = runtime_with_db();
+        insert_schedule(&runtime, "sched-del", "media-1", "Planned", 10_000);
+        insert_schedule(&runtime, "sched-can", "media-2", "Planned", 10_000);
+        let state = runtime.lock();
+        let db = state.db.as_ref().expect("db");
+        assert_eq!(db.delete_schedule("sched-del").expect("delete"), 1);
+        assert!(
+            db.list_schedules()
+                .expect("read")
+                .iter()
+                .all(|s| s.schedule_id != "sched-del"),
+            "a tombstone is hidden from list_schedules"
+        );
+        // A stale update must not resurrect the tombstone.
+        db.update_schedule_status("sched-del", "Planned").expect("stale update");
+        assert!(
+            db.list_schedules()
+                .expect("read")
+                .iter()
+                .all(|s| s.schedule_id != "sched-del"),
+            "a tombstone cannot be resurrected by a status update"
+        );
+        db.update_schedule_status("sched-can", "Cancelled").expect("cancel");
+        assert!(
+            !db.claim_due_schedule("sched-del", 100_000).expect("claim deleted"),
+            "a deleted tombstone must not be claimed"
+        );
+        assert!(
+            !db.claim_due_schedule("sched-can", 100_000).expect("claim cancelled"),
+            "a cancelled schedule must not be claimed"
+        );
+        assert!(
+            db.due_schedules(100_000)
+                .expect("due")
+                .iter()
+                .all(|s| s.schedule_id != "sched-del" && s.schedule_id != "sched-can"),
+            "due scan excludes tombstones and cancellations"
+        );
     }
 }
