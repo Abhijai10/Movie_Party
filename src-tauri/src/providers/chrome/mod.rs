@@ -515,8 +515,13 @@ impl CdpPageSession {
 
         let mut stream = std::net::TcpStream::connect((host.as_str(), port))
             .map_err(|error| ManagedChromeError::Io(error.to_string()))?;
+        // A slow CI runner can take several seconds to answer the first
+        // Page.navigate after the target appears. Five seconds produced a
+        // macOS `WouldBlock` (EAGAIN) and failed the whole matrix before any
+        // scenario ran; 20 seconds leaves room for startup without hanging a
+        // closed socket forever.
         stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(Duration::from_secs(20)))
             .map_err(|error| ManagedChromeError::Io(error.to_string()))?;
         stream
             .set_write_timeout(Some(Duration::from_secs(5)))
@@ -752,10 +757,13 @@ fn read_http_response(stream: &mut std::net::TcpStream) -> Result<String, Manage
     String::from_utf8(response).map_err(|_| ManagedChromeError::MalformedCdpResponse)
 }
 
-fn write_ws_text(stream: &mut std::net::TcpStream, text: &str) -> Result<(), ManagedChromeError> {
-    let payload = text.as_bytes();
+fn write_ws_frame(
+    stream: &mut std::net::TcpStream,
+    opcode: u8,
+    payload: &[u8],
+) -> Result<(), ManagedChromeError> {
     let mut frame = Vec::with_capacity(payload.len() + 16);
-    frame.push(0x81);
+    frame.push(0x80 | (opcode & 0x0f));
     if payload.len() < 126 {
         frame.push(0x80 | payload.len() as u8);
     } else if payload.len() <= u16::MAX as usize {
@@ -775,11 +783,18 @@ fn write_ws_text(stream: &mut std::net::TcpStream, text: &str) -> Result<(), Man
         .map_err(|error| ManagedChromeError::Io(error.to_string()))
 }
 
-fn read_ws_text(stream: &mut std::net::TcpStream) -> Result<String, ManagedChromeError> {
+fn write_ws_text(stream: &mut std::net::TcpStream, text: &str) -> Result<(), ManagedChromeError> {
+    write_ws_frame(stream, 0x1, text.as_bytes())
+}
+
+fn read_ws_frame(
+    stream: &mut std::net::TcpStream,
+) -> Result<(bool, u8, Vec<u8>), ManagedChromeError> {
     let mut header = [0_u8; 2];
     stream
         .read_exact(&mut header)
         .map_err(|error| ManagedChromeError::Io(error.to_string()))?;
+    let fin = header[0] & 0x80 != 0;
     let opcode = header[0] & 0x0f;
     let masked = header[1] & 0x80 != 0;
     let mut len = u64::from(header[1] & 0x7f);
@@ -796,6 +811,9 @@ fn read_ws_text(stream: &mut std::net::TcpStream) -> Result<String, ManagedChrom
             .map_err(|error| ManagedChromeError::Io(error.to_string()))?;
         len = u64::from_be_bytes(bytes);
     }
+    if len > 16 * 1024 * 1024 {
+        return Err(ManagedChromeError::MalformedCdpResponse);
+    }
     let mut mask = [0_u8; 4];
     if masked {
         stream
@@ -803,18 +821,47 @@ fn read_ws_text(stream: &mut std::net::TcpStream) -> Result<String, ManagedChrom
             .map_err(|error| ManagedChromeError::Io(error.to_string()))?;
     }
     let mut payload = vec![0; len as usize];
-    stream
-        .read_exact(&mut payload)
-        .map_err(|error| ManagedChromeError::Io(error.to_string()))?;
+    if !payload.is_empty() {
+        stream
+            .read_exact(&mut payload)
+            .map_err(|error| ManagedChromeError::Io(error.to_string()))?;
+    }
     if masked {
         for (index, byte) in payload.iter_mut().enumerate() {
             *byte ^= mask[index % mask.len()];
         }
     }
-    match opcode {
-        0x1 => String::from_utf8(payload).map_err(|_| ManagedChromeError::MalformedCdpResponse),
-        0x8 => Err(ManagedChromeError::Io("websocket closed".to_string())),
-        _ => read_ws_text(stream),
+    Ok((fin, opcode, payload))
+}
+
+fn read_ws_text(stream: &mut std::net::TcpStream) -> Result<String, ManagedChromeError> {
+    let mut message = Vec::new();
+    let mut receiving_text = false;
+    loop {
+        let (fin, opcode, payload) = read_ws_frame(stream)?;
+        match opcode {
+            0x1 => {
+                message.clear();
+                message.extend_from_slice(&payload);
+                receiving_text = true;
+            }
+            0x0 => {
+                if receiving_text {
+                    message.extend_from_slice(&payload);
+                }
+            }
+            0x8 => return Err(ManagedChromeError::Io("websocket closed".to_string())),
+            0x9 => {
+                write_ws_frame(stream, 0xA, &payload)?;
+                continue;
+            }
+            0xA => continue,
+            _ => continue,
+        }
+        if fin && receiving_text {
+            return String::from_utf8(message)
+                .map_err(|_| ManagedChromeError::MalformedCdpResponse);
+        }
     }
 }
 
@@ -1847,5 +1894,45 @@ mod tests {
         assert!(buffer.get("result").is_some());
 
         session.close().expect("close");
+    }
+
+    #[test]
+    fn cdp_ws_reader_handles_fragmented_text_and_answers_ping() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("listener");
+        let address = listener.local_addr().expect("address");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            // First text fragment (FIN=0), then a control ping, then the
+            // continuation fragment (FIN=1).
+            stream
+                .write_all(&[0x01, 0x04, b'{', b'"', b'a', b'"'])
+                .expect("first fragment");
+            stream
+                .write_all(&[0x89, 0x02, b'h', b'i'])
+                .expect("ping");
+            stream
+                .write_all(&[0x80, 0x03, b':', b'1', b'}'])
+                .expect("continuation");
+            let mut header = [0_u8; 2];
+            stream.read_exact(&mut header).expect("pong header");
+            assert_eq!(header[0] & 0x0f, 0xA, "pong opcode");
+            assert_eq!(header[1] & 0x80, 0x80, "client frames are masked");
+            let length = usize::from(header[1] & 0x7f);
+            let mut mask = [0_u8; 4];
+            stream.read_exact(&mut mask).expect("pong mask");
+            let mut payload = vec![0_u8; length];
+            stream.read_exact(&mut payload).expect("pong payload");
+            for (index, byte) in payload.iter_mut().enumerate() {
+                *byte ^= mask[index % 4];
+            }
+            assert_eq!(payload, b"hi");
+        });
+        let mut client = std::net::TcpStream::connect(address).expect("client");
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        let text = read_ws_text(&mut client).expect("fragmented message");
+        assert_eq!(text, "{\"a\":1}");
+        server.join().expect("server");
     }
 }

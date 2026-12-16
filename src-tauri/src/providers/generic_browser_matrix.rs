@@ -261,7 +261,7 @@ impl Browser {
             // prompt can appear and no stored secret is reachable.
             command.arg("--use-mock-keychain");
         }
-        let child = command
+        let mut child = command
             .arg(format!("--user-data-dir={}", profile.path().display()))
             .arg("about:blank")
             .stdout(Stdio::null())
@@ -269,29 +269,48 @@ impl Browser {
             .spawn()
             .ok()?;
         let port_file = profile.path().join("DevToolsActivePort");
-        let deadline = Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
+            if let Ok(Some(status)) = child.try_wait() {
+                eprintln!("matrix Chrome exited before CDP became ready: {status}");
+                return None;
+            }
             if let Ok(contents) = std::fs::read_to_string(&port_file) {
                 if let Some(port) = contents.lines().next().and_then(|l| l.trim().parse().ok()) {
-                    return Some(Self {
-                        child,
-                        port,
-                        _profile: profile,
-                    });
+                    // DevToolsActivePort is written before the HTTP endpoint is
+                    // always answering; wait for a real page target with a
+                    // debugger URL instead of returning a half-ready browser.
+                    if let Ok(targets) = fetch_targets(port) {
+                        if targets.iter().any(|target| {
+                            target.target_type == "page"
+                                && !target.web_socket_debugger_url.is_empty()
+                        }) {
+                            return Some(Self {
+                                child,
+                                port,
+                                _profile: profile,
+                            });
+                        }
+                    }
                 }
             }
             thread::sleep(Duration::from_millis(100));
         }
+        let _ = child.kill();
+        let _ = child.wait();
         None
     }
 
     fn page(&self) -> CdpPageSession {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(20);
         while Instant::now() < deadline {
             if let Ok(targets) = fetch_targets(self.port) {
                 if let Some(target) = targets.iter().find(|t| t.target_type == "page") {
-                    if let Ok(page) = CdpPageSession::connect(&target.web_socket_debugger_url) {
-                        return page;
+                    if let Ok(mut page) = CdpPageSession::connect(&target.web_socket_debugger_url)
+                    {
+                        if page_is_responsive(&mut page) {
+                            return page;
+                        }
                     }
                 }
             }
@@ -317,6 +336,12 @@ fn value_of(
     page.execute(&command)
         .map(|reply| reply["result"]["value"].clone())
         .unwrap_or(serde_json::Value::Null)
+}
+
+fn page_is_responsive(page: &mut CdpPageSession) -> bool {
+    page.evaluate("1")
+        .ok()
+        .is_some_and(|reply| reply["result"]["value"].as_i64() == Some(1))
 }
 
 fn wait_ready(page: &mut CdpPageSession) -> bool {
@@ -362,7 +387,13 @@ fn first_token(discovery: &crate::providers::generic::GenericDiscovery) -> Strin
 
 fn open(browser: &Browser, url: &str) -> CdpPageSession {
     let mut page = browser.page();
-    page.navigate(url).expect("navigate");
+    if page.navigate(url).is_ok() {
+        return page;
+    }
+    thread::sleep(Duration::from_millis(250));
+    let mut page = browser.page();
+    page.navigate(url)
+        .expect("navigate after the CDP page became responsive");
     page
 }
 
