@@ -27,6 +27,10 @@ pub mod transcode;
 // is refused by `providers::sync::provider_mode_gate`). There is no capture,
 // encoding, encryption or QUIC media transport in this crate, and none was
 // added or removed by the deletion.
-pub mod shared_stream;
+//
+// M29B (MP-010): `shared_stream.rs` was the last unreachable shared-stream
+// module — declared here but called by nothing outside its own unit tests.
+// Dependency and regression review showed no callers, so it was deleted; it
+// remains in git history and Provider Shared stays disabled.
 pub mod stream;
 pub mod transfer;

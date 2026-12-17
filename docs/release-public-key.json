@@ -1,0 +1,6 @@
+{
+  "format": "spki-pem",
+  "algorithm": "ed25519",
+  "public_key": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAlsGq2CSWfVTQ3KD+Wv1hVavi7oUisfFIYNQHN4VKOOA=\n-----END PUBLIC KEY-----\n",
+  "fingerprint_sha256": "f4ef9d489b172f3a2a60a79eaaa74784eb6b0cba5efe4189e5f78490f412f2e9"
+}

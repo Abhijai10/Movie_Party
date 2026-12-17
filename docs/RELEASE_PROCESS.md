@@ -43,7 +43,7 @@ path that can attach an installer to a release is gated by the same commands CI 
 After both installers have been published, `release-integrity` downloads the release's assets, writes
 `release-manifest.json` (platform, size, SHA-256 per installer), signs it with the Ed25519 release key
 and uploads the manifest, its signature and a `SHA256SUMS` file. It **fails** when
-`RELEASE_SIGNING_KEY` or `docs/release-public-key.pem` is missing, because an unsigned manifest proves
+`RELEASE_SIGNING_KEY` or `docs/release-public-key.json` is missing, because an unsigned manifest proves
 nothing. Key generation, rotation and the user-side verification steps are in
 `docs/RELEASE_INTEGRITY.md`.
 
@@ -71,15 +71,25 @@ installers used for **private physical testing**, without any possibility of tou
 gh workflow run rc-build.yml --ref main
 ```
 
-It builds **both** platforms by default (Windows x64 NSIS `.exe`, macOS Apple Silicon `.dmg`), using
-the same pinned Rust/Node/pnpm versions, the same libmpv staging process and the same pinned hashes as
-`ci.yml`/`release.yml`. It then:
+It builds **both** platforms by default (Windows x64 NSIS `.exe`, macOS Apple Silicon `.dmg` + clean
+`.app.zip`), using the same pinned Rust/Node/pnpm versions, the same libmpv staging process and the
+same pinned hashes as `ci.yml`/`release.yml`. It then:
 
-* uploads each installer with `actions/upload-artifact` (never a release asset);
-* writes a `SHA256SUMS.txt` next to each installer and uploads it with the artifact;
+* stages each installer under the immutable, source-identified path
+  `release-artifacts/v<version>/<full-github-sha>/` with a filename containing the version and first
+  12 characters of the SHA (`Movie-Party-v<version>-<sha12>-windows-x64-setup.exe` or
+  `Movie-Party-v<version>-<sha12>-macos-aarch64.{app.zip,dmg}`), plus `release-provenance.json` and
+  `SHA256SUMS`; the macOS archive is built by `scripts/release/archive-macos.mjs` (no `__MACOSX`,
+  `._*`, `.DS_Store` or `.gitkeep` entries; bundle contents, executable permissions, symlinks and
+  ad-hoc signature verified) and refuses to overwrite an existing artifact;
+* uploads each platform's directory with `actions/upload-artifact` (never a release asset) as
+  `Movie-Party-v<version>-<full-sha>-RC-Windows-x64` / `Movie-Party-v<version>-<full-sha>-RC-macOS-arm64`;
 * uses `if-no-files-found: error`, so a missing artifact fails the job instead of passing silently;
 * runs with `permissions: contents: read`, so the token **cannot** create a tag or a release even if a
   step were added by mistake.
+
+Inputs: none. Dispatch against `main` (or a specific commit); the workflow version comes from
+`package.json` and `github.sha` identifies the output path and artifact names.
 
 It has no publishing step, no `tagName`, no `tauri-action`, and no `softprops/action-gh-release`. It
 is the safe way to produce a testable binary from any ref — including a bare `main` commit — whereas
@@ -406,24 +416,32 @@ codesign -dv "src-tauri/target/release/bundle/macos/Movie Party.app" 2>&1   # ad
 /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
   "src-tauri/target/release/bundle/macos/Movie Party.app/Contents/Info.plist"
 
-# 5. Artifact + checksums + signed manifest
-ditto -c -k --sequesterRsrc --keepParent "src-tauri/target/release/bundle/macos/Movie Party.app" \
-  "dist/Movie-Party-0.9.9-macos-aarch64.app.zip"
-(cd dist && shasum -a 256 *.zip > SHA256SUMS)
+# 5. Artifact + checksums + signed manifest (M29B: outside dist/, keyed by version + source SHA)
+#    The legacy dist/rc candidates were migrated to release-artifacts/ with streaming
+#    hash verification; see docs/M29B_REPORT.md and release-artifacts/migration-ledger.json.
+SOURCE_SHA="$(git rev-parse HEAD)"
+node scripts/release/archive-macos.mjs \
+  --app "src-tauri/target/release/bundle/macos/Movie Party.app" \
+  --version 0.9.9 --source-sha "$SOURCE_SHA" --artifact-dir release-artifacts
+ARTIFACT_DIR="release-artifacts/v0.9.9/$SOURCE_SHA"
 node scripts/release/manifest.mjs create --version 0.9.9 \
-  --artifact macos-aarch64:dist/Movie-Party-0.9.9-macos-aarch64.app.zip \
-  --out dist --key "$MOVIE_PARTY_RELEASE_KEY" --channel beta
-node scripts/release/manifest.mjs verify --manifest dist/release-manifest.json \
-  --signature dist/release-manifest.sig --public-key docs/release-public-key.pem \
-  --assets dist
+  --artifact "macos-aarch64:$ARTIFACT_DIR/Movie-Party-v0.9.9-${SOURCE_SHA:0:12}-macos-aarch64.app.zip" \
+  --out "$ARTIFACT_DIR" --key "$MOVIE_PARTY_RELEASE_KEY" --channel beta
+node scripts/release/manifest.mjs verify \
+  --manifest "$ARTIFACT_DIR/release-manifest.json" \
+  --signature "$ARTIFACT_DIR/release-manifest.sig" \
+  --public-key docs/release-public-key.json --assets "$ARTIFACT_DIR"
+node scripts/release/artifacts.mjs verify --artifact-dir release-artifacts \
+  --public-key docs/release-public-key.json
 ```
 
 The signing key is owner-managed: it lives outside the repository (default
 `~/.movie-party-release-keys/release-signing-key.pem`, mode 600) and is passed as a path, never
-printed. The matching public key is committed at `docs/release-public-key.pem`; `fingerprint` prints
-its SPKI digest so a user can compare it with `RELEASE_INTEGRITY.md`. Rotating the key means
-regenerating the pair, replacing the public key in the same commit as the doc update, and signing the
-next manifest with the new key — old manifests then fail verification, which is the point.
+printed. The matching public key is committed at `docs/release-public-key.json` (SPKI PEM in the
+explicitly allowed JSON wrapper; raw private-key material is refused); `fingerprint` prints its SPKI
+digest so a user can compare it with `RELEASE_INTEGRITY.md`. Rotating the key means regenerating the
+pair, replacing the public key in the same commit as the doc update, and signing the next manifest
+with the new key — old manifests then fail verification, which is the point.
 
 ### What cannot be done from this machine
 

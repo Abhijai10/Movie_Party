@@ -6,6 +6,9 @@ import { preserveReleaseArtifacts } from "./src/release/preserveReleaseArtifacts
 const host = process.env.TAURI_DEV_HOST;
 
 export default defineConfig({
+  // Keep the legacy dist/rc preservation guard active until the one-time M29B
+  // migration to release-artifacts/ has completed on this checkout; after that
+  // the plugin can be removed. New candidates are written outside dist/.
   plugins: [
     react(),
     preserveReleaseArtifacts({ root: fileURLToPath(new URL(".", import.meta.url)) }),

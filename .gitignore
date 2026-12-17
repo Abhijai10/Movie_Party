@@ -73,3 +73,6 @@ temp/
 .mlai/
 # Release signing keys (private material; never commit)
 .release-keys/
+# Immutable release candidates live outside dist/ and dependency caches.
+# Layout: release-artifacts/v<version>/<source-sha>/ (never committed).
+release-artifacts/

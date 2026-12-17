@@ -372,8 +372,8 @@ jobs:
             echo "::error title=Unsigned release::RELEASE_SIGNING_KEY is not set, so this release would carry no verifiable metadata. Add the Ed25519 private key (PEM) to the repository secrets — see docs/RELEASE_INTEGRITY.md — or publish deliberately without it."
             exit 1
           fi
-          if [ ! -f docs/release-public-key.pem ]; then
-            echo "::error title=No release public key::docs/release-public-key.pem is missing, so nobody can verify the signature this job writes. Commit it (docs/RELEASE_INTEGRITY.md)."
+          if [ ! -f docs/release-public-key.json ]; then
+            echo "::error title=No release public key::docs/release-public-key.json is missing, so nobody can verify the signature this job writes. Commit it (docs/RELEASE_INTEGRITY.md)."
             exit 1
           fi
 
@@ -409,7 +409,7 @@ jobs:
           node scripts/release/manifest.mjs verify \
             --manifest dist/release/release-manifest.json \
             --signature dist/release/release-manifest.sig \
-            --public-key docs/release-public-key.pem \
+            --public-key docs/release-public-key.json \
             --assets dist/release
 
           gh release upload "$TAG" \

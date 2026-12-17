@@ -5,6 +5,20 @@ name: RC build (test artifacts — never publishes)
 #
 #   gh workflow run rc-build.yml --ref main
 #
+# Inputs: none. The version comes from package.json on the dispatched commit;
+# `github.sha` is the source SHA used in every artifact path and filename.
+#
+# Outputs (workflow artifacts, never published as a Release):
+#   Movie-Party-v<version>-<full-sha>-RC-Windows-x64
+#     release-artifacts/v<version>/<full-sha>/
+#       Movie-Party-v<version>-<sha12>-windows-x64-setup.exe
+#       release-provenance.json, SHA256SUMS
+#   Movie-Party-v<version>-<full-sha>-RC-macOS-arm64
+#     release-artifacts/v<version>/<full-sha>/
+#       Movie-Party-v<version>-<sha12>-macos-aarch64.app.zip  (clean archive, no __MACOSX/._*)
+#       Movie-Party-v<version>-<sha12>-macos-aarch64.dmg
+#       release-provenance.json, SHA256SUMS
+#
 # Difference from the other two build workflows, and the reason this one
 # exists:
 #
@@ -153,24 +167,46 @@ jobs:
           "dir=$($exe.DirectoryName)" >> $env:GITHUB_OUTPUT
           "Found installer: $($exe.FullName)"
 
-      - name: SHA-256 checksums
+      - name: Stage immutable Windows RC artifact
         shell: pwsh
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          SOURCE_SHA: ${{ github.sha }}
         run: |
-          $dir = "${{ steps.bundle.outputs.dir }}"
-          $lines = Get-ChildItem -Path $dir -Filter *.exe -File | ForEach-Object {
-            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLower()
-            "{0}  {1}" -f $hash, $_.Name
+          $exe = Get-ChildItem -Path "${{ steps.bundle.outputs.dir }}" -Filter *.exe -File | Select-Object -First 1
+          if (-not $exe) { throw "installer disappeared after locate step" }
+          $short = $env:SOURCE_SHA.Substring(0, 12)
+          $destDir = "release-artifacts/v$($env:VERSION)/$($env:SOURCE_SHA)"
+          New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+          $name = "Movie-Party-v$($env:VERSION)-$short-windows-x64-setup.exe"
+          $target = Join-Path $destDir $name
+          if (Test-Path $target) { throw "immutable artifact already exists: $target" }
+          Copy-Item -LiteralPath $exe.FullName -Destination $target
+          $hash = (Get-FileHash -Path $target -Algorithm SHA256).Hash.ToLower()
+          $size = (Get-Item $target).Length
+          $sums = @("$hash  $name")
+          $prov = [ordered]@{
+            schema = 1
+            product = "Movie Party"
+            version = $env:VERSION
+            source_sha = $env:SOURCE_SHA
+            platform = "windows-x64"
+            artifact = [ordered]@{ name = $name; size = $size; sha256 = $hash }
+            created_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
           }
-          $lines | Set-Content -Path (Join-Path $dir "SHA256SUMS.txt") -Encoding ascii
-          $lines
+          $provJson = ($prov | ConvertTo-Json -Depth 4) + "`n"
+          $provPath = Join-Path $destDir "release-provenance.json"
+          [IO.File]::WriteAllText($provPath, $provJson)
+          $provHash = (Get-FileHash -Path $provPath -Algorithm SHA256).Hash.ToLower()
+          $sums += "$provHash  release-provenance.json"
+          [IO.File]::WriteAllText((Join-Path $destDir "SHA256SUMS"), (($sums | Sort-Object) -join "`n") + "`n")
+          Get-Content (Join-Path $destDir "SHA256SUMS")
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Movie-Party-v${{ needs.version.outputs.version }}-RC-Windows-x64
-          path: |
-            ${{ steps.bundle.outputs.dir }}/*.exe
-            ${{ steps.bundle.outputs.dir }}/SHA256SUMS.txt
+          name: Movie-Party-v${{ needs.version.outputs.version }}-${{ github.sha }}-RC-Windows-x64
+          path: release-artifacts/v${{ needs.version.outputs.version }}/${{ github.sha }}/
           if-no-files-found: error
           compression-level: 0
 
@@ -260,20 +296,46 @@ jobs:
           echo "dir=$dir" >> "$GITHUB_OUTPUT"
           echo "Found DMG: $dmg"
 
-      - name: SHA-256 checksums
+      - name: Stage immutable macOS RC artifacts
         shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          SOURCE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          cd "${{ steps.bundle.outputs.dir }}"
-          shasum -a 256 ./*.dmg > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          app="$(find target -type d -path '*/release/bundle/macos/Movie Party.app' | head -n 1)"
+          if [ -z "$app" ]; then
+            echo "::error title=No app bundle::tauri build finished but no .app bundle was found under target/**/release/bundle/macos/"
+            exit 1
+          fi
+          # Clean archive (MP-126): explicit file list excludes __MACOSX, ._*,
+          # .DS_Store and .gitkeep, verifies the bundle and refuses overwrite.
+          node scripts/release/archive-macos.mjs \
+            --app "$app" \
+            --version "$VERSION" \
+            --source-sha "$SOURCE_SHA" \
+            --artifact-dir release-artifacts
+          dest="release-artifacts/v${VERSION}/${SOURCE_SHA}"
+          short="${SOURCE_SHA:0:12}"
+          dmg="$(find target -type f -name '*.dmg' -path '*/release/bundle/dmg/*' | head -n 1)"
+          if [ -z "$dmg" ]; then
+            echo "::error title=No DMG produced::tauri build finished but no .dmg was found under target/**/release/bundle/dmg/"
+            exit 1
+          fi
+          dmg_name="Movie-Party-v${VERSION}-${short}-macos-aarch64.dmg"
+          if [ -e "$dest/$dmg_name" ]; then
+            echo "::error title=Immutable artifact exists::refusing to overwrite $dest/$dmg_name"
+            exit 1
+          fi
+          cp "$dmg" "$dest/$dmg_name"
+          ( cd "$dest" && shasum -a 256 *.dmg *.app.zip release-provenance.json | sort -k 2 > SHA256SUMS )
+          ls -la "$dest"
+          cat "$dest/SHA256SUMS"
 
-      - name: Upload DMG artifact
+      - name: Upload macOS RC artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Movie-Party-v${{ needs.version.outputs.version }}-RC-macOS-arm64
-          path: |
-            ${{ steps.bundle.outputs.dir }}/*.dmg
-            ${{ steps.bundle.outputs.dir }}/SHA256SUMS.txt
+          name: Movie-Party-v${{ needs.version.outputs.version }}-${{ github.sha }}-RC-macOS-arm64
+          path: release-artifacts/v${{ needs.version.outputs.version }}/${{ github.sha }}/
           if-no-files-found: error
           compression-level: 0
