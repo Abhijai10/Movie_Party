@@ -452,7 +452,37 @@ fn free_bytes(path: &Path) -> Option<u64> {
     Some((raw.f_bavail as u64).saturating_mul(fragment))
 }
 
-#[cfg(not(unix))]
+#[cfg(target_os = "windows")]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetDiskFreeSpaceExW(
+        directory: *const u16,
+        free_bytes_available: *mut u64,
+        total_bytes: *mut u64,
+        total_free_bytes: *mut u64,
+    ) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+fn free_bytes(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut available: u64 = 0;
+    let mut total: u64 = 0;
+    let mut total_free: u64 = 0;
+    let result =
+        unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, &mut total, &mut total_free) };
+    if result == 0 {
+        return None;
+    }
+    Some(available)
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
 fn free_bytes(_path: &Path) -> Option<u64> {
     None
 }
