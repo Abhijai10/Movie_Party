@@ -45,7 +45,15 @@ jobs:
           workspaces: "./src-tauri -> target"
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
-      # The library suite needs no staged libmpv runtime. The integration
-      # binaries that do are covered by the runtime smoke tests in the release
-      # workflow, on the runtime that release is about to ship.
-      - run: cargo test --lib -- --test-threads=1
+      # Most of the library suite needs no staged libmpv runtime. The
+      # exceptions — bundled_runtime_is_loadable and the two macOS
+      # real-avconvert encode tests whose output is measured through the
+      # libmpv-backed probe_media — are covered by the runtime smoke tests in
+      # the release workflow, on the runtime that release is about to ship.
+      # Skipped EXPLICITLY and reported here, never silently passed.
+      - run: |
+          cargo test --lib -- --test-threads=1 \
+            --skip bundled_runtime_is_loadable \
+            --skip a_real_avconvert_encode_is_supervised_and_its_output_is_measured \
+            --skip a_real_encode_of_representative_media_reports_its_cost
+          echo "EXPLICIT SKIP: 3 lib-suite tests that need the libmpv runtime did not execute (bundled_runtime_is_loadable and the two macOS real-avconvert encode tests in media/encode.rs; no libmpv runtime in this gate). They run for real in the release workflow's macOS runtime verification."

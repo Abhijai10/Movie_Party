@@ -189,6 +189,29 @@ jobs:
             --test real_native_surface_e2e \
             -- --test-threads=1 --nocapture
 
+      # The two real-avconvert encode tests in media/encode.rs are macOS-only
+      # and measure their output through the libmpv-backed probe_media, so
+      # they need the runtime this job just built. The plain CI test job has
+      # no runtime and skips them explicitly; here they run for real. A filter
+      # that matches nothing still exits 0, so assert both the selection count
+      # and the executed count instead of trusting a green step.
+      - name: Verify the staged runtime measures real encode output (macOS)
+        if: runner.os == 'macOS'
+        working-directory: src-tauri
+        run: |
+          set -euo pipefail
+          selected="$(cargo test --lib media::encode::tests::a_real -- --list | grep -c ': test$' || true)"
+          if [ "$selected" != "2" ]; then
+            echo "::error title=Real encode test selection drifted::$selected of 2 tests match media::encode::tests::a_real; expected exactly 2."
+            exit 1
+          fi
+          set -o pipefail
+          cargo test --lib media::encode::tests::a_real -- --test-threads=1 --nocapture | tee encode-real.log
+          if ! grep -Eq '^test result: ok\. 2 passed; 0 failed' encode-real.log; then
+            echo "::error title=Real encode tests did not run::expected '2 passed; 0 failed', got \"$(grep -E '^test result' encode-real.log || echo 'no result line')\"."
+            exit 1
+          fi
+
       # Windows: mpv-winbuild-cmake's dev archive ships a fully
       # self-contained LGPL-build libmpv-2.dll. We rename it to
       # mpv-2.dll, which is what src-tauri/src/media/player/mpv_backend.rs
