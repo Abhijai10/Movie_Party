@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Movie Party Companion",
-  "version": "0.9.9",
+  "version": "0.9.10",
   "description": "Let Movie Party use a provider tab you already have open and already signed in to. Opt-in only.",
   "permissions": ["activeTab", "scripting", "storage", "nativeMessaging", "alarms"],
   "host_permissions": [
