@@ -21,6 +21,38 @@ fn temp_db_path(tag: &str) -> std::path::PathBuf {
     dir.join("movie_party.db")
 }
 
+/// Bounded wait for a schedule to rest in `expected`. A retrying schedule is
+/// re-claimed on every scheduler tick, so a fixed-delay sample can land inside
+/// the transient Claimed window between the atomic claim and the status
+/// update — exactly what the Windows CI runner observed. Claimed is never
+/// accepted as success: the wait returns only on `expected` and names the last
+/// observed status on timeout, so a missing transition fails loudly.
+async fn wait_for_schedule_status(
+    runtime: &AppRuntime,
+    id: &str,
+    expected: &str,
+    timeout: std::time::Duration,
+) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let list = runtime.list_schedules().expect("list");
+        let status = list
+            .iter()
+            .find(|s| s.schedule_id == id)
+            .expect("schedule")
+            .status
+            .clone();
+        if status == expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "schedule {id} never rested in {expected}: last observed {status}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
 /// Runtime with a fake key store + fake notifier — tests never touch the
 /// real Keychain/Credential Manager or display OS notifications.
 fn test_runtime() -> AppRuntime {
@@ -375,25 +407,45 @@ async fn scheduler_waiting_for_peer_persists_and_retries() {
         .expect("create");
 
     runtime.spawn_scheduler_worker_for_test(now_utc_ms(), 60);
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    wait_for_schedule_status(
+        &runtime,
+        &id,
+        "WaitingForPeer",
+        std::time::Duration::from_secs(10),
+    )
+    .await;
 
-    let list = runtime.list_schedules().expect("list");
-    let s = list.iter().find(|s| s.schedule_id == id).expect("schedule");
-    assert_eq!(
-        s.status, "WaitingForPeer",
-        "missing prerequisites must persist a waiting state: got {}",
-        s.status
+    // The waiting state persists and the scheduler retries it: the executor
+    // runs again while the row rests in WaitingForPeer between retries.
+    let first_runs = fake_executor.invocation_count();
+    assert!(first_runs >= 1, "the executor must have run at least once");
+    let retried = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while fake_executor.invocation_count() == first_runs {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(
+        retried.is_ok(),
+        "the scheduler never retried the waiting schedule"
     );
+    wait_for_schedule_status(
+        &runtime,
+        &id,
+        "WaitingForPeer",
+        std::time::Duration::from_secs(10),
+    )
+    .await;
 
     // Prerequisites now available → retry succeeds and starts real preload.
     fake_executor.set_outcome(movie_party_lib::scheduling::preload::PreloadOutcome::Started);
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    let list = runtime.list_schedules().expect("list2");
-    let s = list.iter().find(|s| s.schedule_id == id).expect("schedule");
-    assert_eq!(
-        s.status, "Transferring",
-        "waiting schedule must retry and start"
-    );
+    wait_for_schedule_status(
+        &runtime,
+        &id,
+        "Transferring",
+        std::time::Duration::from_secs(10),
+    )
+    .await;
     assert_eq!(runtime.preload_execution_count(), 1);
 
     runtime.stop_scheduler_for_test();
