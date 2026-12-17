@@ -136,13 +136,25 @@ jobs:
             echo "libmpv runtime present — the bundled_libmpv_* tests will execute."
           else
             echo "BUNDLED_LIBMPV=0" >> "$GITHUB_ENV"
-            echo "::warning title=Real playback tests SKIPPED::No bundled libmpv runtime was staged, so the bundled_libmpv_*, production_player_* and audio_bearing_fixture_* tests (real_playback_smoke_test, real_native_surface_e2e, real_sw_render_test, real_eof_detection_test, real_audio_test, windows_native_surface_e2e) DO NOT EXECUTE in this job. They are reported as an explicit skip, not a pass. Stage the runtime with scripts/stage-libmpv-macos.sh (needs a local libmpv build) to run them."
+            echo "::warning title=Real playback tests SKIPPED::No bundled libmpv runtime was staged, so the bundled_libmpv_*, production_player_* and audio_bearing_fixture_* tests (real_playback_smoke_test, real_native_surface_e2e, real_sw_render_test, real_eof_detection_test, real_audio_test, windows_native_surface_e2e, rendition_real_player) DO NOT EXECUTE in this job. They are reported as an explicit skip, not a pass. Stage the runtime with scripts/stage-libmpv-macos.sh (needs a local libmpv build) to run them."
           fi
 
       - name: Tests
         shell: bash
         run: |
           if [ "$BUNDLED_LIBMPV" = "1" ]; then
+            # The M28A rendition regression (rendition_real_player) is
+            # macOS-only and needs a >=480p, >=4 s, audio-bearing source that
+            # is NOT committed (target/tmp is gitignored). Prepare the
+            # documented fixture before the run; MP_RENDITION_SOURCE overrides
+            # the default path. The script fails loudly on any problem, and the
+            # test itself re-probes the clip, so a bad fixture still fails the
+            # run instead of silently skipping.
+            if [ "$RUNNER_OS" = "macOS" ] && [ -z "${MP_RENDITION_SOURCE:-}" ] && [ ! -f "../target/tmp/m28a-verify/media/source_640x480_12s.mp4" ]; then
+              ../scripts/make-test-media-macos.sh 12 \
+                ../target/tmp/m28a-verify/media/source_640x480_12s.mp4 \
+                --width 640 --height 480 --with-audio
+            fi
             cargo test -- --test-threads=1
           else
             # Named individually rather than by a `bundled_libmpv_` prefix, so
@@ -159,8 +171,9 @@ jobs:
               --skip production_player_leaves_completed_after_seeking_back \
               --skip audio_bearing_fixture_yields_an_audio_track \
               --skip bundled_libmpv_plays_a_film_through_bounded_range_responses \
-              --skip the_end_of_a_real_episode_advances_the_room_on_its_own
-            echo "EXPLICIT SKIP: the 11 libmpv-dependent tests above did not execute (no libmpv runtime in this job). The committed media fixtures they need ARE present; only the runtime is missing. This includes real_episode_end_to_end's end-of-media advance, which needs the bundled runtime to decode a real clip."
+              --skip the_end_of_a_real_episode_advances_the_room_on_its_own \
+              --skip real_players_switch_rendition_and_fall_back_when_it_is_unavailable
+            echo "EXPLICIT SKIP: the 12 libmpv-dependent tests above did not execute (no libmpv runtime in this job). The committed media fixtures they need ARE present; only the runtime is missing. This includes real_episode_end_to_end's end-of-media advance, which needs the bundled runtime to decode a real clip, and rendition_real_player's rendition switch/fallback, which additionally needs the on-demand 480p audio-bearing source that the runtime-enabled macOS path prepares (it is too large to commit)."
           fi
 
       # ── M18A: the ten generic-website browser scenarios ──────────────────
