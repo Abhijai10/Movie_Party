@@ -211,6 +211,33 @@ jobs:
             fi
           done
 
+      # two_person_acceptance's s13 drives two production MpvPlayers against the
+      # bundled runtime and committed audio/subtitle fixtures. The plain CI job
+      # has no runtime and skips it explicitly; here it must run for real. Assert
+      # the exact test is selected, then that it reported ok, rather than trusting
+      # a filter that matches nothing.
+      - name: Verify the staged runtime isolates per-device track choices (macOS)
+        if: runner.os == 'macOS'
+        working-directory: src-tauri
+        run: |
+          set -euo pipefail
+          if ! cargo test --test two_person_acceptance -- --list | grep -Fq 's13_track_choices_are_independent_on_two_real_players: test'; then
+            echo "::error title=Track-choice test missing::s13_track_choices_are_independent_on_two_real_players was not selected in two_person_acceptance."
+            exit 1
+          fi
+          set -o pipefail
+          cargo test --test two_person_acceptance \
+            s13_track_choices_are_independent_on_two_real_players \
+            -- --test-threads=1 | tee ../target/track-choice-runtime.log
+          if ! grep -Eq '^test s13_track_choices_are_independent_on_two_real_players \.\.\. ok$' ../target/track-choice-runtime.log; then
+            echo "::error title=Runtime verification did not execute::s13_track_choices_are_independent_on_two_real_players did not report ok in the runtime-enabled macOS job."
+            exit 1
+          fi
+          if ! grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured;' ../target/track-choice-runtime.log; then
+            echo "::error title=Track-choice test did not run::expected '1 passed; 0 failed; 0 ignored; 0 measured', got \"$(grep -E '^test result' ../target/track-choice-runtime.log || echo 'no result line')\"."
+            exit 1
+          fi
+
       # The two real-avconvert encode tests in media/encode.rs are macOS-only
       # and measure their output through the libmpv-backed probe_media, so
       # they need the runtime this job just built. The plain CI test job has
