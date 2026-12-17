@@ -418,27 +418,41 @@ fn canonical_command_payload(action: MobileAction, command: &CommandRequest) -> 
     }
 }
 
+/// The longest one read may wait before the absolute deadline is re-checked.
+const MAX_READ_WINDOW: Duration = Duration::from_secs(5);
+
+/// A stream whose reads can be capped to a time window. A socket narrows its
+/// read timeout; an in-memory reader ignores the cap.
+trait DeadlineStream: Read {
+    fn cap_read_window(&mut self, _left: Duration) {}
+}
+
+impl DeadlineStream for TcpStream {
+    fn cap_read_window(&mut self, left: Duration) {
+        let _ = self.set_read_timeout(Some(left.min(MAX_READ_WINDOW)));
+    }
+}
+
 /// Reads the request while holding it to one absolute deadline. Each socket
 /// read would otherwise restart the timeout, so a client that sends a byte
 /// every few seconds could keep a worker busy for as long as it liked.
-struct DeadlineReader<'a> {
-    stream: &'a TcpStream,
+struct DeadlineReader<'a, S: DeadlineStream + ?Sized, F: Fn() -> Instant> {
+    stream: &'a mut S,
     deadline: Instant,
+    now: F,
 }
 
-impl Read for DeadlineReader<'_> {
+impl<S: DeadlineStream + ?Sized, F: Fn() -> Instant> Read for DeadlineReader<'_, S, F> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let left = self.deadline.saturating_duration_since(Instant::now());
+        let left = self.deadline.saturating_duration_since((self.now)());
         if left.is_zero() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 "request deadline",
             ));
         }
-        let _ = self
-            .stream
-            .set_read_timeout(Some(left.min(Duration::from_secs(5))));
-        (&*self.stream).read(buffer)
+        self.stream.cap_read_window(left);
+        self.stream.read(buffer)
     }
 }
 
@@ -680,8 +694,9 @@ impl AppRuntime {
         let deadline = Instant::now() + budget;
         let response = match http::read_request(
             &mut DeadlineReader {
-                stream: &stream,
+                stream: &mut stream,
                 deadline,
+                now: Instant::now,
             },
             MAX_BODY_BYTES,
         ) {
@@ -2360,44 +2375,84 @@ mod tests {
         runtime.mobile_stop();
     }
 
+    /// The deadline contract lives in the reader, not in socket timing: on
+    /// Windows a socket closed with unread bytes queued sends RST, so a
+    /// loopback client can lose the 400 response even though the server cut
+    /// the request off on time. A mocked clock and reader pin the deadline
+    /// deterministically without depending on network timing.
     #[test]
-    fn a_trickling_client_is_cut_off_at_the_deadline() {
-        let runtime = runtime_with_db();
-        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
-        let port = listener.local_addr().expect("addr").port();
-        let server = {
-            let runtime = runtime.clone();
-            std::thread::spawn(move || {
-                let (stream, peer) = listener.accept().expect("accept");
-                runtime.serve_mobile_connection_within(stream, peer, Duration::from_millis(250));
-            })
-        };
-        let started = Instant::now();
-        let mut client = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-        client
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("timeout");
-        std::thread::sleep(Duration::from_millis(50));
-        // One byte at a time, slower than any single-read timeout would allow
-        // but well inside the whole-request deadline only if it were reset.
-        for _ in 0..6 {
-            // The server stops reading at its deadline, so a later write can
-            // fail with EPIPE; that is the deadline working, not the test.
-            if client.write_all(b"G").is_err() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(80));
+    fn a_trickling_reader_is_cut_off_at_the_absolute_deadline() {
+        use std::cell::Cell;
+
+        struct Trickle {
+            reads: usize,
+            windows: Vec<Duration>,
         }
-        let mut response = Vec::new();
-        let _ = client.read_to_end(&mut response);
-        let elapsed = started.elapsed();
-        let text = String::from_utf8_lossy(&response).to_string();
-        assert!(
-            elapsed < Duration::from_secs(3),
-            "the server kept reading for {elapsed:?}"
+
+        impl Read for Trickle {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if buffer.is_empty() {
+                    return Ok(0);
+                }
+                self.reads += 1;
+                buffer[0] = b'G';
+                Ok(1)
+            }
+        }
+
+        impl DeadlineStream for Trickle {
+            fn cap_read_window(&mut self, left: Duration) {
+                self.windows.push(left.min(MAX_READ_WINDOW));
+            }
+        }
+
+        let started = Instant::now();
+        let elapsed = Cell::new(Duration::ZERO);
+        let deadline = started + Duration::from_millis(250);
+        let mut trickle = Trickle {
+            reads: 0,
+            windows: Vec::new(),
+        };
+        let mut reader = DeadlineReader {
+            stream: &mut trickle,
+            deadline,
+            now: || started + elapsed.get(),
+        };
+        let mut buffer = [0u8; 8];
+
+        // One byte every 80 ms: each single read succeeds, yet the absolute
+        // deadline is measured from the start rather than from the last byte.
+        for step in 0..3 {
+            elapsed.set(Duration::from_millis(step * 80));
+            assert_eq!(reader.read(&mut buffer).expect("read before deadline"), 1);
+        }
+        assert_eq!(
+            reader.stream.windows,
+            vec![
+                Duration::from_millis(250),
+                Duration::from_millis(170),
+                Duration::from_millis(90),
+            ]
         );
-        assert!(text.starts_with("HTTP/1.1 400"), "answered: {text}");
-        server.join().expect("server thread");
+        assert_eq!(reader.stream.reads, 3);
+
+        elapsed.set(Duration::from_millis(250));
+        let error = reader.read(&mut buffer).expect_err("deadline must refuse");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(reader.stream.reads, 3, "the deadline must stop reads");
+
+        // A generous request budget still caps every individual socket wait.
+        let mut long = Trickle {
+            reads: 0,
+            windows: Vec::new(),
+        };
+        let mut reader = DeadlineReader {
+            stream: &mut long,
+            deadline: started + MOBILE_REQUEST_DEADLINE,
+            now: || started,
+        };
+        assert_eq!(reader.read(&mut buffer).expect("read inside deadline"), 1);
+        assert_eq!(reader.stream.windows, vec![MAX_READ_WINDOW]);
     }
 
     #[test]
