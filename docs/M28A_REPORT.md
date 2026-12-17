@@ -163,12 +163,53 @@ increase successful encode work.
 
 ## 7. Open / limits
 
-- Real bundled libmpv readiness preflight and a physical two-device reconnect
-  were not exercised in this batch: the project rule forbids launching the
-  packaged app/browser or touching the macOS Keychain here. Preflight and
-  reconciliation tests use synthetic `LocalPlayer`/host-event fixtures, and the
-  QUIC commit-ack loopback covers protocol delivery.
+- A physical two-device reconnect is not exercised here: the project rule
+  forbids launching the packaged app/browser or touching the macOS Keychain.
+  Unit preflight and reconciliation tests use synthetic `LocalPlayer`/host-event
+  fixtures; `rendition_real_player.rs` (§8) covers real bundled libmpv
+  preflight, switch, fallback and reconnect on one machine over loopback.
 - `restore_guest_original_session` serves cached original chunks without a
   transfer worker (the host now serves the rendition); if the original was only
   partially cached, later uncached ranges stall until reconciliation/rejoin.
   This is the safe explicit fallback, not silent dual-source playback.
+
+## 8. Real-player verification (M28A follow-up)
+
+`src-tauri/tests/rendition_real_player.rs` drives the real bundled
+`libmpv.dylib` over a loopback QUIC room with a real H.264 source and a real
+CALayer: loopback playback, rendition switch with host/guest resume at the
+switched playhead, graceful fallback when the encoded rendition is removed
+(original keeps playing; explicit `MP-QUALITY-005`/`MP-RENDITION` failure), and
+an ordinary reconnect without a duplicate reload or backward jump.
+
+### Fixture preparation and invocation
+
+The P480 switch needs a real 480p rendition, and the guest preflight rejects a
+rendition whose player reports zero audio tracks
+(`playback/rendition.rs`, `validate_rendition_preflight`). The source clip
+must therefore be at least 480 px tall, carry an audio track and last at least
+4 s. The committed 320x240 fixture caps every tier to `Original` and cannot be
+used. Supply a prepared clip through `MP_RENDITION_SOURCE`; a missing, short,
+too-small or silent clip fails loudly before the room starts:
+
+    ./scripts/make-test-media-macos.sh 12 <path>/source_640x480_12s.mp4 \
+        --width 640 --height 480 --with-audio
+    MP_RENDITION_SOURCE=<path>/source_640x480_12s.mp4 \
+        cargo test --offline --test rendition_real_player
+
+`scripts/make-test-media-macos.sh` forwards `--width`, `--height`, `--fps`
+and `--bitrate` alongside `--with-audio`, and its post-write box checks grep
+the file directly (the previous `strings -a | grep -q` tripped `pipefail` via
+SIGPIPE on larger clips).
+
+### Results (final code, T7 scratch, serialized)
+
+- `MP_RENDITION_SOURCE=<T7>/media/regen_640x480_12s.mp4 cargo test --offline
+  --lib --test rendition_real_player -- rendition` — lib: **41 passed; 0
+  failed**, integration: **1 passed; 0 failed** (19.23 s), exit 0. The clip was
+  regenerated with the documented command (`regen_640x480_12s.mp4`, 1227371
+  bytes, 360 frames, 640x480 @ 30 fps + 440 Hz mono AAC audio). Without
+  `MP_RENDITION_SOURCE` the test fails loudly with the preparation
+  instructions (exit 101).
+- Physical two-device acceptance (second machine, tailnet, hardware
+  cameras/audio) is still separate and not claimed here.

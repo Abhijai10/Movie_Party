@@ -2,6 +2,19 @@
 //! switch and of the graceful fallback when the encoded rendition is
 //! unreadable. Loopback QUIC, in-memory key store, real H.264 source and a
 //! real CALayer so libmpv decodes rather than simulating.
+//!
+//! The switch encodes a real P480 rendition, so the source clip must be at
+//! least 480 px tall (a shorter source caps every tier to `Original`), carry
+//! an audio track (the guest preflight rejects a rendition with zero audio
+//! tracks) and be long enough to cover the encode pauses around the switch,
+//! resume and reconnect stages. Supply it with `MP_RENDITION_SOURCE`; the
+//! committed 320x240 fixture cannot satisfy the 480p rendition. Prepare a
+//! clip with the committed generator and run:
+//!
+//!   ./scripts/make-test-media-macos.sh 12 <path>/source_640x480_12s.mp4 \
+//!       --width 640 --height 480 --with-audio
+//!   MP_RENDITION_SOURCE=<path>/source_640x480_12s.mp4 \
+//!       cargo test --offline --test rendition_real_player
 
 #[path = "common/mod.rs"]
 mod common;
@@ -121,24 +134,65 @@ mod macos {
             }
             assert!(
                 Instant::now() < deadline,
-                "{who} position never advanced from {from_ms} ms (at {} ms, error {:?})",
+                "{who} position never advanced from {from_ms} ms (at {} ms, room {:?}, player {:?}, error {:?}, pending {:?})",
                 snapshot.player.position_ms,
-                snapshot.error
+                snapshot.room.state,
+                snapshot.player.state,
+                snapshot.error,
+                snapshot.sync.pending_operation
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
+    /// P480 is only committed when the source is taller than the tier.
+    const MIN_SOURCE_HEIGHT: u32 = 480;
+    /// The switch, resume and reconnect stages need enough clip to survive
+    /// the real-time encode pause without running to EOF.
+    const MIN_SOURCE_DURATION_MS: u64 = 4_000;
+
     fn indexed_fixture() -> PathBuf {
-        let prepared = PathBuf::from(
-            "/Volumes/T7 Shield/PROJECTS/Movie_Party/target/tmp/m28a-verify/media/source_640x480_4s.mp4",
+        let instructions = "prepare an H.264 clip at least 480 px tall, with an \
+audio track and at least 4 s long, with: ./scripts/make-test-media-macos.sh 12 \
+<path> --width 640 --height 480 --with-audio and pass its path in \
+MP_RENDITION_SOURCE";
+        let path = std::env::var_os("MP_RENDITION_SOURCE")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                panic!("MP_RENDITION_SOURCE is not set: {instructions}");
+            });
+        assert!(
+            path.is_file(),
+            "MP_RENDITION_SOURCE {} is not a file: {instructions}",
+            path.display()
         );
-        if prepared.is_file() {
-            prepared
-        } else {
-            let (_, fixture) = common::require_runtime_and_fixture();
-            fixture
-        }
+        let probe =
+            movie_party_lib::media::encode::probe_media(&path).unwrap_or_else(|error| {
+                panic!(
+                    "MP_RENDITION_SOURCE {} could not be opened by the bundled decoder: {error}",
+                    path.display()
+                )
+            });
+        assert!(
+            probe.height >= MIN_SOURCE_HEIGHT,
+            "MP_RENDITION_SOURCE {} is {}x{}; P480 needs a source at least {MIN_SOURCE_HEIGHT} px tall: {instructions}",
+            path.display(),
+            probe.width,
+            probe.height
+        );
+        assert!(
+            probe.duration_ms >= MIN_SOURCE_DURATION_MS,
+            "MP_RENDITION_SOURCE {} is {} ms; the switch and reconnect stages need at least {MIN_SOURCE_DURATION_MS} ms: {instructions}",
+            path.display(),
+            probe.duration_ms
+        );
+        assert!(
+            probe.audio_tracks > 0,
+            "MP_RENDITION_SOURCE {} has no audio track; the guest rendition preflight rejects a rendition with zero audio tracks: {instructions}",
+            path.display()
+        );
+        path
     }
 
     fn encode(
@@ -158,7 +212,6 @@ mod macos {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[ignore = "M28A real-player follow-up: host reopens the rendition at 0 ms instead of the restored playhead; switch and fallback otherwise reach the guest"]
     async fn real_players_switch_rendition_and_fall_back_when_it_is_unavailable() {
         let (bundled, _) = common::require_runtime_and_fixture();
         std::env::set_var(
@@ -209,12 +262,18 @@ mod macos {
 
         // The 4 s clip is paused mid-flight so the real encoder cannot run it
         // to EOF before the switch and fallback checks.
-        host.host_seek(1_200, true);
-        wait_for_position(&host, 1_200, "host seeked").await;
         host.host_pause();
         wait_until(&host, "host paused", |s| s.room.state == "PAUSED").await;
         wait_until(&guest, "guest paused", |s| s.room.state == "PAUSED").await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        wait_until(&host, "pause settled", |s| {
+            s.sync.pending_operation.is_none()
+        })
+        .await;
+        wait_until(&guest, "guest pause settled", |s| {
+            s.sync.pending_operation.is_none()
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
 
         // 1. Graceful fallback when the new rendition is unavailable: the
         // encoded file disappears before the switch, so the host refuses it
@@ -271,6 +330,14 @@ mod macos {
                 && s.player.position_ms + 750 >= host_before_switch
         })
         .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let host_settled = host.snapshot();
+        assert!(
+            host_settled.player.position_ms + 750 >= host_before_switch,
+            "host settled playhead dropped to {} from {}",
+            host_settled.player.position_ms,
+            host_before_switch
+        );
         let guest_after = wait_until(&guest, "guest on rendition", |s| {
             s.media
                 .as_ref()
@@ -304,6 +371,26 @@ mod macos {
 
         // 3. Resume after the switch: playback advances from the restored
         // playhead on the rendition without an error or backward jump.
+        wait_until(&host, "switch operation settled", |s| {
+            s.sync.pending_operation.is_none()
+        })
+        .await;
+        wait_until(&guest, "guest switch operation settled", |s| {
+            s.sync.pending_operation.is_none()
+        })
+        .await;
+        host.pause_playback();
+        wait_until(&host, "host rendition player paused", |s| {
+            s.player.state == "PAUSED"
+        })
+        .await;
+        wait_until(&guest, "guest rendition player paused", |s| {
+            s.player.state == "PAUSED"
+        })
+        .await;
+        guest.report_buffer_status(0, 8_000, false);
+        guest.set_ready();
+        host.set_ready();
         host.host_play();
         wait_until(&host, "host resumed", |s| s.room.state == "PLAYING").await;
         wait_for_position(&host, host_after.player.position_ms, "host after switch").await;
@@ -319,6 +406,113 @@ mod macos {
             guest_resumed.error.is_none(),
             "guest resume error {:?}",
             guest_resumed.error
+        );
+
+        // 4. Ordinary reconnect on the rendition: drop the guest transport,
+        // let the real reconnect worker recover, and prove the guest player is
+        // reconciled in place (no duplicate reload, no backward jump) before
+        // fresh readiness + play restarts both players.
+        host.host_pause();
+        wait_until(&host, "host paused before reconnect", |s| {
+            s.room.state == "PAUSED" && s.player.state == "PAUSED"
+        })
+        .await;
+        wait_until(&guest, "guest paused before reconnect", |s| {
+            s.room.state == "PAUSED" && s.player.state == "PAUSED"
+        })
+        .await;
+        let before_reconnect = guest.snapshot();
+        let guest_player_before = guest.player_handle_for_test();
+        let guest_position_before = before_reconnect.player.position_ms;
+        let rendition_id = switched.media_id.clone();
+        let client = guest.client_for_test().expect("guest transport");
+        client.wait_idle().await;
+        let reconnected = wait_until(&guest, "guest transport reconnected", |s| {
+            s.network.connected && s.network.path.starts_with("Reconnected")
+        })
+        .await;
+        assert_eq!(
+            reconnected.media.as_ref().map(|m| m.media_id.as_str()),
+            Some(rendition_id.as_str()),
+            "guest must reconcile to the rendition on reconnect"
+        );
+        assert!(
+            reconnected.error.is_none(),
+            "guest reconnect error {:?}",
+            reconnected.error
+        );
+        assert_eq!(
+            guest.player_handle_for_test(),
+            guest_player_before,
+            "reconnect must not reload or replace the player for the same rendition"
+        );
+        assert_eq!(
+            reconnected.player.state, "PAUSED",
+            "reconnect must keep the guest paused without reloading"
+        );
+        assert!(
+            reconnected.player.position_ms + 250 >= guest_position_before,
+            "guest jumped backward across reconnect: {} -> {}",
+            guest_position_before,
+            reconnected.player.position_ms
+        );
+        assert_ne!(
+            reconnected.room.state, "PLAYING",
+            "reconnect must not resume playback blindly"
+        );
+        wait_until(&host, "host observed guest disconnect", |s| {
+            s.room.state == "RECONNECTING" || !s.network.connected
+        })
+        .await;
+        let host_reconnected = wait_until(&host, "host accepted guest reconnect", |s| {
+            s.network.connected
+        })
+        .await;
+        assert_ne!(
+            host_reconnected.room.state, "PLAYING",
+            "host must wait for fresh consensus after reconnect"
+        );
+        guest.report_buffer_status(0, 8_000, false);
+        guest.set_ready();
+        wait_until(&host, "host received guest ready after reconnect", |s| {
+            s.participants
+                .iter()
+                .any(|p| p.role == "GUEST" && p.connected && p.media_ready)
+        })
+        .await;
+        host.set_ready();
+        host.host_play();
+        wait_until(&host, "host played after reconnect", |s| {
+            s.room.state == "PLAYING"
+        })
+        .await;
+        wait_until(&guest, "guest playing after reconnect", |s| {
+            s.room.state == "PLAYING"
+        })
+        .await;
+        wait_for_position(
+            &host,
+            host_reconnected.player.position_ms,
+            "host after reconnect",
+        )
+        .await;
+        wait_for_position(
+            &guest,
+            reconnected.player.position_ms,
+            "guest after reconnect",
+        )
+        .await;
+        let host_after_reconnect = host.snapshot();
+        let guest_after_reconnect = guest.snapshot();
+        assert!(
+            host_after_reconnect.error.is_none(),
+            "host reconnect error {:?}",
+            host_after_reconnect.error
+        );
+        assert!(
+            guest_after_reconnect.error.is_none(),
+            "guest reconnect resume error {:?}",
+            guest_after_reconnect.error
         );
 
         host.leave_party();

@@ -18,6 +18,13 @@
 #   ./scripts/make-test-media-macos.sh 3 \
 #       src-tauri/tests/fixtures/movie_party_test_with_audio_320x240.mp4 --with-audio
 #
+# The generator's size/rate flags are forwarded too (`--width N`, `--height N`,
+# `--fps N`, `--bitrate N`). The M28A rendition-switch regression needs a
+# longer, at-least-480p clip supplied through `MP_RENDITION_SOURCE`:
+#
+#   ./scripts/make-test-media-macos.sh 12 <path>/source_640x480_12s.mp4 \
+#       --width 640 --height 480 --with-audio
+#
 # The fixture is COMMITTED to the repository at
 #   src-tauri/tests/fixtures/movie_party_test_320x240.mp4
 # and must stay committed: the real_* tests require it, and before Batch 5 they
@@ -45,17 +52,27 @@ SECONDS_TO_MAKE="${1:-3}"
 OUT="${2:-$REPO_ROOT/src-tauri/tests/fixtures/movie_party_test_320x240.mp4}"
 GENERATOR="$REPO_ROOT/scripts/make-test-media-macos.swift"
 
-# Forward `--with-audio` from any position. Collected rather than positional so
-# `./script --with-audio` works too. The `${arr[@]+...}` form is required:
-# under `set -u`, bash 3.2 (macOS) errors expanding an empty array.
+# Forward recognized flags from any position: `--with-audio` is boolean while
+# `--width`, `--height`, `--fps` and `--bitrate` carry the next argument as
+# their value. Collected rather than positional so `./script --with-audio`
+# works too. The `${arr[@]+...}` form is required: under `set -u`, bash 3.2
+# (macOS) errors expanding an empty array.
 EXTRA_ARGS=()
-for arg in "$@"; do
-    case "$arg" in
-        --with-audio) EXTRA_ARGS+=("$arg") ;;
-    esac
-done
 WITH_AUDIO=0
-[ "${#EXTRA_ARGS[@]}" -gt 0 ] && WITH_AUDIO=1
+PREV=""
+for arg in "$@"; do
+    case "$PREV" in
+        --width|--height|--fps|--bitrate) EXTRA_ARGS+=("$arg") ;;
+    esac
+    case "$arg" in
+        --with-audio)
+            WITH_AUDIO=1
+            EXTRA_ARGS+=("$arg")
+            ;;
+        --width|--height|--fps|--bitrate) EXTRA_ARGS+=("$arg") ;;
+    esac
+    PREV="$arg"
+done
 
 if [ ! -f "$GENERATOR" ]; then
     echo "ERROR: generator not found at $GENERATOR"
@@ -81,8 +98,11 @@ if [ ! -s "$OUT" ]; then
     exit 1
 fi
 
+# grep reads the file directly rather than `strings | grep -q`: under `set -o
+# pipefail`, grep -q exiting on its first match closes the pipe early and makes
+# `strings` die of SIGPIPE, failing the whole pipeline for larger clips.
 for box in ftyp moov mdat avc1; do
-    if ! strings -a "$OUT" | grep -q "$box"; then
+    if ! LC_ALL=C grep -q -- "$box" "$OUT"; then
         echo "ERROR: $OUT has no '$box' box — not a usable H.264 MP4"
         exit 1
     fi
@@ -93,7 +113,7 @@ done
 # a file that silently ended up video-only cannot be mistaken for a success.
 if [ "$WITH_AUDIO" = "1" ]; then
     for box in soun mp4a; do
-        if ! strings -a "$OUT" | grep -q "$box"; then
+        if ! LC_ALL=C grep -q -- "$box" "$OUT"; then
             echo "ERROR: --with-audio was requested but $OUT has no '$box' marker;"
             echo "       the audio track was not written."
             exit 1
