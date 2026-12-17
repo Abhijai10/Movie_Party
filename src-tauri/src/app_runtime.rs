@@ -8723,6 +8723,7 @@ impl AppRuntime {
     /// for 30 seconds during an active transfer.
     fn spawn_transfer_stall_watcher(&self) {
         let inner = Arc::clone(&self.inner);
+        let session_generation = self.lock().session_generation;
         let task = tokio::spawn(async move {
             const STALL_THRESHOLD_SECS: u64 = 30;
             let mut last_bytes: u64 = 0;
@@ -8731,6 +8732,9 @@ impl AppRuntime {
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                 let current_bytes = {
                     let state = inner.lock();
+                    if state.session_generation != session_generation {
+                        return;
+                    }
                     state
                         .transfer
                         .as_ref()
@@ -8751,6 +8755,9 @@ impl AppRuntime {
                 {
                     // Transfer has stalled — fire automatic failure event
                     let mut state = inner.lock();
+                    if state.session_generation != session_generation {
+                        return;
+                    }
                     let plan = recovery_plan(FailureEvent::TransferInterrupted);
                     apply_recovery_to_state(&mut state, FailureEvent::TransferInterrupted, plan);
                     let out = snapshot_from_state(&state);
@@ -10488,6 +10495,13 @@ impl AppRuntime {
         self.inner.emit(snapshot);
     }
 
+    /// Error for a fetch that was overtaken by a role switch: the runtime it
+    /// was preparing media for no longer exists (MP-01/MP-08 session
+    /// generations), so nothing it observed may be applied to the new room.
+    fn stale_transfer_session_error() -> String {
+        "MP-NET-004 media preparation was cancelled by a session change".to_string()
+    }
+
     /// M3: Guest-side Local Perfect media fetch.
     ///
     /// Owns the full Local Perfect session on the guest:
@@ -10521,6 +10535,7 @@ impl AppRuntime {
         // workers or range servers from a previous session running. Abort
         // any prior transfer worker and stop any prior range server before
         // creating the new session.
+        let session_generation = self.lock().session_generation;
         {
             let mut state = self.lock();
             if let Some(task) = state.transfer_task.take() {
@@ -10556,6 +10571,9 @@ impl AppRuntime {
                 .map_err(|e| e.to_string())?
         };
         manifest.validate_for_guest().map_err(|e| e.to_string())?;
+        if self.lock().session_generation != session_generation {
+            return Err(Self::stale_transfer_session_error());
+        }
 
         // 2. Create/open sparse cache
         let cache_root = {
@@ -10582,6 +10600,9 @@ impl AppRuntime {
                 .fetch_local_media_chunk(&manifest.media_id, 0)
                 .await
                 .map_err(|e| format!("MP-NET-003 initial media chunk failed: {e}"))?;
+            if self.lock().session_generation != session_generation {
+                return Err(Self::stale_transfer_session_error());
+            }
             validate_chunk_packet(&manifest, &packet)
                 .map_err(|e| format!("MP-MEDIA-002 initial media chunk rejected: {e}"))?;
             cache
@@ -10591,6 +10612,9 @@ impl AppRuntime {
             let goodput_bps = packet.payload.len() as u64 * 8 * 1_000 / elapsed_ms;
             {
                 let mut state = self.lock();
+                if state.session_generation != session_generation {
+                    return Err(Self::stale_transfer_session_error());
+                }
                 state.network.goodput_bps = goodput_bps;
                 // first measured goodput → camera ladder baseline.
                 evaluate_camera_ladder_locked(&mut state);
@@ -10630,10 +10654,19 @@ impl AppRuntime {
         let range_handle = start_range_server(range_config)
             .await
             .map_err(|e| format!("MP-NET-003 range server failed: {e}"))?;
+        if self.lock().session_generation != session_generation {
+            range_handle.shutdown();
+            return Err(Self::stale_transfer_session_error());
+        }
         let media_url = range_handle.media_url.clone();
 
         {
             let mut state = self.lock();
+            if state.session_generation != session_generation {
+                drop(state);
+                range_handle.shutdown();
+                return Err(Self::stale_transfer_session_error());
+            }
             state.guest_cache = Some(cache_arc.clone());
             state.transfer = Some(transfer_progress(
                 &manifest,
@@ -10647,6 +10680,11 @@ impl AppRuntime {
         {
             let (playable, position_ms, duration_ms) = {
                 let mut state = self.lock();
+                if state.session_generation != session_generation {
+                    drop(state);
+                    range_handle.shutdown();
+                    return Err(Self::stale_transfer_session_error());
+                }
                 state.media = Some(manifest.clone());
                 state.local_participant.media_ready = false;
                 state.local_participant.buffer_ahead_ms = 0;
@@ -10769,6 +10807,11 @@ impl AppRuntime {
             let manifest_worker = manifest.clone();
             let chunk_wake_worker = chunk_wake.clone();
             let demand_worker = demand.clone();
+            // The worker outlives awaits (QUIC fetch, cache write, retry
+            // sleep), so an abort can land after a role switch has already
+            // reset and reopened the runtime. Every state write below is
+            // conditional on still owning this session generation.
+            let session_generation = self.lock().session_generation;
             tokio::spawn(async move {
                 let mut write_failures: u32 = 0;
                 let mut full_transfer_verified = false;
@@ -10781,11 +10824,24 @@ impl AppRuntime {
                     .checked_sub(PROGRESS_EMIT_INTERVAL)
                     .unwrap_or_else(Instant::now);
                 loop {
+                    if inner.lock().session_generation != session_generation {
+                        break;
+                    }
                     let Some(request) = demand_worker.pop_next() else {
                         demand_worker.notified().await;
                         continue;
                     };
-                    let client_opt = inner.lock().client.clone();
+                    let (client_opt, owns_session) = {
+                        let state = inner.lock();
+                        (
+                            state.client.clone(),
+                            state.session_generation == session_generation,
+                        )
+                    };
+                    if !owns_session {
+                        demand_worker.finish_fetch(request.index);
+                        break;
+                    }
                     let Some(client) = client_opt else {
                         demand_worker.finish_fetch(request.index);
                         break;
@@ -10796,6 +10852,10 @@ impl AppRuntime {
                         .await
                     {
                         Ok(packet) => {
+                            if inner.lock().session_generation != session_generation {
+                                demand_worker.finish_fetch(request.index);
+                                break;
+                            }
                             if validate_chunk_packet(&manifest_worker, &packet).is_err() {
                                 demand_worker.finish_fetch(request.index);
                                 continue;
@@ -10803,10 +10863,17 @@ impl AppRuntime {
                             // Clone the cache Arc without holding the
                             // AppRuntime state lock, then await the cache
                             // lock properly (no try_lock, no deadlock).
-                            let cache_opt = {
+                            let (cache_opt, owns_session) = {
                                 let state = inner.lock();
-                                state.guest_cache.clone()
+                                (
+                                    state.guest_cache.clone(),
+                                    state.session_generation == session_generation,
+                                )
                             };
+                            if !owns_session {
+                                demand_worker.finish_fetch(request.index);
+                                break;
+                            }
                             let Some(cache) = cache_opt else {
                                 demand_worker.finish_fetch(request.index);
                                 break;
@@ -10816,6 +10883,10 @@ impl AppRuntime {
                                 c.write_chunk(u64::from(packet.chunk_index), &packet.payload)
                                     .map(|()| c.bytes_available())
                             };
+                            if inner.lock().session_generation != session_generation {
+                                demand_worker.finish_fetch(request.index);
+                                break;
+                            }
                             match write_result {
                                 Ok(bytes_available) => {
                                     write_failures = 0;
@@ -10850,6 +10921,11 @@ impl AppRuntime {
                                         ) => {}
                                         Err(error @ TransferError::SourceChanged) => {
                                             let mut state = inner.lock();
+                                            if state.session_generation != session_generation {
+                                                drop(state);
+                                                demand_worker.finish_fetch(request.index);
+                                                break;
+                                            }
                                             let plan = recovery_plan(
                                                 FailureEvent::TransferInterrupted,
                                             );
@@ -10882,6 +10958,11 @@ impl AppRuntime {
                                             Ok(()) => full_transfer_verified = true,
                                             Err(error @ TransferError::SourceChanged) => {
                                                 let mut state = inner.lock();
+                                                if state.session_generation != session_generation {
+                                                    drop(state);
+                                                    demand_worker.finish_fetch(request.index);
+                                                    break;
+                                                }
                                                 let plan = recovery_plan(
                                                     FailureEvent::TransferInterrupted,
                                                 );
@@ -10904,6 +10985,11 @@ impl AppRuntime {
                                     }
                                     {
                                         let mut state = inner.lock();
+                                        if state.session_generation != session_generation {
+                                            drop(state);
+                                            demand_worker.finish_fetch(request.index);
+                                            break;
+                                        }
                                         let elapsed_ms =
                                             started.elapsed().as_millis().max(1) as u64;
                                         let goodput_bps =
@@ -10947,6 +11033,10 @@ impl AppRuntime {
                                     demand_worker.finish_fetch(request.index);
                                     let Some(delay) = write_retry_delay(write_failures) else {
                                         let mut state = inner.lock();
+                                        if state.session_generation != session_generation {
+                                            drop(state);
+                                            break;
+                                        }
                                         let plan = recovery_plan(FailureEvent::TransferInterrupted);
                                         apply_recovery_to_state(
                                             &mut state,
@@ -10983,7 +11073,15 @@ impl AppRuntime {
             })
         };
         {
-            self.lock().transfer_task = Some(transfer_task);
+            let mut state = self.lock();
+            if state.session_generation != session_generation {
+                // The role switch's teardown already took and shut down the
+                // range server registered in state; only the freshly spawned
+                // task is ours to stop here.
+                transfer_task.abort();
+                return Err(Self::stale_transfer_session_error());
+            }
+            state.transfer_task = Some(transfer_task);
         }
         self.spawn_transfer_stall_watcher();
 
@@ -10994,6 +11092,9 @@ impl AppRuntime {
             demand.request(1, ChunkPriority::ImmediateFuture);
         }
 
+        if self.lock().session_generation != session_generation {
+            return Err(Self::stale_transfer_session_error());
+        }
         if self.lock().player.is_some() {
             self.spawn_player_event_loop();
             self.spawn_player_render_loop();
