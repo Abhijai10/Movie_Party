@@ -577,6 +577,32 @@ fn scenario_04_cross_origin_frames_are_not_reached_into() {
         &browser,
         &format!("http://127.0.0.1:{cross_port}/page/cross"),
     );
+    // `open()` returns when Page.navigate answers, before the document and its
+    // cross-origin frame have loaded. While the frame's navigation is still in
+    // flight it holds the browser's same-origin initial empty document, which
+    // legitimately counts as an inspected document; wait for the fixture to
+    // finish loading so the frame under test is the cross-origin one.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut fixture_loaded = false;
+    while Instant::now() < deadline {
+        fixture_loaded = page
+            .evaluate(
+                "location.pathname === '/page/cross' && document.readyState === 'complete' \
+                 && document.querySelectorAll('video').length === 1 \
+                 && document.querySelector('iframe') !== null",
+            )
+            .ok()
+            .map(|reply| reply["result"]["value"].as_bool() == Some(true))
+            .unwrap_or(false);
+        if fixture_loaded {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        fixture_loaded,
+        "the cross-origin fixture page and its frame must finish loading"
+    );
     let found = discovery(&mut page);
     assert!(
         found.candidates.len() <= 1,
