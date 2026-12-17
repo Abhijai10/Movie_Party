@@ -189,13 +189,14 @@ rendition whose player reports zero audio tracks
 (`playback/rendition.rs`, `validate_rendition_preflight`). The source clip
 must therefore be at least 480 px tall, carry an audio track and last at least
 4 s. The committed 320x240 fixture caps every tier to `Original` and cannot be
-used. Supply a prepared clip through `MP_RENDITION_SOURCE`; a missing, short,
-too-small or silent clip fails loudly before the room starts:
+used. Supply a prepared clip through `MP_RENDITION_SOURCE` or prepare it at
+the repo-relative default `target/tmp/m28a-verify/media/source_640x480_12s.mp4`;
+a missing, short, too-small or silent clip fails loudly before the room starts:
 
-    ./scripts/make-test-media-macos.sh 12 <path>/source_640x480_12s.mp4 \
+    ./scripts/make-test-media-macos.sh 12 \
+        target/tmp/m28a-verify/media/source_640x480_12s.mp4 \
         --width 640 --height 480 --with-audio
-    MP_RENDITION_SOURCE=<path>/source_640x480_12s.mp4 \
-        cargo test --offline --test rendition_real_player
+    cargo test --offline --test rendition_real_player
 
 `scripts/make-test-media-macos.sh` forwards `--width`, `--height`, `--fps`
 and `--bitrate` alongside `--with-audio`, and its post-write box checks grep
@@ -208,8 +209,9 @@ SIGPIPE on larger clips).
   --lib --test rendition_real_player -- rendition` — lib: **41 passed; 0
   failed**, integration: **1 passed; 0 failed** (19.23 s), exit 0. The clip was
   regenerated with the documented command (`regen_640x480_12s.mp4`, 1227371
-  bytes, 360 frames, 640x480 @ 30 fps + 440 Hz mono AAC audio). Without
-  `MP_RENDITION_SOURCE` the test fails loudly with the preparation
-  instructions (exit 101).
+  bytes, 360 frames, 640x480 @ 30 fps + 440 Hz mono AAC audio). With
+  `MP_RENDITION_SOURCE` unset the test resolves the repo-relative default
+  fixture and passes; a missing or invalid clip fails loudly with the
+  preparation instructions.
 - Physical two-device acceptance (second machine, tailnet, hardware
   cameras/audio) is still separate and not claimed here.

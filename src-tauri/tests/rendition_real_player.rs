@@ -7,14 +7,16 @@
 //! least 480 px tall (a shorter source caps every tier to `Original`), carry
 //! an audio track (the guest preflight rejects a rendition with zero audio
 //! tracks) and be long enough to cover the encode pauses around the switch,
-//! resume and reconnect stages. Supply it with `MP_RENDITION_SOURCE`; the
-//! committed 320x240 fixture cannot satisfy the 480p rendition. Prepare a
-//! clip with the committed generator and run:
+//! resume and reconnect stages. Supply it with `MP_RENDITION_SOURCE`, or
+//! prepare it at the repo-relative default
+//! `target/tmp/m28a-verify/media/source_640x480_12s.mp4`; the committed
+//! 320x240 fixture cannot satisfy the 480p rendition. Prepare the clip with
+//! the committed generator from the repository root:
 //!
-//!   ./scripts/make-test-media-macos.sh 12 <path>/source_640x480_12s.mp4 \
+//!   ./scripts/make-test-media-macos.sh 12 \
+//!       target/tmp/m28a-verify/media/source_640x480_12s.mp4 \
 //!       --width 640 --height 480 --with-audio
-//!   MP_RENDITION_SOURCE=<path>/source_640x480_12s.mp4 \
-//!       cargo test --offline --test rendition_real_player
+//!   cargo test --offline --test rendition_real_player
 
 #[path = "common/mod.rs"]
 mod common;
@@ -152,16 +154,22 @@ mod macos {
     const MIN_SOURCE_DURATION_MS: u64 = 4_000;
 
     fn indexed_fixture() -> PathBuf {
+        let default_prepared = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/tmp/m28a-verify/media/source_640x480_12s.mp4");
         let instructions = "prepare an H.264 clip at least 480 px tall, with an \
-audio track and at least 4 s long, with: ./scripts/make-test-media-macos.sh 12 \
-<path> --width 640 --height 480 --with-audio and pass its path in \
-MP_RENDITION_SOURCE";
-        let path = std::env::var_os("MP_RENDITION_SOURCE")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                panic!("MP_RENDITION_SOURCE is not set: {instructions}");
-            });
+audio track and at least 4 s long, from the repository root with: \
+./scripts/make-test-media-macos.sh 12 \
+target/tmp/m28a-verify/media/source_640x480_12s.mp4 \
+--width 640 --height 480 --with-audio or point MP_RENDITION_SOURCE at one";
+        let path =
+            match std::env::var_os("MP_RENDITION_SOURCE").filter(|value| !value.is_empty()) {
+                Some(value) => PathBuf::from(value),
+                None if default_prepared.is_file() => default_prepared,
+                None => panic!(
+                    "no rendition source fixture ({} is missing and MP_RENDITION_SOURCE is not set): {instructions}",
+                    default_prepared.display()
+                ),
+            };
         assert!(
             path.is_file(),
             "MP_RENDITION_SOURCE {} is not a file: {instructions}",
