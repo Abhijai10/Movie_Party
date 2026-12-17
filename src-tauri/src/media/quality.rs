@@ -162,12 +162,10 @@ pub fn normalized_bitrate_bps(size_bytes: u64, duration_ms: u64) -> Option<u64> 
     if size_bytes == 0 || duration_ms == 0 {
         return None;
     }
-    Some(
-        size_bytes
-            .saturating_mul(8)
-            .saturating_mul(1_000)
-            .checked_div(duration_ms)?,
-    )
+    size_bytes
+        .saturating_mul(8)
+        .saturating_mul(1_000)
+        .checked_div(duration_ms)
 }
 
 /// MP-118 gate: is this rendition actually worth switching to?

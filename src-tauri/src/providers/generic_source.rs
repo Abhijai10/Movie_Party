@@ -177,6 +177,10 @@ impl SafeDestination {
         self.scheme == other.scheme && self.host == other.host && self.port == other.port
     }
 
+    pub fn same_destination(&self, other: &Self) -> bool {
+        self.same_origin(other) && self.path_digest == other.path_digest
+    }
+
     pub fn label(&self) -> String {
         match self.port {
             Some(port) => format!("{}://{}:{}", self.scheme, self.host, port),
@@ -1053,13 +1057,13 @@ impl GenericSourceLifecycle {
             .host_identity
             .as_ref()
             .is_some_and(|(destination, fingerprint)| {
-                destination != &host.destination || fingerprint != &host.fingerprint
+                !destination.same_destination(&host.destination) || fingerprint != &host.fingerprint
             });
         let approval_changed = self.approved_destination.is_some()
             && (self
                 .approved_destination
                 .as_ref()
-                .is_some_and(|destination| destination != &host.destination)
+                .is_some_and(|destination| !destination.same_destination(&host.destination))
                 || self.approved_fingerprint != host.fingerprint);
         if host_changed || approval_changed {
             self.withdraw_stale_approval(GenericSourceError::StaleGeneration);
@@ -1068,7 +1072,7 @@ impl GenericSourceLifecycle {
         if guest
             .destination
             .as_ref()
-            .is_some_and(|destination| destination != &host.destination)
+            .is_some_and(|destination| !destination.same_destination(&host.destination))
         {
             self.withdraw_stale_approval(GenericSourceError::ContentMismatch);
             return Err(GenericSourceError::ContentMismatch);
@@ -1923,12 +1927,19 @@ mod tests {
             );
         }
         let userinfo = url::Url::parse("https://user@cinema.example/film/42").expect("url");
-        assert!(!remote_destination_is_public(&userinfo, &|_, _| vec![public]));
+        assert!(!remote_destination_is_public(&userinfo, &|_, _| vec![
+            public
+        ]));
         let literal_private = url::Url::parse("http://127.0.0.1/film/42").expect("url");
-        assert!(!remote_destination_is_public(&literal_private, &|_, _| vec![public]));
-        let literal_mapped =
-            url::Url::parse("http://[::ffff:100.64.0.1]/film/42").expect("url");
-        assert!(!remote_destination_is_public(&literal_mapped, &|_, _| vec![public]));
+        assert!(!remote_destination_is_public(
+            &literal_private,
+            &|_, _| vec![public]
+        ));
+        let literal_mapped = url::Url::parse("http://[::ffff:100.64.0.1]/film/42").expect("url");
+        assert!(!remote_destination_is_public(
+            &literal_mapped,
+            &|_, _| vec![public]
+        ));
     }
 
     #[test]

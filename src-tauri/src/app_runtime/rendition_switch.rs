@@ -565,10 +565,7 @@ impl AppRuntime {
             ));
             return;
         }
-        let original_media = prepared
-            .as_ref()
-            .map(|_| self.lock().media.clone())
-            .flatten();
+        let original_media = prepared.as_ref().and_then(|_| self.lock().media.clone());
         // The host swapped the served file before this frame, so the ordinary
         // guest load path fetches exactly the committed rendition. Real
         // readiness is proven after open, before this seat is called
@@ -593,22 +590,19 @@ impl AppRuntime {
                     return;
                 }
                 let readiness = self.preflight_open_rendition(prepared.as_ref());
-                match readiness {
-                    Err(error) => {
-                        self.restore_guest_original_session(
-                            original_media,
-                            generation,
-                            position_ms,
-                            was_playing,
-                            observed_commit_seq,
-                        )
-                        .await;
-                        let mut state = self.lock();
-                        state.error = Some(error);
-                        sync_room_snapshot(&mut state);
-                        return;
-                    }
-                    Ok(()) => {}
+                if let Err(error) = readiness {
+                    self.restore_guest_original_session(
+                        original_media,
+                        generation,
+                        position_ms,
+                        was_playing,
+                        observed_commit_seq,
+                    )
+                    .await;
+                    let mut state = self.lock();
+                    state.error = Some(error);
+                    sync_room_snapshot(&mut state);
+                    return;
                 }
                 if self.applied_switch_matches(&generation, &media_id, &switch_id) {
                     self.acknowledge_rendition_commit(&switch_id, &media_id)

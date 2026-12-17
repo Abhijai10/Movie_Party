@@ -175,13 +175,12 @@ target/tmp/m28a-verify/media/source_640x480_12s.mp4 \
             "MP_RENDITION_SOURCE {} is not a file: {instructions}",
             path.display()
         );
-        let probe =
-            movie_party_lib::media::encode::probe_media(&path).unwrap_or_else(|error| {
-                panic!(
-                    "MP_RENDITION_SOURCE {} could not be opened by the bundled decoder: {error}",
-                    path.display()
-                )
-            });
+        let probe = movie_party_lib::media::encode::probe_media(&path).unwrap_or_else(|error| {
+            panic!(
+                "MP_RENDITION_SOURCE {} could not be opened by the bundled decoder: {error}",
+                path.display()
+            )
+        });
         assert!(
             probe.height >= MIN_SOURCE_HEIGHT,
             "MP_RENDITION_SOURCE {} is {}x{}; P480 needs a source at least {MIN_SOURCE_HEIGHT} px tall: {instructions}",

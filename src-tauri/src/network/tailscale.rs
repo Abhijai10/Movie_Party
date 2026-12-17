@@ -682,6 +682,15 @@ pub async fn local_readiness() -> TailscaleReadiness {
         };
     }
 
+    // Acceptance-test seam: a test cannot stop the owner's real daemon, so it
+    // forces the "daemon not responding" mapping instead of depending on
+    // ambient machine state. Only consulted when dev loopback is off.
+    if std::env::var("MOVIE_PARTY_TS_FORCE_UNREADY").as_deref() == Ok("1") {
+        return readiness_from_error(TailscaleError::CommandFailed(
+            "forced unavailable for the acceptance test".to_string(),
+        ));
+    }
+
     match detect_status().await {
         Ok(status) => readiness_from_status(status),
         Err(error) => readiness_from_error(error),

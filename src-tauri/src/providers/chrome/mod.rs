@@ -1907,9 +1907,7 @@ mod tests {
             stream
                 .write_all(&[0x01, 0x04, b'{', b'"', b'a', b'"'])
                 .expect("first fragment");
-            stream
-                .write_all(&[0x89, 0x02, b'h', b'i'])
-                .expect("ping");
+            stream.write_all(&[0x89, 0x02, b'h', b'i']).expect("ping");
             stream
                 .write_all(&[0x80, 0x03, b':', b'1', b'}'])
                 .expect("continuation");

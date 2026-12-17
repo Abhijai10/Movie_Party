@@ -306,8 +306,7 @@ impl Browser {
         while Instant::now() < deadline {
             if let Ok(targets) = fetch_targets(self.port) {
                 if let Some(target) = targets.iter().find(|t| t.target_type == "page") {
-                    if let Ok(mut page) = CdpPageSession::connect(&target.web_socket_debugger_url)
-                    {
+                    if let Ok(mut page) = CdpPageSession::connect(&target.web_socket_debugger_url) {
                         if page_is_responsive(&mut page) {
                             return page;
                         }
