@@ -181,13 +181,35 @@ jobs:
         if: runner.os == 'macOS'
         working-directory: src-tauri
         run: |
+          set -euo pipefail
+          # The plain CI job has no runtime and skips every bundled_libmpv_*
+          # test explicitly. This job builds the runtime, so the native-surface
+          # subtitle and track checks must run for real here: assert the
+          # selection first (a filter that matches nothing exits 0), then
+          # require each exact check to report ok in the captured log.
+          selected="$(cargo test --test real_native_surface_e2e -- --list | grep -c ': test$' || true)"
+          if [ "$selected" != "4" ]; then
+            echo "::error title=Native-surface test selection drifted::$selected of 4 tests in real_native_surface_e2e; expected exactly 4."
+            exit 1
+          fi
+          set -o pipefail
           cargo test --test real_range_server_playback_test \
             --test real_playback_smoke_test \
             --test real_audio_test \
             --test real_eof_detection_test \
             --test real_sw_render_test \
             --test real_native_surface_e2e \
-            -- --test-threads=1 --nocapture
+            -- --test-threads=1 --nocapture | tee ../target/native-surface-runtime.log
+          for test_name in \
+            bundled_libmpv_renders_onto_real_calayer_through_production_player \
+            bundled_libmpv_reports_and_switches_real_tracks_through_production_player \
+            bundled_libmpv_draws_real_captions_clear_of_the_chat_band \
+            bundled_libmpv_accepts_every_documented_subtitle_container; do
+            if ! grep -Eq "^test ${test_name} \.\.\. ok$" native-surface-runtime.log; then
+              echo "::error title=Runtime verification did not execute::$test_name did not report ok in the runtime-enabled macOS job."
+              exit 1
+            fi
+          done
 
       # The two real-avconvert encode tests in media/encode.rs are macOS-only
       # and measure their output through the libmpv-backed probe_media, so

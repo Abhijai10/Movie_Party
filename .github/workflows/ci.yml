@@ -165,6 +165,9 @@ jobs:
               --skip bundled_libmpv_renders_onto_real_calayer_through_production_player \
               --skip bundled_libmpv_sw_render_api_produces_decoded_frames \
               --skip bundled_libmpv_renders_onto_real_child_hwnd_through_production_player \
+              --skip bundled_libmpv_reports_and_switches_real_tracks_through_production_player \
+              --skip bundled_libmpv_draws_real_captions_clear_of_the_chat_band \
+              --skip bundled_libmpv_accepts_every_documented_subtitle_container \
               --skip bundled_runtime_is_loadable \
               --skip production_player_reports_completed_when_the_movie_ends \
               --skip production_player_is_not_completed_mid_playback \
@@ -175,7 +178,7 @@ jobs:
               --skip real_players_switch_rendition_and_fall_back_when_it_is_unavailable \
               --skip a_real_avconvert_encode_is_supervised_and_its_output_is_measured \
               --skip a_real_encode_of_representative_media_reports_its_cost
-            echo "EXPLICIT SKIP: the 14 libmpv-dependent tests above did not execute (no libmpv runtime in this job). The committed media fixtures they need ARE present; only the runtime is missing. This includes real_episode_end_to_end's end-of-media advance, which needs the bundled runtime to decode a real clip, rendition_real_player's rendition switch/fallback (which additionally needs the on-demand 480p audio-bearing source that the runtime-enabled macOS path prepares; it is too large to commit), and the two macOS real-avconvert encode tests in media/encode.rs, whose output is measured through the libmpv-backed probe_media. The encode tests run for real in the release workflow's macOS runtime verification."
+            echo "EXPLICIT SKIP: the 17 libmpv-dependent tests above did not execute (no libmpv runtime in this job). The committed media fixtures they need ARE present; only the runtime is missing. This includes real_episode_end_to_end's end-of-media advance, which needs the bundled runtime to decode a real clip, rendition_real_player's rendition switch/fallback (which additionally needs the on-demand 480p audio-bearing source that the runtime-enabled macOS path prepares; it is too large to commit), the real_native_surface_e2e subtitle-container, caption-band and track-switch checks (bundled_libmpv_* in real_native_surface_e2e.rs, which require the built dylib), and the two macOS real-avconvert encode tests in media/encode.rs, whose output is measured through the libmpv-backed probe_media. All of them run for real in the release workflow's macOS runtime verification, which asserts each exact test reported ok."
           fi
 
       # ── M18A: the ten generic-website browser scenarios ──────────────────
