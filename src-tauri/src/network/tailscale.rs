@@ -682,19 +682,42 @@ pub async fn local_readiness() -> TailscaleReadiness {
         };
     }
 
-    // Acceptance-test seam: a test cannot stop the owner's real daemon, so it
-    // forces the "daemon not responding" mapping instead of depending on
-    // ambient machine state. Only consulted when dev loopback is off.
-    if std::env::var("MOVIE_PARTY_TS_FORCE_UNREADY").as_deref() == Ok("1") {
-        return readiness_from_error(TailscaleError::CommandFailed(
-            "forced unavailable for the acceptance test".to_string(),
-        ));
+    #[cfg(any(test, debug_assertions))]
+    if let Some(forced) = forced_test_readiness() {
+        return forced;
     }
 
     match detect_status().await {
         Ok(status) => readiness_from_status(status),
         Err(error) => readiness_from_error(error),
     }
+}
+
+// Test-only seam (M30A follow-up): a test cannot stop the owner's real
+// daemon, so it forces a readiness answer instead of depending on ambient
+// machine state. The override lives behind `cfg(any(test, debug_assertions))`
+// so a release build carries neither the slot nor the check — no environment
+// variable is read on the shipping path.
+#[cfg(any(test, debug_assertions))]
+fn test_readiness_slot() -> &'static std::sync::Mutex<Option<TailscaleReadiness>> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<TailscaleReadiness>>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(any(test, debug_assertions))]
+pub(crate) fn force_local_readiness_for_test(readiness: Option<TailscaleReadiness>) {
+    *test_readiness_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = readiness;
+}
+
+#[cfg(any(test, debug_assertions))]
+fn forced_test_readiness() -> Option<TailscaleReadiness> {
+    test_readiness_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 pub fn readiness_from_error(error: TailscaleError) -> TailscaleReadiness {

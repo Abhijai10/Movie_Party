@@ -18,6 +18,7 @@ use tokio::sync::Mutex;
 mod common;
 
 use movie_party_lib::app_runtime::{AppRuntime, AppSnapshot};
+use movie_party_lib::network::tailscale::{readiness_from_error, TailscaleError};
 use movie_party_lib::room::invite::parse_invite;
 use movie_party_lib::storage::sqlite::MoviePartyDb;
 
@@ -145,12 +146,13 @@ async fn s02_tailscale_offline_refuses_then_serves_when_available() {
     let _guard = env_lock().lock().await;
     std::env::remove_var("MOVIE_PARTY_DEV_LOOPBACK");
     // The owner's Tailscale daemon may be running: force the unready readiness
-    // through the same seam production reads instead of depending on ambient
-    // machine state.
-    std::env::set_var("MOVIE_PARTY_TS_FORCE_UNREADY", "1");
-
+    // through the runtime's test-only seam (compiled out of release builds)
+    // instead of depending on ambient machine state.
     let media = write_media("s02", 512_000);
     let (host, host_dir) = fresh_participant("s02_host");
+    host.force_tailscale_readiness_for_test(readiness_from_error(TailscaleError::CommandFailed(
+        "forced unavailable for the acceptance test".to_string(),
+    )));
 
     // With the transport unready the room must refuse with a structured
     // readiness error instead of advertising an invite nobody can reach.
@@ -175,7 +177,7 @@ async fn s02_tailscale_offline_refuses_then_serves_when_available() {
     // "Tailscale becomes available": clear the forced-unready seam and let the
     // loopback transport stand in for a ready tailnet here because the owner's
     // Tailscale daemon is never started by a test.
-    std::env::remove_var("MOVIE_PARTY_TS_FORCE_UNREADY");
+    host.clear_tailscale_readiness_for_test();
     std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", "1");
     let snapshot = host
         .create_local_party(Some(media.to_string_lossy().to_string()), false)

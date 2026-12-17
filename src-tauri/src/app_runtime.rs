@@ -807,6 +807,11 @@ struct HostSession {
 struct AppRuntimeState {
     screen: String,
     credentials: Option<RoomCredentials>,
+    /// M30A follow-up test seam: what this runtime forced
+    /// `local_readiness` to report, so teardown can clear the override even
+    /// if the test forgets. Absent from release builds.
+    #[cfg(any(test, debug_assertions))]
+    forced_tailscale_readiness: Option<crate::network::tailscale::TailscaleReadiness>,
     invite: Option<room::MoviePartyInvite>,
     host_session: Option<HostSession>,
     client: Option<QuicClient>,
@@ -1397,6 +1402,32 @@ impl AppRuntime {
         )
     }
 
+    /// M30A follow-up test seam: force what
+    /// [`crate::network::tailscale::local_readiness`] reports for rooms this
+    /// runtime creates, because a test cannot stop the owner's real daemon.
+    /// Scoped to this runtime — the override is recorded in state and cleared
+    /// by `clear_tailscale_readiness_for_test` or teardown. Compiled out of
+    /// release builds.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn force_tailscale_readiness_for_test(
+        &self,
+        readiness: crate::network::tailscale::TailscaleReadiness,
+    ) {
+        crate::network::tailscale::force_local_readiness_for_test(Some(readiness.clone()));
+        self.lock().forced_tailscale_readiness = Some(readiness);
+    }
+
+    /// M30A follow-up test seam: drop this runtime's forced readiness so
+    /// `local_readiness` reports real machine state again (the
+    /// `MOVIE_PARTY_DEV_LOOPBACK` path covers the loopback transport).
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn clear_tailscale_readiness_for_test(&self) {
+        crate::network::tailscale::force_local_readiness_for_test(None);
+        self.lock().forced_tailscale_readiness = None;
+    }
+
     fn new_with_emitter_and_key_store(
         emitter: Option<Arc<dyn SnapshotSink>>,
         notifier: Arc<dyn crate::notifications::Notifier>,
@@ -1416,6 +1447,8 @@ impl AppRuntime {
                 state: Mutex::new(AppRuntimeState {
                     screen: "HOME".to_string(),
                     credentials: None,
+                    #[cfg(any(test, debug_assertions))]
+                    forced_tailscale_readiness: None,
                     invite: None,
                     host_session: None,
                     client: None,
@@ -4014,6 +4047,14 @@ impl AppRuntime {
                 ipv4.to_string(),
             )
         };
+
+        // M30A follow-up: the forced readiness (test seam) answered the
+        // preflight above; drop it so nothing later in this runtime — or a
+        // later runtime in the same process — silently reuses it.
+        #[cfg(any(test, debug_assertions))]
+        if self.lock().forced_tailscale_readiness.take().is_some() {
+            crate::network::tailscale::force_local_readiness_for_test(None);
+        }
 
         let display_name = self.lock().local_participant.display_name.clone();
 

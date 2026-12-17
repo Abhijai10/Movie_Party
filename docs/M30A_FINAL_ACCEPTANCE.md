@@ -110,11 +110,15 @@ Code fixes made in this closeout:
   the derived `shareable` flag, fixing a false `ContentMismatch` regression
   caught by `generic_source_negotiation`.
 - `src-tauri/src/network/tailscale.rs` + `src-tauri/tests/two_person_acceptance.rs`:
-  `local_readiness` gained the `MOVIE_PARTY_TS_FORCE_UNREADY` seam (consulted
-  only when dev loopback is off) so `s02` can force the offline precondition on
-  a Mac whose Tailscale daemon is running, instead of depending on ambient
-  machine state; the test sets the seam for its offline phase and clears it
-  before the serving phase. No production assertion was weakened.
+  `s02` can force the offline precondition on a Mac whose Tailscale daemon is
+  running, instead of depending on ambient machine state. Isolation follow-up:
+  the seam is no longer an environment variable read by shipping
+  `local_readiness`; it is a `cfg(any(test, debug_assertions))` override
+  (`force_tailscale_readiness_for_test` on the runtime, backed by a test-only
+  slot in `tailscale.rs`), scoped to the runtime that set it and dropped after
+  the preflight answers. A release build carries neither the slot nor the
+  check; the offline and loopback assertions are unchanged. No production
+  assertion was weakened.
 - `src-tauri/src/app_runtime/rendition_switch.rs`,
   `src-tauri/src/media/quality.rs`, `src-tauri/tests/rendition_real_player.rs`,
   and the `src/release` test files: strict Clippy/rustfmt/ESLint cleanup only,
