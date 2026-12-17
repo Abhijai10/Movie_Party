@@ -90,6 +90,11 @@ pub trait LocalPlayer {
     /// Load media from a local file path.
     fn open(&mut self, path: &Path) -> Result<(), PlayerError>;
 
+    /// Remember the position the next surface attach must reload at, before
+    /// any media loads. A switch reopens the player and the attach reloads
+    /// from this snapshot, so the committed playhead has to be set first.
+    fn set_remembered_position(&mut self, _position_ms: u64) {}
+
     /// Begin or resume playback.
     fn play(&mut self) -> Result<(), PlayerError>;
 

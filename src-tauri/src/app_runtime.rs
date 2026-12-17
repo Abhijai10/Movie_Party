@@ -755,6 +755,9 @@ struct RuntimeInner {
     /// same invitation instead of minting a replacement the user never asked for;
     /// storage decides whether it is still live.
     issued_invite: Mutex<Option<crate::app_runtime::friendship::SentInvite>>,
+    /// Serializes rendition commit handlers so a retried commit cannot run a
+    /// second playhead restore while the first is still opening/preflighting.
+    rendition_commit_gate: tokio::sync::Mutex<()>,
     started_at: Instant,
 }
 
@@ -1025,6 +1028,11 @@ struct AppRuntimeState {
     /// [`AppRuntime::projected_host_position_ms`] rather than by clearing
     /// this — a paused room has no advancing canonical position regardless.
     committed_playback: Option<ScheduledPlayback>,
+    /// Bumped whenever a room play, pause or seek commit is applied to the
+    /// local player. A rendition commit that finishes opening after one of
+    /// those landed must follow the room's newer playback state instead of the
+    /// `was_playing` flag captured by its announcement.
+    playback_commit_seq: u64,
     /// Bumped on every committed play operation; carried in PlayCommit so
     /// presentation changes are unambiguous.
     presentation_epoch: u64,
@@ -1404,6 +1412,7 @@ impl AppRuntime {
             inner: Arc::new(RuntimeInner {
                 room_browser_launcher: RwLock::new(None),
                 issued_invite: Mutex::new(None),
+                rendition_commit_gate: tokio::sync::Mutex::new(()),
                 state: Mutex::new(AppRuntimeState {
                     screen: "HOME".to_string(),
                     credentials: None,
@@ -1551,6 +1560,7 @@ impl AppRuntime {
                     recent_corrections: Vec::new(),
                     commit_scheduled_for: None,
                     committed_playback: None,
+                    playback_commit_seq: 0,
                     presentation_epoch: 0,
                     session_generation: 0,
                     chrome_generation: 0,
@@ -4879,6 +4889,7 @@ impl AppRuntime {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .commit_play(&scheduled);
+            state.playback_commit_seq = state.playback_commit_seq.wrapping_add(1);
             // Record the canonical anchor (AUD-01): the position at the
             // commit deadline, from which the canonical position advances.
             state.committed_playback = Some(scheduled);
@@ -4969,6 +4980,7 @@ impl AppRuntime {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .commit_pause(target, PauseCause::Manual);
+            state.playback_commit_seq = state.playback_commit_seq.wrapping_add(1);
             state.sync.position_ms = target;
             let strict_sync_paused = state
                 .sync_coordinator
@@ -5052,6 +5064,7 @@ impl AppRuntime {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .commit_seek(target, resume_after_seek);
+                state.playback_commit_seq = state.playback_commit_seq.wrapping_add(1);
                 state.sync.position_ms = target;
                 state.sync.strict_sync_paused = !resume_after_seek;
                 state.pending_operation_id = None;
@@ -5727,6 +5740,7 @@ impl AppRuntime {
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .commit_play(&scheduled);
+                        state.playback_commit_seq = state.playback_commit_seq.wrapping_add(1);
                         // Record the canonical anchor (AUD-01). A guest's
                         // canonical position advances from this commit's
                         // deadline at 1×; it is not frozen at the target.
@@ -5813,6 +5827,7 @@ impl AppRuntime {
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .commit_pause(target_position_ms, PauseCause::Manual);
+                        state.playback_commit_seq = state.playback_commit_seq.wrapping_add(1);
                         state.sync.position_ms = target_position_ms;
                         let strict_sync_paused = state
                             .sync_coordinator
@@ -5905,6 +5920,7 @@ impl AppRuntime {
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .commit_seek(target_position_ms, resume_after_seek);
+                        state.playback_commit_seq = state.playback_commit_seq.wrapping_add(1);
                         state.sync.position_ms = target_position_ms;
                         state.sync.strict_sync_paused = !resume_after_seek;
                         state.pending_operation_id = None;
@@ -7418,17 +7434,25 @@ impl AppRuntime {
     fn open_host_source(
         state: &mut AppRuntimeState,
         path: &std::path::Path,
+        start_position_ms: u64,
     ) -> Result<(), PlayerError> {
         #[cfg(feature = "mpv")]
         let mut player = MpvPlayer::new();
         #[cfg(not(feature = "mpv"))]
         let mut player = crate::media::player::LibMpvPlayer::new();
         player.open(path)?;
+        // The surface attach reloads the file from the player's remembered
+        // position, so the committed playhead must be on the snapshot BEFORE
+        // the attach or a rendition switch reopens at 0 ms and the later seek
+        // races the reload.
+        player.set_remembered_position(start_position_ms);
         if let Some(surface_handle) = state.native_surface_handle {
             // Cinema keeps its surface across an episode change; the new
             // player must render into the same place or the next episode
             // would play with no picture.
             player.attach_native_surface(surface_handle)?;
+        } else if start_position_ms > 0 {
+            player.seek(start_position_ms)?;
         }
         state.player_snapshot = PlayerSnapshot::from_player(&player);
         state.player = Some(Arc::new(std::sync::Mutex::new(player)));
@@ -9361,7 +9385,8 @@ impl AppRuntime {
             }
             state.media = Some(rendition_manifest.clone());
             state.local_media_path = Some(rendition_path.clone());
-            let outcome = Self::open_host_source(&mut state, &encoded.path);
+            let position_ms = state.sync.position_ms;
+            let outcome = Self::open_host_source(&mut state, &encoded.path, position_ms);
             if outcome.is_ok() {
                 sync_room_snapshot(&mut state);
             }
@@ -9387,7 +9412,27 @@ impl AppRuntime {
             ));
         }
         self.spawn_player_event_loop();
-        self.host_seek(position_ms, was_playing);
+        // Guests restore their playhead from the commit itself; broadcasting
+        // a room-wide seek here would race their fresh libmpv load. Restore
+        // the host locally and resume through the normal play handshake when
+        // the room was playing.
+        {
+            let mut state = self.lock();
+            state
+                .sync_coordinator
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .commit_seek(position_ms, was_playing);
+            state.room_state = if was_playing {
+                RoomState::ReadyCheck
+            } else {
+                RoomState::Paused
+            };
+        }
+        self.restore_local_playhead(position_ms, was_playing, None);
+        if was_playing {
+            let _ = self.host_play();
+        }
         if room_wide {
             // Every guest proved it can read this rendition, so the room moves
             // as one: withdraw the offer (the active file is now the rendition)
@@ -9452,7 +9497,7 @@ impl AppRuntime {
             }
             state.media = manifest;
             state.local_media_path = Some(path.to_string());
-            let outcome = Self::open_host_source(&mut state, &original);
+            let outcome = Self::open_host_source(&mut state, &original, position_ms);
             if outcome.is_ok() {
                 sync_room_snapshot(&mut state);
             }
@@ -10413,10 +10458,14 @@ impl AppRuntime {
     /// Range request for uncached bytes. `leave_party` aborts every owned
     /// task and releases the cache.
     pub async fn guest_fetch_media(&self) -> Result<AppSnapshot, String> {
-        self.guest_prepare_media(false).await
+        self.guest_prepare_media(false, 0).await
     }
 
-    async fn guest_prepare_media(&self, preload: bool) -> Result<AppSnapshot, String> {
+    async fn guest_prepare_media(
+        &self,
+        preload: bool,
+        start_position_ms: u64,
+    ) -> Result<AppSnapshot, String> {
         use crate::media::cache::SparseCache;
         use crate::media::manifest::MediaManifest;
         use crate::media::stream::range_server::{start_range_server, RangeServerConfig};
@@ -10568,6 +10617,7 @@ impl AppRuntime {
                         state.local_participant.media_ready = false;
                         Self::set_player_error(&mut state, Self::media_load_error_message(&e));
                     } else {
+                        player.set_remembered_position(start_position_ms);
                         // Cinema keeps its surface across an episode change; a
                         // new player without it decodes no frames and stalls at
                         // 0 ms (MP-098).
@@ -10578,6 +10628,8 @@ impl AppRuntime {
                                     Self::media_command_error_message(&e),
                                 );
                             }
+                        } else if start_position_ms > 0 {
+                            let _ = player.seek(start_position_ms);
                         }
                         state.player_snapshot = PlayerSnapshot::from_player(&player);
                     }
@@ -10590,6 +10642,7 @@ impl AppRuntime {
                         state.local_participant.media_ready = false;
                         Self::set_player_error(&mut state, Self::media_load_error_message(&e));
                     } else {
+                        player.set_remembered_position(start_position_ms);
                         // Cinema keeps its surface across an episode change; a
                         // new player without it decodes no frames and stalls at
                         // 0 ms (MP-098).
@@ -10600,6 +10653,8 @@ impl AppRuntime {
                                     Self::media_command_error_message(&e),
                                 );
                             }
+                        } else if start_position_ms > 0 {
+                            let _ = player.seek(start_position_ms);
                         }
                         state.player_snapshot = PlayerSnapshot::from_player(&player);
                     }
@@ -10916,6 +10971,16 @@ impl AppRuntime {
         self.lock().client.clone()
     }
 
+    /// Test-only identity of the live player handle, so a reconnect can prove
+    /// it reconciled in place instead of replacing/reloading the player.
+    #[doc(hidden)]
+    pub fn player_handle_for_test(&self) -> Option<usize> {
+        self.lock()
+            .player
+            .as_ref()
+            .map(|player| Arc::as_ptr(player) as *const () as usize)
+    }
+
     /// Test-only hook to drive the missed-heartbeat disconnect path (the
     /// exact transition the heartbeat worker makes) without a live QUIC
     /// transport.
@@ -11070,7 +11135,7 @@ impl crate::scheduling::preload::PreloadExecutor for AppRuntimePreloadExecutor {
             // Real preload preparation for the scheduled session: fetch the
             // manifest, open the sparse cache, start the demand-driven range
             // server and transfer worker so bytes are ready by show time.
-            let _ = runtime.guest_prepare_media(true).await;
+            let _ = runtime.guest_prepare_media(true, 0).await;
             let _ = schedule;
         });
         // Record which schedule owns the running worker, so deleting or

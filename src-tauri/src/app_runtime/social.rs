@@ -799,7 +799,7 @@ impl AppRuntime {
             // M19A follow-up: the host plays its own copy of the new episode.
             // The transition already closed the old player, so without this the
             // room could never pass its own readiness gate.
-            if let Err(error) = Self::open_host_source(&mut state, &media_path) {
+            if let Err(error) = Self::open_host_source(&mut state, &media_path, 0) {
                 state.local_participant.media_ready = false;
                 Self::set_player_diagnostic_error(
                     &mut state,
@@ -909,7 +909,7 @@ impl AppRuntime {
             return;
         };
         self.end_session_for_episode_transition();
-        match self.guest_prepare_media(true).await {
+        match self.guest_prepare_media(true, 0).await {
             Ok(_) => {
                 // Readiness is only ever claimed from genuinely usable media:
                 // `set_ready` recomputes it from the live player and manifest

@@ -189,8 +189,12 @@ impl RoomPlayback {
     /// The handle is the same one the app uses for rendering, volume and
     /// diagnostics; only command issuance moves behind the contract.
     pub fn install_native(&mut self, player: Arc<Mutex<dyn LocalPlayer + Send + Sync>>) {
-        if self.route == Some(PlaybackRoute::Native) && self.backend.is_some() {
-            return;
+        if self.route == Some(PlaybackRoute::Native) {
+            if let Some(PlaybackBackend::Native(adapter)) = self.backend.as_ref() {
+                if adapter.shares_player(&player) {
+                    return;
+                }
+            }
         }
         let adapter = PlaybackBackend::Native(super::adapter::LibMpvAdapter::new(
             SharedPlayerHandle(player),
@@ -546,6 +550,33 @@ mod tests {
                 "pause".to_string(),
                 "seek:42000".to_string()
             ]
+        );
+    }
+
+    #[test]
+    fn installing_a_replacement_native_player_rebinds_commands_to_it() {
+        let (first, first_calls) = recording_handle(false);
+        let (second, second_calls) = recording_handle(false);
+        let mut playback = RoomPlayback::new();
+        playback.set_media(MediaId::new("room-1"));
+        playback.install_native(first);
+
+        playback.install_native(second);
+        assert_eq!(
+            playback.dispatch(PlaybackCommand::Play),
+            Ok(CommandOutcome::Applied)
+        );
+        assert_eq!(
+            playback.dispatch(PlaybackCommand::Seek { position_ms: 1_300 }),
+            Ok(CommandOutcome::Applied)
+        );
+        assert!(
+            first_calls.lock().unwrap().is_empty(),
+            "the replaced player must not receive new commands"
+        );
+        assert_eq!(
+            *second_calls.lock().unwrap(),
+            vec!["play".to_string(), "seek:1300".to_string()]
         );
     }
 

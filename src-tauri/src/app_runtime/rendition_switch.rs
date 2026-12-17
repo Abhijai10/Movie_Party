@@ -520,12 +520,14 @@ impl AppRuntime {
         position_ms: u64,
         was_playing: bool,
     ) {
-        let (prepared, generation, current) = {
+        let _commit_serial = self.inner.rendition_commit_gate.lock().await;
+        let (prepared, generation, current, observed_commit_seq) = {
             let state = self.lock();
             (
                 state.prepared_rendition.clone(),
                 state.session_generation,
                 state.media.as_ref().map(|media| media.media_id.clone()),
+                state.playback_commit_seq,
             )
         };
         if current.as_deref() == Some(media_id.as_str()) {
@@ -537,7 +539,7 @@ impl AppRuntime {
             let replay = self.applied_switch_matches(&generation, &media_id, &switch_id);
             self.record_applied_switch(&generation, &media_id, &switch_id);
             if !replay {
-                self.restore_local_playhead(position_ms, was_playing);
+                self.restore_local_playhead(position_ms, was_playing, Some(observed_commit_seq));
             }
             self.acknowledge_rendition_commit(&switch_id, &media_id)
                 .await;
@@ -571,7 +573,7 @@ impl AppRuntime {
         // guest load path fetches exactly the committed rendition. Real
         // readiness is proven after open, before this seat is called
         // playback-ready or acknowledges the commit (M28A §4).
-        match self.guest_prepare_media(false).await {
+        match self.guest_prepare_media(false, position_ms).await {
             Ok(_) => {
                 let unchanged = {
                     let mut state = self.lock();
@@ -598,6 +600,7 @@ impl AppRuntime {
                             generation,
                             position_ms,
                             was_playing,
+                            observed_commit_seq,
                         )
                         .await;
                         let mut state = self.lock();
@@ -613,7 +616,7 @@ impl AppRuntime {
                     return;
                 }
                 self.record_applied_switch(&generation, &media_id, &switch_id);
-                self.restore_local_playhead(position_ms, was_playing);
+                self.restore_local_playhead(position_ms, was_playing, Some(observed_commit_seq));
                 self.acknowledge_rendition_commit(&switch_id, &media_id)
                     .await;
             }
@@ -623,6 +626,7 @@ impl AppRuntime {
                     generation,
                     position_ms,
                     was_playing,
+                    observed_commit_seq,
                 )
                 .await;
                 let mut state = self.lock();
@@ -684,6 +688,7 @@ impl AppRuntime {
         generation: u64,
         position_ms: u64,
         was_playing: bool,
+        observed_commit_seq: u64,
     ) {
         use crate::media::cache::SparseCache;
         use crate::media::stream::range_server::{
@@ -785,7 +790,7 @@ impl AppRuntime {
                 }
             }
         }
-        self.restore_local_playhead(position_ms, was_playing);
+        self.restore_local_playhead(position_ms, was_playing, Some(observed_commit_seq));
     }
 
     /// Whether this seat already applied the named switch (M28A §1).
@@ -906,7 +911,7 @@ impl AppRuntime {
                 return Err(reason);
             }
         };
-        let (current_media, current_id, generation, position_ms, was_playing) = {
+        let (current_media, current_id, generation, position_ms, was_playing, observed_commit_seq) = {
             let state = self.lock();
             (
                 state.media.clone(),
@@ -914,6 +919,7 @@ impl AppRuntime {
                 state.session_generation,
                 state.sync.position_ms,
                 !state.sync.strict_sync_paused,
+                state.playback_commit_seq,
             )
         };
         if current_id.as_deref() == Some(manifest.media_id.as_str()) {
@@ -931,7 +937,7 @@ impl AppRuntime {
         // The room moved on without this seat. Bring up the canonical served
         // media; if that fails keep the original manifest named and post the
         // explicit recoverable failure instead of silently diverging.
-        match self.guest_prepare_media(false).await {
+        match self.guest_prepare_media(false, position_ms).await {
             Ok(_) => {
                 let on_canonical = {
                     let state = self.lock();
@@ -952,7 +958,7 @@ impl AppRuntime {
                         "{FAILURE_RECONCILE_FAILED} generation changed during recovery"
                     ));
                 }
-                self.restore_local_playhead(position_ms, was_playing);
+                self.restore_local_playhead(position_ms, was_playing, Some(observed_commit_seq));
                 let mut state = self.lock();
                 if state
                     .error
@@ -976,15 +982,53 @@ impl AppRuntime {
         }
     }
 
-    fn restore_local_playhead(&self, position_ms: u64, was_playing: bool) {
+    pub(super) fn restore_local_playhead(
+        &self,
+        position_ms: u64,
+        was_playing: bool,
+        observed_commit_seq: Option<u64>,
+    ) {
         let mut state = self.lock();
-        state.sync.position_ms = position_ms;
-        state.player_snapshot.position_ms = position_ms;
-        state.sync.strict_sync_paused = !was_playing;
-        Self::dispatch_player_seek(&mut state, position_ms);
-        if was_playing {
-            Self::dispatch_player_play(&mut state);
+        // A room play, pause or seek may commit while this seat opens and
+        // preflights the new rendition. The announcement's `was_playing` and
+        // `position_ms` are then stale; follow the room's newer state instead
+        // of pausing or seeking a room that has already moved on.
+        let room_moved = observed_commit_seq.is_some_and(|seq| state.playback_commit_seq != seq);
+        let (target_position, resume) = if room_moved {
+            let canonical =
+                Self::projected_host_position_ms(&state).unwrap_or(state.sync.position_ms);
+            (
+                canonical,
+                state.room_state == crate::sync::state_machine::RoomState::Playing,
+            )
         } else {
+            (position_ms, was_playing)
+        };
+        // Preflight seeks and plays the opened media, so read the live player
+        // snapshot rather than the last polled one before deciding whether the
+        // playhead still needs restoring. A seek while the file is still
+        // loading is refused by libmpv as MP-MEDIA-003.
+        let live = state.player.as_ref().map(|player| {
+            let guard = player
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            super::PlayerSnapshot::from_player(&*guard)
+        });
+        if let Some(live) = live {
+            state.player_snapshot = live;
+        }
+        let settled = state.player_snapshot.position_ms.abs_diff(target_position) <= 100;
+        let currently_playing = state.player_snapshot.state == "Playing";
+        let currently_paused = state.player_snapshot.state == "Paused";
+        state.sync.position_ms = target_position;
+        state.player_snapshot.position_ms = target_position;
+        state.sync.strict_sync_paused = !resume;
+        if !settled {
+            Self::dispatch_player_seek(&mut state, target_position);
+        }
+        if resume && !currently_playing {
+            Self::dispatch_player_play(&mut state);
+        } else if !resume && !currently_paused {
             Self::dispatch_player_pause(&mut state);
         }
         sync_room_snapshot(&mut state);
@@ -1083,7 +1127,7 @@ mod tests {
             state.room_state = RoomState::Playing;
             state.sync.position_ms = 3_000;
         }
-        runtime.restore_local_playhead(42_750, true);
+        runtime.restore_local_playhead(42_750, true, None);
         let control = control.lock().unwrap();
         assert_eq!(
             control.seeks,
@@ -1103,7 +1147,7 @@ mod tests {
     fn commit_restores_a_paused_playhead_without_playing() {
         let (runtime, control) = runtime_with_player();
         runtime.lock().room_state = RoomState::Playing;
-        runtime.restore_local_playhead(8_400, false);
+        runtime.restore_local_playhead(8_400, false, None);
         let control = control.lock().unwrap();
         assert_eq!(control.seeks, vec![8_400]);
         assert_eq!(control.plays, 0);
@@ -1113,6 +1157,32 @@ mod tests {
         );
         drop(control);
         assert!(runtime.lock().sync.strict_sync_paused);
+    }
+
+    #[test]
+    fn a_room_commit_during_the_switch_wins_over_the_stale_announcement() {
+        let (runtime, control) = runtime_with_player();
+        {
+            let mut state = runtime.lock();
+            // The rendition commit began while the room was playing (seq 4).
+            // A PauseCommit landed while it was still opening the new media.
+            state.room_state = RoomState::Paused;
+            state.sync.position_ms = 6_200;
+            state.playback_commit_seq = 5;
+        }
+        runtime.restore_local_playhead(1_000, true, Some(4));
+        let control = control.lock().unwrap();
+        assert_eq!(
+            control.seeks,
+            vec![6_200],
+            "the restore follows the room's newer pause position, not the stale announcement"
+        );
+        assert_eq!(control.plays, 0);
+        assert_eq!(control.pauses, 1);
+        drop(control);
+        let state = runtime.lock();
+        assert_eq!(state.sync.position_ms, 6_200);
+        assert!(state.sync.strict_sync_paused);
     }
 
     #[test]

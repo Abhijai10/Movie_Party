@@ -152,6 +152,12 @@ impl<P: LocalPlayer> LibMpvAdapter<P> {
     }
 }
 
+impl LibMpvAdapter<SharedPlayerHandle> {
+    pub fn shares_player(&self, player: &Arc<Mutex<dyn LocalPlayer + Send + Sync>>) -> bool {
+        Arc::ptr_eq(&self.player.0, player)
+    }
+}
+
 impl<P: LocalPlayer> PlaybackAdapter for LibMpvAdapter<P> {
     fn kind(&self) -> AdapterKind {
         AdapterKind::NativeLibmpv

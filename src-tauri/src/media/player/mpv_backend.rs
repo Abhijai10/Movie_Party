@@ -480,6 +480,17 @@ impl MpvPlayer {
         let c_path = CString::new(path_str).map_err(|_| PlayerError::LoadFailed {
             reason: "path contains null byte".to_string(),
         })?;
+        // A remembered position set before a reload must be applied by mpv
+        // itself (`start` option): a separate `seek` command races the demuxer
+        // while the file is still loading, and ranged/network sources fail it.
+        if self.snapshot.position_ms > 0 {
+            let start_name = CString::new("start").unwrap();
+            let start_value =
+                CString::new(format!("{:.3}", self.snapshot.position_ms as f64 / 1_000.0)).unwrap();
+            unsafe {
+                (fns.mpv_set_property_string)(handle, start_name.as_ptr(), start_value.as_ptr());
+            }
+        }
         let pause_true: i32 = 1;
         let pause_name = CString::new("pause").unwrap();
         unsafe {
@@ -585,6 +596,10 @@ impl Drop for MpvPlayer {
 }
 
 impl LocalPlayer for MpvPlayer {
+    fn set_remembered_position(&mut self, position_ms: u64) {
+        self.snapshot.position_ms = position_ms;
+    }
+
     fn open(&mut self, path: &Path) -> Result<(), PlayerError> {
         if self.unavailable {
             return Err(PlayerError::LibMpvUnavailable);
@@ -756,6 +771,17 @@ impl LocalPlayer for MpvPlayer {
                         snap.position_ms = duration;
                     }
                 }
+                // A freshly reopened player loads with mpv's own pause flag
+                // set, but its snapshot still reports Ready. Read the flag so
+                // callers (playback readiness, resume protocol) see the true
+                // paused state instead of a permanently Ready player.
+                if snap.state == PlayerState::Ready {
+                    match mpv_get_flag(handle, fns, "pause") {
+                        Some(true) => snap.state = PlayerState::Paused,
+                        Some(false) => snap.state = PlayerState::Playing,
+                        None => {}
+                    }
+                }
             }
         }
         snap
@@ -893,9 +919,6 @@ impl LocalPlayer for MpvPlayer {
         self.render_buf.resize(empty_stride * self.render_h, 0);
         if self.loaded_path.is_some() {
             self.load_current_media()?;
-            if desired.position_ms > 0 {
-                self.seek(desired.position_ms)?;
-            }
             if desired.state == PlayerState::Playing {
                 self.play()?;
             }
