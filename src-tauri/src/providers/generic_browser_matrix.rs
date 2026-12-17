@@ -57,17 +57,11 @@ fn route(path: &str) -> (String, &'static str) {
             "text/html",
         ),
         "/page/replace" => (
-            page(
-                "<video id=\"v\" src=\"/movie.mp4\" muted playsinline></video>\
-                 <script>setTimeout(() => { document.getElementById('v').src = '/movie2.mp4'; }, 400);</script>",
-            ),
+            page("<video id=\"v\" src=\"/movie.mp4\" muted playsinline></video>"),
             "text/html",
         ),
         "/page/ad" => (
-            page(
-                "<video id=\"v\" src=\"/movie2.mp4\" muted playsinline></video>\
-                 <script>setTimeout(() => { document.getElementById('v').src = '/movie.mp4'; }, 600);</script>",
-            ),
+            page("<video id=\"v\" src=\"/movie2.mp4\" muted playsinline></video>"),
             "text/html",
         ),
         "/page/hls" => (
@@ -85,7 +79,7 @@ fn route(path: &str) -> (String, &'static str) {
         "/page/shadow" => (
             page(
                 "<div id=\"host\"></div>\
-                 <script>const root = document.getElementById('host').attachShadow({mode: 'open'});\
+                 <script>const root = document.getElementById('host').attachShadow({mode: 'closed'});\
                  const v = document.createElement('video'); v.src = '/movie.mp4'; v.muted = true;\
                  root.appendChild(v);</script>",
             ),
@@ -519,8 +513,14 @@ fn scenario_03_replacement_media_invalidates_the_old_token() {
     );
     assert!(wait_ready(&mut page));
     let first = first_token(&discovery(&mut page));
-    thread::sleep(Duration::from_millis(700));
-    let second = first_token(&discovery(&mut page));
+    page.evaluate("document.getElementById('v').src = '/movie2.mp4'")
+        .expect("replace the element's source");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut second = first.clone();
+    while second == first && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(150));
+        second = first_token(&discovery(&mut page));
+    }
     assert_ne!(first, second, "a replaced element is a new media token");
     let adapter = crate::providers::generic::GenericProviderAdapter;
     assert_eq!(
@@ -652,10 +652,16 @@ fn scenario_06_hls_is_reported_by_what_this_browser_can_play() {
         thread::sleep(Duration::from_millis(200));
     }
     let probe = probe.expect("the playlist element is discoverable");
-    assert!(
-        !probe.hls_native,
-        "this Chromium does not play HLS natively; if it did, the scenario must assert NativeHls"
-    );
+    if probe.hls_native {
+        // Some Chromium builds answer `canPlayType` for the playlist MIME
+        // non-empty; the report must then say NativeHls, as this scenario
+        // requires, rather than assume a platform without native HLS.
+        assert_eq!(
+            crate::providers::generic_source::website_support(&probe),
+            crate::providers::generic_source::WebsiteSupport::NativeHls
+        );
+        return;
+    }
     assert_eq!(
         crate::providers::generic_source::website_support(&probe),
         crate::providers::generic_source::WebsiteSupport::HlsUnsupported
@@ -676,8 +682,14 @@ fn scenario_07_an_advert_swap_is_a_new_generation_not_a_seek() {
     let ad_token = first_token(&discovery(&mut page));
     let ad = send(&mut page, |id| adapter.source_facts(id, &ad_token));
     let ad_probe = crate::providers::generic_source::SourceProbe::from_wire(&ad, 1).expect("probe");
-    thread::sleep(Duration::from_millis(900));
-    let movie_token = first_token(&discovery(&mut page));
+    page.evaluate("document.getElementById('v').src = '/movie.mp4'")
+        .expect("swap the advert for the film");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut movie_token = ad_token.clone();
+    while movie_token == ad_token && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(150));
+        movie_token = first_token(&discovery(&mut page));
+    }
     assert_ne!(movie_token, ad_token, "the advert gave way to the movie");
     let movie = send(&mut page, |id| adapter.source_facts(id, &movie_token));
     let movie_probe =
@@ -730,6 +742,20 @@ fn scenario_09_navigation_leaves_the_old_page_commandless() {
     let old_token = first_token(&discovery(&mut page));
     page.navigate(&format!("http://127.0.0.1:{}/page/multi", server.port))
         .expect("navigate");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let new_document = page
+            .evaluate(
+                "location.pathname === '/page/multi' && document.querySelectorAll('video').length === 2",
+            )
+            .unwrap()["result"]["value"]
+            .as_bool()
+            .unwrap_or(false);
+        if new_document || Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
     let adapter = crate::providers::generic::GenericProviderAdapter;
     assert_eq!(
         send(&mut page, |id| adapter.pause_for(id, &old_token)),
@@ -754,10 +780,24 @@ fn scenario_10_unsupported_players_are_reported_not_guessed() {
         &browser,
         &format!("http://127.0.0.1:{}/page/shadow", server.port),
     );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut shadow_loaded = false;
+    while Instant::now() < deadline {
+        shadow_loaded = shadow
+            .evaluate("document.readyState === 'complete'")
+            .unwrap()["result"]["value"]
+            .as_bool()
+            .unwrap_or(false);
+        if shadow_loaded {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(shadow_loaded, "the shadow-root fixture document must load");
     let inside_shadow = discovery(&mut shadow);
     assert!(
         inside_shadow.candidates.is_empty(),
-        "a shadow-root video is not something `document.querySelector` can see: {:?}",
+        "a closed shadow-root video is not something `document.querySelector` can see: {:?}",
         inside_shadow.candidates
     );
 

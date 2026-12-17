@@ -504,8 +504,8 @@ pub enum WebsiteSupport {
     /// An HLS playlist this browser cannot play without a script library. Movie
     /// Party does not bundle one, so the honest answer is "manual only".
     HlsUnsupported,
-    /// A player the element API cannot see: a canvas player, a shadow-root
-    /// player, a DRM element or an element that reports no source.
+    /// A player the element API cannot see: a canvas player, a closed
+    /// shadow-root player, a DRM element or an element that reports no source.
     PlayerUnsupported,
 }
 

@@ -661,9 +661,12 @@ fn discovery_script() -> String {
       for (const element of root.querySelectorAll('video,audio')) {{
         if (out.length >= LIMIT) return;
         let token = element.getAttribute(ATTR) || '';
-        if (!token.startsWith('mp:' + path + ':')) {{
+        const source = String(element.getAttribute('src') || element.currentSrc || element.src || '');
+        if (!token.startsWith('mp:' + path + ':')
+            || element.getAttribute(ATTR + '-src') !== source) {{
           token = 'mp:' + path + ':' + nextSuffix();
           element.setAttribute(ATTR, token);
+          element.setAttribute(ATTR + '-src', source);
         }}
         const rect = element.getBoundingClientRect();
         const style = window.getComputedStyle(element);
@@ -1090,6 +1093,16 @@ mod tests {
         assert!(script.contains("hasSource: !!(element.currentSrc"));
         assert!(!script.contains("src: element"));
         assert!(script.contains("candidates: out"));
+    }
+
+    #[test]
+    fn discovery_script_rebinds_the_token_when_the_media_source_changes() {
+        let script = discovery_script();
+        assert!(script.contains("element.getAttribute(ATTR + '-src') !== source"));
+        assert!(script.contains("element.setAttribute(ATTR + '-src', source)"));
+        // The stamped source is what the page asked to play, so a same-element
+        // swap to an advert cannot keep an earlier approval alive.
+        assert!(script.contains("element.getAttribute('src') || element.currentSrc"));
     }
 
     #[test]
