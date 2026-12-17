@@ -1,6 +1,7 @@
 // Isolated UI fixture with mocked IPC; never launches Chrome or joins a room.
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
+import { MotionProvider } from "../components/mp/MotionProvider";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import type {
   AppSnapshot,
@@ -478,4 +479,4 @@ function Fixture() {
 }
 const root = document.getElementById("root");
 if (!root) throw new Error("Missing fixture root");
-createRoot(root).render(<Fixture />);
+createRoot(root).render(<MotionProvider><Fixture /></MotionProvider>);

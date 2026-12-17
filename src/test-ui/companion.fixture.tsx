@@ -6,6 +6,7 @@
 // which is the state the M7A work added, so the browser line and the Safari
 // guidance can be looked at at phone and desktop widths.
 import { createRoot } from "react-dom/client";
+import { MotionProvider } from "../components/mp/MotionProvider";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { CompanionSettings } from "../views/CompanionSettings";
 import type { CompanionStatus } from "../backend/appRuntime";
@@ -43,8 +44,10 @@ mockIPC((command) => {
 const rootElement = document.getElementById("root");
 if (!rootElement) throw new Error("companion fixture: no #root element");
 createRoot(rootElement).render(
-  <main style={{ padding: "24px", maxWidth: "720px" }}>
-    <h1>Companion</h1>
-    <CompanionSettings />
-  </main>,
+  <MotionProvider>
+    <main style={{ padding: "24px", maxWidth: "720px" }}>
+      <h1>Companion</h1>
+      <CompanionSettings />
+    </main>
+  </MotionProvider>,
 );

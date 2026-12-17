@@ -1,4 +1,4 @@
-import { AnimatePresence, motion } from "framer-motion";
+import { AnimatePresence, m } from "framer-motion";
 import { useEffect, useRef } from "react";
 import {
   bubbleMotion,
@@ -75,7 +75,7 @@ export function ChatBubbles({
     >
       <AnimatePresence initial={false}>
         {queue.bubbles.map((bubble) => (
-          <motion.div
+          <m.div
             key={bubble.id}
             initial={motionMode === "float" ? { opacity: 0, y: 12 } : { opacity: 0 }}
             animate={{ opacity: 1, y: 0 }}
@@ -85,7 +85,7 @@ export function ChatBubbles({
           >
             <span>{bubble.sender}</span>
             {bubble.body}
-          </motion.div>
+          </m.div>
         ))}
       </AnimatePresence>
     </div>

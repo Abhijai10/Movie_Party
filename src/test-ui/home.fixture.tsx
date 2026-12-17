@@ -1,5 +1,6 @@
 // Test-only harness for the home preview. Never imported by production.
 import { createRoot } from "react-dom/client";
+import { MotionProvider } from "../components/mp/MotionProvider";
 import { useState, type JSX } from "react";
 import { HomeView } from "../views/HomeView";
 import type { ResumeView, StoredSchedule } from "../backend/appRuntime";
@@ -94,4 +95,9 @@ function Fixture(): JSX.Element {
 }
 
 const rootElement = document.getElementById("root");
-if (rootElement) createRoot(rootElement).render(<Fixture />);
+if (rootElement)
+  createRoot(rootElement).render(
+    <MotionProvider>
+      <Fixture />
+    </MotionProvider>,
+  );

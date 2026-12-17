@@ -1,5 +1,6 @@
 // Test-only IPC fixture. Never imported by the production entry point.
 import { createRoot } from "react-dom/client";
+import { MotionProvider } from "../components/mp/MotionProvider";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { useState } from "react";
 import { CreatePartyView } from "../views/CreatePartyView";
@@ -177,4 +178,8 @@ function Fixture() {
 }
 const root = document.getElementById("root");
 if (!root) throw new Error("Missing fixture root");
-createRoot(root).render(<Fixture />);
+createRoot(root).render(
+  <MotionProvider>
+    <Fixture />
+  </MotionProvider>,
+);

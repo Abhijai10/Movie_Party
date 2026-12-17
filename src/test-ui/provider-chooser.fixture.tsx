@@ -2,6 +2,7 @@
 // panel can be inspected (and screenshotted) without driving the whole app.
 // Not imported by the production entry point.
 import { createRoot } from "react-dom/client";
+import { MotionProvider } from "../components/mp/MotionProvider";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { ProviderContentChooser } from "../views/ProviderContentChooser";
 import type { ProviderCapability } from "../backend/appRuntime";
@@ -75,4 +76,8 @@ function Fixture() {
 
 const root = document.getElementById("root");
 if (!root) throw new Error("Missing fixture root");
-createRoot(root).render(<Fixture />);
+createRoot(root).render(
+  <MotionProvider>
+    <Fixture />
+  </MotionProvider>,
+);

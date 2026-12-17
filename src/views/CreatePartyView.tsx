@@ -1,4 +1,4 @@
-import { AnimatePresence, motion } from "framer-motion";
+import { AnimatePresence, m } from "framer-motion";
 import {
   AlertCircle,
   ArrowLeft,
@@ -224,7 +224,7 @@ export function CreatePartyView({
       <main
         className={`create-main relative z-10 max-w-[1300px] mx-auto px-12 mt-10 grid grid-cols-12 gap-10 h-[calc(100vh-130px)] ${selected === "stream" ? "provider-create-layout" : ""}`}
       >
-        <motion.section
+        <m.section
           initial={{ opacity: 0, y: 20 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.7, ease: "easeOut" }}
@@ -318,9 +318,9 @@ export function CreatePartyView({
               </span>
             </div>
           )}
-        </motion.section>
+        </m.section>
 
-        <motion.section
+        <m.section
           initial={{ opacity: 0, y: 20 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.7, ease: "easeOut", delay: 0.15 }}
@@ -332,7 +332,7 @@ export function CreatePartyView({
 
           <AnimatePresence mode="wait">
             {selected === "local" && (
-              <motion.div
+              <m.div
                 key="local"
                 initial={{ opacity: 0, y: 10 }}
                 animate={{ opacity: 1, y: 0 }}
@@ -463,7 +463,7 @@ export function CreatePartyView({
                     data-testid="local-path-input"
                   />
                 </div>
-              </motion.div>
+              </m.div>
             )}
 
             {selected === "stream" && (
@@ -479,7 +479,7 @@ export function CreatePartyView({
             )}
 
             {selected === "link" && (
-              <motion.div
+              <m.div
                 key="link"
                 initial={{ opacity: 0, y: 10 }}
                 animate={{ opacity: 1, y: 0 }}
@@ -508,14 +508,14 @@ export function CreatePartyView({
                     player; Chromium HLS without a page player stays manual.
                   </p>
                 </div>
-              </motion.div>
+              </m.div>
             )}
           </AnimatePresence>
 
           {selected !== "stream" && (
             <>
               {preparing ? (
-                <motion.div
+                <m.div
                   initial={{ opacity: 0, y: 8 }}
                   animate={{ opacity: 1, y: 0 }}
                   className="mt-6 rounded-2xl p-5"
@@ -577,7 +577,7 @@ export function CreatePartyView({
                       </CinemaButton>
                     </div>
                   </div>
-                </motion.div>
+                </m.div>
               ) : (
                 <div className="mt-6 flex items-center justify-between">
                   <span className="text-[11px] tracking-[0.24em] uppercase text-white/40">
@@ -595,7 +595,7 @@ export function CreatePartyView({
               )}
             </>
           )}
-        </motion.section>
+        </m.section>
       </main>
     </div>
   );

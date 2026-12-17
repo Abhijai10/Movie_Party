@@ -7,6 +7,7 @@
 // has lost playback control — so the code, the QR, the permission toggles and
 // the removal button can be looked at at phone and desktop widths.
 import { createRoot } from "react-dom/client";
+import { MotionProvider } from "../components/mp/MotionProvider";
 import { mockIPC } from "@tauri-apps/api/mocks";
 import { MobileCompanionSettings } from "../views/MobileCompanionSettings";
 import type { MobileStatus } from "../backend/appRuntime";
@@ -87,8 +88,10 @@ mockIPC((command, payload) => {
 const rootElement = document.getElementById("root");
 if (!rootElement) throw new Error("mobile fixture: no #root element");
 createRoot(rootElement).render(
-  <main style={{ padding: "24px", maxWidth: "760px", overflowY: "auto", height: "100%" }}>
-    <h1>Settings</h1>
-    <MobileCompanionSettings />
-  </main>,
+  <MotionProvider>
+    <main style={{ padding: "24px", maxWidth: "760px", overflowY: "auto", height: "100%" }}>
+      <h1>Settings</h1>
+      <MobileCompanionSettings />
+    </main>
+  </MotionProvider>,
 );

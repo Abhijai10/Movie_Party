@@ -1,4 +1,4 @@
-import { AnimatePresence, motion } from "framer-motion";
+import { AnimatePresence, m } from "framer-motion";
 import { MessageCircle, Send, X } from "lucide-react";
 import {
   useRef,
@@ -39,7 +39,7 @@ export function ChatCompose({
 }: ChatComposeProps) {
   return (
     <AnimatePresence>
-      <motion.form
+      <m.form
         key="chat-compose"
         initial={{ opacity: 0, y: 16, x: "-50%" }}
         animate={{ opacity: 1, y: 0, x: "-50%" }}
@@ -79,7 +79,7 @@ export function ChatCompose({
         <small className="sr-only">
           {isDraftTooLong ? "Message is over 2000 bytes." : "Enter sends. Esc closes."}
         </small>
-      </motion.form>
+      </m.form>
     </AnimatePresence>
   );
 }
@@ -149,7 +149,7 @@ export function ChatHistoryCard({ snapshot, onClose }: ChatHistoryCardProps) {
 
   return (
     <AnimatePresence>
-      <motion.div
+      <m.div
         key="chat-history"
         initial={{ opacity: 0, x: 24 }}
         animate={{ opacity: 1, x: 0 }}
@@ -212,7 +212,7 @@ export function ChatHistoryCard({ snapshot, onClose }: ChatHistoryCardProps) {
             )}
           </div>
         </div>
-      </motion.div>
+      </m.div>
     </AnimatePresence>
   );
 }

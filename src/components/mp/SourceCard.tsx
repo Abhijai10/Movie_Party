@@ -1,4 +1,4 @@
-import { motion } from "framer-motion";
+import { m } from "framer-motion";
 
 type SourceCardProps = {
   icon: React.ComponentType<{ className?: string; strokeWidth?: number }>;
@@ -18,7 +18,7 @@ export function SourceCard({
   testId,
 }: SourceCardProps) {
   return (
-    <motion.button
+    <m.button
       type="button"
       onClick={onClick}
       whileHover={{ y: -4 }}
@@ -65,7 +65,7 @@ export function SourceCard({
       {active && (
         <div className="absolute top-4 right-4 w-2 h-2 rounded-full bg-[#34D399] status-dot" />
       )}
-    </motion.button>
+    </m.button>
   );
 }
 

@@ -6,6 +6,7 @@
 // the real controls at phone and desktop widths.
 
 import { createRoot } from "react-dom/client";
+import { MotionProvider } from "../components/mp/MotionProvider";
 import { mockIPC } from "@tauri-apps/api/mocks";
 
 import type { PlaybackAdvancedSnapshot } from "../backend/appRuntime";
@@ -153,10 +154,12 @@ const rootElement = document.getElementById("root");
 if (!rootElement) throw new Error("MP-TEST-002: missing #root element");
 
 createRoot(rootElement).render(
-  <main className="min-h-screen bg-[#07080c] p-6 text-white">
-    <h1 className="mb-4 text-lg text-white/90">Settings › Playback</h1>
-    <div className="mx-auto max-w-2xl">
-      <PlaybackPersonalizationPanel />
-    </div>
-  </main>,
+  <MotionProvider>
+    <main className="min-h-screen bg-[#07080c] p-6 text-white">
+      <h1 className="mb-4 text-lg text-white/90">Settings › Playback</h1>
+      <div className="mx-auto max-w-2xl">
+        <PlaybackPersonalizationPanel />
+      </div>
+    </main>
+  </MotionProvider>,
 );

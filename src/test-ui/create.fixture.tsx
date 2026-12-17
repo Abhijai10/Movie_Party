@@ -3,6 +3,7 @@
 // the keyboard-reachable file picker can be inspected in a browser.
 // Not imported by the production entry point.
 import { createRoot } from "react-dom/client";
+import { MotionProvider } from "../components/mp/MotionProvider";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { useState } from "react";
 import { CreatePartyView, type ProviderStatus } from "../views/CreatePartyView";
@@ -53,4 +54,4 @@ function Fixture() {
 }
 
 const rootElement = document.getElementById("root");
-if (rootElement) createRoot(rootElement).render(<Fixture />);
+if (rootElement) createRoot(rootElement).render(<MotionProvider><Fixture /></MotionProvider>);

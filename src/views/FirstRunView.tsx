@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { motion } from "framer-motion";
+import { m } from "framer-motion";
 import { Check, CircleDashed, X } from "lucide-react";
 import { CinemaButton } from "../components/mp/CinemaButton";
 import { SilkBackground } from "../components/mp/SilkBackground";
@@ -72,7 +72,7 @@ export function FirstRunView({ onContinue }: FirstRunViewProps) {
     <div className="relative w-screen h-screen overflow-hidden" data-testid="first-run">
       <SilkBackground />
       <main className="relative z-10 h-full flex items-center justify-center px-12">
-        <motion.section
+        <m.section
           initial={{ opacity: 0, y: 18 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.7, ease: [0.22, 1, 0.36, 1] }}
@@ -132,7 +132,7 @@ export function FirstRunView({ onContinue }: FirstRunViewProps) {
               Get Started
             </CinemaButton>
           </div>
-        </motion.section>
+        </m.section>
       </main>
     </div>
   );

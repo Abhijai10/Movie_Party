@@ -1,5 +1,5 @@
 import { YoutubeSlot } from "../youtube/YoutubePanel";
-import { motion } from "framer-motion";
+import { m } from "framer-motion";
 import { ArrowLeft, ArrowRight, Film } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { AppSnapshot } from "../backend/appRuntime";
@@ -139,16 +139,16 @@ export function ReadyCheckView({
             {error}
           </p>
         ) : null}
-        <motion.span
+        <m.span
           initial={{ opacity: 0, y: 8 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.6 }}
           className="text-[11px] tracking-[0.4em] uppercase text-white/50"
         >
           ● The room is dimmed
-        </motion.span>
+        </m.span>
 
-        <motion.h1
+        <m.h1
           initial={{ opacity: 0, y: 20 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.9, delay: 0.1, ease: [0.22, 1, 0.36, 1] }}
@@ -157,9 +157,9 @@ export function ReadyCheckView({
           Getting ready
           <br />
           <span className="italic">for cinema</span>
-        </motion.h1>
+        </m.h1>
 
-        <motion.div
+        <m.div
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           transition={{ duration: 0.6, delay: 0.5 }}
@@ -172,9 +172,9 @@ export function ReadyCheckView({
               snapshot.provider.url ??
               "A Private Cinema"}
           </span>
-        </motion.div>
+        </m.div>
 
-        <motion.div
+        <m.div
           initial={{ opacity: 0, y: 15 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.8, delay: 0.7 }}
@@ -189,9 +189,9 @@ export function ReadyCheckView({
             variant="row"
             testId="ready-roster"
           />
-        </motion.div>
+        </m.div>
 
-        <motion.div
+        <m.div
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           transition={{ duration: 0.8, delay: 1 }}
@@ -201,9 +201,9 @@ export function ReadyCheckView({
             state={everyoneReady ? "ready" : "waiting"}
             label={everyoneReady ? "Everyone is ready" : "Preparing cinema"}
           />
-        </motion.div>
+        </m.div>
 
-        <motion.div
+        <m.div
           initial={{ opacity: 0, y: 10 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.8, delay: 1.1 }}
@@ -226,7 +226,7 @@ export function ReadyCheckView({
               {countdown > 0 ? countdown : "•"}
             </div>
           )}
-        </motion.div>
+        </m.div>
       </main>
 
       {/* The call tile stays reachable above the Ready Check content —
@@ -245,7 +245,7 @@ export function ReadyCheckView({
       />
 
       {transitionActive && !snapshot.youtube?.enabled && (
-        <motion.div
+        <m.div
           className="ready-cinema-transition"
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
@@ -257,7 +257,7 @@ export function ReadyCheckView({
           <div className="ready-curtain ready-curtain-left" aria-hidden="true" />
           <div className="ready-curtain ready-curtain-right" aria-hidden="true" />
           <div className="ready-spotlight" aria-hidden="true" />
-          <motion.div
+          <m.div
             key={countdown}
             className="ready-countdown"
             initial={
@@ -279,8 +279,8 @@ export function ReadyCheckView({
             }}
           >
             {countdown > 0 ? countdown : "START"}
-          </motion.div>
-        </motion.div>
+          </m.div>
+        </m.div>
       )}
     </div>
   );

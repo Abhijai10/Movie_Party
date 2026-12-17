@@ -1,5 +1,5 @@
 import { useState, type JSX, type SyntheticEvent } from "react";
-import { motion } from "framer-motion";
+import { m } from "framer-motion";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -1049,7 +1049,7 @@ export function OnboardingWizardView({
       </header>
 
       <main className="relative z-10 max-w-[1100px] w-full mx-auto px-12 mt-6 pb-20 flex-1">
-        <motion.section
+        <m.section
           initial={{ opacity: 0, y: 14 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.5 }}
@@ -1218,7 +1218,7 @@ export function OnboardingWizardView({
               <StartPanel friends={friends} busy={busy} isBusy={isBusy} onStart={onStart} />
             </div>
           )}
-        </motion.section>
+        </m.section>
       </main>
     </div>
   );

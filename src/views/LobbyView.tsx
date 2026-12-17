@@ -2,7 +2,7 @@ import { YoutubeSlot, YoutubePanel } from "../youtube/YoutubePanel";
 import { ProviderRoomStatus } from "../providers/ProviderRoomStatus";
 import { GenericMediaChooser } from "../providers/GenericMediaChooser";
 import { GenericSourcePanel } from "../providers/GenericSourcePanel";
-import { motion } from "framer-motion";
+import { m } from "framer-motion";
 import { ArrowLeft, ArrowRight, Film, MessageCircle, Users, Video } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type SyntheticEvent } from "react";
 import type { AppSnapshot, StoredFriend } from "../backend/appRuntime";
@@ -218,7 +218,7 @@ export function LobbyView({
       <main
         className={`lobby-board relative z-10 max-w-[1300px] mx-auto px-12 mt-6 h-[calc(100vh-120px)] grid grid-cols-12 gap-10 ${snapshot.providerContent ? "provider-room-lobby" : ""}`}
       >
-        <motion.section
+        <m.section
           initial={{ opacity: 0, y: 20 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.7 }}
@@ -296,9 +296,9 @@ export function LobbyView({
             <span className="w-px h-3 bg-white/15" />
             <span className="whitespace-nowrap">{network}</span>
           </div>
-        </motion.section>
+        </m.section>
 
-        <motion.section
+        <m.section
           initial={{ opacity: 0, y: 20 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.7, delay: 0.15 }}
@@ -416,7 +416,7 @@ export function LobbyView({
               </CinemaButton>
             </div>
           </div>
-        </motion.section>
+        </m.section>
       </main>
 
       <div className="lobby-social-dock" aria-label="Lobby social controls">

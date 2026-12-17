@@ -1,6 +1,7 @@
 // Isolated visual fixture; no real room, Chrome, player or provider results.
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
+import { MotionProvider } from "../components/mp/MotionProvider";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import type { AppSnapshot, ProviderCapability } from "../backend/appRuntime";
 import { CinemaView } from "../views/CinemaView";
@@ -230,4 +231,9 @@ function Fixture() {
   );
 }
 const root = document.getElementById("root");
-if (root) createRoot(root).render(<Fixture />);
+if (root)
+  createRoot(root).render(
+    <MotionProvider>
+      <Fixture />
+    </MotionProvider>,
+  );

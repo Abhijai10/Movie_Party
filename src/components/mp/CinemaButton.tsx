@@ -1,5 +1,5 @@
 import { forwardRef, type ReactNode } from "react";
-import { motion, type HTMLMotionProps } from "framer-motion";
+import { m, type HTMLMotionProps } from "framer-motion";
 import type { LucideIcon } from "lucide-react";
 
 type CinemaButtonProps = Omit<HTMLMotionProps<"button">, "ref"> & {
@@ -27,7 +27,7 @@ export const CinemaButton = forwardRef<HTMLButtonElement, CinemaButtonProps>(fun
         : "bg-white/5 border border-white/10 text-white/90 hover:bg-white/10 transition";
 
   return (
-    <motion.button
+    <m.button
       ref={ref}
       whileTap={{ scale: 0.97 }}
       className={`${base} ${styles} ${className}`}
@@ -39,7 +39,7 @@ export const CinemaButton = forwardRef<HTMLButtonElement, CinemaButtonProps>(fun
         {children}
       </span>
       {Icon && iconPos === "right" && <Icon className="w-4 h-4 shrink-0" strokeWidth={1.6} />}
-    </motion.button>
+    </m.button>
   );
 });
 

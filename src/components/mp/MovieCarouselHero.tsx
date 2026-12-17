@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
+import { AnimatePresence, m, useReducedMotion } from "framer-motion";
 import {
   FALLBACK_FEATURES,
   LIVE_REFRESH_MS,
@@ -171,7 +171,7 @@ export function MovieCarouselHero() {
         </div>
 
         <AnimatePresence mode="wait">
-          <motion.article
+          <m.article
             key={`${feature.title}-${String(index)}`}
             initial={{ opacity: 0, x: 48, rotate: 2 }}
             animate={{ opacity: 1, x: 0, rotate: 0 }}
@@ -244,7 +244,7 @@ export function MovieCarouselHero() {
                 <span key={i} className="w-2.5 h-1.5 rounded-[2px] bg-black/40" />
               ))}
             </div>
-          </motion.article>
+          </m.article>
         </AnimatePresence>
       </div>
 
@@ -254,9 +254,9 @@ export function MovieCarouselHero() {
 
       {/* Constantly-drifting banner strip — the wall crossfades once per
           rotation while this strip keeps moving between rotations, so the
-          hero is always in motion. Decorative atmosphere: the title list is
+          hero is always in m. Decorative atmosphere: the title list is
           duplicated for the seamless -50% translate loop, and CSS pauses
-          the drift entirely under prefers-reduced-motion. */}
+          the drift entirely under prefers-reduced-m. */}
       <div className="mp-marquee-mask mt-6 w-full" aria-hidden="true">
         <div className="mp-marquee">
           {[...wall, ...wall].map((item, chipIndex) => (

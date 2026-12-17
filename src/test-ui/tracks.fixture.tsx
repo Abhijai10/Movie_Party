@@ -7,6 +7,7 @@
 // a 390px render really is the phone layout.
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
+import { MotionProvider } from "../components/mp/MotionProvider";
 import { mockIPC as installIpcHarness, mockWindows as installWindowHarness } from "@tauri-apps/api/mocks";
 
 import type { PlaybackTracks } from "../backend/appRuntime";
@@ -118,4 +119,4 @@ function Harness() {
 }
 
 const root = createRoot(document.getElementById("root") as HTMLElement);
-root.render(<Harness />);
+root.render(<MotionProvider><Harness /></MotionProvider>);

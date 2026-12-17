@@ -627,13 +627,16 @@ mod tests {
     /// the harness temp directory refuses; pointing it at the build tree for
     /// the duration of an encoder test makes the child able to write. Only one
     /// test may hold this at a time, since TMPDIR is process-wide.
+    #[cfg(target_os = "macos")]
     struct TempDirOverride {
         previous: Option<std::ffi::OsString>,
         _guard: std::sync::MutexGuard<'static, ()>,
     }
 
+    #[cfg(target_os = "macos")]
     static TMPDIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    #[cfg(target_os = "macos")]
     impl TempDirOverride {
         fn set(path: &Path) -> Self {
             let guard = TMPDIR_LOCK
@@ -648,6 +651,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     impl Drop for TempDirOverride {
         fn drop(&mut self) {
             match self.previous.take() {

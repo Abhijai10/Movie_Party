@@ -218,3 +218,54 @@ Using a verified candidate archive (never loopback as physical proof):
 | Public release | BLOCKED | Functional commits not pushed; CI not green on exact SHA; owner acceptance pending |
 
 No area is declared accepted without live evidence.
+
+## 7. Hosted CI follow-up — run 49994042965
+
+Hosted CI run `49994042965` at `95ee781` failed three jobs:
+
+- Frontend: emitted JS 783.1 KiB exceeded the 760 KiB budget (CSS 140.9 KiB
+  and largest asset 39.5 KiB passed).
+- macOS and Windows Rust: `cargo clippy --all-targets --all-features -- -D warnings`
+  failed compiling `examples/youtube_webview_probe.rs` because its
+  `frontendDist: ../../../dist` was absent in a clean checkout.
+- Windows Rust also reported dead code for `TempDirOverride`, `TMPDIR_LOCK`
+  and `set` in `src-tauri/src/media/encode.rs`.
+
+Local fixes prepared on top of `be2b2e3` (the separate 0.9.10 version bump
+commit is preserved):
+
+- Frontend: `MotionProvider` wraps the app and test-ui fixtures with
+  `LazyMotion features={domAnimation}`; motion components use `m`, preserving
+  existing animations and gestures without removing features or splitting
+  chunks. The isolated production build emitted JS 735.5 KiB (753,151 bytes),
+  CSS 140.9 KiB and largest asset 39.5 KiB; the exact 760/160/128 KiB CI
+  budget check passed.
+- Probe: `examples/youtube-probe/tauri.conf.json` now points at
+  `frontendDist: ./frontend` with a committed minimal
+  `examples/youtube-probe/frontend/index.html`. A clean working-tree mirror
+  without repository `dist/` or `target/` passed pinned Rust 1.98.0
+  `cargo clippy --offline --all-targets --all-features -- -D warnings` on the
+  macOS host, including the probe example. The probe was not launched.
+- Windows dead code: `TempDirOverride`, `TMPDIR_LOCK`, `impl TempDirOverride`
+  and `impl Drop` in `media/encode.rs` are gated with
+  `#[cfg(target_os = "macos")]`, matching every test that uses them; no lint
+  suppression was added.
+
+Checks run on T7 with Rust 1.98.0 and isolated project-local scratch/build
+paths:
+
+- `cargo +1.98.0 fmt -- --check` — passed.
+- Clean-checkout macOS `cargo +1.98.0 clippy --offline --all-targets --all-features -- -D warnings`
+  — passed.
+- `tsc --noEmit` — passed; focused ESLint on changed files — passed.
+- `vitest run` focused App/contract tests — 5 files, 50 tests passed.
+- Isolated `vite build` plus the CI budget formula — passed (JS 735.5 KiB).
+
+Pending:
+
+- Hosted CI rerun on the new commit and the Windows hosted Rust/Clippy job
+  remain pending. A local `x86_64-pc-windows-msvc` cross-Clippy attempt could
+  not build `ring` without an MSVC cross C compiler on macOS.
+- Push, hosted dispatch, Windows/macOS release candidates, signing and owner
+  physical acceptance remain open. Existing release artifacts and the
+  untracked `docs/release-public-key.pem` were left untouched.

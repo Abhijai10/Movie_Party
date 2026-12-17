@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ProviderSessionReset } from "./ProviderSessionReset";
-import { motion } from "framer-motion";
+import { m } from "framer-motion";
 import { ArrowLeft, Download, RotateCcw } from "lucide-react";
 import { CinemaButton } from "../components/mp/CinemaButton";
 import { CompanionSettings } from "./CompanionSettings";
@@ -51,7 +51,7 @@ import {
  *
  * Product-register rules: consistent CinemaButton vocabulary, state-rich
  * but restrained color (amber for destructive-confirm, sky for info),
- * no decorative motion. Truth rules: providers show empirical support
+ * no decorative m. Truth rules: providers show empirical support
  * (§38), Strict Sync is visible but NOT disableable (§56 — it is
  * core product behavior, §14), destructive actions confirm.
  */
@@ -437,7 +437,7 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
         {/* Vertical partition between the nav and the content pane. */}
         <div className="settings-divider" aria-hidden="true" />
 
-        <motion.section
+        <m.section
           key={section}
           initial={{ opacity: 0, y: 10 }}
           animate={{ opacity: 1, y: 0 }}
@@ -896,7 +896,7 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
             </div>
           ) : null}
           </div>
-        </motion.section>
+        </m.section>
       </main>
 
       {tmdbDialogOpen ? (

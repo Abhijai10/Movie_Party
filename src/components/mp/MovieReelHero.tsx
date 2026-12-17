@@ -1,4 +1,4 @@
-import { motion } from "framer-motion";
+import { m } from "framer-motion";
 
 export function MovieReelHero() {
   return (
@@ -15,7 +15,7 @@ export function MovieReelHero() {
         }}
       />
 
-      <motion.div
+      <m.div
         initial={{ opacity: 0, scale: 0.9, x: 40 }}
         animate={{ opacity: 0.35, scale: 1, x: 60 }}
         transition={{ duration: 1.4, ease: "easeOut" }}
@@ -23,9 +23,9 @@ export function MovieReelHero() {
         aria-hidden="true"
       >
         <Reel className="reel-spin-slow" />
-      </motion.div>
+      </m.div>
 
-      <motion.div
+      <m.div
         initial={{ opacity: 0, scale: 0.85, rotate: -10 }}
         animate={{ opacity: 1, scale: 1, rotate: 0 }}
         transition={{ duration: 1.2, ease: [0.22, 1, 0.36, 1] }}
@@ -37,9 +37,9 @@ export function MovieReelHero() {
           ))}
         </div>
         <Reel className="reel-spin" />
-      </motion.div>
+      </m.div>
 
-      <motion.div
+      <m.div
         initial={{ opacity: 0, x: -60 }}
         animate={{ opacity: 1, x: 0 }}
         transition={{ delay: 0.5, duration: 1 }}
@@ -50,7 +50,7 @@ export function MovieReelHero() {
             <FilmFrame key={i} idx={i} />
           ))}
         </div>
-      </motion.div>
+      </m.div>
 
       <div
         className="absolute inset-0 pointer-events-none"

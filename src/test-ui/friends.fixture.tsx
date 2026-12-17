@@ -6,6 +6,7 @@
 // the outgoing queue and the waiting queue can be looked at at phone and
 // desktop widths.
 import { createRoot } from "react-dom/client";
+import { MotionProvider } from "../components/mp/MotionProvider";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { useState, type JSX } from "react";
 import { FriendsView } from "../views/FriendsView";
@@ -249,4 +250,4 @@ mockIPC((command, payload) => {
 });
 
 const rootElement = document.getElementById("root");
-if (rootElement) createRoot(rootElement).render(<Fixture />);
+if (rootElement) createRoot(rootElement).render(<MotionProvider><Fixture /></MotionProvider>);

@@ -1,4 +1,4 @@
-import { motion } from "framer-motion";
+import { m } from "framer-motion";
 import { ArrowRight, Bookmark, CalendarDays, Film, Play, Settings, Sparkles, Ticket, UserPlus, Users } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import type { ResumeView, StoredSchedule } from "../backend/appRuntime";
@@ -209,7 +209,7 @@ export function HomeView({
       </header>
 
       <main className="home-main relative z-10 max-w-[1300px] w-full mx-auto px-12 py-10 grid grid-cols-12 gap-10 items-center flex-1">
-        <motion.section
+        <m.section
           initial={{ opacity: 0, y: 24 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.9, ease: [0.22, 1, 0.36, 1] }}
@@ -225,7 +225,7 @@ export function HomeView({
             <span className="italic text-white/90">watching</span>{" "}
             <span className="inline-block relative">
               tonight?
-              <motion.span
+              <m.span
                 initial={{ scaleX: 0 }}
                 animate={{ scaleX: 1 }}
                 transition={{ delay: 0.7, duration: 1 }}
@@ -487,16 +487,16 @@ export function HomeView({
               </ul>
             </section>
           ) : null}
-        </motion.section>
+        </m.section>
 
-        <motion.section
+        <m.section
           initial={{ opacity: 0, scale: 0.95 }}
           animate={{ opacity: 1, scale: 1 }}
           transition={{ duration: 1.2, ease: "easeOut", delay: 0.2 }}
           className="col-span-12 lg:col-span-6 lg:sticky lg:top-8 h-[600px] relative"
         >
           <MovieCarouselHero />
-        </motion.section>
+        </m.section>
       </main>
     </div>
   );

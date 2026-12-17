@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { motion } from "framer-motion";
+import { m } from "framer-motion";
 import { ArrowLeft, CalendarClock, FolderOpen, TriangleAlert } from "lucide-react";
 import { CinemaButton } from "../components/mp/CinemaButton";
 import { SilkBackground } from "../components/mp/SilkBackground";
@@ -358,7 +358,7 @@ export function ScheduleView({
       </header>
 
       <main className="relative z-10 max-w-4xl w-full mx-auto px-12 mt-8 pb-20">
-        <motion.section
+        <m.section
           initial={{ opacity: 0, y: 14 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.5 }}
@@ -762,7 +762,7 @@ export function ScheduleView({
               </p>
             ) : null}
           </div>
-        </motion.section>
+        </m.section>
       </main>
     </div>
   );

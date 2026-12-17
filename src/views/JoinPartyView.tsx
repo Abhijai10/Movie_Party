@@ -1,4 +1,4 @@
-import { motion } from "framer-motion";
+import { m } from "framer-motion";
 import { ArrowLeft, ArrowRight, Check, ClipboardPaste, Copy } from "lucide-react";
 import { useEffect, useState } from "react";
 import { CinemaButton } from "../components/mp/CinemaButton";
@@ -97,16 +97,16 @@ export function JoinPartyView({
       </header>
 
       <main className="relative z-10 max-w-[1300px] mx-auto px-6 md:px-12 mt-4 md:mt-6 pb-10 grid grid-cols-12 gap-8 lg:gap-12 items-start lg:items-center min-h-[calc(100vh-120px)]">
-        <motion.section
+        <m.section
           initial={{ opacity: 0, x: -30 }}
           animate={{ opacity: 1, x: 0 }}
           transition={{ duration: 1, ease: [0.22, 1, 0.36, 1] }}
           className="hidden lg:col-span-6 lg:flex items-center justify-center"
         >
           <MovieTicket code={displayCode} />
-        </motion.section>
+        </m.section>
 
-        <motion.section
+        <m.section
           initial={{ opacity: 0, x: 30 }}
           animate={{ opacity: 1, x: 0 }}
           transition={{ duration: 1, ease: [0.22, 1, 0.36, 1], delay: 0.1 }}
@@ -251,7 +251,7 @@ export function JoinPartyView({
               </CinemaButton>
             </div>
           </div>
-        </motion.section>
+        </m.section>
       </main>
     </div>
   );

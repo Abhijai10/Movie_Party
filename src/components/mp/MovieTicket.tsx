@@ -1,4 +1,4 @@
-import { motion } from "framer-motion";
+import { m } from "framer-motion";
 import logoMark from "../../assets/logo_mark.png";
 
 type MovieTicketProps = {
@@ -7,7 +7,7 @@ type MovieTicketProps = {
 
 export function MovieTicket({ code = "— — — — — —" }: MovieTicketProps) {
   return (
-    <motion.div
+    <m.div
       initial={{ opacity: 0, y: 30, rotate: -6 }}
       animate={{ opacity: 1, y: [0, -6, 0], rotate: [-4, -2, -4] }}
       transition={{
@@ -99,7 +99,7 @@ export function MovieTicket({ code = "— — — — — —" }: MovieTicketPro
           }}
         />
       </div>
-    </motion.div>
+    </m.div>
   );
 }
 

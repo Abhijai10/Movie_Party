@@ -5,6 +5,7 @@
 // keyboard reachability and the empty/proposed/watched states at phone and
 // desktop widths.
 import { createRoot } from "react-dom/client";
+import { MotionProvider } from "../components/mp/MotionProvider";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { useState, type JSX } from "react";
 import { WatchlistView } from "../views/WatchlistView";
@@ -160,4 +161,4 @@ function Fixture(): JSX.Element {
 }
 
 const root = document.getElementById("root");
-if (root) createRoot(root).render(<Fixture />);
+if (root) createRoot(root).render(<MotionProvider><Fixture /></MotionProvider>);

@@ -3,7 +3,7 @@
   "version": "0.9.9",
   "identifier": "app.movieparty.desktop",
   "build": {
-    "frontendDist": "../../../dist"
+    "frontendDist": "./frontend"
   },
   "app": {
     "windows": [],

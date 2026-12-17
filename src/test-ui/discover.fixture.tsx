@@ -7,6 +7,7 @@
 // desktop widths. It declares the viewport meta so a 390px render really is the
 // phone layout.
 import { createRoot } from "react-dom/client";
+import { MotionProvider } from "../components/mp/MotionProvider";
 import { mockIPC as installIpcHarness, mockWindows as installWindowHarness } from "@tauri-apps/api/mocks";
 import type {
   EpisodePlaylist,
@@ -312,4 +313,4 @@ installIpcHarness((cmd, args) => {
 
 const rootElement = document.getElementById("root");
 if (!rootElement) throw new Error("MP-TEST-002: missing #root element");
-createRoot(rootElement).render(<DiscoverView onBack={() => undefined} />);
+createRoot(rootElement).render(<MotionProvider><DiscoverView onBack={() => undefined} /></MotionProvider>);

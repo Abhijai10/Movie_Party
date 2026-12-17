@@ -1,5 +1,10 @@
 import { AppShell } from "../components/AppShell";
+import { MotionProvider } from "../components/mp/MotionProvider";
 
 export function App() {
-  return <AppShell />;
+  return (
+    <MotionProvider>
+      <AppShell />
+    </MotionProvider>
+  );
 }
