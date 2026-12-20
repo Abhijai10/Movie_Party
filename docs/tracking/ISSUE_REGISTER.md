@@ -443,3 +443,10 @@ See [M31B report](../M31B_REPORT.md).
 | MP-210 | Medium | Desktop companion could describe a retained pairing as connected, failed status stayed “Checking…”, and an old poll could replace an acknowledged unlink. | Closed locally with truthful status/retry copy and an operation epoch. Managed-WebKit delayed response reproduced before and did not replace status after the patch. No native permission or pairing change. |
 | MP-211 | Medium | The local picker exit animation briefly left the old filename/actions visible alongside the confirmation. | Reproduced in actual isolated WebKit with two visible filename copies. Old panel now hides immediately while retaining its file selection, so Change works without re-picking. |
 | MP-212 | Low | Browser-only provider flow did not explicitly name the Cinema boundary in its confirmation; fixture selectors used obsolete titles and an incomplete Diagnostics metadata mock triggered errors. | Clear browser-only copy and exact current fixture contracts; real account/provider, Chromium and installed Safari remain separate. See [M35A evidence](../M35A_FINAL_ENGINEERING_ACCEPTANCE.md). |
+
+### M35A hosted CI follow-up
+
+| ID | Priority | Finding | Status / evidence |
+|---|---|---|---|
+| MP-213 | CI gate | Success diagnostics test expected two real clock reads to be equal; GitHub Ubuntu observed a one-millisecond difference. | Locally fixed using a stable existing test clock; exact timestamp and cache-clearing assertions retained. No production timing change. |
+| MP-214 | CI gate | Windows-only browser discovery iterator used a redundant closure under strict Windows Clippy. | Locally fixed without changing lookup order or permissions. Exact extracted function showed the old lint and passed strict Clippy targeting MSVC; full hosted Windows retry pending. |

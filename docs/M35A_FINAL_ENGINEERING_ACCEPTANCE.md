@@ -196,3 +196,34 @@ bundle is **759.0/153.9/39.5 KiB** (JS/CSS/largest), still within the fixed
 | Public release | **NO-GO**: no exact hosted results, no actual signed packages or platform/device release acceptance. Leave later prompts and hosted/publication to the owner's planned sequence. |
 
 No next prompt or install/package build was started in this checkpoint.
+
+## Hosted CI follow-up — run #59
+
+The owner later pushed original M35A SHA
+`a4f389f9003afab05c5cf439e0feb697535b2555`. The normal non-publishing
+GitHub [CI #59](https://github.com/Abhijai10/Movie_Party/actions/runs/50684028675)
+was run on that unchanged SHA. This supersedes the earlier *not yet run*
+statement only for the original checkpoint. A result on that SHA is not
+a hosted result for the repaired tree. Public release remains **NO-GO**.
+
+| Job | Original run and narrow correction |
+|---|---|
+| [Ubuntu Frontend](https://github.com/Abhijai10/Movie_Party/actions/runs/50684028675/job/156395893359) | 887 passed, one test failed. The success-diagnostics test compared two separate wall-clock millisecond results and observed 622 vs 621. It now injects a fixed clock through the existing test seam and asserts both exact values, plus no error and clearing diagnostics. No runtime TMDB or cache behavior changed. |
+| [Windows Rust](https://github.com/Abhijai10/Movie_Party/actions/runs/50684028675/job/156395893708) | Strict Clippy stopped on a redundant closure in the Windows-only browser-executable search. Use `filter_map(std::env::var_os)` with the identical environment names, order and path checks. On the installed Rust 1.98.0 **Windows MSVC target**, an extracted copy of that function reproduced the same lint on the original and passed on the fixed source. This was metadata-only with an inert Managed stub, not full Windows workspace/SDK, installer or runtime acceptance. |
+| [macOS Rust](https://github.com/Abhijai10/Movie_Party/actions/runs/50684028675/job/156395893657) | **Success on the original pushed SHA**, including the existing hosted Chrome/CDP matrix: **10/10**, 0 failed and 0 ignored (18.79 s in that step). The standard Rust phase explicitly skipped 20 libmpv-dependent cases because no staged runtime was available on that runner; see the local runtime result below. The separate Ubuntu M31B visual step was not reached after the failing frontend test. |
+| Version consistency and both advisory jobs | GitHub reported success on the original SHA. Job success is not a zero-warning advisory statement. Locks and workflow definitions were not changed. |
+
+Local follow-up gates: focused TMDB **23/23**, full frontend **888/888**,
+lint, TypeScript/Vite, source inventory and unchanged production budgets
+**759.0/153.9/39.5 KiB**; exact Mac Rustfmt and locked strict Clippy.
+The locked serial local workspace reported **1,583 passed, 0 failed and
+17 ignored** across 28 summaries, with real staged libmpv (range, CALayer,
+audio/tracks, encode and authorized two-runtime fixtures). Three unrelated
+real-host Tailscale CLI probes were explicitly filtered. A fourth conditionally
+real-Tailscale self-join case in the integration suite is included in the
+harness count but not credited as physical or isolated acceptance; at
+most **1,582** advertised passes belong to the remaining scope. The
+Windows surface test binary still executed zero cases on macOS. Existing
+ignored browser/soak/measurement cases remain unexecuted locally.
+No hosted rerun or push was performed by this follow-up. The owner has the
+next push; the exact new commit and staged tree are in the transcript.

@@ -214,7 +214,7 @@ fn browser_executable(choice: BrowserChoice) -> Option<PathBuf> {
         };
         ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
             .iter()
-            .filter_map(|base| std::env::var_os(base))
+            .filter_map(std::env::var_os)
             .map(|root| PathBuf::from(root).join(relative))
             .find(|path| path.is_file())
     }

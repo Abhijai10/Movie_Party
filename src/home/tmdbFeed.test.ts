@@ -278,13 +278,18 @@ describe("loadTmdbTrending", () => {
       .fn()
       .mockResolvedValueOnce(jsonOk({ results: [{ title: "Live Winner" }] }));
     const storage = tokenStorage("tok");
-    loadTmdbTrending(() => undefined, { storage, fetchImpl: fetchImpl as unknown as typeof fetch });
+    // These are separate calls to the injectable clock, not an assertion
+    // that a live runner's wall clock cannot tick between them.
+    const nowMs = 1_780_000_000_000;
+    loadTmdbTrending(() => undefined, {
+      storage, fetchImpl: fetchImpl as unknown as typeof fetch, now: () => nowMs,
+    });
     await vi.waitFor(() => {
       const status = readTmdbStatus(storage);
       expect(status).not.toBeNull();
       expect(status?.lastError).toBeNull();
-      expect(status?.lastSuccessAtMs).not.toBeNull();
-      expect(status?.lastAttemptAtMs).toBe(status?.lastSuccessAtMs);
+      expect(status?.lastSuccessAtMs).toBe(nowMs);
+      expect(status?.lastAttemptAtMs).toBe(nowMs);
     });
     clearTmdbCache(storage);
     expect(readTmdbStatus(storage)).toBeNull();
