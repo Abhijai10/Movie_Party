@@ -2387,6 +2387,286 @@ mod tests {
         runtime.companion_stop();
     }
 
+    #[tokio::test]
+    async fn guided_setup_refused_pause_cannot_create_a_room() {
+        let (runtime, code) = companion_ready("netflix");
+        let (secret, seq) = paired(&runtime, &code);
+        let mut media = supported_player(900_000);
+        media["paused"] = false.into();
+        media["bufferMs"] = 20_000.into();
+        assert_eq!(
+            command(&runtime, &secret, seq + 1, "reportContent", media.clone())["ok"],
+            true
+        );
+        let tab = runtime
+            .refresh_provider_content("netflix")
+            .unwrap()
+            .tabs
+            .remove(0);
+        let key = tab.selection_key();
+        let refusal = async {
+            let limit = Instant::now() + Duration::from_secs(2);
+            while !runtime.companion_command_pending() {
+                assert!(
+                    Instant::now() < limit,
+                    "expected the player to receive a normal pause"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let offer = command(&runtime, &secret, seq + 2, "reportPlayback", media.clone());
+            assert_eq!(offer["command"]["action"], "pause");
+            let mut declined = media.clone();
+            declined["answeredCommand"] = offer["command"]["id"].clone();
+            declined["commandError"] = "Unsupported".into();
+            assert_eq!(
+                command(&runtime, &secret, seq + 3, "reportPlayback", declined)["ok"],
+                true
+            );
+        };
+        let (result, ()) = tokio::join!(
+            runtime.prepare_provider_content("netflix", &tab.target_id, &key, None),
+            refusal
+        );
+        assert!(result.unwrap_err().contains("Pause the video"));
+        assert!(
+            !runtime
+                .lock()
+                .provider_chooser
+                .selected
+                .as_ref()
+                .unwrap()
+                .player
+                .as_ref()
+                .unwrap()
+                .paused
+        );
+        let url = tab.identity.unwrap().allowed_url;
+        assert!(runtime
+            .create_prepared_provider_party("netflix", &key, &url, None)
+            .await
+            .is_err());
+        assert!(runtime.lock().credentials.is_none());
+        runtime.companion_stop();
+    }
+
+    #[tokio::test]
+    async fn guided_navigation_cancels_confirmation_and_allows_a_new_title() {
+        let (runtime, code) = companion_ready("netflix");
+        let (secret, seq) = paired(&runtime, &code);
+        let mut active = supported_player(900_000);
+        active["paused"] = false.into();
+        active["bufferMs"] = 20_000.into();
+        let mut next = active.clone();
+        next["documentId"] = "next-fixture-document".into();
+        next["url"] = "https://www.netflix.com/watch/80181170?ep=80181172".into();
+        next["paused"] = true.into();
+        let tab = runtime.refresh_provider_content("netflix").unwrap();
+        assert!(!tab.content_ready && tab.tabs.is_empty());
+        assert!(!runtime.companion_command_pending());
+        assert_eq!(
+            command(&runtime, &secret, seq + 1, "reportContent", active.clone())["ok"],
+            true
+        );
+        let old = runtime
+            .refresh_provider_content("netflix")
+            .unwrap()
+            .tabs
+            .remove(0);
+        let old_key = old.selection_key();
+        let navigate = async {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !runtime.companion_command_pending() {
+                assert!(Instant::now() < deadline, "expected ordinary pause");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                command(&runtime, &secret, seq + 2, "reportContent", next)["ok"],
+                true
+            );
+        };
+        let (outcome, ()) = tokio::join!(
+            runtime.prepare_provider_content("netflix", &old.target_id, &old_key, None),
+            navigate
+        );
+        assert!(
+            outcome.is_err(),
+            "old navigation must invalidate the pending confirmation"
+        );
+        assert!(!runtime.companion_command_pending());
+        let fresh = runtime.refresh_provider_content("netflix").unwrap();
+        assert!(!fresh.content_ready && fresh.confirmed_key.is_none());
+        let old_url = old.identity.unwrap().allowed_url;
+        assert!(runtime
+            .create_prepared_provider_party("netflix", &old_key, &old_url, None)
+            .await
+            .is_err());
+        assert!(runtime.lock().credentials.is_none());
+        let replacement = &fresh.tabs[0];
+        let replacement_key = replacement.selection_key();
+        assert_ne!(replacement_key, old_key);
+        assert!(
+            runtime
+                .prepare_provider_content("netflix", &replacement.target_id, &replacement_key, None)
+                .await
+                .unwrap()
+                .content_ready
+        );
+        assert!(!runtime.companion_command_pending());
+        let replacement_url = &replacement.identity.as_ref().unwrap().allowed_url;
+        {
+            let mut state = runtime.lock();
+            state.companion.last_report_at =
+                Some(Instant::now() - REPORT_TTL - Duration::from_secs(1));
+            assert!(AppRuntime::validate_streaming_launch(
+                &state,
+                "netflix",
+                &replacement_key,
+                replacement_url,
+                None
+            )
+            .unwrap_err()
+            .contains("stale"));
+        }
+        assert!(runtime
+            .create_prepared_provider_party("netflix", &replacement_key, replacement_url, None)
+            .await
+            .is_err());
+        assert!(runtime.lock().credentials.is_none());
+        runtime.companion_stop();
+    }
+
+    #[tokio::test]
+    async fn guided_resume_observes_exact_episode_and_seek_before_creating_real_room() {
+        use crate::continue_watching::RecordInput;
+        use crate::storage::sqlite::MoviePartyDb;
+        let _guard = super::super::tests::loopback_env_lock().lock().await;
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                if let Some(value) = self.0.take() {
+                    std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", value);
+                } else {
+                    std::env::remove_var("MOVIE_PARTY_DEV_LOOPBACK");
+                }
+            }
+        }
+        let _restore = Restore(std::env::var_os("MOVIE_PARTY_DEV_LOOPBACK"));
+        std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", "1");
+        let (runtime, code) = companion_ready("netflix");
+        runtime.lock().db = Some(Arc::new(MoviePartyDb::open_in_memory().unwrap()));
+        let url = "https://www.netflix.com/watch/80181170?ep=80181172";
+        let rows = runtime
+            .record_continue_watching(RecordInput {
+                media_id: None,
+                media_title: "Fixture programme".into(),
+                source_kind: "provider".into(),
+                source_url: Some(url.into()),
+                position_ms: 70_000,
+                duration_ms: Some(900_000),
+                participants: vec!["Fixture host".into()],
+                room_id: None,
+            })
+            .unwrap();
+        let current_id = &rows[0].candidate.session_id;
+        assert_eq!(
+            runtime.provider_resume_candidate(current_id).unwrap().url,
+            url
+        );
+
+        let (secret, seq) = paired(&runtime, &code);
+        let mut media = supported_player(900_000);
+        media["bufferMs"] = 20_000.into();
+        media["url"] = "https://www.netflix.com/watch/80181170?ep=80181171".into();
+        assert_eq!(
+            command(&runtime, &secret, seq + 1, "reportContent", media.clone())["ok"],
+            true
+        );
+        let wrong = runtime
+            .refresh_provider_content("netflix")
+            .unwrap()
+            .tabs
+            .remove(0);
+        let wrong_result = runtime
+            .prepare_provider_content(
+                "netflix",
+                &wrong.target_id,
+                &wrong.selection_key(),
+                Some(current_id),
+            )
+            .await;
+        assert!(wrong_result
+            .unwrap_err()
+            .contains("not the saved title or episode"));
+        assert!(!runtime.companion_command_pending());
+
+        media["url"] = url.into();
+        assert_eq!(
+            command(&runtime, &secret, seq + 2, "reportContent", media.clone())["ok"],
+            true
+        );
+        let tab = runtime
+            .refresh_provider_content("netflix")
+            .unwrap()
+            .tabs
+            .remove(0);
+        let key = tab.selection_key();
+
+        let ack_seek = async {
+            let limit = Instant::now() + Duration::from_secs(2);
+            while !runtime.companion_command_pending() {
+                assert!(
+                    Instant::now() < limit,
+                    "expected a normal seek to the saved time"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let offer = command(&runtime, &secret, seq + 3, "reportPlayback", media.clone());
+            assert_eq!(offer["command"]["action"], "seek");
+            assert_eq!(offer["command"]["positionMs"], 70_000);
+            let mut acknowledged = media.clone();
+            acknowledged["appliedCommand"] = offer["command"]["id"].clone();
+            acknowledged["positionMs"] = 70_000.into();
+            assert_eq!(
+                command(&runtime, &secret, seq + 4, "reportPlayback", acknowledged)["ok"],
+                true
+            );
+        };
+        let (result, ()) = tokio::join!(
+            runtime.prepare_provider_content("netflix", &tab.target_id, &key, Some(current_id)),
+            ack_seek
+        );
+        assert_eq!(
+            result
+                .unwrap()
+                .selected
+                .unwrap()
+                .player
+                .unwrap()
+                .position_ms,
+            70_000
+        );
+        let wrong_url = "https://www.netflix.com/watch/80181170?ep=80181171";
+        assert!(runtime
+            .create_prepared_provider_party("netflix", &key, wrong_url, Some(current_id))
+            .await
+            .is_err());
+        assert!(runtime.lock().credentials.is_none());
+        let room = runtime
+            .create_prepared_provider_party("netflix", &key, url, Some(current_id))
+            .await
+            .unwrap();
+        assert_eq!(room.screen, "LOBBY");
+        assert_eq!(room.sync.position_ms, 70_000);
+        assert_eq!(
+            AppRuntime::selected_provider(&runtime.lock())
+                .unwrap()
+                .canonical_url,
+            url
+        );
+        runtime.leave_party();
+        runtime.companion_stop();
+    }
+
     #[test]
     fn pairing_expires_regenerates_and_replaces_the_connection() {
         let (runtime, _) = companion_ready("netflix");

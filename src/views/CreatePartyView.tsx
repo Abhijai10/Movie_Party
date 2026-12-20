@@ -17,13 +17,15 @@ import {
   pickMediaFile,
   type ProviderCapability,
   type ProviderMode,
-  type ProviderReadiness,
+  type ProviderDestination,
+  type ProviderResume,
 } from "../backend/appRuntime";
 import { CinemaButton } from "../components/mp/CinemaButton";
 import { SilkBackground } from "../components/mp/SilkBackground";
 import { SourceCard } from "../components/mp/SourceCard";
 import { isGenericLink } from "../providers/providerSelection";
 import { ProviderContentChooser } from "./ProviderContentChooser";
+import { StreamingPartySetup } from "./StreamingPartySetup";
 import {
   droppedPathErrorMessage,
   mediaFileNameFromPath,
@@ -40,15 +42,9 @@ export type CreatePartyRequest =
       url: string;
       mode: ProviderMode;
       selectionKey: string;
+      resumeId?: string;
     }
   | { source: "link"; url: string };
-
-export type ProviderStatus = {
-  providerId: string | null;
-  url: string | null;
-  state: string;
-  readiness: ProviderReadiness;
-};
 
 type CreatePartyViewProps = {
   isCreating: boolean;
@@ -59,13 +55,11 @@ type CreatePartyViewProps = {
    * screen asks only for the movie.
    */
   initialSource?: SourceKind;
+  providerResume?: ProviderResume | null;
   providerCapabilities: ProviderCapability[];
-  provider: ProviderStatus;
   onBack: () => void;
   onCreateParty: (request: CreatePartyRequest) => Promise<boolean>;
-  onOpenProvider: (providerId: string) => Promise<boolean>;
-  onCheckProviderStatus: (providerId: string) => Promise<boolean>;
-  onNavigateProviderTitle: (providerId: string, title: string) => Promise<boolean>;
+  onOpenProvider: (providerId: string, destination?: ProviderDestination) => Promise<boolean>;
 };
 
 const sources = [
@@ -88,6 +82,7 @@ export function CreatePartyView({
   isCreating,
   error,
   initialSource,
+  providerResume = null,
   providerCapabilities,
   onBack,
   onCreateParty,
@@ -101,6 +96,7 @@ export function CreatePartyView({
   const [dragOver, setDragOver] = useState(false);
   const [path, setPath] = useState("");
   const [providerId, setProviderId] = useState("");
+  const [manualProvider, setManualProvider] = useState(false);
   const [status, setStatus] = useState<"idle" | "error">("idle");
   /** Honest reason a local source was refused (F3). */
   const [sourceError, setSourceError] = useState<string | null>(null);
@@ -464,15 +460,25 @@ export function CreatePartyView({
             )}
 
             {selected === "stream" && (
-              <ProviderContentChooser
-                key={providerId}
-                capabilities={providerCapabilities}
-                providerId={providerId}
-                onProviderChange={setProviderId}
-                onOpenProvider={onOpenProvider}
-                onCreateParty={onCreateParty}
-                isCreating={isCreating}
-              />
+              <div className="streaming-setup-stack">
+                {!manualProvider && <StreamingPartySetup
+                  capabilities={providerCapabilities} resume={providerResume} onOpenProvider={onOpenProvider}
+                  onCreateParty={onCreateParty} creating={isCreating}
+                />}
+                {!providerResume && <CinemaButton size="settings" variant="ghost" disabled={isCreating}
+                  onClick={() => { setManualProvider((shown) => !shown); }}>
+                  {manualProvider ? "Back to movie search" : "Use a provider tab or direct video link"}
+                </CinemaButton>}
+                {manualProvider && <ProviderContentChooser
+                  key={providerId}
+                  capabilities={providerCapabilities}
+                  providerId={providerId}
+                  onProviderChange={setProviderId}
+                  onOpenProvider={onOpenProvider}
+                  onCreateParty={onCreateParty}
+                  isCreating={isCreating}
+                />}
+              </div>
             )}
 
             {selected === "link" && (

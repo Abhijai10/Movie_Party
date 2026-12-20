@@ -348,3 +348,12 @@ See [M31B report](../M31B_REPORT.md).
 | MP-171 | High | Existing-browser provider host and guest were routed through managed Chrome only | FIXED IN LOCAL ROUTING | R-226, R-228, Chrome-host/Edge-guest real loopback. Installed private browsers not opened. |
 | MP-172 | High | Replaced or reloaded provider tab could leave an older command pending or settle a newer one | FIXED IN LOCAL ROUTING | R-229, document replacement, tab departure, refused/late acknowledgement, unlink and lost-ACK regressions. Actual provider lifecycle and physical timing remain untested. |
 | MP-173 | High | Safari is not ready until a properly signed containing app loads and connects | BLOCKED | R-230, no full Xcode on current test machine. Host can only verify through signed owner-operated testing. |
+
+## M32B streaming discovery
+
+| ID | Priority | Finding | Disposition | Evidence |
+|---|---|---|---|---|
+| MP-174 | High | Continue Watching routed streaming provider history through the generic link handler | FIXED (automated) | R-234: canonical browser return plus observed, episode-bound resume; ambiguous rows are not guessed. |
+| MP-175 | High | An otherwise identical release/episode could satisfy provider readiness | FIXED (automated) | R-233: canonical episode validation and wrong-episode regression. |
+| MP-176 | High | A setup pause request did not guarantee the selected media was paused before creation | FIXED (automated) | R-232: exact active media observation, refusal and navigation checked through runtime. |
+| MP-177 | Medium | Live provider access, official metadata, played ads and current browser variants need separate acceptance | OPEN (physical/hosted) | [M32B evidence](../M32B_REPORT.md); no production or private account access performed. |

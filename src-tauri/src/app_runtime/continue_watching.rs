@@ -17,6 +17,15 @@ use crate::storage::sqlite::MoviePartyDb;
 /// A stable key per movie, so watching the same film twice updates one row
 /// instead of piling up entries. Media ids are per-device; titles are not.
 fn continue_session_id(input: &RecordInput) -> String {
+    if matches!(input.source_kind.as_str(), "provider" | "companion") {
+        if let Some(identity) = input
+            .source_url
+            .as_deref()
+            .and_then(continue_watching::provider_source)
+        {
+            return format!("provider:{}", identity.allowed_url);
+        }
+    }
     match input.media_id.as_deref().map(str::trim) {
         Some(media_id) if !media_id.is_empty() => format!("media:{media_id}"),
         _ => {
@@ -61,6 +70,15 @@ fn interrupted_candidate(state: &AppRuntimeState, now_ms: i64) -> Option<Continu
             "localFile".to_string(),
             None,
         ),
+        None if state.provider.mode == "PROVIDER_SYNC" => {
+            let selection = AppRuntime::selected_provider(state)?;
+            (
+                None,
+                selection.title,
+                "provider".to_string(),
+                Some(selection.canonical_url),
+            )
+        }
         None => {
             let url = state.provider.url.clone()?;
             let title = state
@@ -86,12 +104,7 @@ fn interrupted_candidate(state: &AppRuntimeState, now_ms: i64) -> Option<Continu
                             }
                         })
                 })?;
-            let kind = if state.provider.mode == "PROVIDER_SYNC" {
-                "provider"
-            } else {
-                "link"
-            };
-            (None, title, kind.to_string(), Some(url))
+            (None, title, "link".to_string(), Some(url))
         }
     };
     let input = RecordInput {
@@ -126,7 +139,81 @@ fn interrupted_candidate(state: &AppRuntimeState, now_ms: i64) -> Option<Continu
     Some(candidate)
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderResume {
+    pub session_id: String,
+    pub provider_id: String,
+    pub url: String,
+    pub title: String,
+    pub position_ms: u64,
+    pub duration_ms: Option<u64>,
+}
+
 impl AppRuntime {
+    pub fn provider_resume_candidate(&self, session_id: &str) -> Result<ProviderResume, String> {
+        let db = self.continue_watching_db()?;
+        let entries = db
+            .list_continue_watching()
+            .map_err(|_| "Could not read the saved session.")?;
+        let candidate = entries
+            .into_iter()
+            .find(|entry| {
+                entry.session_id == session_id
+                    && matches!(entry.source_kind.as_str(), "provider" | "companion")
+            })
+            .ok_or("This streaming session is no longer saved.")?;
+        if !continue_watching::resume_decision(&candidate, |_| false).can_resume {
+            return Err("The saved streaming title or episode could not be verified.".into());
+        }
+        let identity = candidate
+            .source_label
+            .as_deref()
+            .and_then(continue_watching::provider_source)
+            .ok_or("This session has no recognized provider title.")?;
+        Ok(ProviderResume {
+            session_id: candidate.session_id,
+            provider_id: identity.provider_id,
+            url: identity.allowed_url,
+            title: candidate.media_title,
+            position_ms: candidate.position_ms,
+            duration_ms: candidate.duration_ms,
+        })
+    }
+
+    pub(super) fn require_resume_identity(
+        &self,
+        tab: &crate::providers::content::ContentTab,
+        resume: Option<&ProviderResume>,
+    ) -> Result<(), String> {
+        let Some(saved) = resume else {
+            return Ok(());
+        };
+        let exactly = tab.identity.as_ref().is_some_and(|actual| {
+            continue_watching::provider_source(&saved.url).is_some_and(|expected| {
+                actual.provider_id == expected.provider_id
+                    && actual.content_id == expected.content_id
+                    && actual.episode_id == expected.episode_id
+            })
+        });
+        let seekable = tab.player.as_ref().is_some_and(|player| {
+            player.duration_ms > saved.position_ms
+                && !player.ended
+                && saved.duration_ms.is_none_or(|duration| {
+                    duration > 0 && player.duration_ms.abs_diff(duration) <= 1500
+                })
+        });
+        if !exactly {
+            return Err(
+                "That is not the saved title or episode. Open the exact saved video.".into(),
+            );
+        }
+        if !seekable {
+            return Err("The saved position is not available in this version of the video.".into());
+        }
+        Ok(())
+    }
+
     fn continue_watching_db(&self) -> Result<Arc<MoviePartyDb>, String> {
         let state = self.lock();
         state
@@ -310,6 +397,35 @@ mod tests {
         assert_eq!(views[0].candidate.position_ms, 400_000);
         let db = runtime.lock().db.clone().expect("db");
         assert_eq!(db.list_continue_watching().expect("rows").len(), 1);
+    }
+
+    #[test]
+    fn provider_history_keeps_public_episode_identity_and_refuses_unverified_links() {
+        let runtime = runtime_with_db();
+        let mut input = record(None, "Show", 70_000);
+        input.source_kind = "provider".into();
+        input.source_url =
+            Some("https://www.netflix.com/title/12345678?v=89012345&tracking=example".into());
+        let items = runtime.record_continue_watching(input.clone()).unwrap();
+        assert!(items[0].can_resume);
+        let saved = runtime
+            .provider_resume_candidate(&items[0].candidate.session_id)
+            .unwrap();
+        assert_eq!(saved.provider_id, "netflix");
+        assert_eq!(
+            saved.url,
+            "https://www.netflix.com/watch/12345678?ep=89012345"
+        );
+        assert_eq!(saved.position_ms, 70_000);
+
+        input.source_url =
+            Some("https://www.netflix.com/watch/12345678?token=synthetic-fixture".into());
+        let items = runtime.record_continue_watching(input).unwrap();
+        let blocked = items.iter().find(|view| !view.can_resume).unwrap();
+        assert!(blocked.candidate.source_label.is_none());
+        assert!(runtime
+            .provider_resume_candidate(&blocked.candidate.session_id)
+            .is_err());
     }
 
     #[test]

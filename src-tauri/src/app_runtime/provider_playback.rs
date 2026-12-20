@@ -148,13 +148,14 @@ impl AppRuntime {
         let matching: Vec<_> = tabs
             .iter()
             .filter(|t| {
-                t.identity.as_ref().is_some_and(|i| {
-                    i.provider_id == selection.provider && i.content_id == selection.content_id
-                }) && t.evidence.as_ref().is_some_and(|e| {
-                    selection
-                        .evidence
-                        .matches(e, &selection.provider, &selection.content_id)
-                })
+                t.identity
+                    .as_ref()
+                    .is_some_and(|i| selection.matches_identity(i))
+                    && t.evidence.as_ref().is_some_and(|e| {
+                        selection
+                            .evidence
+                            .matches(e, &selection.provider, &selection.content_id)
+                    })
             })
             .collect();
         let tab = state
@@ -971,7 +972,7 @@ fn observe_selected(
         duration_ms: v["durationMs"].as_u64().unwrap_or(0),
         player_content_id: v["playerContentId"].as_str().map(str::to_owned),
     };
-    if identity.content_id != selection.content_id
+    if !selection.matches_identity(&identity)
         || !selection
             .evidence
             .matches(&evidence, &selection.provider, &selection.content_id)

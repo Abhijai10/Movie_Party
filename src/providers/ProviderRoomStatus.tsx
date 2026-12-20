@@ -59,18 +59,17 @@ export function ProviderRoomStatus({
         <p role="status">Checking both players before confirming playback…</p>
       )}
       {content.playbackPhase === "FAILED" && (
-        <p>Playback was not confirmed. Check the selected video in Chrome, then retry Ready.</p>
+        <p>Playback was not confirmed. Check the video in your browser, then retry Ready.</p>
       )}
       <p>
-        Seek precision and synchronization depend on the provider. Provider playback is not yet
-        verified across devices.
+        Your browser plays the video. Movie Party controls the room; timing depends on the service.
       </p>
       {snapshot.provider.manualSync ? (
         <div className="provider-manual-sync" role="status">
           <p>
             <strong>Manual sync (limited).</strong>{" "}
             {snapshot.room.role === "HOST"
-              ? "Movie Party reports both positions but does not control either player. Match the host by hand — pause and seek in Chrome when the room does."
+              ? "Movie Party reports both positions but does not control either player. Match the room using your browser controls."
               : "The host is driving playback by hand. Movie Party reports both positions but does not control either player — pause and seek in your player when the host does."}
           </p>
           {snapshot.room.role === "HOST" && (
@@ -119,7 +118,7 @@ export function ProviderRoomStatus({
       )}
       {content.gestureRequired && !snapshot.youtube?.enabled && <ProviderGestureControl />}
       <p>
-        Use your own provider account in managed Chrome. Both players must match before playback.
+        Use your own account. Both players must match before playback.
       </p>
       {providerContentCanRetry(snapshot.room.role, content.localState) && (
         <CinemaButton
@@ -152,7 +151,7 @@ export function ProviderRoomStatus({
               .then(onSnapshot)
               .catch(() => {
                 setError(
-                  "Managed Chrome could not be reopened. Sign in on the provider's own page, then choose the title again.",
+                  "Could not reopen your browser. Open the provider and select the same title again.",
                 );
               })
               .finally(() => {
@@ -160,7 +159,7 @@ export function ProviderRoomStatus({
               });
           }}
         >
-          Reopen in my managed Chrome
+          Reopen in my browser
         </CinemaButton>
       )}
       {companionProvider && snapshot.room.role === "HOST" && (
@@ -171,7 +170,10 @@ export function ProviderRoomStatus({
             capabilities={capabilities.filter((record) => record.id === companionProvider)}
             providerId={companionProvider}
             onProviderChange={() => undefined}
-            onOpenProvider={() => Promise.resolve(true)}
+            onOpenProvider={async (id) => {
+              try { onSnapshot(await openProviderBrowser(id)); return true; }
+              catch (reason) { setError(String(reason)); return false; }
+            }}
             isCreating={busy}
           />
         </details>

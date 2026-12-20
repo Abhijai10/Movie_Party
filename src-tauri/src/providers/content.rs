@@ -335,6 +335,14 @@ impl ChooserSnapshot {
                 t.target_id == selected.target_id
                     && t.selectable()
                     && t.selection_key() == selected.selection_key()
+                    && selected.evidence.as_ref().is_none_or(|last| {
+                        t.evidence
+                            .as_ref()
+                            .zip(t.identity.as_ref())
+                            .is_some_and(|(current, id)| {
+                                last.matches(current, &id.provider_id, &id.content_id)
+                            })
+                    })
             });
             if let Some(next) = next {
                 self.selected = Some(next.clone());

@@ -8920,3 +8920,13 @@ input[type="range"].mp-range::-webkit-slider-thumb {
 .mp-provider-options { padding-top: 12px; color: var(--mp-text-2); }
 .mp-provider-options summary, .companion-settings summary { cursor: pointer; min-height: var(--mp-control-compact); padding-block: 8px; }
 .mp-provider-options > .mp-button { margin: 4px 6px 4px 0; }
+
+/* M32B: the primary streaming flow uses the same theme tokens as the app. */
+.streaming-setup-stack, .streaming-setup { display:grid; gap:.75rem; min-width:0; }
+.streaming-setup-stack { align-content:start; min-height:0; }
+.streaming-options { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,13rem),1fr)); gap:.45rem; margin:0; padding:0; list-style:none; }
+.streaming-choice { display:flex; align-items:center; gap:.65rem; color:var(--mp-fg); width:100%; min-height:2.5rem; padding:.55rem; border:1px solid var(--mp-rule); border-radius:.55rem; text-align:start; overflow-wrap:anywhere; }
+.streaming-choice[aria-pressed=true], button.streaming-choice:hover { border-color:var(--mp-accent); }
+.streaming-choice img { width:1.9rem; border-radius:.2rem; flex:none; }
+.streaming-choice small { display:block; opacity:.72; }
+.streaming-setup select { width:min(100%,22rem); }

@@ -3946,11 +3946,28 @@ impl AppRuntime {
         keep_provider_session: bool,
         start_position_ms: Option<u64>,
     ) -> Result<AppSnapshot, String> {
+        self.create_local_party_checked(media_path, keep_provider_session, start_position_ms, None)
+            .await
+    }
+
+    async fn create_local_party_checked(
+        &self,
+        media_path: Option<String>,
+        keep_provider_session: bool,
+        start_position_ms: Option<u64>,
+        prepared: Option<(&str, &str, &str, Option<u64>)>,
+    ) -> Result<AppSnapshot, String> {
         // Lifecycle hygiene: a duplicate create call (double-tap, stale UI)
         // must never leave the previous host server running. Abort any
         // existing server and guest client before starting a fresh session.
-        let teardown = {
+        let (teardown, create_generation) = {
             let mut state = self.lock();
+            if let Some((provider, key, url, position)) = prepared {
+                if state.credentials.is_some() {
+                    return Err("Finish the active party before starting another one.".into());
+                }
+                Self::validate_streaming_launch(&state, provider, key, url, position)?;
+            }
             if let Some(host) = state.host_session.take() {
                 host.server_handle.abort();
             }
@@ -4048,7 +4065,10 @@ impl AppRuntime {
             // the lock released. In the provider flow the managed browser is
             // the room's media and is attached immediately afterwards, so it
             // must survive this step (see `DeferredTeardown::take`).
-            DeferredTeardown::take(&mut state, keep_provider_session)
+            (
+                DeferredTeardown::take(&mut state, keep_provider_session),
+                state.session_generation,
+            )
         };
 
         // MP-07: blocking Chrome/player teardown happens with the lock free.
@@ -4060,7 +4080,13 @@ impl AppRuntime {
             crate::providers::selection::ProviderRoomAuthority::default(),
         ));
         if keep_provider_session {
-            let tab = self.lock().provider_chooser.selected.clone();
+            let tab = {
+                let state = self.lock();
+                if let Some((provider, key, url, position)) = prepared {
+                    Self::validate_streaming_launch(&state, provider, key, url, position)?;
+                }
+                state.provider_chooser.selected.clone()
+            };
             if let Some(tab) = tab {
                 if let (Some(identity), Some(evidence)) = (tab.identity, tab.evidence) {
                     provider_room
@@ -4185,6 +4211,16 @@ impl AppRuntime {
                 .selection
                 .as_ref()
                 .map(|s| s.context());
+            if prepared.is_some() {
+                if let Some(player) = state
+                    .provider_chooser
+                    .selected
+                    .as_ref()
+                    .and_then(|tab| tab.player.as_ref())
+                {
+                    coord.host_position_ms = player.position_ms;
+                }
+            }
             coord.coordinator_local_id = my_id;
             coord.coordinator_room_id = credentials.room_id.clone();
             coord.coordinator_tx = event_tx_arc.as_ref().clone();
@@ -4231,11 +4267,30 @@ impl AppRuntime {
         let member_control = server.member_control();
         let served_media = server.media_handle();
         let served_rendition = server.rendition_handle();
+        // Re-observe managed browser content after room preparation. The
+        // companion path checks freshness under the final state lock.
+        if let Some((provider, _, _, _)) = prepared {
+            if self.existing_provider_route(provider).is_none() {
+                self.refresh_provider_content(provider)?;
+            }
+        }
         let coordinator_for_run = Arc::clone(&coordinator);
         let server_handle = tokio::spawn(server.run(Some(coordinator_for_run)));
 
         let host_event_generation = {
             let mut state = self.lock();
+            if let Some((provider, key, url, position)) = prepared {
+                if state.credentials.is_some() || state.session_generation != create_generation {
+                    server_handle.abort();
+                    return Err("The room changed during setup. Confirm the title again.".into());
+                }
+                if let Err(reason) =
+                    Self::validate_streaming_launch(&state, provider, key, url, position)
+                {
+                    server_handle.abort();
+                    return Err(reason);
+                }
+            }
             state.provider_room = provider_room;
             state.shared_controls_flag = shared_controls_flag;
             state.sync_coordinator = coordinator.clone();
@@ -4319,6 +4374,19 @@ impl AppRuntime {
             } else {
                 state.local_participant.media_ready = false;
                 state.media = None;
+                if prepared.is_some() {
+                    if let Some(player) = state
+                        .provider_chooser
+                        .selected
+                        .as_ref()
+                        .and_then(|tab| tab.player.clone())
+                    {
+                        state.sync.position_ms = player.position_ms;
+                        state.player_snapshot.position_ms = player.position_ms;
+                        state.player_snapshot.duration_ms = Some(player.duration_ms);
+                        state.player_snapshot.state = "PAUSED".into();
+                    }
+                }
             }
             sync_room_snapshot(&mut state);
             state.session_generation

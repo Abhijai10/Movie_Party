@@ -6,7 +6,7 @@ import { createRoot } from "react-dom/client";
 import { MotionProvider } from "../components/mp/MotionProvider";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { useState } from "react";
-import { CreatePartyView, type ProviderStatus } from "../views/CreatePartyView";
+import { CreatePartyView } from "../views/CreatePartyView";
 import "../styles.css";
 
 mockWindows("main");
@@ -20,15 +20,6 @@ mockIPC((command) =>
     : null,
 );
 
-const provider = {
-  id: "youtube",
-  displayName: "YouTube",
-  status: "READY",
-  detail: null,
-  browser: "READY",
-  companion: "OFF",
-} as unknown as ProviderStatus;
-
 function Fixture() {
   const [note, setNote] = useState("");
   return (
@@ -38,7 +29,6 @@ function Fixture() {
         error={null}
         initialSource={new URLSearchParams(window.location.search).has("direct") ? "link" : "local"}
         providerCapabilities={[]}
-        provider={provider}
         onBack={() => {
           setNote("back");
         }}
@@ -47,8 +37,6 @@ function Fixture() {
           return Promise.resolve(true);
         }}
         onOpenProvider={() => Promise.resolve(false)}
-        onCheckProviderStatus={() => Promise.resolve(false)}
-        onNavigateProviderTitle={() => Promise.resolve(false)}
       />
       <output data-testid="fixture-note" className="sr-only">
         {note}

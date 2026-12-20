@@ -137,6 +137,61 @@ async function matrix(chromePath, destination) {
     await js("document.querySelector('[aria-label=Appearance] button').click()");
     assert.equal(await js("document.documentElement.dataset.theme"), "dark", "Appearance row did not switch the same preference");
 
+    // M32B: the real Streaming view with scoped metadata and IPC fixtures.
+    // Its runtime handoff and exact-room identity are exercised by Rust.
+    await navigate("M32B discovery", "provider-content.html?discovery=1", "#stream-search");
+    const button = (word) => js("Boolean(Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === " + JSON.stringify(word) + "))");
+    const clickText = (word) => js("Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === " + JSON.stringify(word) + ").click()");
+    const textIn = (selector, word) => js("Boolean(document.querySelector(" + JSON.stringify(selector) + ")?.textContent.includes(" + JSON.stringify(word) + "))");
+    const search = (word) => js(`(() => {
+      const input = document.querySelector('#stream-search');
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(word)});
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await search("Fixture outage");
+    await wait(() => textIn(".streaming-setup", "TMDB is busy"), "rate-limited search");
+    await search("Fixture Cinema");
+    await wait(() => textIn("[aria-label='Matching titles']", "TV show · 2024"), "ambiguous titles kept distinct");
+    assert(await textIn("[aria-label='Matching titles']", "Movie · 2018"));
+    await js(`Array.from(document.querySelectorAll("[aria-label='Matching titles'] button")).find(b => b.textContent.includes('TV show')).click()`);
+    const chooseRegion = (code) => js(`(() => {
+      const select = document.querySelector('#stream-region');
+      select.value = ${JSON.stringify(code)};
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await chooseRegion("GB");
+    await wait(() => textIn("[aria-label='Where to watch']", "Amazon Video UK"), "selected regional offers");
+    assert.equal(await textIn("[aria-label='Where to watch']", "YouTube"), false);
+    await chooseRegion("IN");
+    await wait(() => textIn("[aria-label='Where to watch']", "Ad-supported"), "distinct offer kinds");
+    for (const kind of ["Subscription", "Free", "Rental", "Purchase"]) {
+      assert(await textIn("[aria-label='Where to watch']", kind), kind);
+    }
+    assert.equal(await js(`Array.from(document.querySelectorAll("[aria-label='Where to watch'] button")).some(b => b.textContent.includes('Amazon Video'))`), false);
+    await js(`Array.from(document.querySelectorAll("[aria-label='Where to watch'] button")).find(b => b.textContent.includes('YouTube')).click()`);
+    await clickText("Open YouTube");
+    await wait(() => textIn("aside", "Opened youtube search for Fixture Cinema"), "explicit provider search handoff");
+    await wait(() => textIn(".streaming-setup", "Fixture video 2"), "detected tab title");
+    const readyToCreate = () => js("Array.from(document.querySelectorAll('.streaming-setup button')).find(b => b.textContent.trim() === 'Create party')?.disabled === false");
+    assert.equal(await readyToCreate(), false, "must wait for real confirmation");
+    await clickText("Confirm this title");
+    await wait(readyToCreate, "selection confirmed and observed paused");
+    await clickText("Close selected tab");
+    await wait(async () => !await readyToCreate(), "closed tab removes create readiness");
+    await clickText("Open browser again");
+    await wait(() => textIn(".streaming-setup", "Fixture video 2"), "reopened fixture title");
+    await clickText("Confirm this title");
+    await wait(readyToCreate, "fresh confirmation after reopen");
+    await clickText("Create party");
+    await wait(() => textIn("aside", "Creating provider"), "canonical provider identity sent to creation");
+    await clickText("Finish creation");
+    await wait(() => textIn("aside", "Created provider; checks while creating: 0"), "provider creation not interrupted by polling");
+    await clickText("Use a provider tab or direct video link");
+    await wait(() => textIn(".provider-chooser", "Select content from your provider tabs"), "manual fallback remains available");
+    assert(await button("Back to movie search"));
+    await js("localStorage.removeItem('mp_tmdb_token')");
+    console.log("M32B isolated discovery fixture: ambiguity, region, offers, handoff, confirmation, tab closure and fallback passed");
+
     const records = [];
     for (const [width, height, ratio] of windows) {
       await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: ratio, mobile: false });

@@ -4792,3 +4792,16 @@ YouTube embed path is separate. A signed Safari containing-app build and its
 owner-operated acceptance are required before representing Safari as available
 for real rooms. Third-party provider capture, credentials and accounts are not
 handled by this integration.
+
+## M32B amendment — Streaming discovery and verifiable preparation
+
+Find a movie or TV title, choose the relevant regional provider offer, open that
+service through its configured route, confirm the detected title, and start a
+party. Metadata does not prove entitlement or supply a playback URL. Use the
+provider's official destination, not invented deep links. Manual URL and tab
+selection remain secondary options. The actual player for a protected provider
+is the browser. A host confirmation needs the exact observed title/episode and
+a paused player; guests verify an equivalent title in their own authorized
+browser. Continue Watching resumes exact public provider identities only, after
+checking the real playhead; never store provider sessions or signed addresses.
+Installed browser and physical playback acceptance remain separate.

@@ -72,6 +72,15 @@ impl ContentEvidence {
     }
 }
 impl ProviderSelection {
+    /// Match the playable identity, including any explicit installment selector.
+    /// Provider aliases may share an identity; a different episode cannot.
+    pub fn matches_identity(&self, identity: &ContentIdentity) -> bool {
+        identity.provider_id == self.provider
+            && identity.content_id == self.content_id
+            && parse_content(&self.provider, &self.canonical_url)
+                .is_ok_and(|selected| selected.episode_id == identity.episode_id)
+    }
+
     pub fn context(&self) -> SelectionContext {
         SelectionContext {
             state_epoch: self.state_epoch.clone(),

@@ -833,8 +833,18 @@ export async function launchProvider(
   return invokeSnapshot("launch_provider", { providerId, url, mode, selectionKey });
 }
 
-export async function openProviderBrowser(providerId: string): Promise<AppSnapshot> {
-  return invokeSnapshot("open_provider_browser", { providerId });
+export type ProviderDestination = { title?: string; directUrl?: string };
+export type ProviderResume = { sessionId: string; providerId: string; url: string; title: string; positionMs: number; durationMs: number | null };
+export function getProviderResume(sessionId: string): Promise<ProviderResume> {
+  return invoke<ProviderResume>("provider_resume_candidate", { sessionId });
+}
+export function createPreparedProviderParty(
+  providerId: string, url: string, selectionKey: string, resumeId?: string,
+): Promise<AppSnapshot> {
+  return invokeSnapshot("create_prepared_provider_party", { providerId, url, selectionKey, resumeId });
+}
+export async function openProviderBrowser(providerId: string, destination?: ProviderDestination): Promise<AppSnapshot> {
+  return invokeSnapshot("open_provider_browser", { providerId, ...destination });
 }
 
 export async function checkProviderStatus(providerId: string): Promise<AppSnapshot> {

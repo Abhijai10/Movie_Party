@@ -8,6 +8,7 @@ import {
   confirmProviderContent,
   createContentQueue,
   getProviderContent,
+  prepareProviderContent,
   type ContentChooserSnapshot,
 } from "../providers/contentChooser";
 import {
@@ -53,7 +54,8 @@ export function ProviderContentChooser({
   const preview = snapshot?.tabs.find((t) => t.targetId === previewId) ?? null;
   const canCreate =
     preview?.identity?.providerId === providerId &&
-    canCreateSelectedContent(snapshot, preview, fresh);
+    canCreateSelectedContent(snapshot, preview, fresh) &&
+    (inRoom || preview.player?.paused === true);
 
   useEffect(() => {
     let disposed = false;
@@ -332,7 +334,7 @@ export function ProviderContentChooser({
                 ? "Video loaded in the chosen browser"
                 : "Open playback in the chosen browser and wait for the video to load."}
             </p>
-            {snapshot?.confirmedKey === preview.selectionKey ? (
+            {snapshot?.confirmedKey === preview.selectionKey && (inRoom || preview.player?.paused === true) ? (
               <p className="provider-chooser-actions">
                 <CheckCircle2 size={16} /> Selection confirmed
               </p>
@@ -341,7 +343,9 @@ export function ProviderContentChooser({
                 disabled={busy || isCreating || !fresh || Boolean(preview.issue)}
                 onClick={() => {
                   void run(() =>
-                    confirmProviderContent(providerId, preview.targetId, preview.selectionKey),
+                    inRoom
+                      ? confirmProviderContent(providerId, preview.targetId, preview.selectionKey)
+                      : prepareProviderContent(providerId, preview.targetId, preview.selectionKey),
                   );
                 }}
               >

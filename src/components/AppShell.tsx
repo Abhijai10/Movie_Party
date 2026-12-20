@@ -1,10 +1,8 @@
 import { YoutubeRuntime } from "../youtube/YoutubeRuntime";
-import { validateProviderContent } from "../providers/contentChooser";
 import {
   BackendCommandError,
   backToLobby,
   cancelAndBroadcastSchedule,
-  checkProviderStatus,
   clearContinueWatching,
   commandErrorMessage,
   createLocalParty,
@@ -19,11 +17,13 @@ import {
   getTailscaleReadiness,
   joinParty,
   launchGenericLink,
-  launchProvider,
+  createPreparedProviderParty,
+  getProviderResume,
+  type ProviderDestination,
+  type ProviderResume,
   leaveParty,
   leavePartyForInvite,
   markReady,
-  navigateProviderTitle,
   openProviderBrowser,
   providerSessionErrorMessage,
   previewFriendInvite,
@@ -169,6 +169,7 @@ function AppShellContent({
   // M9A: the home starter that opened this screen preselects the source, so
   // "Watch a local movie" lands with Local already chosen (null = no default).
   const [createSourceDefault, setCreateSourceDefault] = useState<"local" | "stream" | null>(null);
+  const [providerResume, setProviderResume] = useState<ProviderResume | null>(null);
   const [joinError, setJoinError] = useState<string | null>(null);
   const [joinFailureCode, setJoinFailureCode] = useState<string | null>(null);
   /**
@@ -430,6 +431,23 @@ function AppShellContent({
     (candidate: ResumeView) => {
       if (!candidate.canResume || resumingSessionId) return;
       setResumingSessionId(candidate.sessionId);
+      if (candidate.sourceKind === "provider" || candidate.sourceKind === "companion") {
+        const intent = createFlow.current.begin();
+        void getProviderResume(candidate.sessionId).then((saved) => {
+          if (!createFlow.current.isCurrent(intent)) return;
+          setCommandError(null);
+          setCreateError(null);
+          setDevScreen(null);
+          setCreateSourceDefault("stream");
+          setProviderResume(saved);
+          setLocalScreen("CREATE_PARTY");
+        }).catch((cause: unknown) => {
+          if (!createFlow.current.isCurrent(intent)) return;
+          const outcome = evaluateSnapshotOutcome(null, cause, "The saved provider title could not be verified.");
+          if (!outcome.ok) setCommandError(outcome.message);
+        }).finally(() => { setResumingSessionId(null); });
+        return;
+      }
       const open =
         candidate.sourceKind === "localFile" && candidate.mediaId
           ? createLocalParty(candidate.mediaId, false, candidate.positionMs)
@@ -583,6 +601,7 @@ function AppShellContent({
     setCreateError(null);
     setCallTileSession(createCallTileSessionState());
     setCreateSourceDefault(source ?? null);
+    setProviderResume(null);
     setLocalScreen("CREATE_PARTY");
   };
 
@@ -823,29 +842,12 @@ function AppShellContent({
           );
           return false;
         }
-        // The managed browser is already open and signed in; it becomes the
-        // room's media, so it must survive room creation. Tearing it down here
-        // is what made "Create party" fail with MP-PROVIDER-002.
-        await validateProviderContent(request.providerId, request.selectionKey);
-        if (!createFlow.current.isCurrent(token)) return false;
-        const partySnapshot = await createLocalParty(null, true);
-        if (!createFlow.current.isCurrent(token)) return false;
-        if (partySnapshot.screen !== "LOBBY") {
-          applySnapshot(partySnapshot);
-          setCreateError(partySnapshot.error ?? "Movie Party could not create the room.");
-          return false;
-        }
-
-        const providerSnapshot = await launchProvider(
-          request.providerId,
-          source,
-          request.mode,
-          request.selectionKey,
+        const providerSnapshot = await createPreparedProviderParty(
+          request.providerId, source, request.selectionKey, request.resumeId,
         );
         if (!createFlow.current.isCurrent(token)) return false;
-        if (providerSnapshot.error) {
-          applySnapshot(partySnapshot);
-          setCreateError(providerSnapshot.error);
+        if (providerSnapshot.error || providerSnapshot.screen !== "LOBBY") {
+          setCreateError(providerSnapshot.error ?? "Movie Party could not prepare this browser source.");
           return false;
         }
 
@@ -896,42 +898,10 @@ function AppShellContent({
     }
   };
 
-  const openProvider = async (providerId: string): Promise<boolean> => {
+  const openProvider = async (providerId: string, destination?: ProviderDestination): Promise<boolean> => {
     setCreateError(null);
     try {
-      const next = await openProviderBrowser(providerId);
-      if (next.error) {
-        setCreateError(next.error);
-        return false;
-      }
-      applySnapshot(next);
-      return true;
-    } catch (error) {
-      setCreateError(createRoomErrorMessage(error));
-      return false;
-    }
-  };
-
-  const checkProvider = async (providerId: string): Promise<boolean> => {
-    setCreateError(null);
-    try {
-      const next = await checkProviderStatus(providerId);
-      if (next.error) {
-        setCreateError(next.error);
-        return false;
-      }
-      applySnapshot(next);
-      return true;
-    } catch (error) {
-      setCreateError(createRoomErrorMessage(error));
-      return false;
-    }
-  };
-
-  const openProviderTitle = async (providerId: string, title: string): Promise<boolean> => {
-    setCreateError(null);
-    try {
-      const next = await navigateProviderTitle(providerId, title);
+      const next = await openProviderBrowser(providerId, destination);
       if (next.error) {
         setCreateError(next.error);
         return false;
@@ -1380,13 +1350,11 @@ function AppShellContent({
         isCreating={isCreating}
         error={createError ?? snapshot.error}
         initialSource={createSourceDefault ?? undefined}
+        providerResume={providerResume}
         providerCapabilities={providerCapabilities}
-        provider={snapshot.provider}
         onBack={goHome}
         onCreateParty={createParty}
         onOpenProvider={openProvider}
-        onCheckProviderStatus={checkProvider}
-        onNavigateProviderTitle={openProviderTitle}
       />
     );
   }

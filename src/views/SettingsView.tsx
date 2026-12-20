@@ -1,3 +1,4 @@
+import { StreamingCredits } from "./StreamingPartySetup";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppearanceChoice } from "../components/ThemeControl";
 import { BROWSER_CHOICES, DEFAULT_BROWSER, browserChoice, browserLabel, listBrowserAvailability,
@@ -812,6 +813,7 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
           {section === "diagnostics" ? (
             <div data-testid="settings-diagnostics">
               <Row label="App version">{metadata.appVersion}</Row>
+              <Row label="Credits"><StreamingCredits /></Row>
               <Row label="Build" hint="Commit this binary was built from">
                 <span className="font-mono text-xs">{metadata.build}</span>
               </Row>

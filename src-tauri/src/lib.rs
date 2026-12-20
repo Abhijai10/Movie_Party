@@ -222,6 +222,9 @@ pub fn run() {
             navigate_provider_title,
             get_provider_content,
             confirm_provider_content,
+            prepare_provider_content,
+            create_prepared_provider_party,
+            provider_resume_candidate,
             browse_provider_content,
             validate_provider_content,
             retry_room_provider,
@@ -1020,6 +1023,45 @@ fn reset_provider_session(
     Ok(runtime.provider_session_was_reset(&provider_id))
 }
 
+#[tauri::command]
+async fn prepare_provider_content(
+    provider_id: String,
+    target_id: String,
+    selection_key: String,
+    resume_id: Option<String>,
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> Result<crate::providers::content::ChooserSnapshot, String> {
+    runtime
+        .prepare_provider_content(
+            &provider_id,
+            &target_id,
+            &selection_key,
+            resume_id.as_deref(),
+        )
+        .await
+}
+
+#[tauri::command]
+async fn create_prepared_provider_party(
+    provider_id: String,
+    selection_key: String,
+    url: String,
+    resume_id: Option<String>,
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> Result<app_runtime::AppSnapshot, String> {
+    runtime
+        .create_prepared_provider_party(&provider_id, &selection_key, &url, resume_id.as_deref())
+        .await
+}
+
+#[tauri::command]
+fn provider_resume_candidate(
+    session_id: String,
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> Result<app_runtime::continue_watching::ProviderResume, String> {
+    runtime.provider_resume_candidate(&session_id)
+}
+
 /// Opens the selected provider's home page in the managed browser so the user
 /// can authenticate on the provider's own page. Reuses an existing session
 /// for the same provider instead of spawning a duplicate browser process.
@@ -1028,6 +1070,8 @@ fn open_provider_browser(
     app: tauri::AppHandle,
     operations: tauri::State<'_, ChromeOperations>,
     provider_id: String,
+    title: Option<String>,
+    direct_url: Option<String>,
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
 ) -> Result<app_runtime::AppSnapshot, String> {
     let _operation = operations.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -1035,9 +1079,23 @@ fn open_provider_browser(
 
     let provider = provider_id_from_str(&provider_id)
         .ok_or_else(|| "MP-PROVIDER-002 unsupported provider".to_string())?;
-    let url = provider_home_url(provider).to_string();
+    let recovery = runtime.active_provider_browser(&provider_id)?;
+    let explicit = recovery.is_some() || title.is_some() || direct_url.is_some();
+    let url = if let Some((_, canonical)) = recovery.as_ref() {
+        canonical.clone()
+    } else if let Some(direct) = direct_url {
+        crate::providers::content::destination(&provider_id, &direct)?
+    } else if let Some(search) = title {
+        crate::providers::sync::provider_search_url(provider, &search)
+            .filter(|_| search.chars().count() <= 180)
+            .ok_or("Enter a short title for provider search.")?
+    } else {
+        provider_home_url(provider).to_string()
+    };
 
-    let choice = if provider_id == "youtube" {
+    let choice = if let Some((route, _)) = recovery {
+        route
+    } else if provider_id == "youtube" {
         // YouTube's official player route remains the supported path.
         app_runtime::browser_preferences::BrowserChoice::Managed
     } else {
@@ -1050,6 +1108,11 @@ fn open_provider_browser(
     // Reuse the existing session when the browser is already running for this
     // provider; never spawn a duplicate browser process for the same session.
     if runtime.session_matches_provider(&provider_id) {
+        if explicit {
+            runtime.navigate_provider_to(&provider_id, &url)?;
+            return Ok(runtime
+                .update_provider_readiness(crate::providers::sync::ProviderReadiness::Navigating));
+        }
         let (login_required, media_detected, access) =
             runtime.detect_provider_session_status(&provider_id)?;
         let readiness = crate::providers::sync::readiness_from_detection_with_access(

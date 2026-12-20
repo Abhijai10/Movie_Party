@@ -16,12 +16,42 @@ impl AppRuntime {
         choice: BrowserChoice,
         url: &str,
     ) -> Result<AppSnapshot, String> {
-        if self.lock().credentials.is_some() {
-            return Err("Leave the active party before changing its browser route.".into());
+        if let Some((active, exact)) = self.active_provider_browser(&provider)? {
+            if active != choice || exact != url {
+                return Err(
+                    "The party can only reopen its selected title in the same browser.".into(),
+                );
+            }
+            open_provider_destination(choice, &provider, url)?;
+            let mut state = self.lock();
+            state.error = None;
+            return Ok(snapshot_from_state(&state));
         }
         open_provider_destination(choice, &provider, url)?;
         self.close_provider_session();
         Ok(self.stage_existing_provider(provider, choice))
+    }
+
+    pub fn active_provider_browser(
+        &self,
+        provider: &str,
+    ) -> Result<Option<(BrowserChoice, String)>, String> {
+        let state = self.lock();
+        if state.credentials.is_none() {
+            return Ok(None);
+        }
+        if !Self::is_host_role(&state) {
+            return Err("Use Reopen selected content in the room.".into());
+        }
+        let chosen = Self::selected_provider(&state)
+            .filter(|selection| selection.provider == provider)
+            .ok_or("Finish the active party before opening a different provider.")?;
+        Ok(Some((
+            state
+                .provider_companion_route
+                .unwrap_or(BrowserChoice::Managed),
+            chosen.canonical_url,
+        )))
     }
 
     pub(super) fn stage_existing_provider(
@@ -93,6 +123,47 @@ impl AppRuntime {
             )
         })
     }
+}
+
+use crate::providers::{content::ContentTab, playback::Action};
+
+const MANUAL_PAUSE: &str =
+    "Movie Party could not confirm the pause. Pause the video in your browser, then confirm again.";
+const UNVERIFIED_SEEK: &str = "Movie Party could not verify the saved position. Move to the saved time in your browser and keep it paused, then confirm again.";
+
+fn prepared_tab<'a>(
+    snapshot: &'a ChooserSnapshot,
+    provider: &str,
+    key: &str,
+) -> Result<&'a ContentTab, String> {
+    if !snapshot.browser_ready
+        || !snapshot.content_ready
+        || snapshot.confirmed_key.as_deref() != Some(key)
+    {
+        return Err("Choose and confirm a ready title in your browser.".into());
+    }
+    snapshot
+        .selected
+        .as_ref()
+        .filter(|tab| {
+            tab.selection_key() == key
+                && tab.playback_ready
+                && tab.evidence.is_some()
+                && tab
+                    .identity
+                    .as_ref()
+                    .is_some_and(|identity| identity.provider_id == provider)
+        })
+        .ok_or_else(|| "The browser title changed. Confirm the intended title again.".into())
+}
+
+fn correct_setup_state(tab: &ContentTab, target: Option<u64>) -> bool {
+    tab.player.as_ref().is_some_and(|player| {
+        player.paused
+            && !player.seeking
+            && !player.ended
+            && target.is_none_or(|position| player.verifies(Action::Seek, position))
+    })
 }
 
 impl AppRuntime {
@@ -326,6 +397,190 @@ impl AppRuntime {
         })
     }
 
+    /// Pause/position recovery is authoritative only after an observation of
+    /// the exact confirmed document. The setup screen never plays a title.
+    pub async fn prepare_provider_content(
+        &self,
+        provider: &str,
+        target: &str,
+        key: &str,
+        resume_id: Option<&str>,
+    ) -> Result<ChooserSnapshot, String> {
+        if self.lock().credentials.is_some() {
+            return Err("Finish the active party before preparing another source.".into());
+        }
+        let resume = resume_id
+            .map(|id| self.provider_resume_candidate(id))
+            .transpose()?;
+        let chosen = self.confirm_provider_content(provider, target, key)?;
+        let tab = prepared_tab(&chosen, provider, key)?;
+        self.require_resume_identity(tab, resume.as_ref())?;
+        let position = resume.as_ref().map(|saved| saved.position_ms);
+        if !correct_setup_state(tab, None) {
+            self.prepare_browser_action(provider, key, Action::Pause, None)
+                .await?;
+        }
+        if let Some(position) = position {
+            let fresh = self.refresh_provider_content(provider)?;
+            let tab = prepared_tab(&fresh, provider, key)?;
+            self.require_resume_identity(tab, resume.as_ref())?;
+            if !correct_setup_state(tab, Some(position)) {
+                self.prepare_browser_action(provider, key, Action::Seek, Some(position))
+                    .await?;
+            }
+        }
+        let fresh = self.refresh_provider_content(provider)?;
+        let tab = prepared_tab(&fresh, provider, key)?;
+        self.require_resume_identity(tab, resume.as_ref())?;
+        if !correct_setup_state(tab, position) {
+            return Err(if position.is_some() {
+                UNVERIFIED_SEEK
+            } else {
+                MANUAL_PAUSE
+            }
+            .into());
+        }
+        Ok(fresh)
+    }
+
+    async fn prepare_browser_action(
+        &self,
+        provider: &str,
+        key: &str,
+        action: Action,
+        position: Option<u64>,
+    ) -> Result<(), String> {
+        use crate::playback::contract::CommandOutcome;
+        let failure = if action == Action::Seek {
+            UNVERIFIED_SEEK
+        } else {
+            MANUAL_PAUSE
+        };
+        if self.existing_provider_route(provider).is_some() {
+            let initial = self.refresh_provider_content(provider)?;
+            let tab = prepared_tab(&initial, provider, key)?;
+            let generation = self.lock().session_generation;
+            let pos = position
+                .or_else(|| tab.player.as_ref().map(|p| p.position_ms))
+                .ok_or(failure)?;
+            let receipt = self
+                .dispatch_companion_playback(action, pos, generation, None, Some(("", key)))
+                .map_err(|_| failure)?;
+            let expires = Instant::now() + Duration::from_secs(9);
+            let mut acknowledged = false;
+            while Instant::now() < expires {
+                if self.lock().session_generation != generation {
+                    return Err("The selected room or browser changed. Confirm again.".into());
+                }
+                if !acknowledged {
+                    match self.companion_operation_outcome(receipt) {
+                        Some(CommandOutcome::Applied) => acknowledged = true,
+                        Some(_) => return Err(failure.into()),
+                        None => {}
+                    }
+                }
+                let snapshot = self.refresh_provider_content(provider)?;
+                let current = prepared_tab(&snapshot, provider, key)?;
+                if acknowledged && correct_setup_state(current, position) {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(70)).await;
+            }
+            return Err(failure.into());
+        }
+        let runtime = self.clone();
+        let provider = provider.to_string();
+        let key = key.to_string();
+        tokio::task::spawn_blocking(move || {
+            runtime.with_chooser_session(&provider, |session, _| {
+                let before = session.content_tabs(&provider).map_err(|_| failure)?;
+                let tab = before
+                    .iter()
+                    .find(|tab| tab.selection_key() == key && tab.playback_ready)
+                    .ok_or(failure)?;
+                let identity = tab.identity.as_ref().ok_or(failure)?;
+                let official = url::Url::parse(&identity.allowed_url).map_err(|_| failure)?;
+                let mut page = session
+                    .connect_target(&tab.target_id)
+                    .map_err(|_| failure)?;
+                let expression = super::provider_chooser::setup_action_expression(
+                    tab, &official, action, position,
+                )
+                .ok_or(failure)?;
+                let answer = page.evaluate(&expression).map_err(|_| failure)?;
+                if answer["result"]["value"].as_str() != Some("APPLIED") {
+                    return Err(failure.into());
+                }
+                let after = session.content_tabs(&provider).map_err(|_| failure)?;
+                if after.iter().any(|current| {
+                    current.selection_key() == key
+                        && current.playback_ready
+                        && correct_setup_state(current, position)
+                }) {
+                    Ok(())
+                } else {
+                    Err(failure.into())
+                }
+            })
+        })
+        .await
+        .map_err(|_| failure.to_string())?
+    }
+
+    pub(super) fn validate_streaming_launch(
+        state: &AppRuntimeState,
+        provider: &str,
+        key: &str,
+        url: &str,
+        position: Option<u64>,
+    ) -> Result<(), String> {
+        if let Some(choice) = state.provider_companion_route {
+            let status = Self::companion_status_from_state(state);
+            if status.connection_state != "connected"
+                || BrowserChoice::from_paired_browser(status.browser.as_deref()) != Some(choice)
+            {
+                return Err(
+                    "Browser observations are stale. Reopen the connection and confirm again."
+                        .into(),
+                );
+            }
+        }
+        let tab = prepared_tab(&state.provider_chooser, provider, key)?;
+        state.provider_chooser.confirmed_url(provider, key, url)?;
+        if !correct_setup_state(tab, position) {
+            return Err(if position.is_some() {
+                UNVERIFIED_SEEK
+            } else {
+                MANUAL_PAUSE
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    pub async fn create_prepared_provider_party(
+        &self,
+        provider: &str,
+        key: &str,
+        url: &str,
+        resume_id: Option<&str>,
+    ) -> Result<AppSnapshot, String> {
+        if self.lock().credentials.is_some() {
+            return Err("Finish the active party before starting another one.".into());
+        }
+        let resume = resume_id
+            .map(|id| self.provider_resume_candidate(id))
+            .transpose()?;
+        let position = resume.as_ref().map(|saved| saved.position_ms);
+        let fresh = self.refresh_provider_content(provider)?;
+        let tab = prepared_tab(&fresh, provider, key)?;
+        self.require_resume_identity(tab, resume.as_ref())?;
+        Self::validate_streaming_launch(&self.lock(), provider, key, url, position)?;
+        self.create_local_party_checked(None, true, None, Some((provider, key, url, position)))
+            .await?;
+        Ok(self.attach_launched_provider(provider.into(), url.into()))
+    }
+
     pub fn validate_confirmed_provider_content(
         &self,
         provider: &str,
@@ -344,6 +599,50 @@ impl AppRuntime {
         }
         Ok(())
     }
+}
+
+/// Only the selected, unique player on the confirmed provider page may receive
+/// a normal Pause or an in-range resume Seek. Other pages/media stay manual.
+fn setup_action_expression(
+    tab: &ContentTab,
+    url: &url::Url,
+    action: Action,
+    position: Option<u64>,
+) -> Option<String> {
+    if !matches!(action, Action::Pause | Action::Seek) {
+        return None;
+    }
+    let player = tab.player.as_ref()?;
+    let expected_origin = serde_json::to_string(&url.origin().ascii_serialization()).ok()?;
+    let expected_path = serde_json::to_string(url.path()).ok()?;
+    let expected_doc = serde_json::to_string(&tab.document_id).ok()?;
+    let queries: Vec<_> = url
+        .query_pairs()
+        .filter(|(key, _)| matches!(key.as_ref(), "v" | "eid" | "ep"))
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    let expected_query = serde_json::to_string(&queries).ok()?;
+    let target = position.unwrap_or(player.position_ms);
+    let guard_seek = if action == Action::Seek {
+        format!("const at={target}/1000;if(!Array.from({{length:v.seekable.length}},(_,i)=>i).some(i=>v.seekable.start(i)<=at&&at<=v.seekable.end(i)))return 'REJECTED';")
+    } else {
+        String::new()
+    };
+    let duration = player.duration_ms;
+    Some(format!(
+        r#"(async()=>{{
+            const u=new URL(location.href);
+            if(location.origin!=={expected_origin}||location.pathname!=={expected_path}||
+                String(performance.timeOrigin)!=={expected_doc}||
+                {expected_query}.some(([k,x])=>u.searchParams.get(k)!==x))return 'REJECTED';
+            const vs=[...document.querySelectorAll('video')].filter(v=>{{const b=v.getBoundingClientRect();return b.width>0&&b.height>0;}});
+            if(vs.length!==1)return 'REJECTED'; const v=vs[0];
+            if(({duration}>0&&(!Number.isFinite(v.duration)||Math.abs(v.duration*1000-{duration})>1500))||v.ended)return 'REJECTED';
+            {guard_seek}
+            return await ({});
+        }})()"#,
+        crate::providers::playback::action_expression(action, target)
+    ))
 }
 
 #[cfg(test)]

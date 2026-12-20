@@ -829,9 +829,9 @@ impl AppRuntime {
                         t.target_id == *target
                     } else {
                         t.identity.as_ref().is_some_and(|i| {
-                            expected_selection.as_ref().is_some_and(|s| {
-                                i.provider_id == s.provider && i.content_id == s.content_id
-                            })
+                            expected_selection
+                                .as_ref()
+                                .is_some_and(|s| s.matches_identity(i))
                         })
                     }
                 })
@@ -925,9 +925,10 @@ impl AppRuntime {
         let matching: Vec<_> = tabs
             .iter()
             .filter(|t| {
-                t.identity.as_ref().is_some_and(|i| {
-                    i.provider_id == selection.provider && i.content_id == selection.content_id
-                }) && t.issue.is_none()
+                t.identity
+                    .as_ref()
+                    .is_some_and(|i| selection.matches_identity(i))
+                    && t.issue.is_none()
                     && t.evidence.as_ref().is_some_and(|e| {
                         selection
                             .evidence
@@ -1105,6 +1106,52 @@ mod tests {
         assert_eq!(runtime.lock().room_state, RoomState::Playing);
         assert!(runtime.lock().pending_operation_id.is_none());
         runtime.leave_party();
+    }
+
+    #[test]
+    fn same_series_title_and_duration_do_not_verify_the_wrong_episode() {
+        let runtime = AppRuntime::new();
+        let credentials = RoomCredentials::generate();
+        {
+            let mut state = runtime.lock();
+            state.local_participant.role = "Guest".into();
+            state.credentials = Some(credentials.clone());
+        }
+        let episode = |content| {
+            parse_content(
+                "netflix",
+                &format!("https://www.netflix.com/watch/80181170?ep={content}"),
+            )
+            .unwrap()
+        };
+        let chosen = episode("80181171");
+        let proof = ContentEvidence {
+            title: "Same programme title".into(),
+            duration_ms: 900_000,
+            player_content_id: None,
+        };
+        let mut authority = ProviderRoomAuthority::default();
+        authority
+            .publish(&credentials.room_id, &chosen, proof.clone())
+            .unwrap();
+        runtime
+            .receive_provider_descriptor(authority.descriptor)
+            .unwrap();
+        let mut current = tab("abcdefghijk");
+        current.identity = Some(episode("80181172"));
+        current.evidence = Some(proof);
+        assert!(runtime
+            .apply_guest_provider_observation(vec![current.clone()])
+            .is_none());
+        assert!(!AppRuntime::local_media_genuinely_ready(&runtime.lock()));
+        current.identity = Some(chosen);
+        assert!(runtime
+            .apply_guest_provider_observation(vec![current.clone()])
+            .is_some());
+        assert!(runtime
+            .apply_guest_provider_observation(vec![current])
+            .is_some());
+        assert!(AppRuntime::local_media_genuinely_ready(&runtime.lock()));
     }
 
     #[test]

@@ -14,6 +14,7 @@ export type ContentTab = {
   documentId: string;
   focused: boolean;
   visible: boolean;
+  player?: { paused: boolean; positionMs: number; seeking: boolean; ended: boolean } | null;
   playbackReady: boolean;
   issue: string | null;
   selectionKey: string;
@@ -41,6 +42,10 @@ export const confirmProviderContent = (
     targetId,
     selectionKey,
   });
+export const prepareProviderContent = (
+  providerId: string, targetId: string, selectionKey: string, resumeId?: string,
+) => invoke<ContentChooserSnapshot>("prepare_provider_content", { providerId, targetId, selectionKey, resumeId });
+
 export async function validateProviderContent(
   providerId: string,
   selectionKey: string,

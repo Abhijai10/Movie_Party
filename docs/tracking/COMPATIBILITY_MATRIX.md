@@ -103,3 +103,11 @@ rows describe the current tree. Carried evidence stands exactly as written.
 | Chrome / Edge existing profile | Opt-in unpacked packaging, one-browser host registration path, selective site permission, synthetic extension and stdio handshake, independent real room negotiation on loopback | Browser-installed pairing, permissions prompts, accounts, normal provider playback on two devices |
 | Safari existing profile | Separate source and adapter; Safari bundle ID and entitlement intent; converter dry-run | Full Xcode build/sign/load, effective installed entitlements, actual Safari communication and provider playback |
 | Managed Chromium and official YouTube | Existing fallback and official embedded route preserved; Movie Party does not silently switch to managed | newest real-browser matrix deferred |
+
+## M32B — Search and room preparation
+
+| Surface | Local result | Acceptance not run |
+|---|---|---|
+| Search, regional availability and official destinations | Synthetic TMDB response coverage; region isolated and unavailable results remain honest | Live catalogue/key, provider region and account entitlement |
+| Guided host and guest readiness | Real runtime with isolated companion evidence, matched pause/seek, wrong episode refused | Normal installed Chrome/Edge and Safari player behavior, two physical devices, ads, account restrictions and player gestures |
+| Local, official YouTube and third-party routes | Existing automated gates and ten browser media scenarios preserved | Ten real Chromium scenarios and Discovery UI fixture deferred to final hosted run |

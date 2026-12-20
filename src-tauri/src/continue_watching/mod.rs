@@ -167,6 +167,17 @@ pub fn sanitize_source_url(raw: &str) -> SanitizedUrl {
     }
 }
 
+/// Only validated official content identities may be automatically offered
+/// again. The existing provider parser keeps public title selectors only.
+pub fn provider_source(raw: &str) -> Option<crate::providers::content::ContentIdentity> {
+    if sanitize_source_url(raw).had_credentials {
+        return None;
+    }
+    ["netflix", "prime", "jiohotstar", "youtube"]
+        .into_iter()
+        .find_map(|provider| crate::providers::content::parse_content(provider, raw).ok())
+}
+
 fn is_valid_source_kind(kind: &str) -> bool {
     matches!(kind, "localFile" | "provider" | "link" | "companion")
 }
@@ -196,16 +207,24 @@ pub fn new_candidate(
             return Err(ContinueWatchingError::InvalidPosition);
         }
     }
-    let source_label = match input.source_label.as_deref() {
-        Some(raw) if !raw.trim().is_empty() => {
-            let sanitized = sanitize_source_url(raw);
-            if sanitized.had_credentials {
-                None
-            } else {
-                Some(sanitized.display)
+    let source_label = if matches!(input.source_kind.as_str(), "provider" | "companion") {
+        input
+            .source_label
+            .as_deref()
+            .and_then(provider_source)
+            .map(|identity| identity.allowed_url)
+    } else {
+        match input.source_label.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                let sanitized = sanitize_source_url(raw);
+                if sanitized.had_credentials {
+                    None
+                } else {
+                    Some(sanitized.display)
+                }
             }
+            _ => input.source_label,
         }
-        _ => input.source_label,
     };
     Ok(ContinueCandidate {
         media_title: input.media_title.trim().to_string(),
@@ -268,13 +287,26 @@ pub fn resume_decision(
                 position_ms,
             }
         }
-        // A provider session leaves nothing to reopen automatically: the tab
-        // has moved on, and guessing the episode is worse than asking.
-        "provider" => ResumeDecision {
-            can_resume: false,
-            blocked: Some(BlockReason::UnknownSource),
-            position_ms,
-        },
+        "provider" | "companion" => {
+            // Legacy title-only rows lost public episode parameters. Do not
+            // guess that a surviving series path points to the same video.
+            let known = candidate
+                .source_label
+                .as_deref()
+                .and_then(provider_source)
+                .is_some_and(|identity| {
+                    candidate.session_id == format!("provider:{}", identity.allowed_url)
+                });
+            ResumeDecision {
+                can_resume: known,
+                blocked: if known {
+                    None
+                } else {
+                    Some(BlockReason::UnknownSource)
+                },
+                position_ms,
+            }
+        }
         _ => match candidate.source_label.as_deref() {
             Some(label) if !label.trim().is_empty() && is_http_url(label) => ResumeDecision {
                 can_resume: true,

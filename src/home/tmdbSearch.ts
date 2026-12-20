@@ -10,7 +10,9 @@
  *  - A hard timeout + AbortController on every request.
  */
 
-import { bundledTmdbToken, browserStorage, getTmdbToken, type TmdbStorage } from "./tmdbFeed";
+import { browserStorage, resolveTmdbToken, type TmdbStorage } from "./tmdbFeed";
+
+export { resolveTmdbToken as resolveSearchToken } from "./tmdbFeed";
 
 export type TmdbSuggestion = {
   title: string;
@@ -21,7 +23,7 @@ export type TmdbSuggestion = {
 
 export type SuggestionFailureKind = "http" | "parse" | "network" | "no-token" | "empty-query";
 
-const SEARCH_PATH = "https://api.themoviedb.org/3/search/movie?language=en-US&include_adult=false";
+const SEARCH_PATH = "search/movie?language=en-US&include_adult=false";
 const POSTER_BASE = "https://image.tmdb.org/t/p/w342";
 /** Hard per-request timeout — typing must never wait on a dead network. */
 const FETCH_TIMEOUT_MS = 5000;
@@ -60,14 +62,13 @@ export function mapSearchPayload(payload: unknown): TmdbSuggestion[] | null {
   return suggestions;
 }
 
-/**
- * The credential actually used: the user's pasted key wins, else the build-time
- * shared default. Empty means "no credential" — callers skip the network.
- */
-export function resolveSearchToken(storage: TmdbStorage | null): string {
-  const pasted = storage == null ? "" : getTmdbToken(storage);
-  if (pasted.length > 0) return pasted;
-  return bundledTmdbToken();
+/** Shared official TMDB transport for movie suggestions, discovery and offers. */
+export function fetchTmdb(path: string, token: string, signal: AbortSignal, fetchImpl: typeof fetch): Promise<Response> {
+  const url = new URL("https://api.themoviedb.org/3/" + path);
+  const headers: Record<string, string> = { accept: "application/json" };
+  if (token.startsWith("eyJ")) headers.Authorization = "Bearer " + token;
+  else url.searchParams.set("api_key", token);
+  return fetchImpl(url.href, { headers, signal, cache: "no-store" });
 }
 
 export type SuggestionOutcome =
@@ -85,7 +86,7 @@ export async function searchTmdbMovies(
   const trimmed = query.trim();
   if (trimmed.length === 0) return { kind: "empty-query" };
   const storage = deps?.storage !== undefined ? deps.storage : browserStorage();
-  const token = resolveSearchToken(storage);
+  const token = resolveTmdbToken(storage);
   if (token.length === 0) return { kind: "no-token" };
   const fetchImpl = deps?.fetchImpl ?? (typeof fetch === "function" ? fetch : undefined);
   if (fetchImpl == null) return { kind: "network" };
@@ -95,13 +96,9 @@ export async function searchTmdbMovies(
     controller.abort();
   }, FETCH_TIMEOUT_MS);
   try {
-    const isBearer = token.startsWith("eyJ");
-    const url = isBearer
-      ? `${SEARCH_PATH}&query=${encodeURIComponent(trimmed)}`
-      : `${SEARCH_PATH}&query=${encodeURIComponent(trimmed)}&api_key=${encodeURIComponent(token)}`;
-    const headers: Record<string, string> = { accept: "application/json" };
-    if (isBearer) headers.Authorization = `Bearer ${token}`;
-    const response = await fetchImpl(url, { headers, signal: controller.signal });
+    const response = await fetchTmdb(
+      SEARCH_PATH + "&query=" + encodeURIComponent(trimmed), token, controller.signal, fetchImpl,
+    );
     if (!response.ok) return { kind: "http" };
     let payload: unknown;
     try {

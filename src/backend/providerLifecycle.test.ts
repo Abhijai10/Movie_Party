@@ -3,16 +3,50 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   BackendCommandError,
   createLocalParty,
+  createPreparedProviderParty,
+  getProviderResume,
+  openProviderBrowser,
   launchProvider,
   resetProviderSession,
   providerSessionErrorMessage,
 } from "./appRuntime";
+
+import { prepareProviderContent } from "../providers/contentChooser";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 afterEach(() => vi.restoreAllMocks());
 
 describe("provider room command boundary", () => {
+  it("keeps discovery search, exact resume and observed preparation on provider-specific IPC", async () => {
+    const url = "https://www.netflix.com/watch/80181170?ep=80181172";
+    const saved = { sessionId: "fixture-resume", providerId: "netflix", url, title: "Fixture Show",
+      positionMs: 70_000, durationMs: 900_000 };
+    vi.mocked(invoke).mockClear()
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce(saved)
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({ contentReady: true })
+      .mockResolvedValueOnce({ screen: "LOBBY" });
+
+    await openProviderBrowser("netflix", { title: "Fixture Show" });
+    expect(await getProviderResume(saved.sessionId)).toEqual(saved);
+    await openProviderBrowser(saved.providerId, { directUrl: saved.url });
+    await prepareProviderContent(saved.providerId, "fixture-tab", "observed-key", saved.sessionId);
+    await createPreparedProviderParty(saved.providerId, saved.url, "observed-key", saved.sessionId);
+
+    expect(vi.mocked(invoke).mock.calls).toEqual([
+      ["open_provider_browser", { providerId: "netflix", title: "Fixture Show" }],
+      ["provider_resume_candidate", { sessionId: saved.sessionId }],
+      ["open_provider_browser", { providerId: "netflix", directUrl: url }],
+      ["prepare_provider_content", {
+        providerId: "netflix", targetId: "fixture-tab", selectionKey: "observed-key", resumeId: saved.sessionId,
+      }],
+      ["create_prepared_provider_party", {
+        providerId: "netflix", url, selectionKey: "observed-key", resumeId: saved.sessionId,
+      }],
+    ]);
+  });
   it("carries content confirmation into the backend attachment gate", async () => {
     vi.mocked(invoke).mockResolvedValueOnce({ screen: "LOBBY" });
     await launchProvider(
