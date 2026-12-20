@@ -148,10 +148,18 @@ impl std::fmt::Debug for RangeServerHandle {
 
 impl RangeServerHandle {
     pub fn shutdown(&self) {
-        self.shutdown.notify_waiters();
+        // There is one accept loop. Retain a permit even if a staged
+        // server is dropped before that loop starts polling.
+        self.shutdown.notify_one();
     }
     pub fn notify_chunk_written(&self) {
         self.chunk_wake.notify();
+    }
+}
+
+impl Drop for RangeServerHandle {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 

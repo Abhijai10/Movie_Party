@@ -117,7 +117,18 @@ impl AppRuntime {
         &self,
         descriptor: ProviderRoomDescriptor,
     ) -> Result<bool, String> {
+        self.receive_provider_descriptor_from(descriptor, None)
+    }
+
+    pub(super) fn receive_provider_descriptor_from(
+        &self,
+        descriptor: ProviderRoomDescriptor,
+        origin: Option<&super::guest_media_tx::RoomSource>,
+    ) -> Result<bool, String> {
         let mut state = self.lock();
+        if origin.is_some_and(|owner| !owner.owns(&state)) {
+            return Ok(false);
+        }
         if Self::is_host_role(&state) {
             return Err("Guests cannot choose authoritative room content.".into());
         }
@@ -169,6 +180,7 @@ impl AppRuntime {
                 state.guest_cache = None;
                 state.media = None;
                 state.transfer = None;
+                state.guest_source_recovery_required = false;
                 state.error = None;
             }
         }

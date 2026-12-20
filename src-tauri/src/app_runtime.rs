@@ -1,7 +1,11 @@
 pub mod browser_preferences;
 pub mod companion;
 pub mod continue_watching;
+pub(crate) mod creation_tx;
 pub mod friendship;
+mod guest_media_tx;
+#[cfg(test)]
+mod m33a_regressions;
 pub mod mobile;
 pub mod onboarding;
 mod provider_chooser;
@@ -166,6 +170,7 @@ pub(crate) struct RenditionCommitRecord {
     pub media_id: String,
     pub position_ms: u64,
     pub was_playing: bool,
+    pub resume_requested: bool,
     pub pending: std::collections::BTreeSet<String>,
 }
 
@@ -174,6 +179,7 @@ pub(crate) struct RenditionCommitRecord {
 /// has a cancellable job.
 #[derive(Debug, Clone)]
 pub struct PreparedRendition {
+    room_generation: u64,
     pub tier: crate::media::quality::QualityTier,
     /// The source's media id: a rendition for any other file is discarded.
     pub media_id: String,
@@ -772,6 +778,7 @@ struct RuntimeInner {
     /// Serializes rendition commit handlers so a retried commit cannot run a
     /// second playhead restore while the first is still opening/preflighting.
     rendition_commit_gate: tokio::sync::Mutex<()>,
+    guest_media_gate: tokio::sync::Mutex<()>,
     started_at: Instant,
 }
 
@@ -819,6 +826,11 @@ struct HostSession {
 }
 
 struct AppRuntimeState {
+    room_creation: creation_tx::RoomCreationState,
+    #[cfg(test)]
+    creation_before_publish: Option<guest_media_tx::RuntimeCheckpoint>,
+    #[cfg(test)]
+    transfer_before_write: Option<guest_media_tx::RuntimeCheckpoint>,
     screen: String,
     credentials: Option<RoomCredentials>,
     /// M30A follow-up test seam: what this runtime forced
@@ -932,6 +944,9 @@ struct AppRuntimeState {
     /// Each offer (and each abort/generation move) advances it; a late result
     /// that does not own the latest epoch is discarded without touching state.
     rendition_prepare_epoch: u64,
+    active_rendition_offer: Option<String>,
+    guest_media_epoch: u64,
+    guest_source_recovery_required: bool,
     /// M28A §5 (MP-118): prevents re-encoding a measured-worthless tier and
     /// keeps the ladder from oscillating between two tiers.
     rendition_benefit_guard: crate::media::quality::RenditionBenefitGuard,
@@ -1464,7 +1479,13 @@ impl AppRuntime {
                 ),
                 issued_invite: Mutex::new(None),
                 rendition_commit_gate: tokio::sync::Mutex::new(()),
+                guest_media_gate: tokio::sync::Mutex::new(()),
                 state: Mutex::new(AppRuntimeState {
+                    room_creation: creation_tx::RoomCreationState::default(),
+                    #[cfg(test)]
+                    creation_before_publish: None,
+                    #[cfg(test)]
+                    transfer_before_write: None,
                     screen: "HOME".to_string(),
                     credentials: None,
                     #[cfg(any(test, debug_assertions))]
@@ -1485,6 +1506,9 @@ impl AppRuntime {
                     rendition_preflight_hook: None,
                     applied_rendition_switches: None,
                     rendition_prepare_epoch: 0,
+                    active_rendition_offer: None,
+                    guest_media_epoch: 0,
+                    guest_source_recovery_required: false,
                     rendition_benefit_guard: crate::media::quality::RenditionBenefitGuard::default(
                     ),
                     applied_quality_tier: crate::media::quality::QualityTier::Original,
@@ -2444,6 +2468,11 @@ impl AppRuntime {
         drop(previous);
         self.spawn_chrome_crash_watcher();
         let mut state = self.lock();
+        Self::install_generic_link_locked(&mut state, url, cdp_port);
+        snapshot_from_state(&state)
+    }
+
+    fn install_generic_link_locked(state: &mut AppRuntimeState, url: String, cdp_port: u16) {
         state.provider.mode = "GENERIC_LINK".to_string();
         state.provider.provider_id = None;
         // M3B: a generic link is a first-class playback route. Install it up
@@ -2462,7 +2491,6 @@ impl AppRuntime {
         state.screen = "LOBBY".to_string();
         state.local_participant.media_ready = false;
         state.error = None;
-        snapshot_from_state(&state)
     }
 
     pub fn generic_link_unavailable(&self, url: String, reason: String) -> AppSnapshot {
@@ -3946,8 +3974,15 @@ impl AppRuntime {
         keep_provider_session: bool,
         start_position_ms: Option<u64>,
     ) -> Result<AppSnapshot, String> {
-        self.create_local_party_checked(media_path, keep_provider_session, start_position_ms, None)
-            .await
+        self.create_local_party_checked(
+            media_path,
+            keep_provider_session,
+            start_position_ms,
+            None,
+            None,
+            None,
+        )
+        .await
     }
 
     async fn create_local_party_checked(
@@ -3956,12 +3991,30 @@ impl AppRuntime {
         keep_provider_session: bool,
         start_position_ms: Option<u64>,
         prepared: Option<(&str, &str, &str, Option<u64>)>,
+        owned: Option<&creation_tx::OwnedPartyCreation>,
+        mut generic: Option<(String, crate::providers::chrome::ManagedChromeSession)>,
     ) -> Result<AppSnapshot, String> {
+        let maybe_media_path = media_path
+            .as_ref()
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        let manifest = maybe_media_path
+            .as_ref()
+            .map(|path| build_manifest(path).map_err(|error| error.to_string()))
+            .transpose()?;
         // Lifecycle hygiene: a duplicate create call (double-tap, stale UI)
         // must never leave the previous host server running. Abort any
         // existing server and guest client before starting a fresh session.
         let (teardown, create_generation) = {
             let mut state = self.lock();
+            if owned.is_some_and(|attempt| {
+                !state
+                    .room_creation
+                    .matches(attempt, state.session_generation)
+            }) {
+                return Err(creation_tx::CREATE_CANCELLED.into());
+            }
             if let Some((provider, key, url, position)) = prepared {
                 if state.credentials.is_some() {
                     return Err("Finish the active party before starting another one.".into());
@@ -4061,6 +4114,10 @@ impl AppRuntime {
             // MP-01: a fresh room is starting — anything still sleeping
             // towards a deadline from the previous session must abort.
             bump_session_generation(&mut state);
+            if let Some(attempt) = owned {
+                let generation = state.session_generation;
+                state.room_creation.move_generation(attempt, generation);
+            }
             // MP-07: hand the blocking teardown to the caller so it runs with
             // the lock released. In the provider flow the managed browser is
             // the room's media and is attached immediately afterwards, so it
@@ -4096,22 +4153,6 @@ impl AppRuntime {
                 }
             }
         }
-
-        // remember the local path for the file-moved gate.
-        self.lock().local_media_path = media_path
-            .as_ref()
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty());
-        let manifest = if let Some(path) = media_path.as_ref().filter(|p| !p.trim().is_empty()) {
-            Some(build_manifest(&PathBuf::from(path.trim())).map_err(|e| e.to_string())?)
-        } else {
-            None
-        };
-
-        let maybe_media_path = media_path
-            .as_ref()
-            .filter(|p| !p.trim().is_empty())
-            .map(PathBuf::from);
 
         let is_dev = crate::network::tailscale::dev_loopback_enabled();
         let (bind_addr, tailscale_ip) = if is_dev {
@@ -4274,11 +4315,26 @@ impl AppRuntime {
                 self.refresh_provider_content(provider)?;
             }
         }
+        #[cfg(test)]
+        {
+            let checkpoint = self.lock().creation_before_publish.take();
+            if let Some(checkpoint) = checkpoint {
+                checkpoint.hold().await;
+            }
+        }
         let coordinator_for_run = Arc::clone(&coordinator);
         let server_handle = tokio::spawn(server.run(Some(coordinator_for_run)));
 
         let host_event_generation = {
             let mut state = self.lock();
+            if state.session_generation != create_generation
+                || state.credentials.is_some()
+                || owned
+                    .is_some_and(|attempt| !state.room_creation.matches(attempt, create_generation))
+            {
+                server_handle.abort();
+                return Err(creation_tx::CREATE_CANCELLED.into());
+            }
             if let Some((provider, key, url, position)) = prepared {
                 if state.credentials.is_some() || state.session_generation != create_generation {
                     server_handle.abort();
@@ -4312,6 +4368,24 @@ impl AppRuntime {
             state.network.path = format!("Listening on {}", bound_addr);
             state.network.connected = false;
             state.error = None;
+            state.local_media_path = maybe_media_path
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned());
+            if let Some((url, session)) = generic.take() {
+                let cdp_port = session.plan.cdp_port;
+                bump_chrome_generation(&mut state);
+                state.chrome_session = Some(session);
+                Self::install_generic_link_locked(&mut state, url, cdp_port);
+            } else if let Some((provider, _, url, _)) = prepared {
+                state.provider.mode = "PROVIDER_SYNC".into();
+                state.provider.provider_id = Some(provider.into());
+                state.provider.url = Some(url.into());
+                if let Some(choice) = state.provider_companion_route {
+                    state
+                        .playback
+                        .set_route_without_adapter(choice.companion_playback_route());
+                }
+            }
 
             if let Some(ref m) = manifest {
                 state.local_participant.media_ready = true;
@@ -4372,7 +4446,8 @@ impl AppRuntime {
                     }
                 }
             } else {
-                state.local_participant.media_ready = false;
+                state.local_participant.media_ready =
+                    prepared.is_some() && state.provider_chooser.content_ready;
                 state.media = None;
                 if prepared.is_some() {
                     if let Some(player) = state
@@ -4441,12 +4516,39 @@ impl AppRuntime {
                     );
                 }
             });
-            self.lock().host_event_task = Some(task);
+            let mut state = self.lock();
+            if state.session_generation == host_event_generation {
+                state.host_event_task = Some(task);
+            } else {
+                task.abort();
+            }
         }
 
         self.spawn_provider_selection_worker();
-        let snapshot = self.snapshot();
-        self.emit_ok(snapshot.clone());
+        if prepared.is_some()
+            && self
+                .existing_provider_route(prepared.map(|(id, _, _, _)| id).unwrap_or(""))
+                .is_none()
+        {
+            self.spawn_provider_watch_worker();
+        }
+        if self.lock().chrome_session.is_some() {
+            self.spawn_chrome_crash_watcher();
+        }
+        let state = self.lock();
+        if state.session_generation != host_event_generation
+            || owned
+                .is_some_and(|attempt| !state.room_creation.matches(attempt, host_event_generation))
+        {
+            return Err(creation_tx::CREATE_CANCELLED.into());
+        }
+        let snapshot = snapshot_from_state(&state);
+        drop(state);
+        // Owned requests expose the new snapshot through the command result;
+        // cancelled frontend intents do not consume it as an unsolicited event.
+        if owned.is_none() {
+            self.emit_ok(snapshot.clone());
+        }
         Ok(snapshot)
     }
 
@@ -4468,7 +4570,7 @@ impl AppRuntime {
         // any existing host server and stale guest session before connecting,
         // so the new room never leaks the old server/client/workers or carries
         // stale media/provider state.
-        let teardown = {
+        let (teardown, join_generation) = {
             let mut state = self.lock();
             if let Some(host) = state.host_session.take() {
                 host.server_handle.abort();
@@ -4571,6 +4673,8 @@ impl AppRuntime {
             // MP-01: a fresh guest session is starting — commit tasks still
             // sleeping from the previous room must abort instead of mutating
             // the new one.
+            state.credentials = None;
+            state.invite = None;
             bump_session_generation(&mut state);
             // ADV-02: and the previous session's PLAY anchor must not survive
             // into this one. See the same clear in `leave_party`.
@@ -4582,7 +4686,10 @@ impl AppRuntime {
             state.drift_controller.reset();
             state.provider_drift = None;
             // MP-07: blocking Chrome/player teardown is deferred past the lock.
-            DeferredTeardown::take(&mut state, false)
+            (
+                DeferredTeardown::take(&mut state, false),
+                state.session_generation,
+            )
         };
 
         // MP-07: run the blocking teardown with the state lock released.
@@ -4618,6 +4725,9 @@ impl AppRuntime {
         if auth_accept.host_device_id != invite.host_device_id {
             return Err("MP-NET-001 authenticated host identity mismatch".to_string());
         }
+        if self.lock().session_generation != join_generation {
+            return Err(creation_tx::CREATE_CANCELLED.into());
+        }
         // Batch 9: the guest's side of the same proof. Recorded only after the
         // authenticated accept came back for the device id the invite named.
         self.record_guest_side_handshake(&invite.host_device_id);
@@ -4628,6 +4738,9 @@ impl AppRuntime {
         let provider_descriptor = auth_accept.provider_room.clone();
         {
             let mut state = self.lock();
+            if state.session_generation != join_generation {
+                return Err(creation_tx::CREATE_CANCELLED.into());
+            }
             state.credentials = Some(credentials);
             state.invite = Some(invite.clone());
             state.client = Some(client);
@@ -4673,14 +4786,24 @@ impl AppRuntime {
         // Only trigger when the host has local media (the ManifestRequest
         // will fail harmlessly if there is none, but we skip the fetch
         // entirely to avoid interfering with non-media m2 sync tests).
-        {
+        let pending_source = {
+            let mut state = self.lock();
+            (state.session_generation == join_generation
+                && state.client.is_some()
+                && state.provider.mode == "LOCAL_PERFECT"
+                && state.guest_provider.selection().is_none()
+                && state.media.is_none())
+            .then(|| guest_media_tx::GuestMediaClaim::begin(&mut state, false))
+        };
+        if let Some(pending_source) = pending_source {
             let runtime = self.clone();
             tokio::spawn(async move {
-                // Small delay to let the connection stabilize
+                // Preserve this request's room and transport across the
+                // stabilization delay, even when another join finishes first.
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                if runtime.lock().guest_provider.selection().is_none() {
-                    let _ = runtime.guest_fetch_media().await;
-                }
+                let _ = runtime
+                    .guest_prepare_media_claimed(pending_source, false, 0, None, None)
+                    .await;
             });
         }
 
@@ -4869,6 +4992,7 @@ impl AppRuntime {
                 let snapshot = snapshot_from_state(&state);
                 drop(state);
                 self.inner.emit(snapshot);
+                self.try_resume_rendition();
             }
             QuicHostEvent::UplinkSample {
                 device_id,
@@ -5487,7 +5611,7 @@ impl AppRuntime {
     }
 
     async fn reconnect_guest_transport(&self) -> Result<(), ReconnectFailure> {
-        let (invite, identity, display_name) = {
+        let (invite, identity, display_name, origin) = {
             let state = self.lock();
             (
                 state.invite.clone().ok_or_else(|| {
@@ -5497,6 +5621,7 @@ impl AppRuntime {
                 })?,
                 self.inner.identity(),
                 state.local_participant.display_name.clone(),
+                guest_media_tx::RoomSource::capture(&state),
             )
         };
         let address = room::invite_socket_addr(&invite)
@@ -5516,8 +5641,11 @@ impl AppRuntime {
                 "MP-NET-001 authenticated host identity mismatch".to_string(),
             ));
         }
+        if !origin.owns(&self.lock()) {
+            return Err(ReconnectFailure::Retryable);
+        }
         if let Some(descriptor) = auth_accept.provider_room.clone() {
-            self.receive_provider_descriptor(descriptor)
+            self.receive_provider_descriptor_from(descriptor, Some(&origin))
                 .map_err(ReconnectFailure::Terminal)?;
         } else if self.lock().guest_provider.selection().is_some() {
             return Err(ReconnectFailure::Terminal("Provider selection negotiation was lost. Rejoin with compatible Movie Party versions.".into()));
@@ -5526,8 +5654,11 @@ impl AppRuntime {
             .heartbeat_room_state()
             .await
             .map_err(reconnect_failure)?;
-        {
+        let reconnected = {
             let mut state = self.lock();
+            if !origin.owns(&state) {
+                return Err(ReconnectFailure::Retryable);
+            }
             state.client = Some(client);
             // A guest's roster holds exactly its host, so the reconnect path
             // refreshes that single entry rather than guessing among members.
@@ -5543,12 +5674,26 @@ impl AppRuntime {
             state.sync.strict_sync_paused = true;
             state.error = None;
             sync_room_snapshot(&mut state);
-        }
+            guest_media_tx::RoomSource::capture(&state)
+        };
         // M28A §3: after transport recovery, discover the host's authoritative
         // served media identity and reconcile to it (or enter an explicit
         // recoverable failure state). The room stays RECONNECTING until the
         // host runs recovery; this only prevents a silent split-brain.
-        let _ = self.reconcile_guest_canonical_media().await;
+        let native_reconnect = {
+            let state = self.lock();
+            reconnected.owns(&state)
+                && state.provider.mode == "LOCAL_PERFECT"
+                && state.guest_provider.selection().is_none()
+        };
+        if native_reconnect {
+            let _ = self
+                .reconcile_guest_canonical_media_from(reconnected.clone())
+                .await;
+        }
+        if !reconnected.owns(&self.lock()) {
+            return Err(ReconnectFailure::Retryable);
+        }
         self.spawn_provider_selection_worker();
         self.spawn_guest_peer_event_listener();
         self.spawn_clock_calibration();
@@ -6580,11 +6725,14 @@ impl AppRuntime {
                     {
                         return;
                     }
+                    let origin = guest_media_tx::RoomSource::capture(&state);
                     drop(state);
                     let runtime = Self::from_inner(inner);
                     if let Ok(handle) = tokio::runtime::Handle::try_current() {
                         handle.spawn(async move {
-                            runtime.guest_prepare_rendition(announcement).await;
+                            runtime
+                                .guest_prepare_rendition_from(origin, announcement)
+                                .await;
                         });
                     }
                     return;
@@ -6602,12 +6750,14 @@ impl AppRuntime {
                     {
                         return;
                     }
+                    let origin = guest_media_tx::RoomSource::capture(&state);
                     drop(state);
                     let runtime = Self::from_inner(inner);
                     if let Ok(handle) = tokio::runtime::Handle::try_current() {
                         handle.spawn(async move {
                             runtime
-                                .guest_commit_rendition(
+                                .guest_commit_rendition_from(
+                                    origin,
                                     switch_id,
                                     media_id,
                                     position_ms,
@@ -6630,8 +6780,10 @@ impl AppRuntime {
                     {
                         return;
                     }
+                    let origin = guest_media_tx::RoomSource::capture(&state);
                     drop(state);
-                    Self::from_inner(inner).guest_abort_rendition(&switch_id, &code, &reason);
+                    Self::from_inner(inner)
+                        .guest_abort_rendition_from(origin, &switch_id, &code, &reason);
                     return;
                 }
                 QuicServerEvent::ControlGrant { request_id, .. } => {
@@ -6961,11 +7113,40 @@ impl AppRuntime {
     // Both sides execute the commit at the shared host-monotonic deadline
     // (MASTER_PRD §19 lead time from the calibrated p95 RTT).
     pub fn host_play(&self) -> AppSnapshot {
+        self.host_play_after_rendition(None)
+    }
+
+    fn host_play_after_rendition(&self, deferred: Option<(u64, &str)>) -> AppSnapshot {
         let snapshot = {
             let mut state = self.lock();
             // A phone command carries the room it was authorized against; this
             // is the same critical section that would apply it (M16B R-04).
             if mobile::take_stale_room(&mut state) {
+                return snapshot_from_state(&state);
+            }
+            if let Some((generation, switch_id)) = deferred {
+                if state.session_generation != generation
+                    || state.host_session.is_none()
+                    || !matches!(state.room_state, RoomState::Paused | RoomState::ReadyCheck)
+                    || !state.last_rendition_commit.as_ref().is_some_and(|record| {
+                        record.switch_id == switch_id && record.resume_requested
+                    })
+                {
+                    return snapshot_from_state(&state);
+                }
+            }
+            if Self::rendition_has_unverified_connected_seats(&state) {
+                // Play can arrive before the independent commit receipt. Keep
+                // the intent with this exact switch; never play either source
+                // speculatively or make the host repeat a valid click.
+                if let Some(record) = state.last_rendition_commit.as_mut() {
+                    record.resume_requested = true;
+                }
+                return snapshot_from_state(&state);
+            }
+            if deferred.is_some() && !state.peers.blocking_members(5_000).is_empty() {
+                // ReadyState and the commit receipt can arrive in either order.
+                // The later of the two will re-enter this path.
                 return snapshot_from_state(&state);
             }
             if state.provider_gesture_required {
@@ -7108,6 +7289,9 @@ impl AppRuntime {
                     return snapshot_from_state(&state);
                 }
             };
+            if let Some(record) = state.last_rendition_commit.as_mut() {
+                record.resume_requested = false;
+            }
             state.pending_operation_id = Some(scheduled.operation_id.to_string());
             if Self::selected_provider(&state).is_some() {
                 state.provider_prepare_started = Some(Instant::now());
@@ -7161,6 +7345,11 @@ impl AppRuntime {
 
             if !Self::is_host_role(&state) {
                 state.error = Some("MP-CTRL-002 only the host can start the countdown".to_string());
+                sync_room_snapshot(&mut state);
+                return snapshot_from_state(&state);
+            }
+            if Self::rendition_has_unverified_connected_seats(&state) {
+                state.error = Some("The new movie is not verified on every connected device yet. Try Start again after they are ready.".into());
                 sync_room_snapshot(&mut state);
                 return snapshot_from_state(&state);
             }
@@ -7261,6 +7450,9 @@ impl AppRuntime {
             if state.pending_operation_id.is_some() || state.provider_verifying.is_some() {
                 return snapshot_from_state(&state);
             }
+            if let Some(record) = state.last_rendition_commit.as_mut() {
+                record.resume_requested = false;
+            }
             if state.room_state == RoomState::Paused {
                 return snapshot_from_state(&state);
             }
@@ -7326,6 +7518,14 @@ impl AppRuntime {
 
             if state.pending_operation_id.is_some() || state.provider_verifying.is_some() {
                 return snapshot_from_state(&state);
+            }
+            if Self::rendition_has_unverified_connected_seats(&state) {
+                state.error = Some("The new movie is not verified on every connected device yet. Try seeking again after they are ready.".into());
+                sync_room_snapshot(&mut state);
+                return snapshot_from_state(&state);
+            }
+            if let Some(record) = state.last_rendition_commit.as_mut() {
+                record.resume_requested = false;
             }
             let execute_at = monotonic_us() + clock::play_lead_us(state.peer_rtt_p95_us);
             let operation_id = Uuid::now_v7().to_string();
@@ -7678,6 +7878,15 @@ impl AppRuntime {
         path: &std::path::Path,
         start_position_ms: u64,
     ) -> Result<(), PlayerError> {
+        Self::open_host_source_for_switch(state, path, start_position_ms, None)
+    }
+
+    fn open_host_source_for_switch(
+        state: &mut AppRuntimeState,
+        path: &std::path::Path,
+        start_position_ms: u64,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), PlayerError> {
         #[cfg(feature = "mpv")]
         let mut player = MpvPlayer::new();
         #[cfg(not(feature = "mpv"))]
@@ -7695,6 +7904,11 @@ impl AppRuntime {
             player.attach_native_surface(surface_handle)?;
         } else if start_position_ms > 0 {
             player.seek(start_position_ms)?;
+        }
+        if cancel.is_some_and(|token| token.load(Ordering::Acquire)) {
+            return Err(PlayerError::PlaybackError {
+                message: "Rendition switch was cancelled before publication.".into(),
+            });
         }
         state.player_snapshot = PlayerSnapshot::from_player(&player);
         state.player = Some(Arc::new(std::sync::Mutex::new(player)));
@@ -8535,6 +8749,9 @@ impl AppRuntime {
 
     /// M3: Dispatch a play command to the live player instance, if present.
     fn dispatch_player_play(state: &mut AppRuntimeState) {
+        if state.guest_source_recovery_required {
+            return;
+        }
         Self::dispatch_player_command(state, crate::playback::contract::PlaybackCommand::Play);
     }
 
@@ -8545,6 +8762,9 @@ impl AppRuntime {
 
     /// M3: Dispatch a seek command to the live player instance, if present.
     fn dispatch_player_seek(state: &mut AppRuntimeState, position_ms: u64) {
+        if state.guest_source_recovery_required {
+            return;
+        }
         Self::dispatch_player_command(
             state,
             crate::playback::contract::PlaybackCommand::Seek { position_ms },
@@ -8641,21 +8861,30 @@ impl AppRuntime {
     fn spawn_player_event_loop(&self) {
         let inner = Arc::clone(&self.inner);
         let runtime = self.clone();
+        let mut owner = self.lock();
+        let Some(player_arc) = owner.player.clone() else {
+            if let Some(old) = owner.player_event_task.take() {
+                old.abort();
+            }
+            return;
+        };
+        let generation = owner.session_generation;
         let task = tokio::spawn(async move {
+            let current = |state: &AppRuntimeState| {
+                state.session_generation == generation
+                    && state
+                        .player
+                        .as_ref()
+                        .is_some_and(|player| Arc::ptr_eq(player, &player_arc))
+            };
             let mut last_position: u64 = 0;
             let mut last_state_name = String::new();
             let mut was_buffering = false;
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                // Clone the Arc to the player so we don't hold an immutable
-                // borrow on state while mutating it.
-                let player_arc = {
-                    let state = inner.lock();
-                    state.player.clone()
-                };
-                let Some(player_arc) = player_arc else {
-                    break; // No player — stop polling
-                };
+                if !current(&inner.lock()) {
+                    break;
+                }
                 let (snap, presentation) = {
                     let player = player_arc
                         .lock()
@@ -8664,6 +8893,9 @@ impl AppRuntime {
                 };
                 let (cache, manifest) = {
                     let state = inner.lock();
+                    if !current(&state) {
+                        break;
+                    }
                     (state.guest_cache.clone(), state.media.clone())
                 };
                 let cache_headroom_ms = match (cache, manifest, snap.duration_ms) {
@@ -8685,6 +8917,9 @@ impl AppRuntime {
                     let mut buffer_transition = None;
                     let mut correction: Option<crate::sync::policy::SyncDecision> = None;
                     let mut state = inner.lock();
+                    if !current(&state) {
+                        break;
+                    }
                     state
                         .player_snapshot
                         .observe(PlayerSnapshot::from_parts(snap.clone(), presentation));
@@ -8772,6 +9007,9 @@ impl AppRuntime {
                         // task because that transition retires this poll loop.
                         let advancing = runtime.clone();
                         tokio::spawn(async move {
+                            if advancing.lock().session_generation != generation {
+                                return;
+                            }
                             advancing
                                 .advance_episode_after_end_of_media(&playlist_id, &episode_id)
                                 .await;
@@ -8781,16 +9019,24 @@ impl AppRuntime {
                         // This is the canonical BUFFER_LOW/RECOVERED path.
                         // Recovery only returns the room to Ready Check; it
                         // never resumes playback independently.
-                        runtime.report_buffer_status(position_ms, buffer_ahead_ms, stalled);
+                        runtime.report_player_buffer_status(
+                            Some((generation, &player_arc)),
+                            position_ms,
+                            buffer_ahead_ms,
+                            stalled,
+                        );
                     }
                     if let Some(decision) = correction {
                         let mut state = runtime.lock();
+                        if !current(&state) || state.guest_source_recovery_required {
+                            break;
+                        }
                         Self::apply_drift_correction(&mut state.playback, &player_arc, decision);
                     }
                 }
                 // M20B follow-up: measure the live pipeline every poll, not
                 // only while someone has the settings panel open.
-                if position_changed {
+                if position_changed && current(&inner.lock()) {
                     runtime.record_live_quality_sample();
                 }
             }
@@ -8799,8 +9045,7 @@ impl AppRuntime {
         // previously running player event loop so a repeated spawn (duplicate
         // create, reconnect, provider→local replacement) never runs two loops
         // polling the same player.
-        let mut state = self.lock();
-        if let Some(old) = state.player_event_task.replace(task) {
+        if let Some(old) = owner.player_event_task.replace(task) {
             old.abort();
         }
     }
@@ -8885,15 +9130,26 @@ impl AppRuntime {
     /// that case waits.
     fn spawn_player_render_loop(&self) {
         let inner = Arc::clone(&self.inner);
+        let mut owner = self.lock();
+        let Some(player_arc) = owner.player.clone() else {
+            if let Some(old) = owner.player_render_task.take() {
+                old.abort();
+            }
+            return;
+        };
+        let generation = owner.session_generation;
         let task = tokio::spawn(async move {
+            let current = |state: &AppRuntimeState| {
+                state.session_generation == generation
+                    && state
+                        .player
+                        .as_ref()
+                        .is_some_and(|player| Arc::ptr_eq(player, &player_arc))
+            };
             loop {
-                let player_arc = {
-                    let state = inner.lock();
-                    state.player.clone()
-                };
-                let Some(player_arc) = player_arc else {
-                    break; // No player — stop rendering
-                };
+                if !current(&inner.lock()) {
+                    break;
+                }
                 let frame = {
                     let mut player = player_arc
                         .lock()
@@ -8902,6 +9158,9 @@ impl AppRuntime {
                 };
                 match frame {
                     Some((surface, data, width, height, stride)) => {
+                        if !current(&inner.lock()) {
+                            break;
+                        }
                         crate::media::player::native_surface::display_frame(
                             surface, width, height, stride, data,
                         );
@@ -8912,8 +9171,7 @@ impl AppRuntime {
                 }
             }
         });
-        let mut state = self.lock();
-        if let Some(old) = state.player_render_task.replace(task) {
+        if let Some(old) = owner.player_render_task.replace(task) {
             old.abort();
         }
     }
@@ -8977,6 +9235,9 @@ impl AppRuntime {
     pub fn set_ready(&self) -> AppSnapshot {
         let snapshot = {
             let mut state = self.lock();
+            if state.guest_source_recovery_required {
+                return snapshot_from_state(&state);
+            }
             state.screen = "READY_CHECK".to_string();
             let is_host = Self::is_host_role(&state);
 
@@ -9067,6 +9328,9 @@ impl AppRuntime {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .retract_readiness();
             state.local_participant.media_ready = false;
+            if let Some(record) = state.last_rendition_commit.as_mut() {
+                record.resume_requested = false;
+            }
             // Drop any not-yet-fired countdown at the state level too —
             // a scheduled PLAY that survives the retreat would fire in
             // the lobby and strand the room in PLAYING with nobody in it.
@@ -9319,6 +9583,7 @@ impl AppRuntime {
             AvConvertEncoder, TranscodeConsent, TranscodePlanner, TranscodeSource,
         };
 
+        let room_generation = self.lock().session_generation;
         let context = self.advanced_context();
         if !context.is_host {
             return Err(format!(
@@ -9406,6 +9671,7 @@ impl AppRuntime {
             .map(|metadata| metadata.len())
             .unwrap_or(0);
         Ok(PreparedRendition {
+            room_generation,
             tier,
             media_id,
             height: expected_height,
@@ -9487,9 +9753,11 @@ impl AppRuntime {
     }
 
     /// Record a successful tier change for MP-118 anti-oscillation.
-    pub(crate) fn note_rendition_tier_applied(&self, tier: crate::media::quality::QualityTier) {
+    fn note_rendition_tier_applied_locked(
+        state: &mut AppRuntimeState,
+        tier: crate::media::quality::QualityTier,
+    ) {
         let now = crate::media::transcode::now_ms();
-        let mut state = self.lock();
         let previous = state.applied_quality_tier;
         if previous != tier {
             state
@@ -9497,6 +9765,11 @@ impl AppRuntime {
                 .record_applied(previous, tier, now);
             state.applied_quality_tier = tier;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_rendition_tier_applied(&self, tier: crate::media::quality::QualityTier) {
+        Self::note_rendition_tier_applied_locked(&mut self.lock(), tier);
     }
 
     /// Returning to original quality is always allowed and resets the ladder.
@@ -9526,37 +9799,44 @@ impl AppRuntime {
         prepared: &PreparedRendition,
         encoded: &crate::media::encode::EncodedMedia,
     ) -> Result<RenditionSwitch, String> {
-        self.apply_rendition_with_timeout(
+        self.apply_rendition_cancellable(
             prepared,
             encoded,
+            None,
             crate::playback::rendition::DEFAULT_PREPARE_TIMEOUT_MS,
         )
     }
 
-    /// M20B follow-up: the room-wide switch, with the prepare deadline exposed
-    /// so a test can exercise the timeout without waiting the production
-    /// interval.
-    pub(crate) fn apply_rendition_with_timeout(
+    /// Apply only while the owned consent/cancel token is still live.
+    pub(crate) fn apply_rendition_cancellable(
         &self,
         prepared: &PreparedRendition,
         encoded: &crate::media::encode::EncodedMedia,
+        cancel: Option<&AtomicBool>,
         prepare_timeout_ms: u64,
     ) -> Result<RenditionSwitch, String> {
+        if cancel.is_some_and(|token| token.load(Ordering::Acquire)) {
+            let _ = std::fs::remove_file(&encoded.path);
+            return Err(
+                "MP-QUALITY-001 Sharing was revoked or the rendition was cancelled.".into(),
+            );
+        }
         let context = self.advanced_context();
-        if !context.is_host || context.media_id.as_deref() != Some(prepared.media_id.as_str()) {
+        if !context.is_host
+            || context.media_id.as_deref() != Some(prepared.media_id.as_str())
+            || self.lock().session_generation != prepared.room_generation
+        {
             let _ = std::fs::remove_file(&encoded.path);
             return Err(
                 "MP-QUALITY-005 The room's source changed while the rendition was encoding; the original keeps playing."
                     .to_string(),
             );
         }
-        let (position_ms, was_playing, original_path, original_manifest) = {
+        let (position_ms, was_playing) = {
             let state = self.lock();
             (
                 state.player_snapshot.position_ms,
                 state.room_state == RoomState::Playing,
-                state.local_media_path.clone(),
-                state.media.clone(),
             )
         };
         let rendition_manifest = match crate::media::manifest::build_manifest(&encoded.path) {
@@ -9582,135 +9862,137 @@ impl AppRuntime {
         // guest has proved it can read it.
         let guests = self.rendition_guests_to_prepare();
         let announcement = crate::playback::rendition::RenditionAnnouncement {
-            switch_id: format!("switch-{}", crate::media::transcode::now_ms()),
+            switch_id: format!("switch-{}", uuid::Uuid::now_v7()),
             media_id: rendition_manifest.media_id.clone(),
             source_media_id: prepared.media_id.clone(),
             height: encoded.height,
             duration_ms: encoded.duration_ms,
             position_ms,
             was_playing,
-            room_generation: self.lock().session_generation,
+            room_generation: prepared.room_generation,
         };
         let room_wide = !guests.is_empty();
-        if let Err(error) = self.prepare_room_rendition(
+        if let Err(error) = self.prepare_room_rendition_cancellable(
             announcement.clone(),
             &rendition_manifest,
             &rendition_path,
             guests,
             prepare_timeout_ms,
+            cancel,
         ) {
             let _ = std::fs::remove_file(&encoded.path);
             return Err(error);
         }
-        // M28A §2: the host's pending coordinator and served file must still
-        // belong to the room/media the prepare started for. If the room moved
-        // while guests were preparing, do not swap the host's player.
-        let still_owner = {
-            let state = self.lock();
-            state.session_generation == announcement.room_generation
-                && state.media.as_ref().map(|media| media.media_id.as_str())
-                    == Some(prepared.media_id.as_str())
-        };
-        if !still_owner {
-            if self.lock().session_generation == announcement.room_generation {
-                self.withdraw_rendition(
-                    announcement.switch_id.as_str(),
-                    rendition_manifest.media_id.as_str(),
-                );
-            }
-            let _ = std::fs::remove_file(&encoded.path);
-            return Err(format!(
-                "{} the host room or source changed while the rendition was being prepared; the original keeps playing",
-                crate::playback::rendition::FAILURE_STALE_SWITCH
-            ));
-        }
-        let opened = {
+        let installed = {
             let mut state = self.lock();
-            self.pause_for_switch(&mut state);
-            if let Some(handle) = state.served_media.clone() {
-                *handle.lock().unwrap_or_else(|error| error.into_inner()) =
-                    Some(rendition_path.clone());
-            }
-            state.media = Some(rendition_manifest.clone());
-            state.local_media_path = Some(rendition_path.clone());
-            let position_ms = state.sync.position_ms;
-            let outcome = Self::open_host_source(&mut state, &encoded.path, position_ms);
-            if outcome.is_ok() {
-                sync_room_snapshot(&mut state);
-            }
-            outcome.map_err(|error| Self::media_load_error_message(&error))
-        };
-        if let Err(error) = opened {
-            // The guests already fetched the rendition on the promise of a
-            // commit; it will not come. Withdraw the offer so a later request
-            // falls back to the original, and tell the room to abort.
-            self.withdraw_rendition(
-                announcement.switch_id.as_str(),
-                rendition_manifest.media_id.as_str(),
-            );
-            self.restore_original_source(
-                original_path.as_deref(),
-                original_manifest,
-                position_ms,
-                was_playing,
-            );
-            let _ = std::fs::remove_file(&encoded.path);
-            return Err(format!(
-                "MP-QUALITY-005 The rendition would not open ({error}); the original keeps playing."
-            ));
-        }
-        self.spawn_player_event_loop();
-        // Guests restore their playhead from the commit itself; broadcasting
-        // a room-wide seek here would race their fresh libmpv load. Restore
-        // the host locally and resume through the normal play handshake when
-        // the room was playing.
-        {
-            let mut state = self.lock();
-            state
-                .sync_coordinator
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .commit_seek(position_ms, was_playing);
-            state.room_state = if was_playing {
-                RoomState::ReadyCheck
+            if state.session_generation != announcement.room_generation
+                || state
+                    .media
+                    .as_ref()
+                    .is_none_or(|media| media.media_id != prepared.media_id)
+            {
+                Err(format!(
+                    "{} room or source changed before commit",
+                    crate::playback::rendition::FAILURE_STALE_SWITCH
+                ))
             } else {
-                RoomState::Paused
-            };
-        }
-        self.restore_local_playhead(position_ms, was_playing, None);
-        if was_playing {
-            let _ = self.host_play();
-        }
-        if room_wide {
-            // Every guest proved it can read this rendition, so the room moves
-            // as one: withdraw the offer (the active file is now the rendition)
-            // and tell the guests the committed playhead.
-            let mut state = self.lock();
-            if let Some(handle) = state.served_rendition.clone() {
-                *handle.lock().unwrap_or_else(|error| error.into_inner()) = None;
+                // open_host_source only swaps the live player after the
+                // replacement opens. Keep the original file served on a
+                // failure, and use the latest actual position/play state,
+                // not the early pre-encode announcement.
+                let latest_position = state.player_snapshot.position_ms;
+                let resume = state.room_state == RoomState::Playing;
+                match Self::open_host_source_for_switch(
+                    &mut state,
+                    &encoded.path,
+                    latest_position,
+                    cancel,
+                ) {
+                    Err(error) => {
+                        Self::withdraw_rendition_locked(
+                            &mut state,
+                            &announcement.switch_id,
+                            &rendition_manifest.media_id,
+                        );
+                        Err(format!("MP-QUALITY-005 the replacement would not open ({error}); the original is unchanged"))
+                    }
+                    Ok(()) => {
+                        if let Some(handle) = state.served_media.clone() {
+                            *handle.lock().unwrap_or_else(|error| error.into_inner()) =
+                                Some(rendition_path.clone());
+                        }
+                        state.media = Some(rendition_manifest.clone());
+                        state.local_media_path = Some(rendition_path.clone());
+                        state
+                            .sync_coordinator
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .commit_seek(latest_position, resume);
+                        state.room_state = if resume {
+                            RoomState::ReadyCheck
+                        } else {
+                            RoomState::Paused
+                        };
+                        Self::restore_local_playhead_locked(
+                            &mut state,
+                            latest_position,
+                            false,
+                            None,
+                        );
+                        if let Some(handle) = state.served_rendition.clone() {
+                            let mut slot = handle.lock().unwrap_or_else(|error| error.into_inner());
+                            if slot
+                                .as_ref()
+                                .is_some_and(|offer| offer.media_id == rendition_manifest.media_id)
+                            {
+                                *slot = None;
+                            }
+                        }
+                        Self::arm_rendition_commit_locked(
+                            &mut state,
+                            &announcement.switch_id,
+                            &rendition_manifest.media_id,
+                            latest_position,
+                            resume,
+                        );
+                        if room_wide {
+                            // Record the pending seats before publishing the
+                            // commit, so an immediate receipt cannot get lost.
+                            Self::send_host_event(
+                                &mut state,
+                                QuicServerEvent::RenditionCommit {
+                                    switch_id: announcement.switch_id.clone(),
+                                    media_id: rendition_manifest.media_id.clone(),
+                                    position_ms: latest_position,
+                                    was_playing: resume,
+                                },
+                            );
+                        }
+                        Self::note_rendition_tier_applied_locked(&mut state, prepared.tier);
+                        sync_room_snapshot(&mut state);
+                        Ok(resume)
+                    }
+                }
             }
-            Self::send_host_event(
-                &mut state,
-                QuicServerEvent::RenditionCommit {
-                    switch_id: announcement.switch_id.clone(),
-                    media_id: rendition_manifest.media_id.clone(),
-                    position_ms,
-                    was_playing,
-                },
-            );
-            sync_room_snapshot(&mut state);
+        };
+        let resume = match installed {
+            Ok(resume) => resume,
+            Err(error) => {
+                let _ = std::fs::remove_file(&encoded.path);
+                return Err(error);
+            }
+        };
+        self.spawn_player_event_loop();
+        self.spawn_player_render_loop();
+        if room_wide {
+            self.spawn_commit_retries(announcement.switch_id.clone());
         }
-        // M25A: the commit is a delivery, not a broadcast hope. Arm the
-        // acknowledgement record and retry until every seat proves it applied
-        // the switch, so no device is left playing the original alone.
-        self.arm_rendition_commit(
-            &announcement.switch_id,
-            &rendition_manifest.media_id,
-            position_ms,
-            was_playing,
-        );
-        self.spawn_commit_retries(announcement.switch_id.clone());
-        self.note_rendition_tier_applied(prepared.tier);
+        if resume {
+            self.host_play_after_rendition(Some((
+                announcement.room_generation,
+                &announcement.switch_id,
+            )));
+        }
         Ok(RenditionSwitch {
             tier: prepared.tier,
             media_id: rendition_manifest.media_id,
@@ -9718,43 +10000,6 @@ impl AppRuntime {
             duration_ms: encoded.duration_ms,
             encoder: encoded.encoder.clone(),
         })
-    }
-
-    fn pause_for_switch(&self, state: &mut AppRuntimeState) {
-        if state.room_state == RoomState::Playing {
-            state.room_state = RoomState::Paused;
-        }
-    }
-
-    /// A failed switch reopens the file the room was already playing.
-    fn restore_original_source(
-        &self,
-        path: Option<&str>,
-        manifest: Option<crate::media::manifest::MediaManifest>,
-        position_ms: u64,
-        was_playing: bool,
-    ) {
-        let Some(path) = path else {
-            return;
-        };
-        let original = std::path::PathBuf::from(path);
-        let opened = {
-            let mut state = self.lock();
-            if let Some(handle) = state.served_media.clone() {
-                *handle.lock().unwrap_or_else(|error| error.into_inner()) = Some(path.to_string());
-            }
-            state.media = manifest;
-            state.local_media_path = Some(path.to_string());
-            let outcome = Self::open_host_source(&mut state, &original, position_ms);
-            if outcome.is_ok() {
-                sync_room_snapshot(&mut state);
-            }
-            outcome.is_ok()
-        };
-        if opened {
-            self.spawn_player_event_loop();
-            self.host_seek(position_ms, was_playing);
-        }
     }
 
     /// M16: what the loaded movie offers, as libmpv reports it. Read from the
@@ -10401,14 +10646,34 @@ impl AppRuntime {
         buffer_ahead_ms: u64,
         stalled: bool,
     ) -> AppSnapshot {
-        if Self::is_host_role(&self.lock()) {
+        self.report_player_buffer_status(None, position_ms, buffer_ahead_ms, stalled)
+    }
+
+    fn report_player_buffer_status(
+        &self,
+        expected: Option<(u64, &Arc<Mutex<dyn LocalPlayer + Send + Sync>>)>,
+        position_ms: u64,
+        buffer_ahead_ms: u64,
+        stalled: bool,
+    ) -> AppSnapshot {
+        let mut state = self.lock();
+        if expected.is_some_and(|(generation, player)| {
+            state.session_generation != generation
+                || state
+                    .player
+                    .as_ref()
+                    .is_none_or(|current| !Arc::ptr_eq(current, player))
+        }) {
+            return snapshot_from_state(&state);
+        }
+        if Self::is_host_role(&state) {
+            drop(state);
             return if stalled {
                 self.report_buffer_low(position_ms, buffer_ahead_ms)
             } else {
                 self.report_buffer_recovered(buffer_ahead_ms)
             };
         }
-        let mut state = self.lock();
         state.buffer.percent = Self::transfer_percent(&state);
         state.buffer.guest_buffer_ahead_ms = buffer_ahead_ms;
         state.buffer.buffering_participant = if stalled {
@@ -10837,287 +11102,153 @@ impl AppRuntime {
         preload: bool,
         start_position_ms: u64,
     ) -> Result<AppSnapshot, String> {
+        let claim = guest_media_tx::GuestMediaClaim::begin(&mut self.lock(), false);
+        self.guest_prepare_media_claimed(claim, preload, start_position_ms, None, None)
+            .await
+    }
+
+    async fn guest_prepare_media_claimed(
+        &self,
+        claim: guest_media_tx::GuestMediaClaim,
+        preload: bool,
+        start_position_ms: u64,
+        expected: Option<MediaManifest>,
+        rendition: Option<&crate::playback::rendition::RenditionAnnouncement>,
+    ) -> Result<AppSnapshot, String> {
         use crate::media::cache::SparseCache;
-        use crate::media::manifest::MediaManifest;
         use crate::media::stream::range_server::{start_range_server, RangeServerConfig};
-        use crate::media::stream::route_for_media;
         use crate::media::transfer::{
             validate_chunk_packet, verify_source_transfer, ChunkDemandHandle, ChunkPriority,
             TransferError,
         };
+        use guest_media_tx::{GuestStageCache, GuestTransferPhase, StagedWorker};
         use rand::RngCore;
 
-        // Lifecycle hygiene: a reconnect must never leave duplicate live
-        // workers or range servers from a previous session running. Abort
-        // any prior transfer worker and stop any prior range server before
-        // creating the new session.
-        let session_generation = self.lock().session_generation;
-        {
-            let mut state = self.lock();
-            if let Some(task) = state.transfer_task.take() {
-                task.abort();
-                state.old_transfer_task = Some(task);
-            }
-            if let Some(task) = state.player_event_task.take() {
-                task.abort();
-            }
-            if let Some(task) = state.player_render_task.take() {
-                task.abort();
-            }
-            if let Some(range) = state.range_server_handle.take() {
-                range.shutdown();
-            }
-            if let Some(player) = state.player.take() {
-                player
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .close();
-            }
-            state.player_tracks = None;
-            state.guest_cache = None;
-        }
-
-        // 1. Fetch manifest over authenticated QUIC
-        let manifest: MediaManifest = {
-            let client_opt = self.lock().client.clone();
-            let client = client_opt.ok_or_else(|| "MP-NET-001 no QUIC client".to_string())?;
-            client
-                .fetch_local_media_manifest()
-                .await
-                .map_err(|e| e.to_string())?
-        };
-        manifest.validate_for_guest().map_err(|e| e.to_string())?;
-        if self.lock().session_generation != session_generation {
+        // One bounded stage at a time; the current room player, cache and
+        // range worker remain live until the replacement passes preflight.
+        let _staging = self.inner.guest_media_gate.lock().await;
+        if !claim.still_preparing(&self.lock()) {
             return Err(Self::stale_transfer_session_error());
         }
-
-        // 2. Create/open sparse cache
-        let cache_root = {
-            let mut state = self.lock();
-            state
-                .cache_root
-                .get_or_insert_with(|| std::env::temp_dir().join("MoviePartyCache"))
-                .clone()
+        let client = claim
+            .origin
+            .client
+            .clone()
+            .ok_or("MP-NET-001 no QUIC client")?;
+        let check_canonical_replacement = expected.as_ref().is_some_and(|manifest| {
+            claim
+                .source_id
+                .as_ref()
+                .is_some_and(|source| source != &manifest.media_id)
+        });
+        let manifest = match expected {
+            Some(value) => value,
+            None => {
+                tokio::time::timeout(Duration::from_secs(12), client.fetch_local_media_manifest())
+                    .await
+                    .map_err(|_| "MP-NET-003 timed out fetching the room's movie".to_string())?
+                    .map_err(|error| error.to_string())?
+            }
         };
-        let mut cache = SparseCache::open(&cache_root, manifest.clone())
-            .map_err(|e| format!("MP-MEDIA-002 cache open failed: {e}"))?;
+        if rendition.is_some_and(|offer| offer.media_id != manifest.media_id) {
+            return Err("MP-RENDITION-002 the selected rendition is no longer served".into());
+        }
+        manifest
+            .validate_for_guest()
+            .map_err(|error| error.to_string())?;
+        let (cache_root, current_cache, surface, preflight_hook) = {
+            let state = self.lock();
+            if !claim.still_preparing(&state) {
+                return Err(Self::stale_transfer_session_error());
+            }
+            (
+                state
+                    .cache_root
+                    .clone()
+                    .unwrap_or_else(|| std::env::temp_dir().join("MoviePartyCache")),
+                state
+                    .guest_cache
+                    .clone()
+                    .filter(|_| claim.source_id.as_deref() == Some(manifest.media_id.as_str())),
+                state.native_surface_handle,
+                state.rendition_preflight_hook.clone(),
+            )
+        };
+        // Never open the same physical sparse file under two independent
+        // maps while an active worker is updating it.
+        let replacing_source = claim
+            .source_id
+            .as_ref()
+            .is_some_and(|source| source != &manifest.media_id);
+        let stage_cache =
+            if current_cache.is_none() && !cache_root.join(&manifest.media_id).is_dir() {
+                Some(
+                    GuestStageCache::create(&cache_root)
+                        .map_err(|error| format!("MP-MEDIA-002 could not stage cache: {error}"))?,
+                )
+            } else {
+                None
+            };
+        let cache_arc = match current_cache {
+            Some(cache) => cache,
+            None => Arc::new(tokio::sync::Mutex::new(
+                SparseCache::open(
+                    stage_cache
+                        .as_ref()
+                        .map_or(cache_root.as_path(), GuestStageCache::path),
+                    manifest.clone(),
+                )
+                .map_err(|error| format!("MP-MEDIA-002 cache open failed: {error}"))?,
+            )),
+        };
 
-        // The first verified chunk is the minimum gate for a playable local
-        // source. Do not advertise readiness before it exists in the guest's
-        // own sparse cache.
-        if !cache.chunk_map().is_available(0) {
-            let client = self
-                .lock()
-                .client
-                .clone()
-                .ok_or_else(|| "MP-NET-001 no QUIC client".to_string())?;
+        let mut first_goodput = None;
+        if replacing_source || !cache_arc.lock().await.chunk_map().is_available(0) {
             let started = Instant::now();
-            let packet = client
-                .fetch_local_media_chunk(&manifest.media_id, 0)
-                .await
-                .map_err(|e| format!("MP-NET-003 initial media chunk failed: {e}"))?;
-            if self.lock().session_generation != session_generation {
+            let packet = tokio::time::timeout(
+                Duration::from_secs(12),
+                client.fetch_local_media_chunk(&manifest.media_id, 0),
+            )
+            .await
+            .map_err(|_| "MP-NET-003 timed out reading the first movie chunk".to_string())?
+            .map_err(|error| format!("MP-NET-003 initial media chunk failed: {error}"))?;
+            let mut cache = cache_arc.lock().await;
+            if !claim.still_preparing(&self.lock()) {
                 return Err(Self::stale_transfer_session_error());
             }
             validate_chunk_packet(&manifest, &packet)
-                .map_err(|e| format!("MP-MEDIA-002 initial media chunk rejected: {e}"))?;
+                .map_err(|error| format!("MP-MEDIA-002 initial media chunk rejected: {error}"))?;
             cache
                 .write_chunk(0, &packet.payload)
-                .map_err(|e| format!("MP-MEDIA-002 initial cache write failed: {e}"))?;
-            let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
-            let goodput_bps = packet.payload.len() as u64 * 8 * 1_000 / elapsed_ms;
-            {
-                let mut state = self.lock();
-                if state.session_generation != session_generation {
-                    return Err(Self::stale_transfer_session_error());
-                }
-                state.network.goodput_bps = goodput_bps;
-                // first measured goodput → camera ladder baseline.
-                evaluate_camera_ladder_locked(&mut state);
-            }
-        }
-        let initial_bytes_available = cache.bytes_available();
-        if self.lock().db.is_some() {
-            self.register_cached_media(
-                &manifest.media_id,
-                &manifest.filename,
-                manifest.file_size,
-                &manifest.full_hash,
-            )?;
+                .map_err(|error| format!("MP-MEDIA-002 initial cache write failed: {error}"))?;
+            first_goodput = Some(
+                packet.payload.len() as u64 * 8_000 / started.elapsed().as_millis().max(1) as u64,
+            );
         }
 
-        // 3. Shared demand channel between range server and transfer worker
         let demand = ChunkDemandHandle::new();
-        let session_token = {
-            let mut buf = [0u8; 32];
-            rand::rng().fill_bytes(&mut buf);
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
-        };
-        let _route = route_for_media(&manifest.media_id, session_token.clone());
+        let mut secret = [0u8; 32];
+        rand::rng().fill_bytes(&mut secret);
         let chunk_wake = Arc::new(crate::media::stream::range_server::ChunkWake::new());
-        let cache_arc = Arc::new(tokio::sync::Mutex::new(cache));
-        let range_config = RangeServerConfig {
+        let range_handle = start_range_server(RangeServerConfig {
             manifest: manifest.clone(),
             cache: cache_arc.clone(),
-            session_token,
+            session_token: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret),
             chunk_wake: chunk_wake.clone(),
             demand: demand.clone(),
             wait_timeout_ms: 5_000,
             connection_timeout_ms:
                 crate::media::stream::range_server::DEFAULT_CONNECTION_TIMEOUT_MS,
             max_response_bytes: crate::media::stream::range_server::MAX_RESPONSE_BYTES,
-        };
-        let range_handle = start_range_server(range_config)
-            .await
-            .map_err(|e| format!("MP-NET-003 range server failed: {e}"))?;
-        if self.lock().session_generation != session_generation {
-            range_handle.shutdown();
+        })
+        .await
+        .map_err(|error| format!("MP-NET-003 range server failed: {error}"))?;
+        if !claim.still_preparing(&self.lock()) {
             return Err(Self::stale_transfer_session_error());
         }
         let media_url = range_handle.media_url.clone();
+        let phase = Arc::new(GuestTransferPhase::default());
 
-        {
-            let mut state = self.lock();
-            if state.session_generation != session_generation {
-                drop(state);
-                range_handle.shutdown();
-                return Err(Self::stale_transfer_session_error());
-            }
-            state.guest_cache = Some(cache_arc.clone());
-            state.transfer = Some(transfer_progress(
-                &manifest,
-                initial_bytes_available,
-                0,
-                state.network.goodput_bps,
-            ));
-        }
-
-        // 4. Open player with range-server HTTP URL
-        {
-            let (playable, position_ms, duration_ms) = {
-                let mut state = self.lock();
-                if state.session_generation != session_generation {
-                    drop(state);
-                    range_handle.shutdown();
-                    return Err(Self::stale_transfer_session_error());
-                }
-                state.media = Some(manifest.clone());
-                state.local_participant.media_ready = false;
-                state.local_participant.buffer_ahead_ms = 0;
-                state.range_server_handle = Some(range_handle);
-                #[cfg(feature = "mpv")]
-                {
-                    let mut player = MpvPlayer::new();
-                    if let Err(e) = player.open(std::path::Path::new(&media_url)) {
-                        state.local_participant.media_ready = false;
-                        Self::set_player_error(&mut state, Self::media_load_error_message(&e));
-                    } else {
-                        player.set_remembered_position(start_position_ms);
-                        // Cinema keeps its surface across an episode change; a
-                        // new player without it decodes no frames and stalls at
-                        // 0 ms (MP-098).
-                        if let Some(surface_handle) = state.native_surface_handle {
-                            if let Err(e) = player.attach_native_surface(surface_handle) {
-                                Self::set_player_error(
-                                    &mut state,
-                                    Self::media_command_error_message(&e),
-                                );
-                            }
-                        } else if start_position_ms > 0 {
-                            let _ = player.seek(start_position_ms);
-                        }
-                        state.player_snapshot = PlayerSnapshot::from_player(&player);
-                    }
-                    state.player = Some(Arc::new(std::sync::Mutex::new(player)));
-                }
-                #[cfg(not(feature = "mpv"))]
-                {
-                    let mut player = crate::media::player::LibMpvPlayer::new();
-                    if let Err(e) = player.open(std::path::Path::new(&media_url)) {
-                        state.local_participant.media_ready = false;
-                        Self::set_player_error(&mut state, Self::media_load_error_message(&e));
-                    } else {
-                        player.set_remembered_position(start_position_ms);
-                        // Cinema keeps its surface across an episode change; a
-                        // new player without it decodes no frames and stalls at
-                        // 0 ms (MP-098).
-                        if let Some(surface_handle) = state.native_surface_handle {
-                            if let Err(e) = player.attach_native_surface(surface_handle) {
-                                Self::set_player_error(
-                                    &mut state,
-                                    Self::media_command_error_message(&e),
-                                );
-                            }
-                        } else if start_position_ms > 0 {
-                            let _ = player.seek(start_position_ms);
-                        }
-                        state.player_snapshot = PlayerSnapshot::from_player(&player);
-                    }
-                    state.player = Some(Arc::new(std::sync::Mutex::new(player)));
-                }
-                let playable =
-                    initial_bytes_available > 0 && state.player_snapshot.error_message.is_none();
-                state.local_participant.media_ready = playable;
-                state.buffer.percent = Self::transfer_percent(&state);
-                (
-                    playable,
-                    state.player_snapshot.position_ms,
-                    state
-                        .player_snapshot
-                        .duration_ms
-                        .filter(|duration| *duration > 0),
-                )
-            };
-            // Honest initial headroom: the contiguous verified bytes ahead of
-            // the playhead, exactly like the player event loop computes it.
-            // A partially cached opening window is healthy playback headroom
-            // even though the whole-file transfer percentage is low; a
-            // completed chunk far from the playhead is not. The backend's
-            // own buffered-ahead value (when it can expose one) stays
-            // authoritative. The cache is consulted WITHOUT holding the
-            // runtime state lock so the transfer worker can never deadlock
-            // against this read.
-            let cache_headroom_ms = match duration_ms {
-                Some(duration_ms) => {
-                    let byte_offset = (position_ms as u128 * manifest.file_size as u128
-                        / duration_ms as u128) as u64;
-                    let contiguous = cache_arc.lock().await.contiguous_bytes_from(byte_offset);
-                    ((contiguous as u128 * duration_ms as u128) / manifest.file_size.max(1) as u128)
-                        as u64
-                }
-                None => 0,
-            };
-            let mut state = self.lock();
-            state.buffer.guest_buffer_ahead_ms = state
-                .player_snapshot
-                .buffered_ahead_ms
-                .unwrap_or(cache_headroom_ms);
-            state.local_participant.buffer_ahead_ms = state.buffer.guest_buffer_ahead_ms;
-            if !Self::is_host_role(&state)
-                && playable
-                && state.buffer.guest_buffer_ahead_ms >= 5_000
-            {
-                state
-                    .sync_coordinator
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .guest_ready(crate::sync::consensus::ParticipantReadiness::ready(5_000));
-            }
-            sync_room_snapshot(&mut state);
-        }
-
-        // 5. Demand-driven QUIC transfer worker — validates and writes to
-        //    cache, then wakes the range server via the wake channel.
-        //    Owned by this session: dropped when `leave_party` clears the
-        //    client, and aborted on reconnect so no duplicate worker runs.
-        //
-        //    Cache write discipline:
-        //      QUIC success → validate → acquire cache (never try_lock) →
-        //      write chunk → only then update transfer progress → notify
-        //      range waiter → finish demand
-        //
-        //    If the cache write fails the chunk is requeued for retry; the
-        //    worker never claims bytes_available without persisting.
         let transfer_task = {
             let inner = Arc::clone(&self.inner);
             let manifest_worker = manifest.clone();
@@ -11127,8 +11258,24 @@ impl AppRuntime {
             // sleep), so an abort can land after a role switch has already
             // reset and reopened the runtime. Every state write below is
             // conditional on still owning this session generation.
-            let session_generation = self.lock().session_generation;
+            let worker_claim = claim.clone();
+            let worker_cache = cache_arc.clone();
+            let worker_phase = phase.clone();
             tokio::spawn(async move {
+                use std::sync::atomic::Ordering;
+                const MAX_STAGED_CHUNKS: u32 = 16;
+                let mut staged_chunks = 0;
+                let owns = |state: &AppRuntimeState| {
+                    if worker_phase.published.load(Ordering::Acquire) {
+                        worker_claim.origin.same_room(state)
+                            && state
+                                .guest_cache
+                                .as_ref()
+                                .is_some_and(|cache| Arc::ptr_eq(cache, &worker_cache))
+                    } else {
+                        worker_claim.still_preparing(state)
+                    }
+                };
                 let mut write_failures: u32 = 0;
                 let mut full_transfer_verified = false;
                 // Edge hashes are re-checked only for chunks that can change
@@ -11140,8 +11287,14 @@ impl AppRuntime {
                     .checked_sub(PROGRESS_EMIT_INTERVAL)
                     .unwrap_or_else(Instant::now);
                 loop {
-                    if inner.lock().session_generation != session_generation {
+                    if !owns(&inner.lock()) {
                         break;
+                    }
+                    if !worker_phase.published.load(Ordering::Acquire)
+                        && staged_chunks >= MAX_STAGED_CHUNKS
+                    {
+                        worker_phase.activation.notified().await;
+                        continue;
                     }
                     let Some(request) = demand_worker.pop_next() else {
                         demand_worker.notified().await;
@@ -11149,10 +11302,7 @@ impl AppRuntime {
                     };
                     let (client_opt, owns_session) = {
                         let state = inner.lock();
-                        (
-                            state.client.clone(),
-                            state.session_generation == session_generation,
-                        )
+                        (state.client.clone(), owns(&state))
                     };
                     if !owns_session {
                         demand_worker.finish_fetch(request.index);
@@ -11168,7 +11318,14 @@ impl AppRuntime {
                         .await
                     {
                         Ok(packet) => {
-                            if inner.lock().session_generation != session_generation {
+                            #[cfg(test)]
+                            {
+                                let checkpoint = inner.lock().transfer_before_write.take();
+                                if let Some(checkpoint) = checkpoint {
+                                    checkpoint.hold().await;
+                                }
+                            }
+                            if !owns(&inner.lock()) {
                                 demand_worker.finish_fetch(request.index);
                                 break;
                             }
@@ -11179,33 +11336,26 @@ impl AppRuntime {
                             // Clone the cache Arc without holding the
                             // AppRuntime state lock, then await the cache
                             // lock properly (no try_lock, no deadlock).
-                            let (cache_opt, owns_session) = {
-                                let state = inner.lock();
-                                (
-                                    state.guest_cache.clone(),
-                                    state.session_generation == session_generation,
-                                )
-                            };
-                            if !owns_session {
-                                demand_worker.finish_fetch(request.index);
-                                break;
-                            }
-                            let Some(cache) = cache_opt else {
-                                demand_worker.finish_fetch(request.index);
-                                break;
-                            };
+                            let cache = &worker_cache;
                             let write_result = {
                                 let mut c = cache.lock().await;
+                                if !owns(&inner.lock()) {
+                                    demand_worker.finish_fetch(request.index);
+                                    break;
+                                }
                                 c.write_chunk(u64::from(packet.chunk_index), &packet.payload)
                                     .map(|()| c.bytes_available())
                             };
-                            if inner.lock().session_generation != session_generation {
+                            if !owns(&inner.lock()) {
                                 demand_worker.finish_fetch(request.index);
                                 break;
                             }
                             match write_result {
                                 Ok(bytes_available) => {
                                     write_failures = 0;
+                                    if !worker_phase.published.load(Ordering::Acquire) {
+                                        staged_chunks += 1;
+                                    }
                                     // Binding what landed in the cache to the
                                     // manifest's content hashes: a host file
                                     // replaced mid-transfer must stop the
@@ -11237,8 +11387,12 @@ impl AppRuntime {
                                         ) => {}
                                         Err(error @ TransferError::SourceChanged) => {
                                             let mut state = inner.lock();
-                                            if state.session_generation != session_generation {
+                                            if !owns(&state) {
                                                 drop(state);
+                                                demand_worker.finish_fetch(request.index);
+                                                break;
+                                            }
+                                            if !worker_phase.published.load(Ordering::Acquire) {
                                                 demand_worker.finish_fetch(request.index);
                                                 break;
                                             }
@@ -11274,8 +11428,12 @@ impl AppRuntime {
                                             Ok(()) => full_transfer_verified = true,
                                             Err(error @ TransferError::SourceChanged) => {
                                                 let mut state = inner.lock();
-                                                if state.session_generation != session_generation {
+                                                if !owns(&state) {
                                                     drop(state);
+                                                    demand_worker.finish_fetch(request.index);
+                                                    break;
+                                                }
+                                                if !worker_phase.published.load(Ordering::Acquire) {
                                                     demand_worker.finish_fetch(request.index);
                                                     break;
                                                 }
@@ -11301,10 +11459,16 @@ impl AppRuntime {
                                     }
                                     {
                                         let mut state = inner.lock();
-                                        if state.session_generation != session_generation {
+                                        if !owns(&state) {
                                             drop(state);
                                             demand_worker.finish_fetch(request.index);
                                             break;
+                                        }
+                                        if !worker_phase.published.load(Ordering::Acquire) {
+                                            drop(state);
+                                            chunk_wake_worker.notify();
+                                            demand_worker.finish_fetch(request.index);
+                                            continue;
                                         }
                                         let elapsed_ms =
                                             started.elapsed().as_millis().max(1) as u64;
@@ -11349,8 +11513,11 @@ impl AppRuntime {
                                     demand_worker.finish_fetch(request.index);
                                     let Some(delay) = write_retry_delay(write_failures) else {
                                         let mut state = inner.lock();
-                                        if state.session_generation != session_generation {
+                                        if !owns(&state) {
                                             drop(state);
+                                            break;
+                                        }
+                                        if !worker_phase.published.load(Ordering::Acquire) {
                                             break;
                                         }
                                         let plan = recovery_plan(FailureEvent::TransferInterrupted);
@@ -11388,35 +11555,258 @@ impl AppRuntime {
                 }
             })
         };
-        {
-            let mut state = self.lock();
-            if state.session_generation != session_generation {
-                // The role switch's teardown already took and shut down the
-                // range server registered in state; only the freshly spawned
-                // task is ours to stop here.
-                transfer_task.abort();
+        let mut transfer_task = StagedWorker(Some(transfer_task));
+        let offer = rendition.cloned();
+        let player_manifest = manifest.clone();
+        let needs_live_preflight = rendition.is_some() || check_canonical_replacement;
+        let preflight_surface = surface.filter(|_| needs_live_preflight);
+        let mut player = tokio::task::spawn_blocking(move || -> Result<_, String> {
+            #[cfg(feature = "mpv")]
+            let mut player = MpvPlayer::new();
+            #[cfg(not(feature = "mpv"))]
+            let mut player = crate::media::player::LibMpvPlayer::new();
+
+            player
+                .open(std::path::Path::new(&media_url))
+                .map_err(|error| Self::media_load_error_message(&error))?;
+            player.set_remembered_position(start_position_ms);
+            if let Some(surface) = preflight_surface {
+                player
+                    .attach_native_surface(surface)
+                    .map_err(|error| Self::media_command_error_message(&error))?;
+            } else if start_position_ms > 0 {
+                let _ = player.seek(start_position_ms);
+            }
+            if let Some(offer) = offer {
+                let report = if let Some(hook) = preflight_hook {
+                    hook(&offer, &player_manifest)?
+                } else {
+                    if surface.is_none() {
+                        return Err(
+                            "MP-RENDITION-007 open the cinema to verify the replacement player"
+                                .into(),
+                        );
+                    }
+                    // The existing player remains the only visible/audible one
+                    // until commit. A short muted probe never renders onto
+                    // the surface through the live player loop.
+                    player
+                        .set_volume(0.0)
+                        .map_err(|error| Self::media_command_error_message(&error))?;
+                    crate::playback::rendition::inspect_open_local_player(
+                        &mut player,
+                        offer.duration_ms,
+                    )
+                };
+                crate::playback::rendition::validate_rendition_preflight(
+                    &report,
+                    offer.height,
+                    offer.duration_ms,
+                )?;
+            } else if check_canonical_replacement {
+                if surface.is_none() {
+                    return Err(
+                        "MP-RENDITION-007 open Cinema or rejoin the room to recover the movie"
+                            .into(),
+                    );
+                }
+                player
+                    .set_volume(0.0)
+                    .map_err(|error| Self::media_command_error_message(&error))?;
+                let mut report =
+                    crate::playback::rendition::inspect_open_local_player(&mut player, 0);
+                // A reconnect without a prepared offer may lead to the
+                // original, including intentionally silent clips. Prove
+                // real video/timeline/seek/buffer without assuming audio.
+                report.audio_tracks = None;
+                crate::playback::rendition::validate_rendition_preflight(&report, 0, 0)?;
+            }
+            let snapshot = PlayerSnapshot::from_player(&player);
+            let player: Arc<Mutex<dyn LocalPlayer + Send + Sync>> = Arc::new(Mutex::new(player));
+            Ok((player, snapshot))
+        })
+        .await
+        .map_err(|_| "MP-MEDIA-001 replacement player did not finish".to_string())??;
+
+        // Capture actual verified headroom before changing any room fields.
+        // A completed cached replacement could have been changed since
+        // its earlier transfer. Validate it while the original remains live.
+        if replacing_source && stage_cache.is_none() {
+            let completed_path = {
+                let cache = cache_arc.lock().await;
+                cache.complete().then(|| cache.data_path())
+            };
+            if let Some(path) = completed_path {
+                let hash = manifest.full_hash.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::media::transfer::verify_source_complete(&path, &hash)
+                })
+                .await
+                .map_err(|_| "MP-MEDIA-005 replacement cache check did not finish".to_string())?
+                .map_err(|error| format!("MP-MEDIA-005 rejected cached replacement: {error}"))?;
+            }
+        }
+        let publication_surface = if needs_live_preflight {
+            surface
+        } else {
+            let state = self.lock();
+            if !claim.still_preparing(&state) {
                 return Err(Self::stale_transfer_session_error());
             }
-            state.transfer_task = Some(transfer_task);
+            // A view attaching during the first open does not invalidate the
+            // source. Use the current view without holding the range cache
+            // lock, since a decoder attach may begin reading from it.
+            let current = state.native_surface_handle;
+            if let Some(current_surface) = current {
+                let mut staged_player = player
+                    .0
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                staged_player
+                    .attach_native_surface(current_surface)
+                    .map_err(|error| Self::media_command_error_message(&error))?;
+                player.1 = PlayerSnapshot::from_player(&*staged_player);
+            }
+            current
+        };
+        let mut cache = cache_arc.lock().await;
+        let (bytes_available, cache_headroom_ms) = {
+            let headroom = player
+                .1
+                .duration_ms
+                .filter(|duration| *duration > 0)
+                .map_or(0, |duration| {
+                    let offset = (player.1.position_ms as u128 * manifest.file_size as u128
+                        / duration as u128) as u64;
+                    (cache.contiguous_bytes_from(offset) as u128 * duration as u128
+                        / manifest.file_size.max(1) as u128) as u64
+                });
+            (cache.bytes_available(), headroom)
+        };
+        let retired_player = {
+            let mut state = self.lock();
+            if !claim.still_preparing(&state) {
+                return Err(Self::stale_transfer_session_error());
+            }
+            if state.native_surface_handle != publication_surface {
+                return Err("MP-RENDITION-007 the Cinema view changed while opening the movie. Retry from the current view.".into());
+            }
+            if stage_cache.is_some() {
+                if cache.complete() {
+                    crate::media::transfer::verify_source_complete(
+                        &cache.data_path(),
+                        &manifest.full_hash,
+                    )
+                    .map_err(|error| format!("MP-MEDIA-005 rejected cached source: {error}"))?;
+                }
+                cache.publish_to(&cache_root).map_err(|error| {
+                    format!("MP-MEDIA-002 could not publish the prepared cache: {error}")
+                })?;
+            }
+            if let Some(db) = &state.db {
+                db.upsert_cache_entry(&crate::storage::sqlite::StoredCacheEntry {
+                    media_id: manifest.media_id.clone(),
+                    filename: manifest.filename.clone(),
+                    file_size: manifest.file_size,
+                    full_hash: manifest.full_hash.clone(),
+                    cache_root: cache_root.to_string_lossy().into_owned(),
+                    bytes_available,
+                    created_at_ms: wall_now_ms(),
+                })
+                .map_err(|error| format!("MP-STORE-001 {error}"))?;
+            }
+            if let Some(task) = state.transfer_task.take() {
+                task.abort();
+                state.old_transfer_task = Some(task);
+            }
+            for task in [
+                state.player_event_task.take(),
+                state.player_render_task.take(),
+                state.transfer_stall_watcher_task.take(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                task.abort();
+            }
+            // Dropping the old range handle stops only its listener.
+            state.range_server_handle = Some(range_handle);
+            state.cache_root = Some(cache_root);
+            state.guest_cache = Some(cache_arc.clone());
+            state.media = Some(manifest.clone());
+            state.guest_source_recovery_required = false;
+            if let Some(goodput) = first_goodput {
+                state.network.goodput_bps = goodput;
+                evaluate_camera_ladder_locked(&mut state);
+            }
+            state.transfer = Some(transfer_progress(
+                &manifest,
+                bytes_available,
+                0,
+                state.network.goodput_bps,
+            ));
+            state.player_tracks = None;
+            state.player_snapshot = player.1;
+            let ready = bytes_available > 0 && state.player_snapshot.error_message.is_none();
+            state.local_participant.media_ready = ready;
+            state.buffer.guest_buffer_ahead_ms = state
+                .player_snapshot
+                .buffered_ahead_ms
+                .unwrap_or(cache_headroom_ms);
+            state.local_participant.buffer_ahead_ms = state.buffer.guest_buffer_ahead_ms;
+            state.buffer.percent = Self::transfer_percent(&state);
+            if !Self::is_host_role(&state) && ready && state.buffer.guest_buffer_ahead_ms >= 5_000 {
+                state
+                    .sync_coordinator
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .guest_ready(crate::sync::consensus::ParticipantReadiness::ready(5_000));
+            }
+            let retired = state.player.replace(player.0.clone());
+            state.playback.install_native(player.0.clone());
+            state.transfer_task = transfer_task.0.take();
+            phase.published.store(true, Ordering::Release);
+            phase.activation.notify_one();
+            sync_room_snapshot(&mut state);
+            retired
+        };
+        drop(cache);
+        if let Some(retired) = retired_player {
+            retired
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .close();
         }
-        self.spawn_transfer_stall_watcher();
 
-        // Scheduled preload keeps progressing sequentially through missing
-        // media after the verified opening chunk. Range demand remains
-        // higher priority, so playback always wins over background preload.
+        {
+            let state = self.lock();
+            if !claim.owns(&state)
+                || state
+                    .player
+                    .as_ref()
+                    .is_none_or(|current| !Arc::ptr_eq(current, &player.0))
+            {
+                return Err(Self::stale_transfer_session_error());
+            }
+            if rendition.is_some() || check_canonical_replacement {
+                let _ = player
+                    .0
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .set_volume(state.movie_base_volume);
+            }
+        }
         if preload && manifest.chunk_count > 1 {
             demand.request(1, ChunkPriority::ImmediateFuture);
         }
-
-        if self.lock().session_generation != session_generation {
+        self.spawn_transfer_stall_watcher();
+        self.spawn_player_event_loop();
+        self.spawn_player_render_loop();
+        let state = self.lock();
+        if !claim.owns(&state) {
             return Err(Self::stale_transfer_session_error());
         }
-        if self.lock().player.is_some() {
-            self.spawn_player_event_loop();
-            self.spawn_player_render_loop();
-        }
-
-        let snapshot = self.snapshot();
+        let snapshot = snapshot_from_state(&state);
         self.inner.emit(snapshot.clone());
         Ok(snapshot)
     }
@@ -11667,6 +12057,8 @@ fn bump_session_generation(state: &mut AppRuntimeState) {
     // M28A §1: an applied-switch proof belongs to the room generation it was
     // applied under; a new generation must never replay the old acknowledgement.
     state.applied_rendition_switches = None;
+    state.active_rendition_offer = None;
+    state.guest_source_recovery_required = false;
     state.rendition_prepare_epoch = state.rendition_prepare_epoch.wrapping_add(1);
     // M28A §3: canonical commitment belongs to the old room generation.
     state.last_rendition_commit = None;
@@ -19914,7 +20306,8 @@ mod m20b_room_rendition_tests {
     use super::*;
     use crate::media::manifest::{build_manifest, MediaManifest};
     use crate::playback::rendition::{
-        RenditionAnnouncement, RenditionReply, DEFAULT_PREPARE_TIMEOUT_MS,
+        verify_guest_rendition, GuestSwitchCheck, RenditionAnnouncement, RenditionReply,
+        DEFAULT_PREPARE_TIMEOUT_MS, FAILURE_STALE_SWITCH,
     };
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -19936,6 +20329,7 @@ mod m20b_room_rendition_tests {
         let runtime = AppRuntime::new_without_emitter();
         {
             let mut state = runtime.lock();
+            state.session_generation = 4;
             for id in ids {
                 state.peers.upsert(guest(id));
             }
@@ -20173,35 +20567,32 @@ mod m20b_room_rendition_tests {
     }
 
     #[test]
-    fn a_guest_rejects_a_rendition_announced_for_another_room_generation() {
+    fn both_sides_reject_a_rendition_announced_for_another_room_generation() {
         let (runtime, path, manifest) = host_with_guests(&["device-b"]);
-        let mut announcement = announcement(&manifest);
-        announcement.room_generation = 99;
-        let path_text = path.display().to_string();
-        let worker = {
-            let runtime = runtime.clone();
-            let manifest = manifest.clone();
-            std::thread::spawn(move || {
-                runtime.prepare_room_rendition(
-                    announcement,
-                    &manifest,
-                    &path_text,
-                    vec!["device-b".into()],
-                    5_000,
-                )
-            })
-        };
-        wait_for_switch(&runtime);
-        runtime.record_guest_rendition_reply(reply(
-            "device-b",
-            false,
-            Some("MP-RENDITION-001 this switch was announced under another room generation"),
-        ));
-        let error = worker
-            .join()
-            .unwrap()
-            .expect_err("a stale generation aborts");
-        assert!(error.starts_with("MP-RENDITION-006"));
+        let mut announced = announcement(&manifest);
+        announced.room_generation = 99;
+        let error = verify_guest_rendition(GuestSwitchCheck {
+            announced: &announced,
+            room_generation: 4,
+            current_media_id: Some("original-media"),
+            manifest: &manifest,
+            height_supported: true,
+        })
+        .expect_err("the guest must reject an offer from a different generation");
+        assert!(error.starts_with(FAILURE_STALE_SWITCH));
+
+        let error = runtime
+            .prepare_room_rendition(
+                announced,
+                &manifest,
+                &path.display().to_string(),
+                vec!["device-b".into()],
+                5_000,
+            )
+            .expect_err("a stale host worker may not publish an offer");
+        assert!(error.starts_with(FAILURE_STALE_SWITCH));
+        assert!(runtime.lock().rendition_switch.is_none());
+        assert_eq!(offered_media_id(&runtime), None);
     }
 
     #[test]

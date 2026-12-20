@@ -174,9 +174,13 @@ pub fn run() {
             request_end_party,
             init_listener,
             create_local_party,
+            create_owned_party,
+            complete_owned_party,
+            cancel_owned_party,
             get_provider_capabilities,
             join_party,
             mark_ready,
+            retry_guest_canonical_media,
             set_display_name,
             back_to_lobby,
             enter_cinema,
@@ -552,6 +556,85 @@ async fn create_local_party(
 }
 
 #[tauri::command]
+async fn create_owned_party(
+    app: tauri::AppHandle,
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    request_id: String,
+    request: app_runtime::creation_tx::PartyCreationRequest,
+) -> Result<app_runtime::AppSnapshot, String> {
+    use app_runtime::creation_tx::PartyCreationRequest;
+    let attempt = runtime.begin_owned_creation(&request_id)?;
+    let result = match request {
+        PartyCreationRequest::Local {
+            media_path,
+            start_position_ms,
+        } => {
+            runtime
+                .create_owned_local(&attempt, media_path, start_position_ms)
+                .await
+        }
+        PartyCreationRequest::Provider {
+            provider_id,
+            url,
+            selection_key,
+            resume_id,
+        } => {
+            runtime
+                .create_provider_party_checked(
+                    &provider_id,
+                    &selection_key,
+                    &url,
+                    resume_id.as_deref(),
+                    Some(&attempt),
+                )
+                .await
+        }
+        PartyCreationRequest::Link { url } => {
+            let destination = url.clone();
+            runtime
+                .create_owned_generic(&attempt, url, move || {
+                    use crate::providers::chrome::{
+                        build_launch_plan, default_chrome_candidates, find_chrome,
+                        launch_managed_chrome,
+                    };
+                    let operations = app.state::<ChromeOperations>();
+                    let _operation = operations
+                        .0
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    let chrome = find_chrome(&default_chrome_candidates())
+                        .map_err(|error| error.to_string())?;
+                    let profiles = prepare_managed_profile(&app, "generic-link")?;
+                    let launch = build_launch_plan(chrome, &profiles, "generic-link", &destination)
+                        .map_err(|error| error.to_string())?;
+                    launch_managed_chrome(launch).map_err(|error| error.to_string())
+                })
+                .await
+        }
+    };
+    if result.is_err() {
+        runtime.cancel_owned_creation(&request_id);
+    }
+    result
+}
+
+#[tauri::command]
+fn complete_owned_party(
+    request_id: String,
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    advanced: tauri::State<'_, playback::commands::PlaybackAdvancedState>,
+) -> Result<app_runtime::AppSnapshot, String> {
+    let snapshot = runtime.complete_owned_creation(&request_id)?;
+    advanced.forget_room();
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn cancel_owned_party(request_id: String, runtime: tauri::State<'_, app_runtime::AppRuntime>) {
+    runtime.cancel_owned_creation(&request_id);
+}
+
+#[tauri::command]
 fn get_provider_capabilities() -> Vec<crate::providers::sync::ProviderCapability> {
     crate::providers::sync::provider_capabilities()
 }
@@ -565,6 +648,13 @@ async fn join_party(
     let snapshot = runtime.join_party(invite_code).await?;
     advanced.forget_room();
     Ok(snapshot)
+}
+
+#[tauri::command]
+async fn retry_guest_canonical_media(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> Result<app_runtime::AppSnapshot, String> {
+    runtime.retry_guest_canonical_media().await
 }
 
 #[tauri::command]

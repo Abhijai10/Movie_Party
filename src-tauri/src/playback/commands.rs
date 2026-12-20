@@ -938,7 +938,6 @@ pub async fn set_playback_quality_tier(
                 .to_string(),
         );
     }
-    state.finish_transcode_owned(&cancel);
     // MP-118: judge the actual encoded file, not the planning estimate. A
     // rendition that saves no meaningful bandwidth as an adaptive switch is
     // discarded, recorded so the same tier is not encoded again, and the
@@ -954,15 +953,22 @@ pub async fn set_playback_quality_tier(
         state.finish_transcode_owned(&cancel);
         return Err(error);
     }
-    let switched = match runtime.apply_rendition(&prepared, &encoded) {
-        Ok(switched) => switched,
-        Err(error) => {
-            // apply_rendition restored the original and withdrew the offer;
-            // nothing is encoding any more, so the panel shows no job.
-            state.finish_transcode_owned(&cancel);
-            return Err(error);
-        }
-    };
+    // Keep the same cancel/supersession token live through the room-wide
+    // commit, not just while the encoder subprocess is running.
+    let committing = runtime.clone();
+    let commit_token = cancel.clone();
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        committing.apply_rendition_cancellable(
+            &prepared,
+            &encoded,
+            Some(&commit_token),
+            crate::playback::rendition::DEFAULT_PREPARE_TIMEOUT_MS,
+        )
+    })
+    .await;
+    state.finish_transcode_owned(&cancel);
+    let switched = outcome
+        .map_err(|_| "MP-QUALITY-005 The room could not settle the rendition.".to_string())??;
     Ok(state.note_rendition_applied(&runtime.advanced_context(), switched))
 }
 

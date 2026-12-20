@@ -154,8 +154,12 @@ mod macos {
             }
             assert!(
                 Instant::now() < deadline,
-                "{what} did not happen within the deadline: {:?} / {:?}",
+                "{what} did not happen within the deadline: room {:?}, player {:?}, player diagnostic {:?}, media present {}, transfer {:?}, room diagnostic {:?}",
                 snapshot.room.state,
+                snapshot.player.state,
+                snapshot.player.error_message,
+                snapshot.media.is_some(),
+                snapshot.transfer.as_ref().map(|transfer| transfer.bytes_available),
                 snapshot.error
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -182,6 +186,7 @@ mod macos {
         let runtime = AppRuntime::new_with_key_store_for_test(Arc::new(FakeKeyStore::new()));
         let db_path = first_clip.with_file_name("movie-party-m19a.sqlite");
         runtime.init_db_at_path(&db_path);
+        runtime.init_cache_root_for_test(first_clip.with_file_name("host-cache"));
         runtime
             .create_local_party(Some(first_clip.to_string_lossy().into_owned()), false)
             .await
@@ -223,6 +228,7 @@ mod macos {
         let guest = AppRuntime::new_with_key_store_for_test(Arc::new(FakeKeyStore::new()));
         let guest_db = first_clip.with_file_name("movie-party-m19a-guest.sqlite");
         guest.init_db_at_path(&guest_db);
+        guest.init_cache_root_for_test(first_clip.with_file_name("guest-cache"));
         guest.join_party(invite).await.expect("the guest joins");
         // The guest is a real device too. Cinema's surface arrives with the
         // view, before the guest has any player; a player opened later (the
@@ -230,7 +236,6 @@ mod macos {
         // frames and reports PLAYING at 0 ms forever (MP-098).
         let guest_layer = RealLayer::new();
         guest.attach_native_video_surface(guest_layer.layer as usize);
-        tokio::time::sleep(Duration::from_millis(300)).await;
         wait_until(&guest, "the guest sees the room", |snapshot| {
             snapshot.room.state == "LOBBY"
         })
@@ -241,6 +246,19 @@ mod macos {
                 .iter()
                 .any(|participant| participant.role == "GUEST" && participant.connected)
         })
+        .await;
+        // A fresh guest cannot cast a genuine Ready vote while its
+        // transactional source is still staged. Wait on published source and
+        // player identity, not a fixed sleep since the transport connected.
+        wait_until(
+            &guest,
+            "the guest's original player is published",
+            |snapshot| {
+                snapshot.media.is_some()
+                    && guest.player_handle_for_test().is_some()
+                    && snapshot.player.error_message.is_none()
+            },
+        )
         .await;
         guest.report_buffer_status(0, 8_000, false);
         guest.set_ready();

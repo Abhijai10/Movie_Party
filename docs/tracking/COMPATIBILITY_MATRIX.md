@@ -111,3 +111,11 @@ rows describe the current tree. Carried evidence stands exactly as written.
 | Search, regional availability and official destinations | Synthetic TMDB response coverage; region isolated and unavailable results remain honest | Live catalogue/key, provider region and account entitlement |
 | Guided host and guest readiness | Real runtime with isolated companion evidence, matched pause/seek, wrong episode refused | Normal installed Chrome/Edge and Safari player behavior, two physical devices, ads, account restrictions and player gestures |
 | Local, official YouTube and third-party routes | Existing automated gates and ten browser media scenarios preserved | Ten real Chromium scenarios and Discovery UI fixture deferred to final hosted run |
+
+## M33A — Room and rendition recovery
+
+| Surface | Evidence | Not verified |
+|---|---|---|
+| Native macOS source staging and fallback | Authorized generated media, staged libmpv and FakeKeyStore; real native/range/rendition tests plus deterministic ownership scenarios | Physical SSD dismount/low-space, sleep/wake, long soak |
+| Room creation and cancellation | Exact fake-source failure, guarded listener publication and cancellation, local and prepared-provider IPC | Owner-operated installed browsers and provider accounts |
+| Remote and cross-platform room | Real loopback QUIC including mid-transfer guest → host and rejoin on the canonical rendition | Hosted Windows and external Tailscale devices |

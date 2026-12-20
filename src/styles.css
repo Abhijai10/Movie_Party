@@ -8930,3 +8930,12 @@ input[type="range"].mp-range::-webkit-slider-thumb {
 .streaming-choice img { width:1.9rem; border-radius:.2rem; flex:none; }
 .streaming-choice small { display:block; opacity:.72; }
 .streaming-setup select { width:min(100%,22rem); }
+
+.media-recovery-banner {
+  position: fixed; inset: auto 1rem 1rem; margin-inline: auto; z-index: 120;
+  width: fit-content; max-width: calc(100% - 2rem); padding: .7rem;
+  display: flex; flex-wrap: wrap; align-items: center; gap: .55rem;
+  background: var(--mp-elevated); color: var(--mp-text);
+  border: 1px solid currentColor; border-radius: .65rem;
+}
+.media-recovery-banner button { min-height: 44px; padding-inline: .6rem; }

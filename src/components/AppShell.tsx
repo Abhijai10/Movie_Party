@@ -5,7 +5,11 @@ import {
   cancelAndBroadcastSchedule,
   clearContinueWatching,
   commandErrorMessage,
-  createLocalParty,
+  createOwnedParty,
+  completeOwnedParty,
+  cancelOwnedParty,
+  retryGuestMovie,
+  type PartyCreationSource,
   deleteSchedule as deleteScheduleCommand,
   dismissContinueWatching,
   refreshContinueWatching,
@@ -16,8 +20,6 @@ import {
   getProviderCapabilities,
   getTailscaleReadiness,
   joinParty,
-  launchGenericLink,
-  createPreparedProviderParty,
   getProviderResume,
   type ProviderDestination,
   type ProviderResume,
@@ -61,6 +63,7 @@ import {
 } from "../backend/appRuntime";
 import { useAppSnapshot } from "../hooks/useAppSnapshot";
 import { useRoomChat } from "../chat/useRoomChat";
+import { newChatMessageId } from "../chat/roomChat";
 import {
   usePartyRevalidation,
   type PartyFailureEvent,
@@ -179,6 +182,7 @@ function AppShellContent({
   const [commandError, setCommandError] = useState<string | null>(null);
   /** MP-05: identifies the user's current create/join intent. */
   const createFlow = useRef(createFlowToken());
+  const activeCreate = useRef<string | null>(null);
   const joinFlow = useRef(createFlowToken());
   const [providerCapabilities, setProviderCapabilities] = useState<ProviderCapability[]>([]);
   const [pendingInvite, setPendingInvite] = useState("");
@@ -360,10 +364,48 @@ function AppShellContent({
    * MP-05: the user is changing where they want to be, so any in-flight
    * create/join attempt is abandoned — its late result must not drag them back.
    */
-  const abandonFlows = useCallback(() => {
+  const cancelCreate = useCallback(() => {
     createFlow.current.invalidate();
+    const previous = activeCreate.current;
+    activeCreate.current = null;
+    setIsCreating(false);
+    if (previous) void cancelOwnedParty(previous).catch(() => undefined);
+  }, [setIsCreating]);
+
+  const runOwnedCreate = useCallback(async (request: PartyCreationSource): Promise<boolean> => {
+    cancelCreate();
+    const id = newChatMessageId().replaceAll("-", "");
+    activeCreate.current = id;
+    setCreateError(null);
+    setIsCreating(true);
+    const current = () => activeCreate.current === id;
+    try {
+      const prepared = await createOwnedParty(id, request);
+      if (!current()) return false;
+      if (prepared.error || prepared.screen !== "LOBBY") {
+        throw new Error(prepared.error ?? "Room unavailable.");
+      }
+      const accepted = await completeOwnedParty(id);
+      if (!current()) return false;
+      applySnapshot(accepted);
+      setLocalScreen(null);
+      return true;
+    } catch (error) {
+      if (current()) setCreateError(createRoomErrorMessage(error));
+      void cancelOwnedParty(id).catch(() => undefined);
+      return false;
+    } finally {
+      if (current()) {
+        activeCreate.current = null;
+        setIsCreating(false);
+      }
+    }
+  }, [applySnapshot, cancelCreate, setIsCreating]);
+
+  const abandonFlows = useCallback(() => {
+    cancelCreate();
     joinFlow.current.invalidate();
-  }, []);
+  }, [cancelCreate]);
 
   const nativeInvites = useNativeInvites();
 
@@ -443,35 +485,26 @@ function AppShellContent({
           setLocalScreen("CREATE_PARTY");
         }).catch((cause: unknown) => {
           if (!createFlow.current.isCurrent(intent)) return;
-          const outcome = evaluateSnapshotOutcome(null, cause, "The saved provider title could not be verified.");
+          const outcome = evaluateSnapshotOutcome(null, cause, "Saved title unavailable.");
           if (!outcome.ok) setCommandError(outcome.message);
         }).finally(() => { setResumingSessionId(null); });
         return;
       }
-      const open =
-        candidate.sourceKind === "localFile" && candidate.mediaId
-          ? createLocalParty(candidate.mediaId, false, candidate.positionMs)
-          : candidate.sourceLabel
-            ? launchGenericLink(candidate.sourceLabel)
-            : Promise.reject(new Error("This session has no source to reopen."));
-      void open
-        .then((next) => {
-          setCommandError(null);
-          applySnapshot(next);
-        })
-        .catch((error: unknown) => {
-          const outcome = evaluateSnapshotOutcome(
-            null,
-            error,
-            "Movie Party could not reopen this movie.",
-          );
-          if (!outcome.ok) setCommandError(outcome.message);
-        })
-        .finally(() => {
-          setResumingSessionId(null);
-        });
+      const source: PartyCreationSource | null = candidate.sourceKind === "localFile" && candidate.mediaId
+        ? { source: "local", mediaPath: candidate.mediaId, startPositionMs: candidate.positionMs }
+        : candidate.sourceLabel ? { source: "link", url: candidate.sourceLabel } : null;
+      if (!source) {
+        setCommandError("No saved source.");
+        setResumingSessionId(null);
+        return;
+      }
+      setCreateSourceDefault(source.source === "local" ? "local" : null);
+      setLocalScreen("CREATE_PARTY");
+      void runOwnedCreate(source).finally(() => {
+        setResumingSessionId((current) => current === candidate.sessionId ? null : current);
+      });
     },
-    [applySnapshot, resumingSessionId],
+    [resumingSessionId, runOwnedCreate],
   );
 
   const dismissResumeCandidate = useCallback((sessionId: string) => {
@@ -819,83 +852,15 @@ function AppShellContent({
     return mediaName(mediaId);
   };
 
-  const createParty = async (request: CreatePartyRequest): Promise<boolean> => {
-    const source =
-      request.source === "local" ? (request.mediaPath?.trim() ?? "") : request.url.trim();
-    if (!source) {
-      setCreateError("Select a movie file, provider page, or direct link.");
-      return false;
+  const createParty = (request: CreatePartyRequest): Promise<boolean> => {
+    const source = request.source === "local" ? request.mediaPath?.trim() : request.url.trim();
+    if (!source || (request.source === "provider" && request.mode !== "PROVIDER_SYNC")) {
+      setCreateError(!source ? "Choose a movie or link." : "Provider capture is not supported.");
+      return Promise.resolve(false);
     }
-
-    setCreateError(null);
-    setIsCreating(true);
-    // MP-05: this attempt owns the create flow until the user starts another one
-    // or navigates away. Every `await` below is a point where that can happen,
-    // so each result is checked before it is allowed to move the user.
-    const token = createFlow.current.begin();
-
-    try {
-      if (request.source === "provider") {
-        if (request.mode !== "PROVIDER_SYNC") {
-          setCreateError(
-            "Provider Shared is experimental and unavailable until capture is verified on this device.",
-          );
-          return false;
-        }
-        const providerSnapshot = await createPreparedProviderParty(
-          request.providerId, source, request.selectionKey, request.resumeId,
-        );
-        if (!createFlow.current.isCurrent(token)) return false;
-        if (providerSnapshot.error || providerSnapshot.screen !== "LOBBY") {
-          setCreateError(providerSnapshot.error ?? "Movie Party could not prepare this browser source.");
-          return false;
-        }
-
-        applySnapshot(providerSnapshot);
-        setLocalScreen(null);
-        return true;
-      }
-
-      if (request.source === "link") {
-        const partySnapshot = await createLocalParty(null);
-        if (!createFlow.current.isCurrent(token)) return false;
-        if (partySnapshot.screen !== "LOBBY") {
-          applySnapshot(partySnapshot);
-          setCreateError(partySnapshot.error ?? "Movie Party could not create the room.");
-          return false;
-        }
-
-        const linkSnapshot = await launchGenericLink(source);
-        if (!createFlow.current.isCurrent(token)) return false;
-        if (linkSnapshot.error) {
-          applySnapshot(partySnapshot);
-          setCreateError(linkSnapshot.error);
-          return false;
-        }
-
-        applySnapshot(linkSnapshot);
-        setLocalScreen(null);
-        return true;
-      }
-
-      const next = await createLocalParty(source);
-      if (!createFlow.current.isCurrent(token)) return false;
-      if (next.screen !== "LOBBY") {
-        applySnapshot(next);
-        setCreateError(next.error ?? "Movie Party could not create the room.");
-        return false;
-      }
-
-      applySnapshot(next);
-      setLocalScreen(null);
-      return true;
-    } catch (error) {
-      if (!createFlow.current.isCurrent(token)) return false;
-      setCreateError(createRoomErrorMessage(error));
-      return false;
-    } finally {
-      setIsCreating(false);
-    }
+    return runOwnedCreate(request.source === "local" ? { source: "local", mediaPath: source }
+      : request.source === "link" ? { source: "link", url: source }
+      : { source: "provider", providerId: request.providerId, url: source, selectionKey: request.selectionKey, resumeId: request.resumeId });
   };
 
   const openProvider = async (providerId: string, destination?: ProviderDestination): Promise<boolean> => {
@@ -1371,6 +1336,14 @@ function AppShellContent({
     );
   }
 
+  const movieRetry = snapshot.room.role === "GUEST" && /^MP-RENDITION-00[178]\b/.test(snapshot.error ?? "")
+    ? <aside className="media-recovery-banner" role="alert">
+        <span>{commandError ?? snapshot.error}</span>
+        <button type="button" className="mp-input" onClick={() => {
+          runSnapshotCommand(retryGuestMovie, "Movie recovery failed.");
+        }}>Retry movie</button>
+      </aside> : null;
+
   if (appScreen === "LOBBY") {
     return (
       <>
@@ -1388,6 +1361,7 @@ function AppShellContent({
           onCallTileSessionChange={setCallTileSession}
           friends={friends}
         />
+        {movieRetry}
         {pendingGuestSchedule != null ? (
           <GuestScheduleAccept
             scheduleId={pendingGuestSchedule.scheduleId}
@@ -1407,6 +1381,7 @@ function AppShellContent({
 
   if (appScreen === "READY_CHECK") {
     return (
+      <>
       <ReadyCheckView
         snapshot={snapshot}
         onRequestCountdown={() => {
@@ -1423,11 +1398,14 @@ function AppShellContent({
         callTileSession={callTileSession}
         onCallTileSessionChange={setCallTileSession}
       />
+      {movieRetry}
+      </>
     );
   }
 
   if (appScreen === "CINEMA") {
     return (
+      <>
       <CinemaView
         key={snapshot.sessionGeneration}
         snapshot={snapshot}
@@ -1437,6 +1415,8 @@ function AppShellContent({
         callTileSession={callTileSession}
         onCallTileSessionChange={setCallTileSession}
       />
+      {movieRetry}
+      </>
     );
   }
 

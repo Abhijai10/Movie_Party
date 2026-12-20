@@ -565,8 +565,30 @@ impl AppRuntime {
         url: &str,
         resume_id: Option<&str>,
     ) -> Result<AppSnapshot, String> {
-        if self.lock().credentials.is_some() {
-            return Err("Finish the active party before starting another one.".into());
+        self.create_provider_party_checked(provider, key, url, resume_id, None)
+            .await
+    }
+
+    pub(crate) async fn create_provider_party_checked(
+        &self,
+        provider: &str,
+        key: &str,
+        url: &str,
+        resume_id: Option<&str>,
+        owned: Option<&creation_tx::OwnedPartyCreation>,
+    ) -> Result<AppSnapshot, String> {
+        {
+            let state = self.lock();
+            if state.credentials.is_some() {
+                return Err("Finish the active party before starting another one.".into());
+            }
+            if owned.is_some_and(|attempt| {
+                !state
+                    .room_creation
+                    .matches(attempt, state.session_generation)
+            }) {
+                return Err(creation_tx::CREATE_CANCELLED.into());
+            }
         }
         let resume = resume_id
             .map(|id| self.provider_resume_candidate(id))
@@ -576,9 +598,15 @@ impl AppRuntime {
         let tab = prepared_tab(&fresh, provider, key)?;
         self.require_resume_identity(tab, resume.as_ref())?;
         Self::validate_streaming_launch(&self.lock(), provider, key, url, position)?;
-        self.create_local_party_checked(None, true, None, Some((provider, key, url, position)))
-            .await?;
-        Ok(self.attach_launched_provider(provider.into(), url.into()))
+        self.create_local_party_checked(
+            None,
+            true,
+            None,
+            Some((provider, key, url, position)),
+            owned,
+            None,
+        )
+        .await
     }
 
     pub fn validate_confirmed_provider_content(

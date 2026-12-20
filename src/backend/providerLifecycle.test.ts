@@ -3,6 +3,10 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   BackendCommandError,
   createLocalParty,
+  createOwnedParty,
+  completeOwnedParty,
+  cancelOwnedParty,
+  retryGuestMovie,
   createPreparedProviderParty,
   getProviderResume,
   openProviderBrowser,
@@ -102,6 +106,22 @@ describe("provider room command boundary", () => {
       mediaPath: null,
       keepProviderSession: true,
     });
+  });
+
+  it("threads the same owned request through creation, receipt, and cancellation", async () => {
+    const requestId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const request = { source: "link" as const, url: "https://example.invalid/authorized-fixture" };
+    vi.mocked(invoke).mockClear().mockResolvedValue({});
+    await createOwnedParty(requestId, request);
+    await completeOwnedParty(requestId);
+    await cancelOwnedParty(requestId);
+    await retryGuestMovie();
+    expect(vi.mocked(invoke).mock.calls).toEqual([
+      ["create_owned_party", { requestId, request }],
+      ["complete_owned_party", { requestId }],
+      ["cancel_owned_party", { requestId }],
+      ["retry_guest_canonical_media", {}],
+    ]);
   });
 
   it("keeps browser preservation opt-in for ordinary local rooms", async () => {

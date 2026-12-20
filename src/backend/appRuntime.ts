@@ -807,6 +807,20 @@ export async function createLocalParty(
   });
 }
 
+export type PartyCreationSource =
+  | { source: "local"; mediaPath: string; startPositionMs?: number }
+  | { source: "provider"; providerId: string; url: string; selectionKey: string; resumeId?: string }
+  | { source: "link"; url: string };
+
+export const createOwnedParty = (requestId: string, request: PartyCreationSource) =>
+  invokeSnapshot("create_owned_party", { requestId, request });
+export const completeOwnedParty = (requestId: string) =>
+  invokeSnapshot("complete_owned_party", { requestId });
+export const cancelOwnedParty = (requestId: string) =>
+  invoke("cancel_owned_party", { requestId });
+export const retryGuestMovie = () => invokeSnapshot("retry_guest_canonical_media", {});
+
+
 export async function pickMediaFile(): Promise<string | null> {
   try {
     return await invoke<string>("pick_media_file");

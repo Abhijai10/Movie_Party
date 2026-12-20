@@ -357,3 +357,12 @@ See [M31B report](../M31B_REPORT.md).
 | MP-175 | High | An otherwise identical release/episode could satisfy provider readiness | FIXED (automated) | R-233: canonical episode validation and wrong-episode regression. |
 | MP-176 | High | A setup pause request did not guarantee the selected media was paused before creation | FIXED (automated) | R-232: exact active media observation, refusal and navigation checked through runtime. |
 | MP-177 | Medium | Live provider access, official metadata, played ads and current browser variants need separate acceptance | OPEN (physical/hosted) | [M32B evidence](../M32B_REPORT.md); no production or private account access performed. |
+
+## M33A — Stale sources and abandoned rooms
+
+| ID | Priority | Finding | Disposition | Evidence |
+|---|---|---|---|---|
+| MP-178 | High | Delayed guest reconciliation/transfer could mutate a newer room or its source | FIXED (local evidence) | R-235; generation, connection and exact media ownership plus deterministic barriers. |
+| MP-179 | High | A failed replacement could destroy the old player's live transfer; an incomplete original was called playable | FIXED (local evidence) | R-236/R-237; staged replacement, RAII resource cleanup and actionable paused recovery. |
+| MP-180 | High | Generic source launch and front-end cancellation could leave a backend room or stale invitation | FIXED (local evidence) | R-239; staged source and owned create, receipt and cancel. |
+| MP-181 | Medium | Host could announce a new source before registering receipts and proceed while guests were unverified | FIXED (local evidence) | R-238; matching live-client acknowledgements gate resume; bounded retries and truthful status. |

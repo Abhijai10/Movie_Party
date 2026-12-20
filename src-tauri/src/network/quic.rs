@@ -1431,6 +1431,10 @@ pub struct QuicClient {
 }
 
 impl QuicClient {
+    pub(crate) fn is_same_connection(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.next_seq, &other.next_seq)
+    }
+
     pub async fn connect(
         server_addr: SocketAddr,
         server_certificate_fingerprint: String,

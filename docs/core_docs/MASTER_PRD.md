@@ -4805,3 +4805,14 @@ a paused player; guests verify an equivalent title in their own authorized
 browser. Continue Watching resumes exact public provider identities only, after
 checking the real playhead; never store provider sessions or signed addresses.
 Installed browser and physical playback acceptance remain separate.
+
+## M33A amendment — Transactional room and source ownership
+
+A room is published only after its intended source has been prepared. The
+creation request owns its source, temporary resources, pending invitation and
+cancellation, and cannot clean up another request's room. For a native
+rendition, a room/connection/source claim guards both the staged decoder and
+the applied acknowledgement. The previous player and verified cache remain
+available while the replacement is evaluated. A sparse original which cannot
+serve all bytes pauses explicitly and offers canonical movie retry. Protected
+providers remain in the browser; no account or capture scope changes.

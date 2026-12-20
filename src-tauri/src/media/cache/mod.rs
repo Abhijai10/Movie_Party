@@ -131,6 +131,38 @@ impl SparseCache {
         })
     }
 
+    /// Publish a new staged cache to its permanent media slot. Reserve that
+    /// slot exclusively; never replace cache files another owner created.
+    /// The caller holds the cache mutex throughout this same-volume move.
+    pub(crate) fn publish_to(&mut self, permanent_root: &Path) -> Result<(), CacheError> {
+        let target = permanent_root.join(&self.manifest.media_id);
+        fs::create_dir(&target)?;
+        let mut moved_data = false;
+        let result = (|| {
+            fs::rename(
+                self.root.join(CACHE_DATA_FILE),
+                target.join(CACHE_DATA_FILE),
+            )?;
+            moved_data = true;
+            fs::rename(
+                self.root.join(CACHE_CHUNK_MAP_FILE),
+                target.join(CACHE_CHUNK_MAP_FILE),
+            )
+        })();
+        if let Err(error) = result {
+            if moved_data {
+                let _ = fs::rename(
+                    target.join(CACHE_DATA_FILE),
+                    self.root.join(CACHE_DATA_FILE),
+                );
+            }
+            let _ = fs::remove_dir(&target);
+            return Err(error.into());
+        }
+        self.root = target;
+        Ok(())
+    }
+
     pub fn write_chunk(&mut self, index: u64, bytes: &[u8]) -> Result<(), CacheError> {
         if index >= self.manifest.chunk_count {
             return Err(CacheError::ChunkOutOfRange);
