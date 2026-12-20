@@ -22,6 +22,41 @@ pub const MAX_CHAT_HISTORY: usize = 200;
 /// same unbounded-growth argument applies.
 pub const MAX_REACTION_HISTORY: usize = 200;
 
+/// Outlives display history so a normal response retry after eviction is a
+/// no-op, without retaining every message ever sent in a long-running room.
+const RECENT_CHAT_IDS: usize = MAX_CHAT_HISTORY * 4;
+
+#[derive(Debug, Default)]
+pub(crate) struct RecentRoomChat(VecDeque<(String, String, String)>);
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ChatAdmittance {
+    New,
+    Duplicate,
+    Conflict,
+}
+
+impl RecentRoomChat {
+    pub(crate) fn classify(&self, id: &str, sender: &str, body: &str) -> ChatAdmittance {
+        match self.0.iter().find(|(seen, _, _)| seen == id) {
+            None => ChatAdmittance::New,
+            Some((_, who, text)) if who == sender && text == body => ChatAdmittance::Duplicate,
+            Some(_) => ChatAdmittance::Conflict,
+        }
+    }
+
+    pub(crate) fn remember(&mut self, id: String, sender: String, body: String) {
+        if self.0.len() == RECENT_CHAT_IDS {
+            self.0.pop_front();
+        }
+        self.0.push_back((id, sender, body));
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ChatMessage {
     pub message_id: Uuid,

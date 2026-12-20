@@ -438,6 +438,7 @@ async fn test_i_guest_chat_reaches_host() {
     let body = "m2 guest replies".to_string();
     guest
         .send_chat_message(body.clone())
+        .await
         .expect("guest send_chat_message");
 
     // Poll until host's coordinator receives the chat event via QUIC
@@ -456,11 +457,96 @@ async fn test_i_guest_chat_reaches_host() {
 // ──────────────────────────────────────────────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m31a_acknowledged_retries_keep_one_entry_at_both_ends() {
+    let (host, guest, _invite) = setup_host_guest().await;
+    let active = guest.snapshot();
+    assert!(active.room.active);
+    let room_id = active.room.room_id.expect("authenticated room");
+    let id = uuid::Uuid::now_v7();
+    let body = "sent across the room".to_owned();
+    for _ in 0..2 {
+        let acknowledged = guest
+            .send_chat_message_for_room(id, body.clone(), &room_id, active.session_generation)
+            .await
+            .expect("exact-ID host ACK");
+        assert_eq!(
+            acknowledged
+                .chat
+                .iter()
+                .filter(|m| m.id == id.to_string())
+                .count(),
+            1
+        );
+    }
+    let second_id = uuid::Uuid::now_v7();
+    guest
+        .send_chat_message_for_room(second_id, body.clone(), &room_id, active.session_generation)
+        .await
+        .expect("intentionally repeated words");
+    let received = poll_host(&host, std::time::Duration::from_secs(30), |s| {
+        s.chat.iter().filter(|message| message.body == body).count() == 2
+    })
+    .await;
+    assert_eq!(received.chat.len(), 2);
+    assert_eq!(received.chat[0].id, id.to_string());
+    assert_eq!(received.chat[1].id, second_id.to_string());
+
+    guest.leave_party();
+    let failure = guest
+        .send_chat_message_for_room(id, body, &room_id, active.session_generation)
+        .await
+        .expect_err("an old retry must not write into a new party lifecycle");
+    assert!(failure.contains("MP-CHAT-009"));
+    assert!(guest.snapshot().chat.is_empty());
+    assert!(!guest.return_home().room.active);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m31a_host_history_is_bounded_and_evicted_retry_stays_evicted() {
+    let (host, _guest, _invite) = setup_host_guest().await;
+    let original = host.snapshot();
+    let room_id = original.room.room_id.expect("host room");
+    let cap = movie_party_lib::chat::MAX_CHAT_HISTORY;
+    let first = uuid::Uuid::now_v7();
+    host.send_chat_message_for_room(
+        first,
+        "first".to_owned(),
+        &room_id,
+        original.session_generation,
+    )
+    .await
+    .expect("first");
+    for n in 0..cap {
+        host.host_send_chat(format!("message {n}"))
+            .expect("host chat");
+    }
+    let before = host.snapshot();
+    assert_eq!(before.chat.len(), cap);
+    assert_eq!(
+        before.chat.last().expect("last").body,
+        format!("message {}", cap - 1)
+    );
+    let retried = host
+        .send_chat_message_for_room(
+            first,
+            "first".to_owned(),
+            &room_id,
+            original.session_generation,
+        )
+        .await
+        .expect("recognized retry");
+    assert_eq!(retried.chat.len(), cap);
+    assert!(!retried.chat.iter().any(|m| m.id == first.to_string()));
+    assert_eq!(retried.chat[0].body, "message 0");
+    assert!(retried.revision > before.revision);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_j_invalid_inputs_rejected() {
     let (host, guest, _invite) = setup_host_guest().await;
 
     // Empty chat message
-    let result = host.send_chat_message("".to_string());
+    let result = host.send_chat_message("".to_string()).await;
     assert!(result.is_err(), "empty chat must be rejected");
 
     // Reaction rate limiter: rapid-fire same reaction many times

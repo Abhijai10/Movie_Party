@@ -5,13 +5,17 @@ import { MotionProvider } from "../components/mp/MotionProvider";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import type { AppSnapshot, ProviderCapability } from "../backend/appRuntime";
 import { CinemaView } from "../views/CinemaView";
+import { useRoomChat } from "../chat/useRoomChat";
 import { LobbyView } from "../views/LobbyView";
 import { ReadyCheckView } from "../views/ReadyCheckView";
 import { createCallTileSessionState } from "../overlays/callTileState";
 import "../styles.css";
 const initial: AppSnapshot = {
+  revision: 1,
+  sessionGeneration: 1,
   screen: "CINEMA",
   room: {
+    active: true,
     roomId: "fixture",
     inviteCode: null,
     role: "HOST",
@@ -204,6 +208,7 @@ function Fixture() {
   const props = {
     snapshot,
     onSnapshot: setSnapshot,
+    chat: useRoomChat(snapshot, setSnapshot),
     callTileSession: call,
     onCallTileSessionChange: setCall,
   };

@@ -7,6 +7,7 @@ import {
   type SyntheticEvent,
 } from "react";
 import type { AppSnapshot } from "../../backend/appRuntime";
+import type { ChatDelivery } from "../../chat/useRoomChat";
 
 /**
  * UI_UX_SPEC §34–36 via ADR-0003 (replaces the right-anchored
@@ -25,6 +26,8 @@ import type { AppSnapshot } from "../../backend/appRuntime";
 type ChatComposeProps = {
   draft: string;
   isDraftTooLong: boolean;
+  delivery: ChatDelivery | null;
+  onRetry: () => void;
   onDraftChange: (value: string) => void;
   onSubmit: (event: SyntheticEvent<HTMLFormElement>) => void;
   onClose: () => void;
@@ -33,6 +36,8 @@ type ChatComposeProps = {
 export function ChatCompose({
   draft,
   isDraftTooLong,
+  delivery,
+  onRetry,
   onDraftChange,
   onSubmit,
   onClose,
@@ -49,6 +54,16 @@ export function ChatCompose({
         className="chat-compose-bar"
         data-testid="chat-compose"
       >
+        {delivery !== null ? (
+          <div className="chat-delivery">
+            <span role="status">
+              {delivery === "sending" ? "Sending…" : delivery === "sent" ? "Sent" : "Delivery not confirmed."}
+            </span>
+            {delivery === "failed" ? (
+              <button type="button" onClick={onRetry}>Retry</button>
+            ) : null}
+          </div>
+        ) : null}
         <input
           autoFocus
           type="text"
@@ -70,7 +85,7 @@ export function ChatCompose({
         <button
           type="submit"
           className="chat-send-btn"
-          disabled={draft.trim().length === 0 || isDraftTooLong}
+          disabled={draft.trim().length === 0 || isDraftTooLong || delivery === "sending"}
           data-testid="chat-send-btn"
           aria-label="Send message"
         >
@@ -98,6 +113,8 @@ type ChatHistoryCardProps = {
  * typing continues after the history has stepped aside.
  */
 export function ChatHistoryCard({ snapshot, onClose }: ChatHistoryCardProps) {
+  // The newest ID changes even when the bounded history stays the same length.
+  const latestId = snapshot.chat.at(-1)?.id;
   const listRef = useRef<HTMLDivElement>(null);
   const hoverRef = useRef(false);
   const closeTimerRef = useRef<number | null>(null);
@@ -125,14 +142,14 @@ export function ChatHistoryCard({ snapshot, onClose }: ChatHistoryCardProps) {
         closeTimerRef.current = null;
       }
     };
-  }, [snapshot.chat.length]);
+  }, [latestId]);
 
   // Scroll to the newest line whenever the thread changes.
   useEffect(() => {
     if (listRef.current) {
       listRef.current.scrollTop = listRef.current.scrollHeight;
     }
-  }, [snapshot.chat.length]);
+  }, [latestId]);
 
   // Esc closes the panel (and the compose via CinemaView's own listener).
   useEffect(() => {

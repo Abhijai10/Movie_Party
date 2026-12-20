@@ -4194,6 +4194,27 @@ input[type="range"].mp-range::-webkit-slider-thumb {
   color: rgba(255, 255, 255, 0.42);
 }
 
+.chat-delivery {
+  position: absolute;
+  inset-inline: 0;
+  bottom: calc(100% + 0.375rem);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  color: #f4ebff;
+  font-size: 0.75rem;
+}
+.chat-delivery button {
+  padding: 0.2rem 0.45rem;
+  border-radius: 0.375rem;
+  background: #392556;
+  color: #fff;
+}
+.lobby-social-dock[hidden] {
+  display: none;
+}
+
 .chat-compose-bar {
   position: absolute;
   left: 50%;

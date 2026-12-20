@@ -21,6 +21,7 @@ import {
   launchGenericLink,
   launchProvider,
   leaveParty,
+  leavePartyForInvite,
   markReady,
   navigateProviderTitle,
   openProviderBrowser,
@@ -51,20 +52,22 @@ import {
   setSharedControls,
   showHome,
   showJoinParty,
-  listenToDeepLinks,
-  takePendingDeepLinks,
+  showJoinPartyForInvite,
   type AppSnapshot,
   type ProviderCapability,
   type TailscaleReadiness,
   type TailscaleSetupAction,
 } from "../backend/appRuntime";
 import { useAppSnapshot } from "../hooks/useAppSnapshot";
+import { useRoomChat } from "../chat/useRoomChat";
 import {
   usePartyRevalidation,
   type PartyFailureEvent,
 } from "../hooks/usePartyRevalidation";
 import { useUpcomingSchedules } from "../hooks/useUpcomingSchedules";
 import { parseMoviePartyInvite } from "../invites/deepLinks";
+import { useNativeInvites } from "../invites/useNativeInvites";
+import { IncomingInvitation } from "../invites/IncomingInvitation";
 import {
   classifyInviteLink,
   rememberPendingRoomInvite,
@@ -146,7 +149,7 @@ function AppShellContent({
   setIsCreating,
 }: {
   snapshot: AppSnapshot | null;
-  setSnapshot: (next: AppSnapshot) => void;
+  setSnapshot: (next: AppSnapshot) => boolean;
   isCreating: boolean;
   setIsCreating: (next: boolean) => void;
 }) {
@@ -297,11 +300,10 @@ function AppShellContent({
    * reject, so there is nothing here to mistake for success.
    */
   const applySnapshot = useCallback(
-    (next: AppSnapshot) => {
-      setSnapshot(next);
-    },
+    (next: AppSnapshot) => setSnapshot(next),
     [setSnapshot],
   );
+  const chat = useRoomChat(snapshot, applySnapshot);
 
   /**
    * The single path for fire-and-forget snapshot commands: apply the confirmed
@@ -312,9 +314,8 @@ function AppShellContent({
     (command: () => Promise<AppSnapshot>, fallbackMessage: string) => {
       void command()
         .then((next) => {
-          // A later success clears a stale failure notice.
-          setCommandError(null);
-          applySnapshot(next);
+          // Ignore stale IPC completions, including their notice side effects.
+          if (applySnapshot(next)) setCommandError(null);
         })
         .catch((error: unknown) => {
           const outcome = evaluateSnapshotOutcome(null, error, fallbackMessage);
@@ -340,8 +341,7 @@ function AppShellContent({
             setCommandError(outcome.message);
             return;
           }
-          applySnapshot(outcome.snapshot);
-          followUp();
+          if (applySnapshot(outcome.snapshot)) followUp();
         })
         .catch((error: unknown) => {
           const outcome = evaluateSnapshotOutcome(null, error, fallbackMessage);
@@ -362,65 +362,26 @@ function AppShellContent({
     joinFlow.current.invalidate();
   }, []);
 
-  const openJoinWithInvite = useCallback(
-    (rawInvite: string) => {
-      // A deep link is the user choosing a destination, so any in-flight
-      // create/join attempt is abandoned (MP-05).
-      abandonFlows();
-      // One classifier for both link kinds (M4B): applying a friend link
-      // closes any room route, and applying a room link clears the friend
-      // route, so a late or out-of-order link cannot leave both half-open.
-      const route = routeInviteTarget(classifyInviteLink(rawInvite));
+  const nativeInvites = useNativeInvites();
 
-      if (route.screen === "FRIENDS") {
-        setDevScreen(null);
-        setLocalScreen("FRIENDS");
-        setPendingInvite(route.roomInvite);
-        setJoinError(route.error);
-        setJoinFailureCode(null);
-        setPendingFriendInvite(route.friendInvite);
-        return;
+  const openJoinWithInvite = async (rawInvite: string) => {
+    abandonFlows();
+    const route = routeInviteTarget(classifyInviteLink(rawInvite));
+    if (route.screen === "JOIN") {
+      // Keep the native queue intact if navigation fails.
+      if (!applySnapshot(await showJoinPartyForInvite())) {
+        throw new Error("The room changed while opening this invitation.");
       }
-
-      setPendingFriendInvite(route.friendInvite);
-      setDevScreen(null);
-      setLocalScreen(null);
       setCallTileSession(createCallTileSessionState());
-      setPendingInvite(route.roomInvite);
-      setJoinError(route.error);
-      setJoinFailureCode(null);
       rememberPendingRoomInvite(route.remember);
-      runSnapshotCommand(showJoinParty, "Movie Party could not open the join screen.");
-    },
-    [abandonFlows, runSnapshotCommand],
-  );
-
-  useEffect(() => {
-    let disposed = false;
-    let unlisten: (() => void) | null = null;
-
-    void takePendingDeepLinks().then((links) => {
-      if (disposed) return;
-      links.forEach(openJoinWithInvite);
-    });
-
-    void listenToDeepLinks((url) => {
-      if (!disposed) {
-        openJoinWithInvite(url);
-      }
-    }).then((nextUnlisten) => {
-      if (disposed) {
-        nextUnlisten();
-        return;
-      }
-      unlisten = nextUnlisten;
-    });
-
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, [openJoinWithInvite]);
+    }
+    setDevScreen(null);
+    setLocalScreen(route.screen === "FRIENDS" ? "FRIENDS" : null);
+    setPendingInvite(route.roomInvite);
+    setJoinError(route.error);
+    setJoinFailureCode(null);
+    setPendingFriendInvite(route.friendInvite);
+  };
 
   useEffect(() => {
     void getProviderCapabilities().then(setProviderCapabilities);
@@ -608,6 +569,7 @@ function AppShellContent({
     setJoinError(null);
     setJoinFailureCode(null);
     setPendingInvite("");
+    setPendingFriendInvite(null);
     setCallTileSession(createCallTileSessionState());
     runSnapshotCommand(showHome, "Movie Party could not return to the home screen.");
   };
@@ -1079,6 +1041,65 @@ function AppShellContent({
     backendScreen: snapshot?.screen ?? "",
   });
 
+  const queuedInvite = nativeInvites.next;
+  const showNewInvite = queuedInvite !== undefined && firstRunDone && tailscaleReady
+    && snapshot !== null && retentionPrompt === null
+    && appScreen !== "JOIN_PARTY" && appScreen !== "PARTNER_CONNECT" && appScreen !== "FRIENDS"
+    && appScreen !== "END_PARTY_CONFIRM" && appScreen !== "CLOSE_PROMPT"
+    && !isCreating && !isJoining;
+  const currentRoom = snapshot && snapshot.room.roomId !== null && snapshot.room.active === true
+    ? { id: snapshot.room.roomId, generation: snapshot.sessionGeneration, isHost: snapshot.room.role === "HOST" }
+    : null;
+  const target = showNewInvite ? classifyInviteLink(queuedInvite.url) : null;
+  const invalidInvite = target?.kind === "invalid" ? target.message
+    : target?.kind === "room" && !target.preview.ok ? target.preview.message : null;
+  const sameRoom = target?.kind === "room" && target.preview.ok
+    && target.preview.roomCode === currentRoom?.id;
+  const title = invalidInvite ? "Invitation unavailable"
+    : sameRoom ? "You’re already in this party"
+    : target?.kind === "friend" ? "Friend invitation" : "Party invitation";
+  const description = invalidInvite ?? (sameRoom
+    ? "This link is for the party you already have open."
+    : currentRoom?.isHost
+      ? "Opening this invitation will end your current party for everyone. The invitation still needs your review."
+      : currentRoom
+        ? "Opening this invitation will leave your current party. The invitation still needs your review."
+        : "Review the invitation before choosing whether to accept.");
+
+  return (
+    <>
+      {renderScreen()}
+      {showNewInvite ? (
+        <IncomingInvitation
+          key={queuedInvite.id}
+          title={title}
+          description={description}
+          openLabel={invalidInvite || sameRoom ? null : currentRoom
+            ? currentRoom.isHost ? "End party and review" : "Leave and review"
+            : "Review invitation"}
+          onDismiss={() => nativeInvites.acknowledge(queuedInvite.id)}
+          onOpen={async () => {
+            if (invalidInvite || sameRoom) return;
+            // The link may have expired while the review dialog was open.
+            if (routeInviteTarget(classifyInviteLink(queuedInvite.url)).error) {
+              throw new Error("The invitation is no longer available.");
+            }
+            if (currentRoom) {
+              const ended = await leavePartyForInvite(currentRoom.id, currentRoom.generation);
+              applySnapshot(ended);
+              // Keep the new link queued until the previous party's file
+              // retention decision has been answered.
+              if (ended.retentionPrompt) return;
+            }
+            await openJoinWithInvite(queuedInvite.url);
+            await nativeInvites.acknowledge(queuedInvite.id);
+          }}
+        />
+      ) : null}
+    </>
+  );
+
+  function renderScreen() {
   if (!snapshot) {
     // Boot escalation: honest copy instead of an eternal spinner. The
     // runtime normally answers in well under a second; anything past
@@ -1393,7 +1414,9 @@ function AppShellContent({
     return (
       <>
         <LobbyView
+          key={snapshot.sessionGeneration}
           snapshot={snapshot}
+          chat={chat}
           onBack={goHome}
           onReady={goReadyCheck}
           onCinema={goCinema}
@@ -1445,7 +1468,9 @@ function AppShellContent({
   if (appScreen === "CINEMA") {
     return (
       <CinemaView
+        key={snapshot.sessionGeneration}
         snapshot={snapshot}
+        chat={chat}
         onSnapshot={setSnapshot}
         onLeave={requestLeaveOrEnd}
         callTileSession={callTileSession}
@@ -1504,6 +1529,7 @@ function AppShellContent({
       ) : null}
     </>
   );
+  }
 }
 
 function createRoomErrorMessage(error: unknown): string {

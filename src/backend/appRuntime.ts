@@ -225,10 +225,16 @@ export type PartyCapacity = {
 };
 
 export type AppSnapshot = {
+  /** Process-lifetime ordering stamp assigned while reading the authoritative runtime. */
+  revision: number;
+  /** Identifies a particular room lifecycle even when rejoining the same room. */
+  sessionGeneration: number;
   youtube?: import("../youtube/types").YoutubeSnapshot | null;
   screen: string;
   room: {
     roomId: string | null;
+    /** True while an authenticated party exists, even if its film ended. */
+    active?: boolean;
     inviteCode: string | null;
     role: string;
     state: string;
@@ -972,19 +978,22 @@ export async function retentionSaveAs(
   }
 }
 
-export async function takePendingDeepLinks(): Promise<string[]> {
-  try {
-    return await invoke<string[]>("take_pending_deep_links");
-  } catch (error) {
-    console.error("take_pending_deep_links failed", error);
-    return [];
-  }
+export type NativeInviteQueue = { revision: number; links: { id: number; url: string }[] };
+
+export function listPendingDeepLinks(): Promise<NativeInviteQueue> {
+  return invoke<NativeInviteQueue>("list_pending_deep_links");
 }
 
-export async function listenToDeepLinks(onDeepLink: (url: string) => void): Promise<UnlistenFn> {
-  return listen<string>("deep_link_opened", (event) => {
-    onDeepLink(event.payload);
-  });
+export function acknowledgePendingDeepLink(id: number): Promise<NativeInviteQueue> {
+  return invoke<NativeInviteQueue>("acknowledge_pending_deep_link", { id });
+}
+
+export function listenToDeepLinks(onQueueChange: () => void): Promise<UnlistenFn> {
+  return listen("deep_link_opened", onQueueChange);
+}
+
+export function showJoinPartyForInvite(): Promise<AppSnapshot> {
+  return invokeSnapshot("show_join_party_for_invite");
 }
 
 export async function markReady(): Promise<AppSnapshot> {
@@ -1120,9 +1129,17 @@ export async function handleFailureEvent(event: RuntimeFailureEvent): Promise<Ap
 export async function leaveParty(): Promise<AppSnapshot> {
   return invokeSnapshot("leave_party");
 }
+export function leavePartyForInvite(roomId: string, roomGeneration: number): Promise<AppSnapshot> {
+  return invokeSnapshot("leave_party_for_invite", { roomId, roomGeneration });
+}
 
-export async function sendChatMessage(body: string): Promise<AppSnapshot> {
-  return invokeSnapshot("send_chat_message", { body });
+export async function sendChatMessage(
+  body: string,
+  messageId: string,
+  roomId: string,
+  roomGeneration: number,
+): Promise<AppSnapshot> {
+  return invokeSnapshot("send_chat_message", { body, messageId, roomId, roomGeneration });
 }
 
 export async function sendReaction(reaction: string): Promise<AppSnapshot> {
@@ -1553,10 +1570,16 @@ export async function initListener(): Promise<void> {
 export async function listenToSnapshots(
   onSnapshot: (snapshot: AppSnapshot) => void,
 ): Promise<UnlistenFn> {
-  await initListener();
-  return listen<AppSnapshot>("app_snapshot_pushed", (e) => {
+  const unlisten = await listen<AppSnapshot>("app_snapshot_pushed", (e) => {
     onSnapshot(e.payload);
   });
+  try {
+    await initListener();
+    return unlisten;
+  } catch (error) {
+    unlisten();
+    throw error;
+  }
 }
 
 export async function retryRoomProvider(): Promise<AppSnapshot> {

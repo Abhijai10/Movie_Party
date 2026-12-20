@@ -95,9 +95,13 @@ function snapshot(
   } = {},
 ): AppSnapshot {
   const buffering = options.buffering ?? [];
-  const bufferingIds = options.bufferingIds;  return {
+  const bufferingIds = options.bufferingIds;
+  return {
+    revision: 1,
+    sessionGeneration: 1,
     screen: options.screen ?? "LOBBY",
     room: {
+      active: true,
       roomId: "room-1",
       inviteCode: null,
       role: options.role ?? "HOST",
@@ -216,6 +220,7 @@ function renderLobby(snapshotValue: AppSnapshot): string {
   return renderToStaticMarkup(
     createElement(LobbyView, {
       snapshot: snapshotValue,
+      chat: { queue: { bubbles: [], version: 0 }, unread: false, delivery: null, submit: () => false, retry: noop, prune: noop, markRead: noop },
       onBack: noop,
       onReady: noop,
       onCinema: noop,

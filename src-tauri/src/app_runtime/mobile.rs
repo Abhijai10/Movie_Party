@@ -1029,9 +1029,20 @@ impl AppRuntime {
                         ));
                     }
                     let _commit = self.begin_mobile_commit(&authorization)?;
-                    self.send_chat_message(body).map_err(|reason| {
-                        MobileError::with_message(ErrorCode::RoomRefused, reason.to_string())
-                    })
+                    // Keep the wire ID across retries of the same authorized request.
+                    let id = record.as_ref().map_or_else(uuid::Uuid::now_v7, |key| {
+                        use sha2::{Digest, Sha256};
+                        let mut hasher = Sha256::new();
+                        hasher.update(b"movie-party-mobile-chat-v1\0");
+                        hasher.update(room.0.to_be_bytes());
+                        hasher.update(key.as_bytes());
+                        let digest = hasher.finalize();
+                        let mut bytes = [0; 16];
+                        bytes.copy_from_slice(&digest[..16]);
+                        uuid::Uuid::from_bytes(bytes)
+                    });
+                    self.send_mobile_chat(id, body)
+                        .map_err(|reason| MobileError::with_message(ErrorCode::RoomRefused, reason))
                 }
                 MobileAction::React => {
                     let reaction = command.text.trim().to_string();

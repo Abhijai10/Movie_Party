@@ -15,7 +15,7 @@ use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, MutexGuard, RwLock,
     },
     time::{Duration, Instant},
@@ -35,8 +35,9 @@ use crate::{
     },
     chat::{
         allowed_reactions, push_bounded, validate_chat_message, validate_reaction,
-        validate_received_chat_message, validate_received_reaction, ChatMessage, ReactionMessage,
-        ReactionRateLimiter, MAX_CHAT_HISTORY, MAX_REACTION_HISTORY,
+        validate_received_chat_message, validate_received_reaction, ChatAdmittance, ChatMessage,
+        ReactionMessage, ReactionRateLimiter, RecentRoomChat, MAX_CHAT_HISTORY,
+        MAX_REACTION_HISTORY,
     },
     identity::DeviceIdentity,
     media::{
@@ -203,6 +204,11 @@ pub fn pip_window_is_open(app: &tauri::AppHandle) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSnapshot {
+    /// Process-wide ordering stamp allocated under the authoritative state lock.
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub session_generation: u64,
     pub screen: String,
     pub room: RoomSnapshot,
     pub participants: Vec<ParticipantSnapshot>,
@@ -270,9 +276,12 @@ pub struct RetentionPromptSnapshot {
 impl Default for AppSnapshot {
     fn default() -> Self {
         Self {
+            revision: 0,
+            session_generation: 0,
             screen: "HOME".to_string(),
             room: RoomSnapshot {
                 room_id: None,
+                active: false,
                 invite_code: None,
                 role: "Host".to_string(),
                 state: "CREATED".to_string(),
@@ -365,6 +374,9 @@ impl Default for AppSnapshot {
 #[serde(rename_all = "camelCase")]
 pub struct RoomSnapshot {
     pub room_id: Option<String>,
+    /// A live party, distinct from a completed film or cached prior room ID.
+    #[serde(default)]
+    pub active: bool,
     pub invite_code: Option<String>,
     pub role: String,
     pub state: String,
@@ -871,6 +883,7 @@ struct AppRuntimeState {
     provider_open_attempt: Option<(String, u64)>,
     provider_open_started: Option<Instant>,
     chat: Vec<ChatSnapshot>,
+    recent_chat: RecentRoomChat,
     reactions: Vec<ReactionSnapshot>,
     /// M9B: the shared watchlist as last read or merged, so the UI sees peer
     /// proposals the moment they arrive.
@@ -1559,6 +1572,7 @@ impl AppRuntime {
                     },
                     generic_media: crate::providers::generic::GenericRoomMedia::default(),
                     chat: Vec::new(),
+                    recent_chat: RecentRoomChat::default(),
                     reactions: Vec::new(),
                     watchlist: Vec::new(),
                     continue_watching: Vec::new(),
@@ -3759,6 +3773,18 @@ impl AppRuntime {
         snapshot_from_state(&state)
     }
 
+    /// Native invitations must never replace a party that started while the
+    /// UI was deciding whether the prior party needed to be left.
+    pub(crate) fn show_join_party_for_invite(&self) -> Result<AppSnapshot, String> {
+        let mut state = self.lock();
+        if Self::has_live_room(&state) {
+            return Err("MP-ROOM-017 The party changed. Review the invitation again.".to_owned());
+        }
+        state.screen = "JOIN_PARTY".to_string();
+        state.error = None;
+        Ok(snapshot_from_state(&state))
+    }
+
     pub fn request_end_party(&self) -> AppSnapshot {
         let mut state = self.lock();
         state.screen = "PARTY_END_CONFIRM".to_string();
@@ -3873,6 +3899,7 @@ impl AppRuntime {
             generic_media: None,
         };
         state.chat.clear();
+        state.recent_chat.clear();
         state.reactions.clear();
         state.error = None;
         snapshot_from_state(&state)
@@ -3975,6 +4002,7 @@ impl AppRuntime {
             state.player_snapshot = PlayerSnapshot::default();
             state.player_tracks = None;
             state.chat.clear();
+            state.recent_chat.clear();
             state.reactions.clear();
             state.invite = None;
             // A new room has a new audience: what the previous room's guests
@@ -4434,6 +4462,7 @@ impl AppRuntime {
                 generic_media: None,
             };
             state.chat.clear();
+            state.recent_chat.clear();
             state.reactions.clear();
             state.player_snapshot = PlayerSnapshot::default();
             state.player_tracks = None;
@@ -6193,18 +6222,16 @@ impl AppRuntime {
                     if validate_received_chat_message(&message_id, &body).is_err() {
                         return;
                     }
-                    if !state.chat.iter().any(|m| m.id == message_id) {
-                        push_bounded(
-                            &mut state.chat,
-                            ChatSnapshot {
-                                id: message_id,
-                                sender: msg_sender,
-                                body,
-                                created_host_time_us,
-                            },
-                            MAX_CHAT_HISTORY,
-                        );
-                    }
+                    Self::append_chat(
+                        &mut state,
+                        ChatSnapshot {
+                            id: message_id,
+                            sender: msg_sender,
+                            body,
+                            created_host_time_us,
+                        },
+                        &envelope.sender,
+                    );
                 }
                 QuicServerEvent::Reaction {
                     reaction_id,
@@ -7281,37 +7308,77 @@ impl AppRuntime {
         snapshot
     }
 
-    pub fn host_send_chat(&self, body: String) -> Result<AppSnapshot, String> {
-        let snapshot = {
-            let mut state = self.lock();
-            if mobile::take_stale_room(&mut state) {
-                return Ok(snapshot_from_state(&state));
-            }
-            let message = ChatMessage {
-                message_id: Uuid::now_v7(),
-                body: body.trim().to_string(),
-                created_host_time_us: monotonic_us(),
-            };
-            validate_chat_message(&message).map_err(|error| error.to_string())?;
-            let sender = state.local_participant.display_name.clone();
-            state.chat.push(ChatSnapshot {
-                id: message.message_id.to_string(),
-                sender: sender.clone(),
-                body: message.body.clone(),
-                created_host_time_us: message.created_host_time_us,
-            });
+    fn append_chat(
+        state: &mut AppRuntimeState,
+        message: ChatSnapshot,
+        sender_device: &str,
+    ) -> ChatAdmittance {
+        let admitted = state
+            .recent_chat
+            .classify(&message.id, sender_device, &message.body);
+        if admitted == ChatAdmittance::New {
+            state.recent_chat.remember(
+                message.id.clone(),
+                sender_device.to_owned(),
+                message.body.clone(),
+            );
+            push_bounded(&mut state.chat, message, MAX_CHAT_HISTORY);
+        }
+        admitted
+    }
 
-            let event = QuicServerEvent::ChatMessage {
-                message_id: message.message_id.to_string(),
-                sender,
-                body: message.body,
-                created_host_time_us: message.created_host_time_us,
-            };
-            Self::send_host_event(&mut state, event);
-            snapshot_from_state(&state)
+    pub fn host_send_chat(&self, body: String) -> Result<AppSnapshot, String> {
+        let (snapshot, changed) = {
+            let mut state = self.lock();
+            if !Self::is_host_role(&state) {
+                return Err("MP-CHAT-007 Only this party's host can send host chat.".to_string());
+            }
+            Self::commit_local_chat(&mut state, Uuid::now_v7(), body)?
         };
-        self.inner.emit(snapshot.clone());
+        if changed {
+            self.inner.emit(snapshot.clone());
+        }
         Ok(snapshot)
+    }
+
+    fn commit_local_chat(
+        state: &mut AppRuntimeState,
+        id: Uuid,
+        body: String,
+    ) -> Result<(AppSnapshot, bool), String> {
+        let message = ChatMessage {
+            message_id: id,
+            body: body.trim().to_owned(),
+            created_host_time_us: monotonic_us(),
+        };
+        validate_chat_message(&message).map_err(|error| error.to_string())?;
+        let sender = state.local_participant.display_name.clone();
+        let sender_device = state.local_participant.id.clone();
+        let entry = ChatSnapshot {
+            id: id.to_string(),
+            sender,
+            body: message.body,
+            created_host_time_us: message.created_host_time_us,
+        };
+        let changed = match Self::append_chat(state, entry.clone(), &sender_device) {
+            ChatAdmittance::Conflict => {
+                return Err("MP-CHAT-008 This message ID has different content.".to_string())
+            }
+            ChatAdmittance::Duplicate => false,
+            ChatAdmittance::New => {
+                Self::send_host_event(
+                    state,
+                    QuicServerEvent::ChatMessage {
+                        message_id: entry.id,
+                        sender: entry.sender,
+                        body: entry.body,
+                        created_host_time_us: entry.created_host_time_us,
+                    },
+                );
+                true
+            }
+        };
+        Ok((snapshot_from_state(state), changed))
     }
 
     pub fn host_send_reaction(&self, reaction: String) -> Result<AppSnapshot, String> {
@@ -7365,6 +7432,12 @@ impl AppRuntime {
     // the anchor backwards when a late message arrives. `RoomStateUpdate` is
     // still *received* for wire compatibility (see its handler below); nothing
     // sends it.
+
+    fn has_live_room(state: &AppRuntimeState) -> bool {
+        state.credentials.is_some()
+            && state.screen != "PARTY_ENDED"
+            && (state.host_session.is_some() || state.client.is_some() || state.invite.is_some())
+    }
 
     fn is_host_role(state: &AppRuntimeState) -> bool {
         state.local_participant.role == "Host"
@@ -9777,7 +9850,28 @@ impl AppRuntime {
     }
 
     pub fn leave_party(&self) -> AppSnapshot {
+        self.leave_party_if_current(None)
+            .expect("unconditional leave")
+    }
+
+    pub(crate) fn leave_party_if_current(
+        &self,
+        expected_room: Option<(&str, u64)>,
+    ) -> Result<AppSnapshot, String> {
         let mut state = self.lock();
+        if let Some((room_id, generation)) = expected_room {
+            if state.session_generation != generation
+                || state
+                    .credentials
+                    .as_ref()
+                    .is_none_or(|room| room.room_id != room_id)
+                || !Self::has_live_room(&state)
+            {
+                return Err(
+                    "MP-ROOM-017 The party changed. Review the invitation again.".to_owned(),
+                );
+            }
+        }
         // M9B: an interrupted movie is recorded before teardown resets the
         // position, so Home can offer to continue it.
         self.capture_interrupted_session(&mut state);
@@ -9939,6 +10033,7 @@ impl AppRuntime {
             generic_media: None,
         };
         state.chat.clear();
+        state.recent_chat.clear();
         state.reactions.clear();
         state.player_snapshot = PlayerSnapshot::default();
         state.player_tracks = None;
@@ -9985,7 +10080,7 @@ impl AppRuntime {
         // MP-07: release the global state lock BEFORE the blocking teardown.
         drop(state);
         teardown.run();
-        snapshot
+        Ok(snapshot)
     }
 
     pub fn handle_failure_event(&self, event: FailureEvent) -> AppSnapshot {
@@ -9995,45 +10090,135 @@ impl AppRuntime {
         snapshot_from_state(&state)
     }
 
-    pub fn send_chat_message(&self, body: String) -> Result<AppSnapshot, String> {
-        if Self::is_host_role(&self.lock()) {
-            return self.host_send_chat(body);
-        }
-        let mut state = self.lock();
-        if mobile::take_stale_room(&mut state) {
-            return Ok(snapshot_from_state(&state));
-        }
-        let message = ChatMessage {
-            message_id: Uuid::now_v7(),
-            body: body.trim().to_string(),
-            created_host_time_us: self.host_time_us(),
+    pub async fn send_chat_message(&self, body: String) -> Result<AppSnapshot, String> {
+        self.send_chat_message_confirmed(Uuid::now_v7(), body, None)
+            .await
+    }
+
+    pub async fn send_chat_message_for_room(
+        &self,
+        id: Uuid,
+        body: String,
+        room_id: &str,
+        room_generation: u64,
+    ) -> Result<AppSnapshot, String> {
+        self.send_chat_message_confirmed(id, body, Some((room_id, room_generation)))
+            .await
+    }
+
+    async fn send_chat_message_confirmed(
+        &self,
+        id: Uuid,
+        body: String,
+        expected_room: Option<(&str, u64)>,
+    ) -> Result<AppSnapshot, String> {
+        let (client, generation, message) = {
+            let mut state = self.lock();
+            if mobile::take_stale_room(&mut state) {
+                return Err("MP-CHAT-009 The party changed before the message was sent.".to_owned());
+            }
+            if let Some((room_id, generation)) = expected_room {
+                if generation != state.session_generation
+                    || state
+                        .credentials
+                        .as_ref()
+                        .is_none_or(|room| room.room_id != room_id)
+                    || !Self::has_live_room(&state)
+                {
+                    return Err(
+                        "MP-CHAT-009 The party changed before the message was sent.".to_owned()
+                    );
+                }
+            }
+            if Self::is_host_role(&state) {
+                let (snapshot, changed) = Self::commit_local_chat(&mut state, id, body)?;
+                drop(state);
+                if changed {
+                    self.inner.emit(snapshot.clone());
+                }
+                return Ok(snapshot);
+            }
+            let message = ChatMessage {
+                message_id: id,
+                body: body.trim().to_owned(),
+                created_host_time_us: Self::host_monotonic_us(&state),
+            };
+            validate_chat_message(&message).map_err(|error| error.to_string())?;
+            let client = state
+                .client
+                .clone()
+                .ok_or_else(|| "MP-CHAT-010 Not connected to the host.".to_string())?;
+            (client, state.session_generation, message)
         };
-        validate_chat_message(&message).map_err(|error| error.to_string())?;
-        let sender = state.local_participant.display_name.clone();
-        push_bounded(
-            &mut state.chat,
-            ChatSnapshot {
-                id: message.message_id.to_string(),
-                sender: sender.clone(),
-                body: message.body.clone(),
-                created_host_time_us: message.created_host_time_us,
-            },
-            MAX_CHAT_HISTORY,
-        );
-        // Guest→Host transport: relay the message to the host, which is the
-        // canonical broadcast point (host appends + echoes to all guests).
-        if let Some(client) = state.client.clone() {
-            tokio::spawn(async move {
-                let _ = client
-                    .send_chat_message(
-                        message.message_id,
-                        message.body,
-                        message.created_host_time_us,
-                    )
-                    .await;
-            });
+
+        let reply = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.send_chat_message(id, message.body.clone(), message.created_host_time_us),
+        )
+        .await
+        .map_err(|_| "MP-CHAT-011 The host did not acknowledge this message in time.".to_string())?
+        .map_err(|_| "MP-CHAT-010 Could not reach the host to send this message.".to_string())?;
+        match reply {
+            quic::ServerResponse::ChatAccepted { message_id } if message_id == id.to_string() => {}
+            quic::ServerResponse::ChatRejected { .. } | quic::ServerResponse::AuthReject { .. } => {
+                return Err("MP-CHAT-012 The host did not accept the message.".to_owned());
+            }
+            _ => return Err("MP-CHAT-011 No matching message acknowledgement.".to_owned()),
         }
-        Ok(snapshot_from_state(&state))
+
+        // The echo can win this race or be lost. Only the exact-ID host ACK
+        // makes this fallback authoritative, never the local compose action.
+        let (snapshot, changed) = {
+            let mut state = self.lock();
+            if state.session_generation != generation || !Self::has_live_room(&state) {
+                return Err(
+                    "MP-CHAT-009 The party changed before the message was confirmed.".to_owned(),
+                );
+            }
+            let sender = state.local_participant.display_name.clone();
+            let sender_device = state.local_participant.id.clone();
+            let changed = Self::append_chat(
+                &mut state,
+                ChatSnapshot {
+                    id: id.to_string(),
+                    sender,
+                    body: message.body,
+                    created_host_time_us: message.created_host_time_us,
+                },
+                &sender_device,
+            ) == ChatAdmittance::New;
+            (snapshot_from_state(&state), changed)
+        };
+        if changed {
+            self.inner.emit(snapshot.clone());
+        }
+        Ok(snapshot)
+    }
+
+    pub(super) fn send_mobile_chat(&self, id: Uuid, body: String) -> Result<AppSnapshot, String> {
+        let (room_id, generation) = {
+            let mut state = self.lock();
+            if mobile::take_stale_room(&mut state) {
+                return Err("MP-CHAT-009 The party changed before the message was sent.".to_owned());
+            }
+            if Self::is_host_role(&state) {
+                let (snapshot, changed) = Self::commit_local_chat(&mut state, id, body)?;
+                drop(state);
+                if changed {
+                    self.inner.emit(snapshot.clone());
+                }
+                return Ok(snapshot);
+            }
+            let room = state
+                .credentials
+                .as_ref()
+                .ok_or_else(|| "MP-CHAT-010 Not connected to the host.".to_owned())?;
+            (room.room_id.clone(), state.session_generation)
+        };
+        // The phone HTTP server has dedicated std::thread workers.
+        tauri::async_runtime::block_on(
+            self.send_chat_message_for_room(id, body, &room_id, generation),
+        )
     }
 
     pub fn send_reaction(&self, reaction: String) -> Result<AppSnapshot, String> {
@@ -10057,12 +10242,16 @@ impl AppRuntime {
             .map_err(|error| error.to_string())?;
         let sender = state.local_participant.display_name.clone();
         let reaction_value = message.reaction.clone();
-        state.reactions.push(ReactionSnapshot {
-            id: message.reaction_id.to_string(),
-            sender,
-            reaction: reaction_value,
-            created_host_time_us: host_time_us,
-        });
+        push_bounded(
+            &mut state.reactions,
+            ReactionSnapshot {
+                id: message.reaction_id.to_string(),
+                sender,
+                reaction: reaction_value,
+                created_host_time_us: host_time_us,
+            },
+            MAX_REACTION_HISTORY,
+        );
         // Guest→Host transport: relay to the host for canonical broadcast.
         if let Some(client) = state.client.clone() {
             tokio::spawn(async move {
@@ -11508,6 +11697,10 @@ where
     }
 }
 
+// Restart resets both this sequence and its consuming webviews. A room
+// change cannot reset it, so late commands cannot revive an old room.
+static SNAPSHOT_REVISION: AtomicU64 = AtomicU64::new(1);
+
 fn snapshot_from_state(state: &AppRuntimeState) -> AppSnapshot {
     let mut participants = vec![state.local_participant.clone()];
     participants.extend(state.peers.iter().cloned());
@@ -11524,8 +11717,11 @@ fn snapshot_from_state(state: &AppRuntimeState) -> AppSnapshot {
     // membership only adds entries; it never reorders the local participant.
 
     AppSnapshot {
+        revision: SNAPSHOT_REVISION.fetch_add(1, Ordering::Relaxed),
+        session_generation: state.session_generation,
         screen: state.screen.clone(),
         room: RoomSnapshot {
+            active: AppRuntime::has_live_room(state),
             room_id: state
                 .credentials
                 .as_ref()

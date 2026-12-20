@@ -1,10 +1,9 @@
 import { AnimatePresence, m } from "framer-motion";
-import { useEffect, useRef } from "react";
+import { useEffect } from "react";
 import {
   bubbleMotion,
   bubbleStackOffsetPx,
   type ChatBubbleQueue,
-  pruneChatBubbles,
 } from "../chat/bubbleQueue";
 import { useReducedMotion } from "../hooks/useReducedMotion";
 
@@ -17,7 +16,7 @@ type ChatBubblesProps = {
   subtitleFontScale?: number;
   /** The chosen `sub-pos`; a higher position lifts the reserved band. */
   subtitlePosition?: number;
-  onQueueChange: (next: ChatBubbleQueue) => void;
+  onPrune: () => void;
 };
 
 /**
@@ -33,30 +32,17 @@ export function ChatBubbles({
   subtitlesActive,
   subtitleFontScale = 1,
   subtitlePosition,
-  onQueueChange,
+  onPrune,
 }: ChatBubblesProps) {
   const prefersReducedMotion = useReducedMotion();
   const motionMode = bubbleMotion(prefersReducedMotion);
-  const latestQueueRef = useRef<ChatBubbleQueue>(queue);
-  const timerRef = useRef<number | null>(null);
-
-  latestQueueRef.current = queue;
-
-  // Prune expired bubbles on a light interval; stop when empty.
+  // The room owner prunes the current queue, not a view's older snapshot.
   useEffect(() => {
-    if (queue.bubbles.length === 0) {
-      return;
-    }
-    timerRef.current = window.setInterval(() => {
-      onQueueChange(pruneChatBubbles(latestQueueRef.current, Date.now()));
-    }, 400);
-    return () => {
-      if (timerRef.current != null) {
-        window.clearInterval(timerRef.current);
-        timerRef.current = null;
-      }
-    };
-  }, [queue.bubbles.length, onQueueChange]);
+    if (queue.bubbles.length === 0) return;
+    onPrune();
+    const timer = window.setInterval(onPrune, 400);
+    return () => { window.clearInterval(timer); };
+  }, [queue.bubbles.length, onPrune]);
 
   const offsetPx = bubbleStackOffsetPx(
     movieHeightPx,

@@ -79,3 +79,11 @@ names the specific limitation for the page the guest actually has open.
 No row changed. No browser was launched and no provider page was loaded in
 M23A; the release candidate is also 21 commits behind HEAD, so none of these
 rows describe the current tree. Carried evidence stands exactly as written.
+
+## M31A — Native invitation and delivery acceptance
+
+| Surface | Status | Evidence still required |
+| --- | --- | --- |
+| macOS / Windows native invitation queue | Implementation and isolated queue checks; **installed behavior unverified** | Both platforms: friend and room IDs through cold launch, warm launch, minimized window, and second-instance activation. Include malformed/expired/revoked/own links, setup interruption, retained second link, and explicit stay/switch with an active party. |
+| Chat delivery and retry | Loopback/model evidence only | Two installed builds: send twice deliberately, disconnect, retry the same failed message, confirm one visible entry and stable unread state through Ghost/Privacy. |
+| Safari, paid-provider login, production playback | Unchanged; no new acceptance claim | Existing owner-run rows and physical acceptance remain open. |

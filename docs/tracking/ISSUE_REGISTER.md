@@ -318,3 +318,14 @@ editing and tombstones are preserved.
 
 Open: physical iOS/Android runs and real two-device schedule synchronization
 rows remain owner-operated; no browser or packaged app was launched.
+
+## M31A — Chat, invitations, and IPC ordering
+
+| ID | Severity | Area | Status | Evidence and remaining acceptance |
+| --- | --- | --- | --- | --- |
+| MP-163 | High | Chat intake | FIXED LOCALLY (M31A) | Production duplicate regression; room-scoped recent IDs and capped-snapshot multi-arrival tests. Owner: Lobby/Cinema transition and hotkeys with a second device. |
+| MP-164 | High | Chat delivery | FIXED LOCALLY (M31A) | Exact-ID QUIC host receipt, bounded history/reaction insertion and stable retry; test host/guest transport on loopback. Owner: network interruption and retry on two installed builds. |
+| MP-165 | High | Operating-system invitations | FIXED LOCALLY (M31A) | Accountless native queue ownership tests and guarded review route. Actual cold/warm/minimized handling on installed Mac and Windows is owner-operated; no silent join or friendship acceptance. |
+| MP-166 | High | Snapshot freshness | FIXED LOCALLY (M31A) | Monotonic process revision and delayed-initial/old-command tests; room lifecycle changes do not reset the order. |
+
+See [M31A report](../M31A_REPORT.md).

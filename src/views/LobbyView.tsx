@@ -4,10 +4,11 @@ import { GenericMediaChooser } from "../providers/GenericMediaChooser";
 import { GenericSourcePanel } from "../providers/GenericSourcePanel";
 import { m } from "framer-motion";
 import { ArrowLeft, ArrowRight, Film, MessageCircle, Users, Video } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type SyntheticEvent } from "react";
+import { useMemo, useState, type SyntheticEvent } from "react";
 import type { AppSnapshot, StoredFriend } from "../backend/appRuntime";
-import { sendChatMessage, removePartyMember, setPartyUplinkBps } from "../backend/appRuntime";
-import { enqueueChatBubble, emptyBubbleQueue, type ChatBubbleQueue } from "../chat/bubbleQueue";
+import { removePartyMember, setPartyUplinkBps } from "../backend/appRuntime";
+import { CHAT_BODY_MAX_BYTES } from "../chat/roomChat";
+import type { RoomChat } from "../chat/useRoomChat";
 import { InviteCard } from "../components/mp/InviteCard";
 import { PartyInviteFriends } from "../components/mp/PartyInviteFriends";
 import { PartyCapacityPanel } from "../components/mp/PartyCapacityPanel";
@@ -27,6 +28,7 @@ type LobbyViewProps = {
   onCinema: () => void;
   onToggleSharedControls: (enabled: boolean) => void;
   onSnapshot: (snapshot: AppSnapshot) => void;
+  chat: RoomChat;
   /**
    * MP-06: a failed Ready/Cinema command. Without this the button looked like it
    * had done nothing, because the failure was an unhandled rejection.
@@ -60,6 +62,7 @@ export function LobbyView({
   onCinema,
   onToggleSharedControls,
   onSnapshot,
+  chat,
   error,
   callTileSession,
   onCallTileSessionChange,
@@ -70,7 +73,8 @@ export function LobbyView({
   const [removingDeviceId, setRemovingDeviceId] = useState<string | null>(null);
   const [partyCommandError, setPartyCommandError] = useState<string | null>(null);
   const encodedDraftLength = useMemo(() => new TextEncoder().encode(draft).length, [draft]);
-  const isDraftTooLong = encodedDraftLength > 2_000;
+  const isDraftTooLong = encodedDraftLength > CHAT_BODY_MAX_BYTES;
+  const hideChat = snapshot.ghostMode || snapshot.privacyMode;
 
   // A direct link has no title of its own: the headline shows the site, not a
   // 44px wall of unbroken URL (the full address stays in the status row).
@@ -105,44 +109,9 @@ export function LobbyView({
     (snapshot.media != null || snapshot.provider.url != null) &&
     snapshot.network.connected;
 
-  // §35 (lobby): sent messages must be VISIBLE somewhere. The lobby's
-  // compose bar has no history card, so both the sender's own words and
-  // the peer's arrivals render as the same lower-third ephemeral bubbles
-  // used in Cinema — the user never asks "where did my message go?".
-  const [lobbyBubbles, setLobbyBubbles] = useState<ChatBubbleQueue>(emptyBubbleQueue);
-  const previousLobbyChatLength = useRef(snapshot.chat.length);
-  useEffect(() => {
-    const nextLength = snapshot.chat.length;
-    const hasNewMessage = nextLength > previousLobbyChatLength.current;
-    previousLobbyChatLength.current = nextLength;
-    if (!hasNewMessage) {
-      return;
-    }
-    const lastMessage = snapshot.chat[snapshot.chat.length - 1];
-    if (lastMessage != null) {
-      setLobbyBubbles((current) => enqueueChatBubble(current, lastMessage, Date.now()));
-    }
-  }, [snapshot.chat]);
-
   const sendLobbyMessage = (event: SyntheticEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (draft.trim().length === 0 || isDraftTooLong) {
-      return;
-    }
-
-    const sentBody = draft.trim();
-    void sendChatMessage(sentBody)
-      .then((next) => {
-        onSnapshot(next);
-        setDraft("");
-        const lastMessage = next.chat[next.chat.length - 1];
-        if (lastMessage != null && lastMessage.body === sentBody) {
-          setLobbyBubbles((current) => enqueueChatBubble(current, lastMessage, Date.now()));
-        }
-      })
-      .catch((error: unknown) => {
-        console.error("send_chat_message failed", error);
-      });
+    if (chat.submit(draft)) setDraft("");
   };
 
   // M19B: host-only removal through the runtime command. The snapshot is the
@@ -419,10 +388,11 @@ export function LobbyView({
         </m.section>
       </main>
 
-      <div className="lobby-social-dock" aria-label="Lobby social controls">
+      <div className="lobby-social-dock" aria-label="Lobby social controls" hidden={hideChat}>
         <button
           type="button"
           onClick={() => {
+            if (!isChatOpen) chat.markRead();
             setIsChatOpen((current) => !current);
           }}
           className={isChatOpen ? "is-active" : ""}
@@ -430,7 +400,7 @@ export function LobbyView({
           aria-label="Toggle lobby chat"
         >
           <MessageCircle className="w-4 h-4" strokeWidth={1.7} />
-          Chat
+          {chat.unread && !isChatOpen ? "Chat •" : "Chat"}
         </button>
         <button
           type="button"
@@ -445,9 +415,11 @@ export function LobbyView({
         </button>
       </div>
 
-      {isChatOpen ? (
+      {isChatOpen && !hideChat ? (
         <ChatCompose
           draft={draft}
+          delivery={chat.delivery}
+          onRetry={chat.retry}
           isDraftTooLong={isDraftTooLong}
           onDraftChange={setDraft}
           onSubmit={sendLobbyMessage}
@@ -459,12 +431,14 @@ export function LobbyView({
 
       {/* §35 (lobby): ephemeral lower-third bubbles — sent and received
           messages both surface here; the movie stays dominant. */}
-      <ChatBubbles
-        queue={lobbyBubbles}
-        movieHeightPx={0}
-        subtitlesActive={false}
-        onQueueChange={setLobbyBubbles}
-      />
+      {!hideChat ? (
+        <ChatBubbles
+          queue={chat.queue}
+          movieHeightPx={0}
+          subtitlesActive={false}
+          onPrune={chat.prune}
+        />
+      ) : null}
 
       <CallTile
         peerName={peerName}

@@ -17,7 +17,6 @@ import {
   detachNativeVideoSurface,
   resumePlayback,
   resizeNativeVideoSurface,
-  sendChatMessage,
   sendReaction as sendBackendReaction,
   seekRelative,
   setCameraEnabled,
@@ -56,7 +55,8 @@ import {
   syncIndicatorFor,
 } from "./cinemaEndState";
 import { ChatCompose, ChatHistoryCard } from "../components/mp/ChatOverlay";
-import { emptyBubbleQueue, enqueueChatBubble, type ChatBubbleQueue } from "../chat/bubbleQueue";
+import { CHAT_BODY_MAX_BYTES } from "../chat/roomChat";
+import type { RoomChat } from "../chat/useRoomChat";
 import { ChatBubbles } from "../overlays/ChatBubbles";
 import { CinemaControls } from "../components/mp/CinemaControls";
 import { TrackMenu } from "../components/mp/TrackMenu";
@@ -80,12 +80,12 @@ import {
 type CinemaViewProps = {
   snapshot: AppSnapshot;
   onSnapshot: (snapshot: AppSnapshot) => void;
+  chat: RoomChat;
   onLeave: () => void;
   callTileSession: CallTileSessionState;
   onCallTileSessionChange: (next: CallTileSessionState) => void;
 };
 
-const chatBodyLimitBytes = 2_000;
 /** M19C: the wire vocabulary, narrowed to what the mesh can route. */
 function asCallSignalType(
   value: string,
@@ -164,6 +164,7 @@ function formatMs(ms: number): string {
 export function CinemaView({
   snapshot,
   onSnapshot,
+  chat,
   onLeave,
   callTileSession,
   onCallTileSessionChange,
@@ -187,9 +188,6 @@ export function CinemaView({
   // the picture starts. Apply it exactly once per session when playback begins.
   const subtitleStyleApplied = useRef(false);
   const [privacyNotice, setPrivacyNotice] = useState("");
-  const [hasUnreadChat, setHasUnreadChat] = useState(false);
-  // ADR-0003 / §35: lower-third ephemeral bubble queue.
-  const [bubbleQueue, setBubbleQueue] = useState<ChatBubbleQueue>(emptyBubbleQueue);
   // §66: measured movie height drives the subtitle-zone bubble offset.
   const [movieHeightPx, setMovieHeightPx] = useState(0);
   // §40: Keep Waiting dismissal for the disconnect decision buttons.
@@ -236,7 +234,6 @@ export function CinemaView({
   const [callRetryNonce, setCallRetryNonce] = useState(0);
   const callRetryCountRef = useRef(0);
   const controlsTimer = useRef<number | null>(null);
-  const previousChatLength = useRef(snapshot.chat.length);
   const movieFrameRef = useRef<HTMLDivElement | null>(null);
   const ghostUiSnapshotRef = useRef<GhostUiSnapshot | null>(null);
   const isGhostMode = snapshot.ghostMode;
@@ -356,7 +353,8 @@ export function CinemaView({
   );
 
   const encodedDraftLength = useMemo(() => new TextEncoder().encode(draft).length, [draft]);
-  const isDraftTooLong = encodedDraftLength > chatBodyLimitBytes;
+  const isDraftTooLong = encodedDraftLength > CHAT_BODY_MAX_BYTES;
+  const markChatRead = chat.markRead;
 
   useEffect(() => {
     if (snapshot.provider.mode !== "LOCAL_PERFECT" || localMediaId == null) {
@@ -423,33 +421,8 @@ export function CinemaView({
   }, [isComposing, isHistoryOpen, isPrivacyMode, controlsVisible]);
 
   useEffect(() => {
-    const nextLength = snapshot.chat.length;
-    const hasNewMessage = nextLength > previousChatLength.current;
-    previousChatLength.current = nextLength;
-
-    if (!hasNewMessage || chatVisibility.manualOpen) {
-      return;
-    }
-
-    // While social UI is suppressed (Ghost/Privacy), a message never
-    // reveals the overlay — the unread flag alone survives the mode, so
-    // the chat button badge tells the user once it ends.
-    if (isGhostMode || isPrivacyMode) {
-      setHasUnreadChat(true);
-      return;
-    }
-
-    // §35: the message renders as a lower-third ephemeral bubble. The
-    // unread badge persists until the user opens the history manually.
-    setHasUnreadChat(true);
-    setBubbleQueue((current) =>
-      enqueueChatBubble(
-        current,
-        snapshot.chat[snapshot.chat.length - 1] ?? { id: "unknown", sender: "Peer", body: "" },
-        Date.now(),
-      ),
-    );
-  }, [chatVisibility.manualOpen, isGhostMode, isPrivacyMode, snapshot.chat.length, snapshot.chat]);
+    if (isHistoryVisible && !isGhostMode && !isPrivacyMode && chat.unread) markChatRead();
+  }, [chat.unread, isHistoryVisible, isGhostMode, isPrivacyMode, markChatRead]);
 
   // Ghost/Privacy entry-exit bookkeeping. The chat visibility is captured
   // as it was *before* the mode hid it, so ending the mode can put the
@@ -1018,26 +991,7 @@ export function CinemaView({
 
   const sendMessage = (event: SyntheticEvent<HTMLFormElement>) => {
     event.preventDefault();
-
-    if (draft.trim().length === 0 || isDraftTooLong) {
-      return;
-    }
-
-    const sentBody = draft.trim();
-    void sendChatMessage(sentBody).then((next) => {
-      previousChatLength.current = next.chat.length;
-      onSnapshot(next);
-      setDraft("");
-      // §34/§35: the sender must SEE where the message went. The
-      // incoming-message effect skips while the compose bar is open
-      // (manualOpen), so the sender's own words would otherwise vanish
-      // until they opened history. Echo the sent message as a lower-third
-      // ephemeral bubble — same surface the peer's messages use.
-      const lastMessage = next.chat[next.chat.length - 1];
-      if (lastMessage != null && lastMessage.body === sentBody) {
-        setBubbleQueue((current) => enqueueChatBubble(current, lastMessage, Date.now()));
-      }
-    });
+    if (chat.submit(draft)) setDraft("");
   };
 
   const sendReaction = (reaction: string) => {
@@ -1148,7 +1102,7 @@ export function CinemaView({
           });
       }}
       chatOpen={isComposing || isHistoryOpen}
-      hasUnreadChat={hasUnreadChat}
+      hasUnreadChat={chat.unread}
       onToggleChat={() => {
         // If the composer is up but the history panel has
         // auto-hidden, re-summon the panel instead of closing chat.
@@ -1156,7 +1110,7 @@ export function CinemaView({
           setChatVisibility(toggleChatVisibility);
           return;
         }
-        setHasUnreadChat(false);
+        markChatRead();
         setChatVisibility(openChatManually());
       }}
       onSendReaction={() => {
@@ -1319,7 +1273,7 @@ export function CinemaView({
           />
         ) : null}
         <ChatBubbles
-          queue={bubbleQueue}
+          queue={chat.queue}
           movieHeightPx={movieHeightPx}
           // M16: a subtitle is on screen when libmpv has one selected. The
           // bubble zone steps aside for the real selection instead of a
@@ -1327,11 +1281,13 @@ export function CinemaView({
           subtitlesActive={localTracks?.selectedSubtitle != null}
           subtitleFontScale={subtitleFontScale}
           subtitlePosition={subtitlePosition}
-          onQueueChange={setBubbleQueue}
+          onPrune={chat.prune}
         />
-        {isComposing ? (
+        {isComposing && !isSocialHiddenMode ? (
           <ChatCompose
             draft={draft}
+            delivery={chat.delivery}
+            onRetry={chat.retry}
             isDraftTooLong={isDraftTooLong}
             onDraftChange={setDraft}
             onSubmit={sendMessage}
@@ -1340,7 +1296,7 @@ export function CinemaView({
             }}
           />
         ) : null}
-        {isHistoryVisible ? (
+        {isHistoryVisible && !isSocialHiddenMode ? (
           <ChatHistoryCard
             snapshot={snapshot}
             onClose={() => {

@@ -9,6 +9,7 @@ import type {
   GenericRoomMedia,
 } from "../backend/appRuntime";
 import { ProviderStatusOverlay } from "../overlays/ProviderStatusOverlay";
+import { useRoomChat } from "../chat/useRoomChat";
 import { LobbyView } from "../views/LobbyView";
 import { createCallTileSessionState } from "../overlays/callTileState";
 import "../styles.css";
@@ -152,8 +153,11 @@ function withQueryParams(snapshot: AppSnapshot): AppSnapshot {
   };
 }
 const baseSnapshot: AppSnapshot = {
+  revision: 1,
+  sessionGeneration: 1,
   screen: "LOBBY",
   room: {
+    active: true,
     roomId: "fixture",
     inviteCode: null,
     role: "GUEST",
@@ -354,6 +358,7 @@ mockIPC((command, payload) => {
 function Fixture() {
   const [cinemaRecovery, setCinemaRecovery] = useState(false);
   const [snapshot, setSnapshot] = useState(initial);
+  const chat = useRoomChat(snapshot, setSnapshot);
   current.snapshot = snapshot;
   const [call, setCall] = useState({ ...createCallTileSessionState(), isHidden: true });
   // §M5B: host-only provider controls were unreachable in a real session because
@@ -398,6 +403,7 @@ function Fixture() {
       ) : (
         <LobbyView
           snapshot={snapshot}
+          chat={chat}
           onBack={() => {}}
           onReady={() => {
             setSnapshot((current) => ({

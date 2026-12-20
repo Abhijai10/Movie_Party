@@ -1081,6 +1081,7 @@ impl QuicServer {
         self,
         coordinator_handle: Option<Arc<Mutex<crate::sync::local::LocalSyncCoordinator>>>,
     ) -> Result<(), QuicError> {
+        let recent_guest_chat = Arc::new(Mutex::new(crate::chat::RecentRoomChat::default()));
         while let Some(incoming) = self.endpoint.accept().await {
             // MP-19: bound the number of connection tasks. A tailnet peer can
             // open many connections; without a cap the accept loop grows the
@@ -1101,6 +1102,7 @@ impl QuicServer {
                 peers: self.peers.clone(),
                 live: self.live.clone(),
                 provider_room: self.provider_room.clone(),
+                recent_guest_chat: recent_guest_chat.clone(),
             };
             let event_callback = self.event_callback.clone();
             let local_media = self.local_media.clone();
@@ -1364,6 +1366,7 @@ impl Drop for AuthenticatedPeerGuard {
 #[derive(Debug, Clone)]
 struct HostAuthorization {
     provider_room: Arc<Mutex<ProviderRoomAuthority>>,
+    recent_guest_chat: Arc<Mutex<crate::chat::RecentRoomChat>>,
     /// The host's own device id. A guest may never claim it: host-authored
     /// events are recognised by sender, so impersonating the host would let a
     /// guest speak with the host's authority (MP-15).
@@ -1384,6 +1387,7 @@ impl HostAuthorization {
     fn for_tests(host_device_id: &str) -> Self {
         Self {
             host_device_id: host_device_id.to_owned(),
+            recent_guest_chat: Default::default(),
             invite_expires_at_ms: None,
             peers: AuthenticatedPeers::default(),
             live: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
@@ -2409,8 +2413,18 @@ fn broadcast_guest_event(
     room_id: &str,
     event: ServerEvent,
 ) {
-    if let Some(tx) = event_tx {
-        let _ = tx.send(EventEnvelope {
+    let _ = try_broadcast_guest_event(event_tx, seq, sender_device_id, room_id, event);
+}
+
+fn try_broadcast_guest_event(
+    event_tx: &Option<Arc<broadcast::Sender<EventEnvelope>>>,
+    seq: u64,
+    sender_device_id: &str,
+    room_id: &str,
+    event: ServerEvent,
+) -> bool {
+    event_tx.as_ref().is_some_and(|tx| {
+        tx.send(EventEnvelope {
             v_major: ENVELOPE_V_MAJOR,
             v_minor: ENVELOPE_V_MINOR,
             room_id: room_id.to_string(),
@@ -2418,8 +2432,9 @@ fn broadcast_guest_event(
             sender: sender_device_id.to_string(),
             sent_mono_us: monotonic_us(),
             event,
-        });
-    }
+        })
+        .is_ok()
+    })
 }
 
 /// A 256 KiB write that took at least 1 ms of real stream time is a lower
@@ -2918,19 +2933,42 @@ async fn handle_request(
                         code: error.to_string(),
                     }
                 } else {
-                    broadcast_guest_event(
-                        &event_tx,
-                        seq,
-                        &sender,
-                        &credentials.room_id,
-                        ServerEvent::ChatMessage {
-                            message_id: message_id.clone(),
-                            sender: guest_display_name(&session),
-                            body: body.clone(),
-                            created_host_time_us,
+                    use crate::chat::ChatAdmittance;
+                    // Stable message IDs outlive a connection and its sequence number.
+                    let mut recent = authorization
+                        .recent_guest_chat
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    match recent.classify(&message_id, &sender, &body) {
+                        ChatAdmittance::Conflict => ServerResponse::ChatRejected {
+                            message_id,
+                            code: "MP-CHAT-008".to_owned(),
                         },
-                    );
-                    ServerResponse::ChatAccepted { message_id }
+                        ChatAdmittance::Duplicate => ServerResponse::ChatAccepted { message_id },
+                        ChatAdmittance::New => {
+                            let relayed = try_broadcast_guest_event(
+                                &event_tx,
+                                seq,
+                                &sender,
+                                &credentials.room_id,
+                                ServerEvent::ChatMessage {
+                                    message_id: message_id.clone(),
+                                    sender: guest_display_name(&session),
+                                    body: body.clone(),
+                                    created_host_time_us,
+                                },
+                            );
+                            if relayed {
+                                recent.remember(message_id.clone(), sender, body);
+                                ServerResponse::ChatAccepted { message_id }
+                            } else {
+                                ServerResponse::ChatRejected {
+                                    message_id,
+                                    code: "MP-CHAT-010".to_owned(),
+                                }
+                            }
+                        }
+                    }
                 }
             }
             Err(code) => ServerResponse::AuthReject { code },
@@ -5294,6 +5332,7 @@ mod tests {
         let decide = |expires_at_ms: Option<i64>| {
             let authorization = super::HostAuthorization {
                 host_device_id: TEST_DEVICE_ID.to_string(),
+                recent_guest_chat: Default::default(),
                 invite_expires_at_ms: expires_at_ms,
                 peers: super::AuthenticatedPeers::default(),
                 live: std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
@@ -5774,7 +5813,9 @@ mod tests {
     #[tokio::test]
     async fn mp14_host_refuses_invalid_incoming_chat_and_reactions() {
         let credentials = RoomCredentials::new_for_tests();
-        let server = bind_test_server(&credentials);
+        let (events, _host_listener) = tokio::sync::broadcast::channel(32);
+        let server =
+            bind_test_server(&credentials).with_event_broadcast(std::sync::Arc::new(events));
         let addr = server.local_addr().expect("addr");
         let fingerprint = server.certificate_fingerprint();
         let server_task = tokio::spawn(server.run(None));

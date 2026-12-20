@@ -4,6 +4,7 @@ pub mod capture;
 pub mod chat;
 pub mod companion;
 pub mod continue_watching;
+mod deep_link_queue;
 pub mod encode;
 pub mod friends;
 pub mod identity;
@@ -32,6 +33,7 @@ pub const APP_NAME: &str = "Movie Party";
 pub const PROTOCOL_MAJOR: u16 = 1;
 pub const PROTOCOL_MINOR: u16 = 0;
 
+use deep_link_queue::{PendingDeepLinks, PendingInviteView};
 use std::sync::Mutex;
 use tauri::{Emitter, Manager};
 use tauri_plugin_deep_link::DeepLinkExt;
@@ -47,26 +49,17 @@ enum TailscaleSetupAction {
 }
 
 #[derive(Default)]
-struct PendingDeepLinks(Mutex<Vec<String>>);
-
-#[derive(Default)]
 struct ChromeOperations(Mutex<()>);
 
-impl PendingDeepLinks {
-    fn push(&self, url: String) {
-        let mut links = self
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        links.push(url);
+fn queue_opened_invite(app: &tauri::AppHandle, raw: &str) {
+    if !app.state::<PendingDeepLinks>().push(raw) {
+        return;
     }
-
-    fn take(&self) -> Vec<String> {
-        let mut links = self
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        std::mem::take(&mut *links)
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        let _ = window.emit(DEEP_LINK_OPENED_EVENT, ());
     }
 }
 
@@ -75,8 +68,14 @@ pub fn run() {
     // RUST_LOG overrides; nothing is ever sent to a cloud service.
     telemetry::init_local_logging();
     let result = tauri::Builder::default()
+        // Single-instance must be registered before other plugins so a second
+        // process cannot initialize the database or launch a second window.
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _| {
+            for arg in argv.iter().skip(1) {
+                queue_opened_invite(app, arg);
+            }
+        }))
         .plugin(tauri_plugin_deep_link::init())
-        .plugin(tauri_plugin_single_instance::init(|_, _, _| {}))
         .manage(app_runtime::AppRuntime::new_without_emitter())
         .manage(PendingDeepLinks::default())
         .manage(ChromeOperations::default())
@@ -93,10 +92,15 @@ pub fn run() {
             runtime.set_room_browser_launcher(std::sync::Arc::new(move |provider, url| {
                 let operations = provider_app.state::<ChromeOperations>();
                 let _operation = operations.0.lock().unwrap_or_else(|e| e.into_inner());
-                use crate::providers::chrome::{find_chrome, default_chrome_candidates, build_launch_plan, launch_managed_chrome};
+                use crate::providers::chrome::{
+                    build_launch_plan, default_chrome_candidates, find_chrome,
+                    launch_managed_chrome,
+                };
                 let root = prepare_managed_profile(&provider_app, provider)?;
-                let executable = find_chrome(&default_chrome_candidates()).map_err(|e| e.to_string())?;
-                let plan = build_launch_plan(executable, &root, provider, url).map_err(|e| e.to_string())?;
+                let executable =
+                    find_chrome(&default_chrome_candidates()).map_err(|e| e.to_string())?;
+                let plan = build_launch_plan(executable, &root, provider, url)
+                    .map_err(|e| e.to_string())?;
                 launch_managed_chrome(plan).map_err(|e| e.to_string())
             }));
 
@@ -107,27 +111,27 @@ pub fn run() {
             // device's acceptance become a friendship instead of a local claim.
             runtime.spawn_friend_exchange_listener();
 
-            let pending_links = app.state::<PendingDeepLinks>();
-            for arg in std::env::args().skip(1) {
-                if is_movie_party_deep_link(&arg) {
-                    pending_links.push(arg.trim().to_string());
-                }
-            }
-
-            #[cfg(windows)]
-            if let Err(error) = app.deep_link().register_all() {
-                tracing::warn!(error = %error, "Movie Party could not register the Windows invite protocol");
-            }
-
             let app_handle = app.handle().clone();
             app.deep_link().on_open_url(move |event| {
                 for url in event.urls() {
-                    let value = url.to_string();
-                    if is_movie_party_deep_link(&value) {
-                        let _ = app_handle.emit(DEEP_LINK_OPENED_EVENT, value);
-                    }
+                    queue_opened_invite(&app_handle, url.as_str());
                 }
             });
+            // Linux/Windows can pass a cold-start link as the only argument;
+            // macOS delivers opened URLs through its application event.
+            if let Ok(Some(urls)) = app.deep_link().get_current() {
+                for url in urls {
+                    queue_opened_invite(app.handle(), url.as_str());
+                }
+            }
+            for arg in std::env::args().skip(1) {
+                queue_opened_invite(app.handle(), &arg);
+            }
+
+            #[cfg(windows)]
+            if app.deep_link().register_all().is_err() {
+                tracing::warn!("Movie Party could not register the Windows invite protocol");
+            }
 
             Ok(())
         })
@@ -150,7 +154,8 @@ pub fn run() {
             playback::commands::playback_picture_in_picture_state,
             app_metadata,
             get_prerequisite_statuses,
-            take_pending_deep_links,
+            list_pending_deep_links,
+            acknowledge_pending_deep_link,
             get_app_snapshot,
             get_tailscale_readiness,
             open_tailscale_setup,
@@ -162,6 +167,7 @@ pub fn run() {
             rename_friend,
             show_home,
             show_join_party,
+            show_join_party_for_invite,
             request_end_party,
             init_listener,
             create_local_party,
@@ -181,6 +187,7 @@ pub fn run() {
             seek_relative,
             handle_failure_event,
             leave_party,
+            leave_party_for_invite,
             send_chat_message,
             send_reaction,
             set_shared_controls,
@@ -215,22 +222,52 @@ pub fn run() {
             browse_provider_content,
             validate_provider_content,
             retry_room_provider,
-            youtube_driver, youtube_attach, youtube_detach, youtube_event,
-            companion_status, companion_start, companion_stop, companion_new_code,
-            companion_unlink, companion_install_host, companion_remove_host,
-            mobile_start, mobile_status, mobile_stop, mobile_new_code,
-            mobile_revoke_device, mobile_set_device_capabilities, mobile_pairing_qr,
-            friend_invite_signed, preview_friend_invite, accept_friend_invitation,
+            youtube_driver,
+            youtube_attach,
+            youtube_detach,
+            youtube_event,
+            companion_status,
+            companion_start,
+            companion_stop,
+            companion_new_code,
+            companion_unlink,
+            companion_install_host,
+            companion_remove_host,
+            mobile_start,
+            mobile_status,
+            mobile_stop,
+            mobile_new_code,
+            mobile_revoke_device,
+            mobile_set_device_capabilities,
+            mobile_pairing_qr,
+            friend_invite_signed,
+            preview_friend_invite,
+            accept_friend_invitation,
             retry_friend_acceptance,
-            friendship_states, pending_friend_invites, outgoing_friend_invites,
+            friendship_states,
+            pending_friend_invites,
+            outgoing_friend_invites,
             revoke_friend_invite,
-            decline_friend_invitation, block_friend, unblock_friend, remove_friend_trust,
+            decline_friend_invitation,
+            block_friend,
+            unblock_friend,
+            remove_friend_trust,
             friendship_state,
-            onboarding_begin, onboarding_cancel, onboarding_view, onboarding_set_side,
-            onboarding_choose_method, onboarding_open_admin, onboarding_paste_share_link,
-            onboarding_open_share_link, onboarding_report_link_expired, onboarding_refresh,
-            onboarding_check_reachability, onboarding_invitation_package,
-            tailscale_access_matrix, tailscale_share_plan, tailscale_revocation_state,
+            onboarding_begin,
+            onboarding_cancel,
+            onboarding_view,
+            onboarding_set_side,
+            onboarding_choose_method,
+            onboarding_open_admin,
+            onboarding_paste_share_link,
+            onboarding_open_share_link,
+            onboarding_report_link_expired,
+            onboarding_refresh,
+            onboarding_check_reachability,
+            onboarding_invitation_package,
+            tailscale_access_matrix,
+            tailscale_share_plan,
+            tailscale_revocation_state,
             tailscale_open_console,
             focus_provider_playback,
             reset_provider_session,
@@ -311,13 +348,6 @@ pub fn run() {
     }
 }
 
-fn is_movie_party_deep_link(value: &str) -> bool {
-    value
-        .trim_start()
-        .to_ascii_lowercase()
-        .starts_with("movieparty://")
-}
-
 #[tauri::command]
 fn init_listener(app: tauri::AppHandle, runtime: tauri::State<'_, app_runtime::AppRuntime>) {
     let sink = app_runtime::TauriSink::new(app);
@@ -336,8 +366,26 @@ fn app_metadata() -> AppMetadata {
 }
 
 #[tauri::command]
-fn take_pending_deep_links(pending_links: tauri::State<'_, PendingDeepLinks>) -> Vec<String> {
-    pending_links.take()
+fn list_pending_deep_links(
+    window: tauri::WebviewWindow,
+    pending_links: tauri::State<'_, PendingDeepLinks>,
+) -> Result<PendingInviteView, &'static str> {
+    if window.label() != "main" {
+        return Err("Only the Movie Party window can view invitations.");
+    }
+    Ok(pending_links.view())
+}
+
+#[tauri::command]
+fn acknowledge_pending_deep_link(
+    window: tauri::WebviewWindow,
+    pending_links: tauri::State<'_, PendingDeepLinks>,
+    id: u32,
+) -> Result<PendingInviteView, &'static str> {
+    if window.label() != "main" {
+        return Err("Only the Movie Party window can acknowledge invitations.");
+    }
+    Ok(pending_links.acknowledge(id))
 }
 
 #[tauri::command]
@@ -456,6 +504,13 @@ fn show_home(runtime: tauri::State<'_, app_runtime::AppRuntime>) -> app_runtime:
 #[tauri::command]
 fn show_join_party(runtime: tauri::State<'_, app_runtime::AppRuntime>) -> app_runtime::AppSnapshot {
     runtime.show_join_party()
+}
+
+#[tauri::command]
+fn show_join_party_for_invite(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> Result<app_runtime::AppSnapshot, String> {
+    runtime.show_join_party_for_invite()
 }
 
 #[tauri::command]
@@ -635,11 +690,28 @@ fn leave_party(
 }
 
 #[tauri::command]
-fn send_chat_message(
+fn leave_party_for_invite(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    advanced: tauri::State<'_, playback::commands::PlaybackAdvancedState>,
+    room_id: String,
+    room_generation: u64,
+) -> Result<app_runtime::AppSnapshot, String> {
+    let snapshot = runtime.leave_party_if_current(Some((&room_id, room_generation)))?;
+    advanced.forget_room();
+    Ok(snapshot)
+}
+
+#[tauri::command]
+async fn send_chat_message(
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
     body: String,
+    message_id: uuid::Uuid,
+    room_id: String,
+    room_generation: u64,
 ) -> Result<app_runtime::AppSnapshot, String> {
-    runtime.send_chat_message(body)
+    runtime
+        .send_chat_message_for_room(message_id, body, &room_id, room_generation)
+        .await
 }
 
 #[tauri::command]

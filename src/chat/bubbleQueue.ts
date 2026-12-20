@@ -60,6 +60,10 @@ export function enqueueChatBubble(
   message: { id: string; sender: string; body: string },
   nowMs: number,
 ): ChatBubbleQueue {
+  if (
+    queue.bubbles.some((bubble) => bubble.id === message.id) ||
+    queue.lastRetired?.some((bubble) => bubble.id === message.id)
+  ) return queue;
   const bubble: ChatBubble = {
     id: message.id,
     sender: message.sender,

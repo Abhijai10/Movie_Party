@@ -4766,3 +4766,9 @@ PROVIDER SYNC MODE
 This architecture is the V1 baseline.
 
 Implementation proceeds **phase by phase in the exact dependency order defined above**.
+
+## M31A amendment — Chat confirmation and operating-system invitations
+
+A send is “Sent” only after the room accepts that message ID. “Sent” is not a peer read receipt. Retry reuses the original ID. Recent message IDs and displayed history are bounded by the room; live Lobby and Cinema share the same intake, and privacy modes can preserve unread state without showing message text.
+
+An operating-system invitation opens a review, never an automatic friendship or join. Boot/setup gates preserve queued invitations; reviewing a different party's link cannot silently replace an active party. Hosts see when the explicit choice will end their party for everyone. Manual paste remains supported. Actual installed Mac/Windows behavior remains the owner's acceptance test.
