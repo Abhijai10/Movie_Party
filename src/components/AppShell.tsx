@@ -875,6 +875,7 @@ function AppShellContent({
   };
 
   const createParty = (request: CreatePartyRequest): Promise<boolean> => {
+    if (request.source === "manualWebsite") return runOwnedCreate(request);
     const source = request.source === "local" ? request.mediaPath?.trim() : request.url.trim();
     if (!source || (request.source === "provider" && request.mode !== "PROVIDER_SYNC")) {
       setCreateError(!source ? "Choose a movie or link." : "Provider capture is not supported.");

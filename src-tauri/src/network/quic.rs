@@ -191,6 +191,12 @@ pub struct AuthAccept {
     pub provider_room: Option<ProviderRoomDescriptor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct_video: Option<DirectIdentity>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub manual_website: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -837,6 +843,7 @@ pub struct PreparedRenditionMedia {
 pub type RenditionMediaHandle = std::sync::Arc<std::sync::Mutex<Option<PreparedRenditionMedia>>>;
 
 pub struct QuicServer {
+    manual_website: bool,
     direct_video: Option<DirectIdentity>,
     provider_room: Arc<Mutex<ProviderRoomAuthority>>,
     endpoint: Endpoint,
@@ -967,6 +974,7 @@ impl QuicServer {
             live_connections: Arc::new(AtomicUsize::new(0)),
             max_connections: MAX_CONCURRENT_CONNECTIONS,
             auth_deadline: AUTH_DEADLINE,
+            manual_website: false,
             direct_video: None,
             provider_room: std::sync::Arc::new(std::sync::Mutex::new(
                 crate::providers::selection::ProviderRoomAuthority::default(),
@@ -1085,6 +1093,11 @@ impl QuicServer {
         self
     }
 
+    pub fn with_manual_website(mut self, manual: bool) -> Self {
+        self.manual_website = manual;
+        self
+    }
+
     pub fn with_direct_video(mut self, identity: Option<DirectIdentity>) -> Self {
         self.direct_video = identity;
         self
@@ -1126,6 +1139,7 @@ impl QuicServer {
                 invite_expires_at_ms: self.invite_expires_at_ms,
                 peers: self.peers.clone(),
                 live: self.live.clone(),
+                manual_website: self.manual_website,
                 direct_video: self.direct_video.clone(),
                 provider_room: self.provider_room.clone(),
                 recent_guest_chat: recent_guest_chat.clone(),
@@ -1391,6 +1405,7 @@ impl Drop for AuthenticatedPeerGuard {
 /// drift apart as separate arguments threaded through the request handlers.
 #[derive(Debug, Clone)]
 struct HostAuthorization {
+    manual_website: bool,
     direct_video: Option<DirectIdentity>,
     provider_room: Arc<Mutex<ProviderRoomAuthority>>,
     recent_guest_chat: Arc<Mutex<crate::chat::RecentRoomChat>>,
@@ -1415,6 +1430,7 @@ impl HostAuthorization {
         Self {
             host_device_id: host_device_id.to_owned(),
             recent_guest_chat: Default::default(),
+            manual_website: false,
             direct_video: None,
             invite_expires_at_ms: None,
             peers: AuthenticatedPeers::default(),
@@ -2611,6 +2627,7 @@ async fn handle_request(
                                 accept.provider_room = (peer_version == Some(SELECTION_VERSION))
                                     .then(|| room.descriptor.clone());
                                 accept.direct_video = authorization.direct_video.clone();
+                                accept.manual_website = authorization.manual_website;
                             }
 
                             if let Some(ref cb) = event_callback {
@@ -2773,7 +2790,7 @@ async fn handle_request(
                 } else {
                     (true, true)
                 };
-                let ready = ready && matches_direct && {
+                let ready = ready && !authorization.manual_website && matches_direct && {
                     let room = authorization
                         .provider_room
                         .lock()
@@ -2936,6 +2953,7 @@ async fn handle_request(
             buffer_ahead_ms,
             stalled,
         } => match validate_authenticated_sequence(&session, &sender, seq) {
+            Ok(()) if authorization.manual_website => ServerResponse::BufferAck { accepted: false },
             Ok(()) => {
                 if stalled {
                     broadcast_guest_event(
@@ -3433,7 +3451,8 @@ fn direct_connection_ready(
     authorization: &HostAuthorization,
     session: &Arc<Mutex<ConnectionSession>>,
 ) -> bool {
-    authorization.direct_video.is_none() || lock_session(session).direct_video_ready
+    !authorization.manual_website
+        && (authorization.direct_video.is_none() || lock_session(session).direct_video_ready)
 }
 
 fn validate_handshake(
@@ -3576,6 +3595,7 @@ fn validate_handshake(
         host_device_id: authorization.host_device_id.clone(),
         provider_room: None,
         direct_video: None,
+        manual_website: false,
     })
 }
 
@@ -5445,6 +5465,7 @@ mod tests {
                 invite_expires_at_ms: expires_at_ms,
                 peers: super::AuthenticatedPeers::default(),
                 live: std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
+                manual_website: false,
                 direct_video: None,
                 provider_room: std::sync::Arc::new(std::sync::Mutex::new(
                     crate::providers::selection::ProviderRoomAuthority::default(),

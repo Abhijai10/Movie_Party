@@ -48,6 +48,7 @@ pub(crate) enum PartyCreationRequest {
         url: String,
         resume_id: Option<String>,
     },
+    ManualWebsite,
 }
 
 fn valid_request_id(id: &str) -> bool {
@@ -95,7 +96,7 @@ impl AppRuntime {
             None,
             Some(attempt),
             None,
-            None,
+            SupplementalRoomSource::None,
         )
         .await
     }
@@ -133,7 +134,7 @@ impl AppRuntime {
             None,
             Some(attempt),
             Some((url, session)),
-            None,
+            SupplementalRoomSource::None,
         )
         .await
     }

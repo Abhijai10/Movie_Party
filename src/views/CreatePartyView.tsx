@@ -44,7 +44,8 @@ export type CreatePartyRequest =
       selectionKey: string;
       resumeId?: string;
     }
-  | { source: "link"; url: string; resumeId?: string };
+  | { source: "link"; url: string; resumeId?: string }
+  | { source: "manualWebsite" };
 
 type CreatePartyViewProps = {
   isCreating: boolean;
@@ -515,6 +516,10 @@ export function CreatePartyView({
                       "Use an MP4 link, not a website, live stream or playlist."}
                     {" "}Your link stays on this device.
                   </p>
+                  {!directResumeId && <CinemaButton variant="ghost" size="settings" disabled={isCreating}
+                    onClick={() => void onCreateParty({ source: "manualWebsite" })}>
+                    Website room (manual playback)
+                  </CinemaButton>}
                 </div>
               </m.div>
             )}

@@ -326,6 +326,7 @@ export type AppSnapshot = {
   }>;
   providerContent?: {
     gestureRequired?: boolean;
+    browserOpenAvailable?: boolean;
     playbackPhase?: "VERIFYING" | "APPLIED" | "FAILED" | null;
     selection: {
       version: number;
@@ -811,11 +812,13 @@ export async function createLocalParty(
 export type PartyCreationSource =
   | { source: "local"; mediaPath: string; startPositionMs?: number }
   | { source: "provider"; providerId: string; url: string; selectionKey: string; resumeId?: string }
-  | { source: "link"; url: string; resumeId?: string };
+  | { source: "link"; url: string; resumeId?: string }
+  | { source: "manualWebsite" };
 
 export const createOwnedParty = (requestId: string, request: PartyCreationSource) =>
   invokeSnapshot("create_owned_party", { requestId, request });
-export const supplyDirectVideo = (url: string) => invokeSnapshot("supply_direct_video", { url });
+export const supplyDirectVideo = (url: string, manual?: boolean) =>
+  invokeSnapshot(manual ? "open_manual_website" : "supply_direct_video", { url });
 export const completeOwnedParty = (requestId: string) =>
   invokeSnapshot("complete_owned_party", { requestId });
 export const cancelOwnedParty = (requestId: string) =>
@@ -1581,7 +1584,7 @@ function classifyFailure(code: string): BackendFailureKind {
 
 export function commandErrorMessage(error: unknown, fallback: string): string {
   if (error instanceof BackendCommandError) {
-    if (error.code.startsWith("MP-DIRECT-")) return error.message.split(error.code + " ").at(-1) ?? fallback;
+    if (/^MP-(DIRECT|WEB)-/.test(error.code)) return error.message.split(error.code + " ").at(-1) ?? fallback;
     return `${error.kind}: ${error.message}`;
   }
 

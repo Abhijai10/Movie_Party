@@ -79,6 +79,7 @@ export function LobbyView({
   const encodedDraftLength = useMemo(() => new TextEncoder().encode(draft).length, [draft]);
   const isDraftTooLong = encodedDraftLength > CHAT_BODY_MAX_BYTES;
   const hideChat = snapshot.ghostMode || snapshot.privacyMode;
+  const manual = snapshot.provider.mode === "MANUAL_WEBSITE";
 
   // A direct link has no title of its own: the headline shows the site, not a
   // 44px wall of unbroken URL (address details are opt-in below).
@@ -86,9 +87,9 @@ export function LobbyView({
     (snapshot.privacyMode && snapshot.directVideo ? "Video link" : snapshot.directVideo?.title) ??
     snapshot.media?.filename ??
     snapshot.providerContent?.selection?.title ??
-    (snapshot.provider.url ? linkLabel(snapshot.provider.url) : "A Private Cinema");
+    (snapshot.provider.url ? linkLabel(snapshot.provider.url) : manual ? "Website room" : "A Private Cinema");
   const source =
-    snapshot.directVideo ? "Video link" : snapshot.media != null
+    manual ? "External browser" : snapshot.directVideo ? "Video link" : snapshot.media != null
       ? "Local file"
       : snapshot.provider.providerId != null
         ? "Streaming provider"
@@ -216,7 +217,7 @@ export function LobbyView({
             >
               {snapshot.provider.mode === "PROVIDER_SHARED"
                 ? "Shared Mode · Experimental"
-                : "Sync Mode"}
+                : manual ? "Manual playback" : "Sync Mode"}
             </span>
             <span className="w-1 h-1 rounded-full mp-bg-rule" />
             <div className="flex items-center gap-2">
@@ -310,8 +311,8 @@ export function LobbyView({
             onSetUplink={isHost ? handleSetUplink : undefined}
           />
 
-          {snapshot.directVideo && !snapshot.directVideo.ready && !snapshot.privacyMode &&
-            <DirectVideoLink room={snapshot.directVideo} onSnapshot={onSnapshot} />}
+          {!snapshot.privacyMode && (manual || snapshot.directVideo?.ready === false) &&
+            <DirectVideoLink room={snapshot.directVideo ?? undefined} onSnapshot={onSnapshot} />}
           <YoutubePanel snapshot={snapshot} onSnapshot={onSnapshot} />
           {!snapshot.youtube?.enabled && (
             <ProviderRoomStatus snapshot={snapshot} onSnapshot={onSnapshot} />
@@ -327,7 +328,7 @@ export function LobbyView({
             />
           ) : null}
 
-          {isHost ? (
+          {isHost && !manual ? (
             <div className="flex items-center justify-between rounded-2xl p-4 mp-bg-wash border mp-border-rule">
               <span className="text-[11px] tracking-[0.22em] uppercase mp-text-secondary">
                 Controls
@@ -367,7 +368,7 @@ export function LobbyView({
             </div>
           ) : null}
 
-          <div className="lobby-ready-actions">
+          {!manual && <div className="lobby-ready-actions">
             <StatusIndicator
               state={everyoneReady ? "ready" : "waiting"}
               label={everyoneReady ? "Everyone ready" : "Waiting for everyone"}
@@ -392,7 +393,7 @@ export function LobbyView({
                 Ready check
               </CinemaButton>
             </div>
-          </div>
+          </div>}
           <section className="lobby-social" aria-label="Lobby chat and call" hidden={hideChat}>
             <div className="lobby-social-dock" aria-label="Lobby social controls" hidden={hideChat}>
               <button

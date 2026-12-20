@@ -26,7 +26,7 @@ describe("P1 direct video UI wiring", () => {
     const lobby = view("./LobbyView.tsx");
     const ready = view("./ReadyCheckView.tsx");
     const cinema = view("./CinemaView.tsx");
-    expect(lobby).toContain("DirectVideoLink room={snapshot.directVideo}");
+    expect(lobby).toContain("DirectVideoLink room={snapshot.directVideo ?? undefined}");
     expect(lobby.match(/disabled=\{snapshot.directVideo\?\.ready === false\}/g)).toHaveLength(2);
     expect(ready).toContain("snapshot.directVideo?.ready === true");
     expect(cinema).toContain("snapshot.media?.mediaId ?? snapshot.directVideo?.mediaId");

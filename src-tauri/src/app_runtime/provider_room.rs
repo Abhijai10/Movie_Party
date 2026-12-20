@@ -13,6 +13,8 @@ pub(crate) type RoomBrowserLauncher = dyn Fn(&str, &str) -> Result<crate::provid
 pub struct ProviderContentSnapshot {
     pub selection: Option<ProviderSelection>,
     pub gesture_required: bool,
+    #[serde(default)]
+    pub browser_open_available: bool,
     pub playback_phase: Option<crate::providers::playback::Phase>,
     pub local_state: ContentLoadingState,
     pub peer_state: ContentLoadingState,
@@ -43,13 +45,24 @@ impl AppRuntime {
 
     pub fn retry_room_provider(&self) -> Result<AppSnapshot, String> {
         let mut state = self.lock();
-        if Self::is_host_role(&state) || state.guest_provider.selection().is_none() {
-            return Err(
-                "Only a guest with selected provider content can retry this browser.".into(),
-            );
+        let selection = state
+            .guest_provider
+            .selection()
+            .ok_or("Only a guest with selected provider content can open this browser.")?;
+        if Self::is_host_role(&state) || state.youtube.enabled || state.privacy_mode {
+            return Err("Browser fallback is unavailable here.".into());
         }
+        if state.provider_open_consent.is_some()
+            || (state.provider_open_attempt.is_some()
+                && state.provider_open_started.is_some()
+                && state.guest_provider.state == ContentLoadingState::Opening)
+        {
+            return Err("The selected title is already opening.".into());
+        }
+        state.provider_open_consent =
+            Some((selection.state_epoch.clone(), selection.host_sequence));
         state.provider_open_attempt = None;
-        state.provider_open_started = Some(Instant::now());
+        state.provider_open_started = None;
         state
             .guest_provider
             .observe(ContentLoadingState::Opening, None)?;
@@ -132,6 +145,9 @@ impl AppRuntime {
         if Self::is_host_role(&state) {
             return Err("Guests cannot choose authoritative room content.".into());
         }
+        if state.provider.mode == MANUAL_WEBSITE {
+            return Ok(false);
+        }
         let room = state
             .credentials
             .as_ref()
@@ -155,12 +171,16 @@ impl AppRuntime {
                 state.provider.provider_id = Some(selection.provider);
                 state.provider.url = Some(selection.canonical_url);
                 state.provider.readiness = crate::providers::sync::ProviderReadiness::Navigating;
-                state.provider.state =
-                    "OPENING · Preparing the host's title in your chosen browser".into();
+                state.provider.state = if state.youtube.enabled {
+                    "OPENING · Preparing the in-app player".into()
+                } else {
+                    "Open this title in your chosen browser when you are ready.".into()
+                };
                 state.provider_companion_route = None;
                 state.provider_chooser = crate::providers::content::ChooserSnapshot::default();
                 state.provider_open_attempt = None;
-                state.provider_open_started = Some(Instant::now());
+                state.provider_open_consent = None;
+                state.provider_open_started = None;
                 Self::invalidate_provider_content(&mut state);
                 let route = if state.provider.provider_id.as_deref() == Some("youtube")
                     && state.youtube.enabled
@@ -348,6 +368,7 @@ impl AppRuntime {
             Some(ProviderContentSnapshot {
                 selection: authority.descriptor.selection.clone(),
                 gesture_required: state.provider_gesture_required,
+                browser_open_available: false,
                 playback_phase: authority.descriptor.playback.as_ref().map(|op| op.phase),
                 local_state: if state.provider.readiness
                     == crate::providers::sync::ProviderReadiness::PlaybackReady
@@ -373,6 +394,11 @@ impl AppRuntime {
             Some(ProviderContentSnapshot {
                 selection: state.guest_provider.selection().cloned(),
                 gesture_required: state.provider_gesture_required,
+                browser_open_available: !state.youtube.enabled
+                    && !state.privacy_mode
+                    && state.provider_open_consent.is_none()
+                    && state.provider_open_started.is_none()
+                    && state.guest_provider.state == ContentLoadingState::Opening,
                 playback_phase: state
                     .guest_provider
                     .descriptor
@@ -395,6 +421,10 @@ impl AppRuntime {
     }
 
     pub(super) fn spawn_provider_selection_worker(&self) {
+        if self.lock().provider.mode == MANUAL_WEBSITE {
+            return;
+        }
+
         let (room_id, negotiated) = {
             let mut state = self.lock();
             if let Some(task) = state.provider_selection_task.take() {
@@ -562,6 +592,7 @@ impl AppRuntime {
         let _ = state
             .guest_provider
             .observe(ContentLoadingState::Error, None);
+        state.provider_open_started = None;
         state.provider.readiness = crate::providers::sync::ProviderReadiness::Unavailable;
         state.provider.state =
             "ERROR · Open the host's selected content in managed Chrome, then retry".into();
@@ -576,22 +607,31 @@ impl AppRuntime {
         }
         let context = {
             let mut state = self.lock();
-            let Some(selection) = state.guest_provider.selection().cloned() else {
-                return;
-            };
-            if state.provider_open_attempt.as_ref()
-                == Some(&(selection.state_epoch.clone(), selection.host_sequence))
+            if state.youtube.enabled
+                || state
+                    .credentials
+                    .as_ref()
+                    .is_none_or(|room| room.room_id != room_id)
             {
                 return;
             }
-            state.provider_open_attempt =
-                Some((selection.state_epoch.clone(), selection.host_sequence));
+            let Some(selection) = state.guest_provider.selection().cloned() else {
+                return;
+            };
+            let selected = (selection.state_epoch.clone(), selection.host_sequence);
+            if state.provider_open_attempt.as_ref() == Some(&selected) || state.privacy_mode {
+                return;
+            }
             let choice = if selection.provider == "youtube" {
                 super::browser_preferences::BrowserChoice::Managed
             } else {
                 self.browser_preferences().choice(&selection.provider)
             };
             if choice.existing() {
+                // A passive extension choice is not external navigation.
+                state.provider_open_attempt = Some(selected);
+                // Approval for an existing browser belongs to the explicit
+                // command, even if this observer wins the scheduling race.
                 state.provider_companion_route = Some(choice);
                 state.provider.state = format!("Open the host's title in {}, then choose the tab in the Movie Party extension.", choice.label());
                 state.provider_open_started = None;
@@ -600,6 +640,11 @@ impl AppRuntime {
                     .stage_route(choice.companion_playback_route());
                 return;
             }
+            if state.provider_open_consent.as_ref() != Some(&selected) {
+                return;
+            }
+            state.provider_open_consent = None;
+            state.provider_open_attempt = Some(selected);
             state.provider_companion_route = None;
             state.provider_open_started = Some(Instant::now());
             state
@@ -644,14 +689,21 @@ impl AppRuntime {
         }
         let session = match launched {
             Ok(Ok(session)) => session,
-            Ok(Err(error)) => {
-                self.provider_selection_error(error);
-                return;
-            }
-            Err(_) => {
-                self.provider_selection_error(
-                    "Managed Chrome launch failed. Retry provider content.".into(),
-                );
+            result => {
+                let mut state = self.lock();
+                if state
+                    .credentials
+                    .as_ref()
+                    .is_some_and(|c| c.room_id == room_id)
+                    && state.guest_provider.selection() == Some(&selection)
+                    && state.chrome_generation == generation
+                {
+                    let message = result.err().map_or_else(
+                        || "Managed browser could not open the selected content.".into(),
+                        |_| "Managed browser launch did not finish.".into(),
+                    );
+                    Self::set_provider_selection_error(&mut state, message);
+                }
                 return;
             }
         };
@@ -736,6 +788,9 @@ impl AppRuntime {
         }
         let failed_without_session = {
             let state = self.lock();
+            if !Self::is_host_role(&state) && state.provider_open_attempt.is_none() {
+                return;
+            }
             state.chrome_session.is_none()
                 && matches!(
                     state.provider.readiness,
@@ -1515,9 +1570,121 @@ mod tests {
         assert!(guest.lock().provider_selection_task.is_none());
     }
     #[tokio::test]
-    async fn missing_launcher_errors_and_leave_clears_provider_state() {
+    async fn p2_companion_observer_does_not_consume_the_explicit_handoff() {
+        use crate::app_runtime::browser_preferences::{BrowserChoice, BrowserPreferences};
+        let runtime = AppRuntime::new();
+        let credentials = RoomCredentials::generate();
+        {
+            let mut state = runtime.lock();
+            state.local_participant.role = "Guest".into();
+            state.credentials = Some(credentials.clone());
+            state.invite = Some(room::MoviePartyInvite {
+                v: 1,
+                protocol_major: crate::protocol::ENVELOPE_V_MAJOR,
+                protocol_minor: crate::protocol::ENVELOPE_V_MINOR,
+                room_id: credentials.room_id.clone(),
+                join_secret: credentials.join_secret.clone(),
+                host_device_id: "fixture-host".into(),
+                host_ip: "127.0.0.1".into(),
+                host_port: 1,
+                server_certificate_fingerprint: String::new(),
+                expires_at_ms: i64::MAX,
+            });
+        }
+        let path = std::env::temp_dir().join(format!("mp-p2-browser-{}.json", Uuid::now_v7()));
+        runtime.load_browser_preferences(path.clone());
+        runtime
+            .save_browser_preferences(BrowserPreferences {
+                preferred: BrowserChoice::Chrome,
+                ..BrowserPreferences::default()
+            })
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        let identity = parse_content("netflix", "https://www.netflix.com/watch/12345678").unwrap();
+        let mut authority = ProviderRoomAuthority::default();
+        authority
+            .publish(
+                &credentials.room_id,
+                &identity,
+                ContentEvidence {
+                    title: "Synthetic chosen title".into(),
+                    duration_ms: 10_000,
+                    player_content_id: Some(identity.content_id.clone()),
+                },
+            )
+            .unwrap();
+        runtime
+            .receive_provider_descriptor(authority.descriptor)
+            .unwrap();
+        runtime
+            .open_guest_provider_if_needed(&credentials.room_id)
+            .await;
+        runtime
+            .open_existing_guest_destination(|_, _, _| panic!("no action approved"))
+            .unwrap();
+        runtime.retry_room_provider().unwrap();
+        runtime
+            .open_guest_provider_if_needed(&credentials.room_id)
+            .await;
+        let mut opens = 0;
+        runtime
+            .open_existing_guest_destination(|choice, provider, url| {
+                assert_eq!(choice, BrowserChoice::Chrome);
+                assert_eq!(provider, "netflix");
+                assert_eq!(url, identity.allowed_url);
+                opens += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(opens, 1);
+        runtime
+            .open_existing_guest_destination(|_, _, _| panic!("approval was one-shot"))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn p2_managed_browser_requires_explicit_guest_approval_and_leave_retires_it() {
         let runtime = guest();
+        let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = launches.clone();
+        runtime.set_room_browser_launcher(Arc::new(move |_, _| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            Err("fixture has no installed browser".into())
+        }));
         let room = runtime.lock().credentials.as_ref().unwrap().room_id.clone();
+        runtime.open_guest_provider_if_needed(&room).await;
+        assert_eq!(
+            runtime.lock().guest_provider.state,
+            ContentLoadingState::Opening
+        );
+        assert!(
+            runtime.lock().provider_open_attempt.is_none(),
+            "joining does not launch"
+        );
+        assert_eq!(launches.load(Ordering::Relaxed), 0);
+        runtime.retry_room_provider().unwrap();
+        let mut authority = ProviderRoomAuthority {
+            descriptor: runtime.lock().guest_provider.descriptor.clone().unwrap(),
+            ..ProviderRoomAuthority::default()
+        };
+        let next = tab("dQw4w9WgXcQ");
+        authority
+            .publish(
+                &room,
+                next.identity.as_ref().unwrap(),
+                next.evidence.unwrap(),
+            )
+            .unwrap();
+        runtime
+            .receive_provider_descriptor(authority.descriptor)
+            .unwrap();
+        runtime.open_guest_provider_if_needed(&room).await;
+        assert_eq!(
+            launches.load(Ordering::Relaxed),
+            0,
+            "new content needs fresh approval"
+        );
+        runtime.retry_room_provider().unwrap();
         runtime.open_guest_provider_if_needed(&room).await;
         assert_eq!(
             runtime.lock().guest_provider.state,
@@ -1525,6 +1692,12 @@ mod tests {
         );
         assert!(runtime.snapshot().error.is_some());
         assert_eq!(runtime.snapshot().provider.mode, "PROVIDER_SYNC");
+        runtime.open_guest_provider_if_needed(&room).await;
+        assert_eq!(
+            launches.load(Ordering::Relaxed),
+            1,
+            "polling does not repeat failed launch"
+        );
         runtime.leave_party();
         assert!(runtime.snapshot().provider_content.is_none());
     }

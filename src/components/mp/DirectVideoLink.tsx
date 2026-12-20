@@ -3,22 +3,25 @@ import { commandErrorMessage, supplyDirectVideo, type AppSnapshot } from "../../
 import { VideoLinkForm } from "./VideoLinkForm";
 
 export function DirectVideoLink({ room, onSnapshot }: {
-  room: NonNullable<AppSnapshot["directVideo"]>;
+  room?: NonNullable<AppSnapshot["directVideo"]>;
   onSnapshot: (snapshot: AppSnapshot) => void;
 }) {
   const [error, setError] = useState("");
   const [checking, setChecking] = useState(false);
-  const busy = checking || room.checking;
+  const busy = checking || room?.checking === true;
   return <section className="rounded-xl border mp-border-rule mp-bg-wash px-4 py-3">
-    <VideoLinkForm busy={busy} label="Paste your video link" button={busy ? "Checking…" : "Check link"}
+    <VideoLinkForm busy={busy} label={room ? "Paste your video link" : "Public HTTPS page"}
+      button={busy ? "Checking…" : room ? "Check link" : "Open in my browser"}
       onLink={(url) => {
         setChecking(true);
         setError("");
-        void supplyDirectVideo(url).then(onSnapshot).catch((reason: unknown) => {
-          setError(commandErrorMessage(reason, "Could not check this video link."));
+        void supplyDirectVideo(url, !room).then(onSnapshot).catch((reason: unknown) => {
+          setError(commandErrorMessage(reason, "Could not check this link."));
         }).finally(() => { setChecking(false); });
       }} />
-    <p className="mp-text-muted text-xs mt-2">Use your MP4 link for the same movie. It stays on this device.</p>
+    <p className="mp-text-muted text-xs mt-2">{room
+      ? "Use your own MP4 link for the same movie."
+      : "Video plays outside Movie Party. Match playback by hand; chat and calls stay here."}</p>
     {error && <p role="alert" className="mp-text-danger text-sm mt-2">{error}</p>}
   </section>;
 }

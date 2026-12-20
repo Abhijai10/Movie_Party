@@ -66,3 +66,12 @@ P1 subsequently adds an independent, verified progressive MP4 source to the
 same native adapter and coordinator. Its restricted input, measurements,
 refused modes, and remaining gates are in the
 [P1 direct video report](../../P1_DIRECT_VIDEO_REPORT.md).
+
+### P2 website boundary
+
+The owned macOS WebKit proof does not promote an arbitrary website to a
+playback adapter. A separately chosen **Website room (manual playback)** owns
+only the existing room/social surfaces; it cannot vote playback Ready, hand
+an external position to the coordinator, or infer a successful video launch
+from a page. Browser handoff requires an explicit action and the typed address
+stays local. See [P2 Web Cinema report](../../P2_WEB_CINEMA_REPORT.md).

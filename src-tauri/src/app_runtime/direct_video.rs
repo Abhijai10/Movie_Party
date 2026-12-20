@@ -173,8 +173,16 @@ impl AppRuntime {
         resume: Option<(String, u64, u64)>,
     ) -> Result<AppSnapshot, String> {
         let direct = prepare(url, destination, resume).await?;
-        self.create_local_party_checked(None, false, None, None, Some(attempt), None, Some(direct))
-            .await
+        self.create_local_party_checked(
+            None,
+            false,
+            None,
+            None,
+            Some(attempt),
+            None,
+            SupplementalRoomSource::Direct(direct),
+        )
+        .await
     }
 
     pub(crate) async fn supply_direct_video(&self, url: String) -> Result<AppSnapshot, String> {

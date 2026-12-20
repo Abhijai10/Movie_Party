@@ -109,19 +109,31 @@ impl AppRuntime {
         Ok(chooser)
     }
 
-    pub fn existing_guest_destination(&self) -> Option<(BrowserChoice, String, String)> {
-        let state = self.lock();
-        let selection = state.guest_provider.selection()?;
+    pub fn open_existing_guest_destination(
+        &self,
+        open: impl FnOnce(BrowserChoice, &str, &str) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut state = self.lock();
+        let Some(selection) = state.guest_provider.selection().cloned() else {
+            return Ok(());
+        };
+        let selected = (selection.state_epoch.clone(), selection.host_sequence);
+        if state.privacy_mode
+            || !Self::has_live_room(&state)
+            || state.provider_open_consent.as_ref() != Some(&selected)
+        {
+            return Ok(());
+        }
         let choice = state
             .provider_companion_route
             .unwrap_or_else(|| self.browser_preferences().choice(&selection.provider));
-        choice.existing().then(|| {
-            (
-                choice,
-                selection.provider.clone(),
-                selection.canonical_url.clone(),
-            )
-        })
+        if !choice.existing() {
+            return Ok(()); // The managed worker owns this one-shot approval.
+        }
+        state.provider_open_consent = None;
+        // The OS handoff only spawns; no URL load or process wait under this
+        // lock. Holding it prevents a room/privacy change during the handoff.
+        open(choice, &selection.provider, &selection.canonical_url)
     }
 }
 
@@ -585,7 +597,7 @@ impl AppRuntime {
             Some((provider, key, url, position)),
             owned,
             None,
-            None,
+            SupplementalRoomSource::None,
         )
         .await
     }

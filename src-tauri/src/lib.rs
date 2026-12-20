@@ -178,6 +178,7 @@ pub fn run() {
             create_local_party,
             create_owned_party,
             supply_direct_video,
+            open_manual_website,
             complete_owned_party,
             cancel_owned_party,
             get_provider_capabilities,
@@ -488,7 +489,7 @@ async fn verify_friend(
 
 fn open_external_url(url: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
-    let result = std::process::Command::new("open").arg(url).spawn();
+    let result = std::process::Command::new("/usr/bin/open").arg(url).spawn();
     #[cfg(target_os = "windows")]
     let result = crate::process::quiet_command("explorer.exe")
         .arg(url)
@@ -594,6 +595,7 @@ async fn create_owned_party(
         PartyCreationRequest::Link { url, resume_id } => {
             runtime.create_owned_direct(&attempt, url, resume_id).await
         }
+        PartyCreationRequest::ManualWebsite => runtime.create_manual_website_party(&attempt).await,
     };
     if result.is_err() {
         runtime.cancel_owned_creation(&request_id);
@@ -611,6 +613,20 @@ async fn supply_direct_video(
         return Err("Only the main Movie Party window can check a video link.".into());
     }
     runtime.supply_direct_video(url).await
+}
+
+#[tauri::command]
+async fn open_manual_website(
+    url: String,
+    window: tauri::WebviewWindow,
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> Result<app_runtime::AppSnapshot, String> {
+    if window.label() != "main" {
+        return Err("Only the main Movie Party window can open this page.".into());
+    }
+    runtime
+        .open_manual_website(url, |page| open_external_url(page.as_str()))
+        .await
 }
 
 #[tauri::command]
@@ -1754,12 +1770,17 @@ async fn focus_provider_playback(
 
 #[tauri::command]
 fn retry_room_provider(
+    window: tauri::WebviewWindow,
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
 ) -> Result<app_runtime::AppSnapshot, String> {
-    if let Some((browser, provider, url)) = runtime.existing_guest_destination() {
-        app_runtime::browser_preferences::open_provider_destination(browser, &provider, &url)?;
+    if window.label() != "main" {
+        return Err("Only the main Movie Party window can open your browser.".into());
     }
-    runtime.retry_room_provider()
+    let snapshot = runtime.retry_room_provider()?;
+    runtime.open_existing_guest_destination(
+        app_runtime::browser_preferences::open_provider_destination,
+    )?;
+    Ok(snapshot)
 }
 
 #[tauri::command]

@@ -41,6 +41,12 @@ export function ProviderRoomStatus({
   }, [companionProvider]);
   if (!content?.selection) return null;
   const needsAttention = content.localState === "ERROR" || content.localState === "AUTH_REQUIRED";
+  const run = (command: () => Promise<AppSnapshot>) => {
+    setBusy(true);
+    setError(null);
+    void command().then(onSnapshot).catch((reason: unknown) => { setError(String(reason)); })
+      .finally(() => { setBusy(false); });
+  };
   return (
     <section aria-label="Provider content loading" className="space-y-3 text-sm mp-text-fg">
       <p className="text-[11px] tracking-[0.28em] uppercase mp-text-muted">
@@ -61,33 +67,20 @@ export function ProviderRoomStatus({
       {content.playbackPhase === "FAILED" && (
         <p>Playback was not confirmed. Check the video in your browser, then retry Ready.</p>
       )}
-      <p>
-        Your browser plays the video. Movie Party controls the room; timing depends on the service.
-      </p>
+      <p>Video plays in your browser, using your own account.</p>
       {snapshot.provider.manualSync ? (
         <div className="provider-manual-sync" role="status">
           <p>
             <strong>Manual sync (limited).</strong>{" "}
             {snapshot.room.role === "HOST"
-              ? "Movie Party reports both positions but does not control either player. Match the room using your browser controls."
-              : "The host is driving playback by hand. Movie Party reports both positions but does not control either player — pause and seek in your player when the host does."}
+              ? "Match the positions with your browser controls."
+              : "Follow the host using your own browser controls."}
           </p>
           {snapshot.room.role === "HOST" && (
             <CinemaButton
               variant="neutral"
               disabled={busy}
-              onClick={() => {
-                setBusy(true);
-                setError(null);
-                void setProviderManualSync(false)
-                  .then(onSnapshot)
-                  .catch((reason: unknown) => {
-                    setError(String(reason));
-                  })
-                  .finally(() => {
-                    setBusy(false);
-                  });
-              }}
+              onClick={() => { run(() => setProviderManualSync(false)); }}
             >
               Resume automatic sync
             </CinemaButton>
@@ -99,65 +92,27 @@ export function ProviderRoomStatus({
           <CinemaButton
             variant="neutral"
             disabled={busy}
-            onClick={() => {
-              setBusy(true);
-              setError(null);
-              void setProviderManualSync(true)
-                .then(onSnapshot)
-                .catch((reason: unknown) => {
-                  setError(String(reason));
-                })
-                .finally(() => {
-                  setBusy(false);
-                });
-            }}
+            onClick={() => { run(() => setProviderManualSync(true)); }}
           >
             Switch to manual sync
           </CinemaButton>
         )
       )}
       {content.gestureRequired && !snapshot.youtube?.enabled && <ProviderGestureControl />}
-      <p>
-        Use your own account. Both players must match before playback.
-      </p>
-      {providerContentCanRetry(snapshot.room.role, content.localState) && (
+      {(content.browserOpenAvailable || providerContentCanRetry(snapshot.room.role, content.localState)) && !snapshot.privacyMode && (
         <CinemaButton
           variant="neutral"
           disabled={busy}
-          onClick={() => {
-            setBusy(true);
-            setError(null);
-            void retryRoomProvider()
-              .then(onSnapshot)
-              .catch((reason: unknown) => {
-                setError(String(reason));
-              })
-              .finally(() => {
-                setBusy(false);
-              });
-          }}
+          onClick={() => { run(retryRoomProvider); }}
         >
-          {busy ? "Reopening content…" : "Reopen selected content"}
+          {busy ? "Opening…" : "Open in my browser"}
         </CinemaButton>
       )}
       {companionProvider && snapshot.room.role === "HOST" && needsAttention && (
         <CinemaButton
           variant="neutral"
           disabled={busy}
-          onClick={() => {
-            setBusy(true);
-            setError(null);
-            void openProviderBrowser(companionProvider)
-              .then(onSnapshot)
-              .catch(() => {
-                setError(
-                  "Could not reopen your browser. Open the provider and select the same title again.",
-                );
-              })
-              .finally(() => {
-                setBusy(false);
-              });
-          }}
+          onClick={() => { run(() => openProviderBrowser(companionProvider)); }}
         >
           Reopen in my browser
         </CinemaButton>

@@ -82,7 +82,7 @@ describe("provider room status passes browser checks at every width", () => {
 
   it("addresses the guest when the host drives playback by hand", () => {
     const source = code(readFileSync("src/providers/ProviderRoomStatus.tsx", "utf8"));
-    expect(source).toContain("is driving playback by hand");
+    expect(source).toContain("Follow the host using your own browser controls.");
   });
 
   it("keeps the fixture audit bar reachable at phone width", () => {
@@ -174,5 +174,29 @@ describe("generic page playback surface (M6A)", () => {
     expect(
       genericCandidateLabel({ ...base, token: "mp:0:full", area: 1_500_000, playing: true, paused: false }),
     ).toBe("Video #full, large, playing");
+  });
+});
+
+describe("P2 explicit website-room fallback", () => {
+  it("offers a separate website action and keeps the private browser handoff on a submitted form", () => {
+    const create = code(readFileSync("src/views/CreatePartyView.tsx", "utf8"));
+    const lobby = code(readFileSync("src/views/LobbyView.tsx", "utf8"));
+    const link = code(readFileSync("src/components/mp/DirectVideoLink.tsx", "utf8"));
+    expect(create).toMatch(/onClick=\{\(\) => void onCreateParty\(\{ source: "manualWebsite" \}\)\}/);
+    expect(lobby).toContain('snapshot.provider.mode === "MANUAL_WEBSITE"');
+    expect(lobby).toContain('!snapshot.privacyMode && (manual || snapshot.directVideo?.ready === false)');
+    expect(link).toContain("Open in my browser");
+    expect(link).toContain("Video plays outside Movie Party");
+    expect(link).toMatch(/onLink=\{\(url\) => \{[\s\S]*supplyDirectVideo\(url, !room\)/);
+    expect(link).not.toContain("useEffect");
+  });
+
+  it("does not grant a remote document the desktop shell's capability", () => {
+    const cap = JSON.parse(readFileSync("src-tauri/capabilities/default.json", "utf8")) as {windows?: unknown; remote?: unknown};
+    const config = JSON.parse(readFileSync("src-tauri/tauri.conf.json", "utf8")) as {app: {security: {capabilities: unknown; csp: string}}};
+    expect(cap.windows).toEqual(["main"]);
+    expect(cap.remote).toBeUndefined();
+    expect(config.app.security.capabilities).toEqual(["default"]);
+    expect(config.app.security.csp).toContain("frame-src http://127.0.0.1:*");
   });
 });

@@ -3,6 +3,8 @@ pub mod companion;
 pub mod continue_watching;
 pub(crate) mod creation_tx;
 mod direct_video;
+mod manual_website;
+use manual_website::{SupplementalRoomSource, MODE as MANUAL_WEBSITE};
 pub mod friendship;
 mod guest_media_tx;
 #[cfg(test)]
@@ -907,6 +909,8 @@ struct AppRuntimeState {
     provider_decision_sequence: u64,
     provider_selection_task: Option<tokio::task::JoinHandle<()>>,
     provider_open_attempt: Option<(String, u64)>,
+    provider_open_consent: Option<(String, u64)>,
+    manual_website_privacy_epoch: u64,
     provider_open_started: Option<Instant>,
     chat: Vec<ChatSnapshot>,
     recent_chat: RecentRoomChat,
@@ -1666,6 +1670,8 @@ impl AppRuntime {
                     provider_decision_sequence: 0,
                     provider_selection_task: None,
                     provider_open_attempt: None,
+                    provider_open_consent: None,
+                    manual_website_privacy_epoch: 0,
                     provider_open_started: None,
                     provider: ProviderSnapshot {
                         mode: "LOCAL_PERFECT".to_string(),
@@ -4093,7 +4099,7 @@ impl AppRuntime {
             None,
             None,
             None,
-            None,
+            SupplementalRoomSource::None,
         )
         .await
     }
@@ -4107,8 +4113,9 @@ impl AppRuntime {
         prepared: Option<(&str, &str, &str, Option<u64>)>,
         owned: Option<&creation_tx::OwnedPartyCreation>,
         mut generic: Option<(String, crate::providers::chrome::ManagedChromeSession)>,
-        direct: Option<direct_video::PreparedDirect>,
+        supplemental: SupplementalRoomSource,
     ) -> Result<AppSnapshot, String> {
+        let manual_website = matches!(supplemental, SupplementalRoomSource::ManualWebsite);
         let maybe_media_path = media_path
             .as_ref()
             .map(|value| value.trim())
@@ -4326,7 +4333,8 @@ impl AppRuntime {
         .map_err(|e| e.to_string())?
         .with_invite_expiry(invite_expires_at_ms)
         .with_max_guests(capacity.guests)
-        .with_direct_video(direct.as_ref().map(|value| value.identity.clone()))
+        .with_direct_video(supplemental.direct_identity())
+        .with_manual_website(manual_website)
         .with_provider_room(provider_room.clone());
 
         let bound_addr = server.local_addr().map_err(|e| e.to_string())?;
@@ -4503,7 +4511,13 @@ impl AppRuntime {
                 }
             }
 
-            if let Some(direct) = direct {
+            if manual_website {
+                state.provider = AppSnapshot::default().provider;
+                state.provider.mode = MANUAL_WEBSITE.into();
+                state.provider.manual_sync = true;
+                state.provider.state = manual_website::MANUAL_ONLY.into();
+                state.local_participant.media_ready = false;
+            } else if let SupplementalRoomSource::Direct(direct) = supplemental {
                 state.provider = AppSnapshot::default().provider;
                 state.direct_video = Some(direct_video::DirectRoom::awaiting_link(
                     direct.identity.clone(),
@@ -4596,9 +4610,10 @@ impl AppRuntime {
             self.spawn_player_render_loop();
         }
 
-        // M8: Start the transfer stall watcher — automatically detects when
-        // no bytes are received for 30 seconds and fires TransferInterrupted.
-        self.spawn_transfer_stall_watcher();
+        // A manual website room never transfers a local movie.
+        if !manual_website {
+            self.spawn_transfer_stall_watcher();
+        }
 
         // the player-failure watcher promotes a sticky
         // MP-MEDIA-001 to the PlayerFailure recovery plan.
@@ -4876,6 +4891,11 @@ impl AppRuntime {
             state.direct_video = auth_accept
                 .direct_video
                 .map(direct_video::DirectRoom::awaiting_link);
+            if auth_accept.manual_website {
+                state.provider.mode = MANUAL_WEBSITE.into();
+                state.provider.manual_sync = true;
+                state.provider.state = manual_website::MANUAL_ONLY.into();
+            }
             state.local_participant.role = "Guest".to_string();
             // A guest's roster always has exactly one member: its host. Joining
             // replaces any roster left over from a previous room.
@@ -5787,6 +5807,11 @@ impl AppRuntime {
         }
         let direct_vote = {
             let state = self.lock();
+            if (state.provider.mode == MANUAL_WEBSITE) != auth_accept.manual_website {
+                return Err(ReconnectFailure::Terminal(
+                    manual_website::NOT_CURRENT.into(),
+                ));
+            }
             let authoritative = auth_accept.direct_video.as_ref();
             match (&state.direct_video, authoritative) {
                 (None, None) => None,
@@ -7379,6 +7404,10 @@ impl AppRuntime {
                 // The later of the two will re-enter this path.
                 return snapshot_from_state(&state);
             }
+            if state.provider.mode == MANUAL_WEBSITE {
+                state.error = Some(manual_website::MANUAL_ONLY.into());
+                return snapshot_from_state(&state);
+            }
             if state.direct_video.is_some() && !Self::local_media_genuinely_ready(&state) {
                 state.error = state
                     .player_snapshot
@@ -7566,6 +7595,10 @@ impl AppRuntime {
     pub fn request_play_countdown(&self) -> AppSnapshot {
         let snapshot = {
             let mut state = self.lock();
+            if state.provider.mode == MANUAL_WEBSITE {
+                state.error = Some(manual_website::MANUAL_ONLY.into());
+                return snapshot_from_state(&state);
+            }
             if state.direct_video.is_some() && !Self::local_media_genuinely_ready(&state) {
                 state.error = state
                     .player_snapshot
@@ -7690,6 +7723,10 @@ impl AppRuntime {
     pub fn host_pause(&self) -> AppSnapshot {
         let snapshot = {
             let mut state = self.lock();
+            if state.provider.mode == MANUAL_WEBSITE {
+                state.error = Some(manual_website::MANUAL_ONLY.into());
+                return snapshot_from_state(&state);
+            }
             if mobile::take_stale_room(&mut state) {
                 return snapshot_from_state(&state);
             }
@@ -7744,6 +7781,10 @@ impl AppRuntime {
     pub fn host_seek(&self, target_position_ms: u64, resume_after_seek: bool) -> AppSnapshot {
         let snapshot = {
             let mut state = self.lock();
+            if state.provider.mode == MANUAL_WEBSITE {
+                state.error = Some(manual_website::MANUAL_ONLY.into());
+                return snapshot_from_state(&state);
+            }
             if mobile::take_stale_room(&mut state) {
                 return snapshot_from_state(&state);
             }
@@ -9404,6 +9445,10 @@ impl AppRuntime {
             if state.guest_source_recovery_required {
                 return snapshot_from_state(&state);
             }
+            if state.provider.mode == MANUAL_WEBSITE {
+                state.error = Some(manual_website::MANUAL_ONLY.into());
+                return snapshot_from_state(&state);
+            }
             if state.direct_video.is_some() && !Self::local_media_genuinely_ready(&state) {
                 state.error = Some("Paste a compatible video link before the ready check.".into());
                 return snapshot_from_state(&state);
@@ -9527,6 +9572,10 @@ impl AppRuntime {
 
     pub fn enter_cinema(&self) -> AppSnapshot {
         let mut state = self.lock();
+        if state.provider.mode == MANUAL_WEBSITE {
+            state.error = Some(manual_website::MANUAL_ONLY.into());
+            return snapshot_from_state(&state);
+        }
         state.screen = "CINEMA".to_string();
         if state.direct_video.is_some() && !Self::local_media_genuinely_ready(&state) {
             state.screen = "LOBBY".into();
@@ -11262,6 +11311,8 @@ impl AppRuntime {
         }
         if enabled {
             state.ghost_mode_before_privacy = state.ghost_mode;
+            state.provider_open_consent = None;
+            state.manual_website_privacy_epoch = state.manual_website_privacy_epoch.wrapping_add(1);
         }
         state.privacy_mode = enabled;
         if enabled {
@@ -11374,6 +11425,9 @@ impl AppRuntime {
             let state = self.lock();
             if !claim.still_preparing(&state) {
                 return Err(Self::stale_transfer_session_error());
+            }
+            if state.provider.mode == MANUAL_WEBSITE {
+                return Err(manual_website::MANUAL_ONLY.into());
             }
             if state.direct_video.is_some() {
                 return Err("This room uses a video link. Check your own link rather than requesting a transfer.".into());
@@ -12302,6 +12356,8 @@ fn party_capacity_snapshot(state: &AppRuntimeState) -> PartyCapacitySnapshot {
 /// reinsert a Chrome session that teardown already closed and dropped.
 fn bump_session_generation(state: &mut AppRuntimeState) {
     state.session_generation = state.session_generation.wrapping_add(1);
+    state.provider_open_consent = None;
+    state.provider_open_started = None;
     state.direct_video = None;
     // A retired room's membership handle may own the last QUIC connection
     // reference. It must not outlive the room that issued it.
