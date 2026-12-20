@@ -95,6 +95,13 @@ async function matrix(chromePath, destination) {
     const { send } = browser;
     await send("Page.enable");
     await send("Runtime.enable");
+    // This is a cold-resource visual matrix, not a warm-cache test. With
+    // interception on Chrome 159.0.8154.58, repeat navigations can leave
+    // local faces pending in the browser without issuing a font request.
+    // Disable HTTP caching only for this disposable fixture page; keep
+    // actual font requests, fonts.ready, and the same screenshots/checks.
+    await send("Network.enable");
+    await send("Network.setCacheDisabled", { cacheDisabled: true });
     // This fixture may fetch only its owned loopback server or document-local
     // bytes. Disallow ordinary external page subrequests in addition to HTTPS.
     let interceptionError;
@@ -112,8 +119,8 @@ async function matrix(chromePath, destination) {
       if (answer.exceptionDetails) throw new Error(answer.exceptionDetails.exception?.description ?? answer.exceptionDetails.text);
       return answer.result.value;
     };
-    const navigate = async (name, route, selector) => {
-      stage = "mount " + name;
+    const navigate = async (name, route, selector, label = name) => {
+      stage = "mount " + label;
       if (interceptionError) throw interceptionError;
       await send("Page.navigate", { url: base + "/src/test-ui/" + route });
       await wait(async () => {
@@ -124,9 +131,10 @@ async function matrix(chromePath, destination) {
           if (/Execution context was destroyed|Cannot find context|Inspected target navigated/.test(error.message)) return false;
           throw error;
         }
-      }, name + " fixture mount");
+      }, label + " fixture mount");
+      stage = "wait for fonts " + label;
       await js("document.fonts.ready.then(() => true)");
-      stage = "assert " + name;
+      stage = "assert " + label;
     };
     const click = (selector) => js("document.querySelector(" + JSON.stringify(selector) + ").click()");
     const keyboard = async (key, code, virtual) => {
@@ -251,12 +259,11 @@ async function matrix(chromePath, destination) {
       for (const theme of ["dark", "light"]) {
         await js("localStorage.setItem('movie-party.theme'," + JSON.stringify(theme) + ")");
         for (const [name, route, selector] of scenes) {
-          await navigate(name, route, selector);
+          const label = [name, theme, width + "x" + height, ratio].join("-");
+          await navigate(name, route, selector, label);
           // Older preexisting fixture documents don't have the desktop bootstrap.
           // Drive exactly the same root attribute that the settings controls change.
           await js("document.documentElement.dataset.theme = " + JSON.stringify(theme));
-          const label = [name, theme, width + "x" + height, ratio].join("-");
-          stage = "assert " + label;
           const result = await js(`(() => {
             const root = document.querySelector('#root');
             const panel = document.querySelector(${JSON.stringify(selector)});

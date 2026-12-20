@@ -457,3 +457,9 @@ See [M31B report](../M31B_REPORT.md).
 |---|---|---|---|
 | MP-215 | CI gate | Visual-runner profile removal could race owned Chromium writers and hide a genuine primary test exception. | Exit plus isolated-session drain required before deletion, tightly scoped retry and original failure artifact. Deterministic regression checks and local managed Chromium used; exact Ubuntu rerun pending. |
 | MP-216 | CI gate | Headless fixture could serialize a React DOM node through CDP, read a missing root during reload, assert obsolete copy and stall a large screenshot over raw WebSocket. | Preserve the actual identity/theme/public-compatibility assertions and capture full screenshots through the owned Chromium pipe. Verified with pinned managed Chromium without personal browser/profile access. |
+
+### M35A third hosted CI follow-up
+
+| ID | Priority | Finding | Status / evidence |
+|---|---|---|---|
+| MP-217 | CI gate | Full Chromium 159.0.8154.58 occasionally leaves local fonts pending on repeat, warm-cache visual-fixture navigation; hosted artifact stopped at Watchlist after 42 cases, reproduced with responsive font probes and no request reaching the Vite fixture. | Narrow cold-cache isolation for the controlled fixture page only. Existing fonts.ready behavior, all visual thresholds and original cases unchanged; three local exact-version matrices passed with 76 verified screenshots each. Exact hosted Ubuntu retry and production warm-cache behavior remain separate. See [M35A evidence](../M35A_FINAL_ENGINEERING_ACCEPTANCE.md#hosted-visual-follow-up--run-61). |

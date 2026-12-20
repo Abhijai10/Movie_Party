@@ -296,3 +296,73 @@ screenshot transport but is not the exact Ubuntu job; the owner-pushed
 follow-up must still finish the hosted Ubuntu 304-case visual matrix and
 upload its evidence. No subsequent push, CI dispatch, package or #20
 occurred in this follow-up. Physical and public-release signoff remain open.
+
+## Hosted visual follow-up — run #61
+
+The owner pushed `f94ef3b96769c6b71d852681410045a1e459412e`.
+[Hosted CI #61](https://github.com/Abhijai10/Movie_Party/actions/runs/50692034803)
+finished **5/6**. Both Rust platforms succeeded, including all **10**
+original macOS Chromium media cases; version consistency and both
+advisory jobs passed. Ubuntu 26.04 Frontend passed **900/900** unit
+tests and the existing bundle budgets, then failed in the separate
+M31B visual matrix using full Chrome **159.0.8154.58**. The verified
+[visual artifact](https://github.com/Abhijai10/Movie_Party/actions/runs/50692034803/artifacts/17392801758)
+retains **42** completed cases and **38** screenshots: both themes at
+900×600 passed, then the second Watchlist visit (case 43, dark,
+960×600) failed at `mount watchlist: Runtime.evaluate timed out`.
+The original discovery and phone/Cinema flows passed, and cleanup no
+longer masked the primary result.
+
+### Reproduction and scope of repair
+
+- The exact full, official **159.0.8154.58** browser archive verified
+  against Google's published archive size and checksum, extracted and run
+  unmodified from dedicated T7 scratch; no personal browser, profile,
+  account or Keychain used. Mac arm64 is not the hosted Ubuntu amd64
+  environment. No disposable T7-backed Linux environment was established.
+- On Mac the unmodified selector/ready behavior also failed after **122**
+  cases: the provider scene was mounted and responsive, then the
+  `document.fonts.ready` evaluation failed to settle. A second traced
+  replay using a short synchronous readiness probe reproduced the
+  specific dark 960×600 Watchlist failure after **42** cases. All 100
+  evaluations were answered; Cormorant Garamond and Outfit stayed
+  loading for the full probe, and no WOFF2 request for that document
+  reached interception or the fixture server. Merely replacing the
+  ready promise with a status poll did not fix it. A separate warm
+  exact-version run passed, so the problem is intermittent.
+- Disable the browser HTTP cache only for the one owned, intercepted CDP
+  fixture page. The old selector and actual `document.fonts.ready`
+  gate remain, as do both original journey sequences, all **304**
+  layout cases, all **76** captures, their thresholds and original
+  deadlines. Failure stages now separate document mount from font
+  readiness and identify the theme/viewport. No workflow, production
+  renderer, product CSS/font files, dependency, or browser protection
+  changes. No request is satisfied by fallback font bytes or a bypass.
+- This is a **cold HTTP-resource visual matrix**. It does not assert
+  warm-cache reuse under many intercepted test navigations or
+  certify production warm caching in other engines. The remaining
+  internal Chromium cache/interception cause was not established beyond
+  the observed warm-vs-cold fixture behavior.
+
+### Verified local candidate
+
+- Three cold-resource runs on the exact Chrome version passed **304/304**
+  each: traced status probe **55.95 s**, matched original promise
+  **57.89 s**, and final uninstrumented repository matrix **51.90 s**
+  (with a T7-only local binary launcher). Each yielded **76** intact
+  PNGs, 38 each at 900×600 and 1440×900; structure, CRCs, dimensions and
+  matrix uniqueness were checked. No profile was left behind.
+- A real local WOFF2 barrier intentionally kept the original ready gate
+  pending while fallback text was already visible. Releasing the actual
+  bytes loaded the intended face and settled the gate. This was not a
+  test using the owner's browser or external resources.
+- Node **26.7.0**, pnpm **11.10.0**: lint, TS/Vite build, **900/900**
+  Vitest in **84** files and original **759.0/153.9/39.5 KiB** measured
+  JS/CSS/largest-asset budgets all passed, plus syntax/diff checks.
+  Rust, media tests and lockfiles were unchanged.
+
+The owner must push the narrow local candidate and run its exact hosted
+Ubuntu check before considering this item closed. These results do not
+certify packaging, installed Safari, physical devices, or public release.
+No new remote write, hosted dispatch, package or #20 was started by this
+follow-up.
