@@ -104,7 +104,7 @@ describe("AUD-16 / 3 — the dock wiring that the decisions cannot cover", () =>
 
   it("CinemaView asks the decision, rather than comparing the state inline", () => {
     expect(cinemaViewSource()).toContain(
-      "playbackDisabled={!playbackControlsEnabled(snapshot.sync.roomState)}",
+      "playbackDisabled={snapshot.directVideo?.ready === false || !playbackControlsEnabled(snapshot.sync.roomState)}",
     );
   });
 

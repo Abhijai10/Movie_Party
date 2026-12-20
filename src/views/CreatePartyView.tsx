@@ -44,7 +44,7 @@ export type CreatePartyRequest =
       selectionKey: string;
       resumeId?: string;
     }
-  | { source: "link"; url: string };
+  | { source: "link"; url: string; resumeId?: string };
 
 type CreatePartyViewProps = {
   isCreating: boolean;
@@ -56,6 +56,7 @@ type CreatePartyViewProps = {
    */
   initialSource?: SourceKind;
   providerResume?: ProviderResume | null;
+  directResumeId?: string | null;
   providerCapabilities: ProviderCapability[];
   onBack: () => void;
   onCreateParty: (request: CreatePartyRequest) => Promise<boolean>;
@@ -73,8 +74,8 @@ const sources = [
   {
     key: "link",
     icon: Link2,
-    title: "Third-party link",
-    desc: "Paste a direct URL for a compatible source.",
+    title: "Paste video link",
+    desc: "Play a seekable MP4 directly in Movie Party.",
   },
 ] as const;
 
@@ -83,6 +84,7 @@ export function CreatePartyView({
   error,
   initialSource,
   providerResume = null,
+  directResumeId = null,
   providerCapabilities,
   onBack,
   onCreateParty,
@@ -188,14 +190,12 @@ export function CreatePartyView({
       return;
     }
     setStatus("idle");
-    setPreparing(true);
+    if (selected === "link") {
+      void onCreateParty({ source: "link", url: activeSource, resumeId: directResumeId ?? undefined });
+    } else setPreparing(true);
   };
 
   const create = () => {
-    if (selected === "link") {
-      void onCreateParty({ source: "link", url: activeSource });
-      return;
-    }
     void onCreateParty({ source: "local", mediaPath: activeSource || null });
   };
 
@@ -491,11 +491,16 @@ export function CreatePartyView({
                 className="flex-1 flex flex-col"
               >
                 <div className="rounded-2xl border mp-border-rule mp-bg-wash p-6 flex-1 flex flex-col justify-center">
-                  <label className="text-[11px] tracking-[0.24em] uppercase mp-text-muted">
-                    Direct URL
+                  <label htmlFor="video-link" className="text-[11px] tracking-[0.24em] uppercase mp-text-muted">
+                    Paste video link
                   </label>
                   <input
                     type="url"
+                    id="video-link"
+                    maxLength={8192}
+                    autoComplete="off"
+                    spellCheck={false}
+                    disabled={isCreating}
                     value={path}
                     onChange={(e) => {
                       setPath(e.target.value);
@@ -506,9 +511,9 @@ export function CreatePartyView({
                     data-testid="link-url-input"
                   />
                   <p className="mt-5 mp-text-muted text-xs leading-relaxed">
-                    Direct MP4 and WebM play in Chromium. HLS (.m3u8) plays only where this browser
-                    supports it natively (for example Safari), or when the page supplies its own
-                    player; Chromium HLS without a page player stays manual.
+                    {directResumeId ? "Paste a fresh link for the same video." :
+                      "Use an MP4 link, not a website, live stream or playlist."}
+                    {" "}Your link stays on this device.
                   </p>
                 </div>
               </m.div>
@@ -574,9 +579,7 @@ export function CreatePartyView({
                       >
                         {isCreating
                           ? "Creating"
-                          : selected === "link"
-                            ? "Open link room"
-                            : "Create cinema room"}
+                          : "Create cinema room"}
                       </CinemaButton>
                     </div>
                   </div>
@@ -588,11 +591,11 @@ export function CreatePartyView({
                   </span>
                   <CinemaButton
                     onClick={prepare}
-                    disabled={!hasSelection}
-                    icon={ArrowRight}
+                    disabled={!hasSelection || isCreating}
+                    icon={isCreating ? Loader2 : ArrowRight}
                     data-testid="prepare-cinema-btn"
                   >
-                    {selected === "link" ? "Prepare link" : "Prepare Cinema"}
+                    {selected === "link" ? (isCreating ? "Checking video…" : "Check & create room") : "Prepare Cinema"}
                   </CinemaButton>
                 </div>
               )}

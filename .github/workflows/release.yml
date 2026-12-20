@@ -211,6 +211,21 @@ jobs:
             fi
           done
 
+      # P1 exercises the actual bundled decoder and QUIC with only owned
+      # loopback HTTP origins. Preserve the full run here when the standard CI
+      # checkout has no native artifact, and fail if a filter matches nothing.
+      - name: Verify direct-video playback with the bundled runtime (macOS)
+        if: runner.os == 'macOS'
+        working-directory: src-tauri
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture="$(pwd)/../target/tmp/p1-release/owned-640x480.mp4"
+          mkdir -p "$(dirname "$fixture")"
+          ../scripts/make-test-media-macos.sh 12 "$fixture" --width 640 --height 480 --with-audio
+          MP_RENDITION_SOURCE="$fixture" cargo test --lib p1_ -- --test-threads=1 | tee ../target/p1-direct-runtime.log
+          grep -Eq '^test result: ok\. 5 passed; 0 failed; 0 ignored;' ../target/p1-direct-runtime.log
+
       # two_person_acceptance's s13 drives two production MpvPlayers against the
       # bundled runtime and committed audio/subtitle fixtures. The plain CI job
       # has no runtime and skips it explicitly; here it must run for real. Assert

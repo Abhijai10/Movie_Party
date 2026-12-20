@@ -10,7 +10,7 @@ import {
 } from "../backend/appRuntime";
 import { CinemaButton } from "../components/mp/CinemaButton";
 import { shareableAddress } from "./genericOpening";
-import { websiteSupportLabel } from "./genericMediaLabel";
+import { VideoLinkForm } from "../components/mp/VideoLinkForm";
 
 /**
  * M18A: the guest's own view of the source the host published.
@@ -32,22 +32,19 @@ export function GenericSourcePanel({
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [local, setLocal] = useState("");
   if (snapshot.provider.mode !== "GENERIC_LINK") return null;
 
   const media = snapshot.provider.genericMedia ?? null;
   const source = media?.source ?? null;
   const negotiation = media?.negotiation ?? null;
   const shareable = shareableAddress(source);
-  const websiteCopy = websiteSupportLabel(media?.website);
 
   if (!source) {
     return isHost ? (
       <section aria-label="Shared page" className="space-y-2 text-sm mp-text-secondary">
         <p className="text-[11px] tracking-[0.28em] uppercase mp-text-muted">Shared page</p>
         <p>
-          Nothing is shared yet. Choose this page&apos;s player below and Movie Party will describe
-          it for the other participant — the origin, the title and a fingerprint of what is playing.
+          Choose a player below to share its site, title and fingerprint.
         </p>
       </section>
     ) : null;
@@ -74,15 +71,13 @@ export function GenericSourcePanel({
       <section aria-label="Shared page" className="space-y-2 text-sm mp-text-secondary">
         <p className="text-[11px] tracking-[0.28em] uppercase mp-text-muted">Shared page</p>
         <p role="status">
-          {source.destination.host} is described for this room — {evidenceLine(source)}. Editing
-          generation {source.generation}.
+          {source.destination.host} · {evidenceLine(source)} · revision {source.generation}
         </p>
         {source.manualSync && (
           <p className="mp-text-secondary">
-            This player cannot be fully driven, so the room runs in limited synchronization.
+            This player supports limited synchronization.
           </p>
         )}
-        {websiteCopy && <p className="mp-text-secondary">{websiteCopy}</p>}
         <CinemaButton
           variant="ghost"
           className="px-6 py-2 text-xs"
@@ -108,12 +103,10 @@ export function GenericSourcePanel({
         {source.title ? ` · ${source.title}` : ""}
       </p>
 
-      {websiteCopy && <p className="mp-text-secondary">{websiteCopy}</p>}
-
       <Verdict negotiation={negotiation} source={source} />
 
       {negotiation?.needsReinspection && negotiation.phase !== "offered" && (
-        <p className="mp-text-secondary">The page changed. Checking it again before anything is driven.</p>
+        <p className="mp-text-secondary">The page changed. Checking it again.</p>
       )}
 
       {negotiation?.phase === "offered" && (
@@ -121,9 +114,7 @@ export function GenericSourcePanel({
           {shareable ? (
             <>
               <p className="mp-text-secondary">
-                The other participant shared this page&apos;s address. Movie Party opens it in your
-                browser only when you press the button below, and a shared address never carries a
-                sign-in, a token or a query.
+                Open explicitly in your browser. The address has no sign-in or query.
               </p>
               <p className="break-all text-xs mp-text-muted">{shareable}</p>
               <CinemaButton
@@ -139,49 +130,11 @@ export function GenericSourcePanel({
             </>
           ) : (
             <p className="mp-text-secondary">
-              The other participant&apos;s link cannot be shared safely — it is signed, private to
-              their session, or on their own network. Open the same movie yourself and use the page
-              you have; Movie Party never receives your sign-in or a link containing one.
+              Open the same movie using your own address.
             </p>
           )}
-          <p className="mp-text-secondary">
-            {shareable
-              ? "Or use a page you already have open."
-              : "Use the address you have on this device, or the page already open in your browser."}
-          </p>
-          <form
-            className="flex flex-wrap items-center gap-2"
-            onSubmit={(event) => {
-              event.preventDefault();
-              if (!local.trim()) return;
-              void run(() => openGenericSourceLocally(local.trim()));
-            }}
-          >
-            <label className="flex-1 text-xs mp-text-secondary" htmlFor="generic-local-address">
-              Address on this device
-              <input
-                id="generic-local-address"
-                className="mt-1 w-full rounded border mp-border-border mp-bg-surface px-3 py-2 text-sm mp-text-fg"
-                value={local}
-                onChange={(event) => {
-                  setLocal(event.target.value);
-                }}
-                placeholder="https://…"
-                autoComplete="off"
-                spellCheck={false}
-              />
-            </label>
-            <CinemaButton
-              variant={shareable ? "ghost" : "primary"}
-              className="px-6 py-2 text-xs"
-              disabled={busy || local.trim().length === 0}
-              onClick={() =>
-                void run(() => openGenericSourceLocally(local.trim()))
-              }
-            >
-              {busy ? "Opening…" : "Open this address"}
-            </CinemaButton>
-          </form>
+          <VideoLinkForm busy={busy} label="Address on this device" button={busy ? "Opening…" : "Open this address"}
+            onLink={(url) => void run(() => openGenericSourceLocally(url))} />
           <CinemaButton
             variant="ghost"
             className="px-6 py-2 text-xs"
@@ -193,8 +146,7 @@ export function GenericSourcePanel({
             {busy ? "Checking the page…" : "Use the page I have open"}
           </CinemaButton>
           <p className="text-xs mp-text-muted">
-            An address you type stays on this device: it is never stored, sent to the other
-            participant or included in the shared description.
+            Your address stays on this device. It is not stored or shared.
           </p>
         </>
       )}
@@ -247,69 +199,27 @@ function Verdict({
   source: NonNullable<AppSnapshot["provider"]["genericMedia"]>["source"];
 }) {
   if (!negotiation) {
-    return <p role="status">Waiting for the other participant to choose a player.</p>;
+    return <p role="status">Waiting for the host’s player.</p>;
   }
-  const timeline =
-    negotiation.timeline && typeof negotiation.timeline === "object"
-      ? `Durations differ by ${String(
-          Math.round(
-            Math.abs(
-              negotiation.timeline.differs.hostMs - negotiation.timeline.differs.guestMs,
-            ) / 1000,
-          ),
-        )}s.`
-      : null;
-
-  switch (negotiation.compatibility) {
-    case "verified":
-      return negotiation.automatic === "full" ? (
-        <p role="status" className="mp-text-success">
-          Verified — this page is the same source, so play, pause and seeking stay together.
-        </p>
-      ) : (
-        <p role="status">
-          Verified — same source, but {timeline ?? "the timelines do not line up exactly"}. The room
-          keeps a limited, labeled synchronization.
-        </p>
-      );
-    case "metadataMatchNeedsConfirmation":
-      return (
-        <p role="status">
-          Likely the same movie, but {source?.fingerprint ? "the page gives no stable identifier" : "this site exposes no stable identifier"}.
-          Duration is not proof on its own{source?.durationMs ? ` (${String(Math.round(source.durationMs / 60000))} min both sides)` : ""}, so
-          confirm only if you are looking at the same film.
-        </p>
-      );
-    case "mismatch":
-      return (
-        <p role="alert" className="mp-text-warning">
-          Different content. These two pages are not showing the same movie, and Movie Party will not
-          pretend otherwise — no confirmation can turn this into a match.
-        </p>
-      );
-    case "liveUnseekable":
-      return (
-        <p role="status">
-          Live or unseekable source. Playback can be started together, but there is nothing to seek
-          to, so synchronization is manual.
-        </p>
-      );
-    case "missingPlayer":
-      return (
-        <p role="status">
-          No player found on your page. Some sites only create one after a click, or draw it on a
-          canvas Movie Party cannot inspect.
-        </p>
-      );
-    case "unsupportedControl":
-      return (
-        <p role="status">
-          The player is there but cannot be controlled automatically. Playback stays manual.
-        </p>
-      );
-    default:
-      return <p role="status">{negotiation.message ?? "Comparing this page with the shared source."}</p>;
-  }
+  const delta = typeof negotiation.timeline === "object" && negotiation.timeline
+    ? Math.round(Math.abs(negotiation.timeline.differs.hostMs - negotiation.timeline.differs.guestMs) / 1000)
+    : null;
+  const full = negotiation.compatibility === "verified" && negotiation.automatic === "full";
+  const mismatch = negotiation.compatibility === "mismatch";
+  const copy = {
+    verified: full ? "Same source: play, pause and seek stay together."
+      : "Same source, limited sync" + (delta == null ? "." : ` · ${String(delta)}s difference.`),
+    metadataMatchNeedsConfirmation: source?.durationMs
+      ? `Likely the same film (${String(Math.round(source.durationMs / 60000))} min), but duration is not proof. Confirm only if it matches.`
+      : "Likely the same film, but no stable identifier. Confirm only if it matches.",
+    mismatch: "The pages are showing different media.",
+    liveUnseekable: "Live or unseekable. Synchronization stays manual.",
+    missingPlayer: "No player found. Start the video on your page and check again.",
+    unsupportedControl: "The player does not support automatic controls.",
+  };
+  return <p role={mismatch ? "alert" : "status"} className={mismatch ? "mp-text-warning" : full ? "mp-text-success" : undefined}>
+    {negotiation.compatibility ? copy[negotiation.compatibility] : negotiation.message ?? "Comparing the pages."}
+  </p>;
 }
 
 function evidenceLine(source: NonNullable<AppSnapshot["provider"]["genericMedia"]>["source"]): string {

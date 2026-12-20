@@ -181,7 +181,8 @@ function AppShellContent({
   const [createError, setCreateError] = useState<string | null>(null);
   // M9A: the home starter that opened this screen preselects the source, so
   // "Watch a local movie" lands with Local already chosen (null = no default).
-  const [createSourceDefault, setCreateSourceDefault] = useState<"local" | "stream" | null>(null);
+  const [createSourceDefault, setCreateSourceDefault] = useState<"local" | "stream" | "link" | null>(null);
+  const [directResumeId, setDirectResumeId] = useState<string | null>(null);
   const [providerResume, setProviderResume] = useState<ProviderResume | null>(null);
   const [joinError, setJoinError] = useState<string | null>(null);
   const [joinFailureCode, setJoinFailureCode] = useState<string | null>(null);
@@ -482,6 +483,15 @@ function AppShellContent({
   const resumeCandidate = useCallback(
     (candidate: ResumeView) => {
       if (!candidate.canResume || resumingSessionId) return;
+      if (candidate.sourceKind === "directVideo" || candidate.sourceKind === "link") {
+        setCreateError(null);
+        setDevScreen(null);
+        setProviderResume(null);
+        setDirectResumeId(candidate.sourceKind === "directVideo" ? candidate.sessionId : null);
+        setCreateSourceDefault("link");
+        setLocalScreen("CREATE_PARTY");
+        return;
+      }
       setResumingSessionId(candidate.sessionId);
       if (candidate.sourceKind === "provider" || candidate.sourceKind === "companion") {
         const intent = createFlow.current.begin();
@@ -502,13 +512,13 @@ function AppShellContent({
       }
       const source: PartyCreationSource | null = candidate.sourceKind === "localFile" && candidate.mediaId
         ? { source: "local", mediaPath: candidate.mediaId, startPositionMs: candidate.positionMs }
-        : candidate.sourceLabel ? { source: "link", url: candidate.sourceLabel } : null;
+        : null;
       if (!source) {
         setCommandError("No saved source.");
         setResumingSessionId(null);
         return;
       }
-      setCreateSourceDefault(source.source === "local" ? "local" : null);
+      setCreateSourceDefault("local");
       setLocalScreen("CREATE_PARTY");
       void runOwnedCreate(source).finally(() => {
         setResumingSessionId((current) => current === candidate.sessionId ? null : current);
@@ -645,6 +655,7 @@ function AppShellContent({
     setCallTileSession(createCallTileSessionState());
     setCreateSourceDefault(source ?? null);
     setProviderResume(null);
+    setDirectResumeId(null);
     setLocalScreen("CREATE_PARTY");
   };
 
@@ -870,7 +881,7 @@ function AppShellContent({
       return Promise.resolve(false);
     }
     return runOwnedCreate(request.source === "local" ? { source: "local", mediaPath: source }
-      : request.source === "link" ? { source: "link", url: source }
+      : request.source === "link" ? { source: "link", url: source, resumeId: request.resumeId }
       : { source: "provider", providerId: request.providerId, url: source, selectionKey: request.selectionKey, resumeId: request.resumeId });
   };
 
@@ -1335,6 +1346,7 @@ function AppShellContent({
         error={createError ?? snapshot.error}
         initialSource={createSourceDefault ?? undefined}
         providerResume={providerResume}
+        directResumeId={directResumeId}
         providerCapabilities={providerCapabilities}
         onBack={goHome}
         onCreateParty={createParty}
@@ -1501,6 +1513,7 @@ function createRoomErrorMessage(error: unknown): string {
   const providerMessage = providerSessionErrorMessage(error);
   if (providerMessage) return providerMessage;
   if (error instanceof BackendCommandError) {
+    if (error.code.startsWith("MP-DIRECT-")) return commandErrorMessage(error, fallback);
     if (error.code === "MP-NET-TS-001")
       return "Install Tailscale before creating a private cinema.";
     if (error.code === "MP-NET-TS-002")
@@ -1531,6 +1544,7 @@ function createRoomErrorMessage(error: unknown): string {
 
 function joinFailureMessage(error: unknown): string {
   if (error instanceof BackendCommandError) {
+    if (error.message.includes("DIRECT_VIDEO_UPDATE_REQUIRED")) return "Update Movie Party to join this video link room.";
     if (error.code === "MP-ROOM-001") {
       return "That invite is invalid, expired, or incomplete. Ask the host to copy a fresh invite.";
     }

@@ -1,7 +1,7 @@
 type BufferingOverlayProps = {
   bufferingParticipant: string | null;
   peerName: string;
-  percent: number;
+  percent?: number;
   strictSyncPaused: boolean;
 };
 
@@ -19,9 +19,7 @@ export function BufferingOverlay({
     <section className="buffer-overlay" aria-live="polite">
       <h1>Paused to keep you together</h1>
       <p>{bufferingParticipant ?? peerName} is buffering</p>
-      <div className="meter">
-        <span style={{ width: `${String(percent)}%` }} />
-      </div>
+      {percent != null && <div className="meter"><span style={{ width: `${String(percent)}%` }} /></div>}
       <small>Camera and chat are still available.</small>
     </section>
   );

@@ -61,3 +61,8 @@ adapters, implement P1–P3, or close the automatic-managed-browser product
 gap. Preserve supported official/authorized routes and require explicit
 fallback as described in the [P08 decision](../../P08_REVISED_MASTER_REPORT.md).
 Do not promise provider or OS/device acceptance from mocked observations.
+
+P1 subsequently adds an independent, verified progressive MP4 source to the
+same native adapter and coordinator. Its restricted input, measurements,
+refused modes, and remaining gates are in the
+[P1 direct video report](../../P1_DIRECT_VIDEO_REPORT.md).

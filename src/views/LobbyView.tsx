@@ -1,3 +1,4 @@
+import { DirectVideoLink } from "../components/mp/DirectVideoLink";
 import { idleRoomCall, type RoomCall } from "../call/useRoomCall";
 import { YoutubeSlot, YoutubePanel } from "../youtube/YoutubePanel";
 import { ProviderRoomStatus } from "../providers/ProviderRoomStatus";
@@ -82,11 +83,12 @@ export function LobbyView({
   // A direct link has no title of its own: the headline shows the site, not a
   // 44px wall of unbroken URL (address details are opt-in below).
   const title =
+    (snapshot.privacyMode && snapshot.directVideo ? "Video link" : snapshot.directVideo?.title) ??
     snapshot.media?.filename ??
     snapshot.providerContent?.selection?.title ??
     (snapshot.provider.url ? linkLabel(snapshot.provider.url) : "A Private Cinema");
   const source =
-    snapshot.media != null
+    snapshot.directVideo ? "Video link" : snapshot.media != null
       ? "Local file"
       : snapshot.provider.providerId != null
         ? "Streaming provider"
@@ -102,7 +104,7 @@ export function LobbyView({
   const everyoneReady =
     snapshot.participants.length > 0 &&
     snapshot.participants.every((participant) => participant.mediaReady) &&
-    (snapshot.media != null || snapshot.provider.url != null) &&
+    (snapshot.media != null || snapshot.provider.url != null || snapshot.directVideo?.ready === true) &&
     snapshot.network.connected;
 
   const sendLobbyMessage = (event: SyntheticEvent<HTMLFormElement>) => {
@@ -308,6 +310,8 @@ export function LobbyView({
             onSetUplink={isHost ? handleSetUplink : undefined}
           />
 
+          {snapshot.directVideo && !snapshot.directVideo.ready && !snapshot.privacyMode &&
+            <DirectVideoLink room={snapshot.directVideo} onSnapshot={onSnapshot} />}
           <YoutubePanel snapshot={snapshot} onSnapshot={onSnapshot} />
           {!snapshot.youtube?.enabled && (
             <ProviderRoomStatus snapshot={snapshot} onSnapshot={onSnapshot} />
@@ -373,6 +377,7 @@ export function LobbyView({
                 variant="ghost"
                 className="lobby-ready-action"
                 onClick={onCinema}
+                disabled={snapshot.directVideo?.ready === false}
                 data-testid="lobby-preview-btn"
               >
                 Preview
@@ -380,6 +385,7 @@ export function LobbyView({
               <CinemaButton
                 className="lobby-ready-action"
                 onClick={onReady}
+                disabled={snapshot.directVideo?.ready === false}
                 icon={ArrowRight}
                 data-testid="lobby-continue-btn"
               >

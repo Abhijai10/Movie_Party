@@ -1,3 +1,4 @@
+use crate::media::direct::{DirectIdentity, DIRECT_VERSION};
 use crate::providers::selection::{
     ProviderRoomAuthority, ProviderRoomDescriptor, ProviderSelection, SelectionAck,
     SELECTION_VERSION,
@@ -151,6 +152,8 @@ pub struct HelloPayload {
     pub public_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_selection_version: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_video_version: Option<u16>,
 }
 
 impl HelloPayload {
@@ -165,6 +168,7 @@ impl HelloPayload {
             protocol_minor: crate::PROTOCOL_MINOR,
             public_key: identity.public_key_base64(),
             provider_selection_version: Some(SELECTION_VERSION),
+            direct_video_version: Some(DIRECT_VERSION),
         }
     }
 }
@@ -185,6 +189,8 @@ pub struct AuthAccept {
     pub host_device_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_room: Option<ProviderRoomDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_video: Option<DirectIdentity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,6 +240,8 @@ pub enum ClientRequest {
         sender: String,
         ready: bool,
         buffer_ahead_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direct_video: Option<DirectIdentity>,
     },
     BufferStatus {
         seq: u64,
@@ -829,6 +837,7 @@ pub struct PreparedRenditionMedia {
 pub type RenditionMediaHandle = std::sync::Arc<std::sync::Mutex<Option<PreparedRenditionMedia>>>;
 
 pub struct QuicServer {
+    direct_video: Option<DirectIdentity>,
     provider_room: Arc<Mutex<ProviderRoomAuthority>>,
     endpoint: Endpoint,
     certificate: CertificateDer<'static>,
@@ -958,6 +967,7 @@ impl QuicServer {
             live_connections: Arc::new(AtomicUsize::new(0)),
             max_connections: MAX_CONCURRENT_CONNECTIONS,
             auth_deadline: AUTH_DEADLINE,
+            direct_video: None,
             provider_room: std::sync::Arc::new(std::sync::Mutex::new(
                 crate::providers::selection::ProviderRoomAuthority::default(),
             )),
@@ -1075,6 +1085,11 @@ impl QuicServer {
         self
     }
 
+    pub fn with_direct_video(mut self, identity: Option<DirectIdentity>) -> Self {
+        self.direct_video = identity;
+        self
+    }
+
     pub fn certificate(&self) -> &rustls::pki_types::CertificateDer<'static> {
         &self.certificate
     }
@@ -1111,6 +1126,7 @@ impl QuicServer {
                 invite_expires_at_ms: self.invite_expires_at_ms,
                 peers: self.peers.clone(),
                 live: self.live.clone(),
+                direct_video: self.direct_video.clone(),
                 provider_room: self.provider_room.clone(),
                 recent_guest_chat: recent_guest_chat.clone(),
             };
@@ -1375,6 +1391,7 @@ impl Drop for AuthenticatedPeerGuard {
 /// drift apart as separate arguments threaded through the request handlers.
 #[derive(Debug, Clone)]
 struct HostAuthorization {
+    direct_video: Option<DirectIdentity>,
     provider_room: Arc<Mutex<ProviderRoomAuthority>>,
     recent_guest_chat: Arc<Mutex<crate::chat::RecentRoomChat>>,
     /// The host's own device id. A guest may never claim it: host-authored
@@ -1398,6 +1415,7 @@ impl HostAuthorization {
         Self {
             host_device_id: host_device_id.to_owned(),
             recent_guest_chat: Default::default(),
+            direct_video: None,
             invite_expires_at_ms: None,
             peers: AuthenticatedPeers::default(),
             live: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
@@ -1753,11 +1771,21 @@ impl QuicClient {
         ready: bool,
         buffer_ahead_ms: u64,
     ) -> Result<ServerResponse, QuicError> {
+        self.send_media_ready(ready, buffer_ahead_ms, None).await
+    }
+
+    pub async fn send_media_ready(
+        &self,
+        ready: bool,
+        buffer_ahead_ms: u64,
+        direct_video: Option<DirectIdentity>,
+    ) -> Result<ServerResponse, QuicError> {
         self.send_control(ClientRequest::ReadyState {
             seq: self.next_seq(),
             sender: self.identity.device_id.clone(),
             ready,
             buffer_ahead_ms,
+            direct_video,
         })
         .await
     }
@@ -2410,6 +2438,8 @@ struct ConnectionSession {
     authenticated_device_id: Option<String>,
     authenticated_display_name: Option<String>,
     sequence_tracker: SequenceTracker,
+    direct_video_ready_seq: u64,
+    direct_video_ready: bool,
     guest_clock_offset_to_host_us: i64,
     guest_clock_rtt_p95_us: u64,
     guest_clock_sample_count: u64,
@@ -2580,6 +2610,7 @@ async fn handle_request(
                                 room.guest_ack = None;
                                 accept.provider_room = (peer_version == Some(SELECTION_VERSION))
                                     .then(|| room.descriptor.clone());
+                                accept.direct_video = authorization.direct_video.clone();
                             }
 
                             if let Some(ref cb) = event_callback {
@@ -2721,9 +2752,28 @@ async fn handle_request(
             sender,
             ready,
             buffer_ahead_ms,
+            direct_video,
         } => match validate_authenticated_sequence(&session, &sender, seq) {
             Ok(()) => {
-                let ready = ready && {
+                let mut direct_guard = None;
+                let (matches_direct, current) = if let Some(expected) = &authorization.direct_video
+                {
+                    let mut connection = lock_session(&session);
+                    let current = seq > connection.direct_video_ready_seq;
+                    if current {
+                        connection.direct_video_ready_seq = seq;
+                        connection.direct_video_ready = ready
+                            && direct_video
+                                .as_ref()
+                                .is_some_and(|actual| expected.matches(actual));
+                    }
+                    let matched = (current && connection.direct_video_ready, current);
+                    direct_guard = Some(connection);
+                    matched
+                } else {
+                    (true, true)
+                };
+                let ready = ready && matches_direct && {
                     let room = authorization
                         .provider_room
                         .lock()
@@ -2736,7 +2786,7 @@ async fn handle_request(
                 // once BOTH participants are ready — enters READY_CHECK so
                 // both sides can see the consensus. PLAYING only ever arrives
                 // via a committed play operation.
-                if let Some(ref coord) = coordinator {
+                if let Some(coord) = coordinator.as_ref().filter(|_| current) {
                     if let Ok(mut guard) = coord.lock() {
                         if ready {
                             guard.guest_ready(crate::sync::consensus::ParticipantReadiness::ready(
@@ -2750,7 +2800,7 @@ async fn handle_request(
                         guard.update_readiness_consensus(5_000);
                     }
                 }
-                if let Some(ref cb) = event_callback {
+                if let Some(cb) = event_callback.as_ref().filter(|_| current) {
                     cb(QuicHostEvent::GuestReadyState {
                         broadcaster_device_id: sender,
                         coordinator_play_state: coordinator
@@ -2762,6 +2812,7 @@ async fn handle_request(
                         coordinator_buffer_ahead_ms: buffer_ahead_ms,
                     });
                 }
+                drop(direct_guard);
                 ServerResponse::ReadyAck { ready }
             }
             Err(code) => ServerResponse::AuthReject { code },
@@ -2775,7 +2826,7 @@ async fn handle_request(
             buffer_ahead_ms,
         } => match validate_authenticated_sequence(&session, &sender, seq) {
             Ok(()) => {
-                let ready = ready && {
+                let ready = ready && direct_connection_ready(&authorization, &session) && {
                     let room = authorization
                         .provider_room
                         .lock()
@@ -2827,7 +2878,7 @@ async fn handle_request(
             buffer_ahead_ms,
         } => match validate_authenticated_sequence(&session, &sender, seq) {
             Ok(()) => {
-                let ready = ready && {
+                let ready = ready && direct_connection_ready(&authorization, &session) && {
                     let room = authorization
                         .provider_room
                         .lock()
@@ -3098,10 +3149,11 @@ async fn handle_request(
             parameters,
         } => match validate_authenticated_sequence(&session, &sender, seq) {
             Ok(()) => {
-                let granted = shared_controls
-                    .as_ref()
-                    .map(|flag| flag.load(Ordering::SeqCst))
-                    .unwrap_or(false);
+                let granted = direct_connection_ready(&authorization, &session)
+                    && shared_controls
+                        .as_ref()
+                        .map(|flag| flag.load(Ordering::SeqCst))
+                        .unwrap_or(false);
                 if granted {
                     // GRANT means "host will consider it": the host AppRuntime
                     // performs the normal authoritative PREPARE/READY/COMMIT
@@ -3377,6 +3429,13 @@ fn lock_session(
     }
 }
 
+fn direct_connection_ready(
+    authorization: &HostAuthorization,
+    session: &Arc<Mutex<ConnectionSession>>,
+) -> bool {
+    authorization.direct_video.is_none() || lock_session(session).direct_video_ready
+}
+
 fn validate_handshake(
     credentials: &RoomCredentials,
     replay_guard: &AuthReplayGuard,
@@ -3397,6 +3456,11 @@ fn validate_handshake(
         };
     }
 
+    if authorization.direct_video.is_some() && hello.direct_video_version != Some(DIRECT_VERSION) {
+        return ServerResponse::AuthReject {
+            code: "DIRECT_VIDEO_UPDATE_REQUIRED".to_string(),
+        };
+    }
     if !is_uuid_v7(&hello.device_id) {
         return ServerResponse::AuthReject {
             code: "INVALID_DEVICE_ID".to_string(),
@@ -3511,6 +3575,7 @@ fn validate_handshake(
         host_display_name,
         host_device_id: authorization.host_device_id.clone(),
         provider_room: None,
+        direct_video: None,
     })
 }
 
@@ -4913,6 +4978,7 @@ mod tests {
             sender: client.identity.device_id.clone(),
             ready: true,
             buffer_ahead_ms: 1_000,
+            direct_video: None,
         };
 
         // Sequence zero is never valid (§64: starts at 1).
@@ -5046,6 +5112,7 @@ mod tests {
                 sender: sender.clone(),
                 ready: true,
                 buffer_ahead_ms: 5_000,
+                direct_video: None,
             })
             .await
             .expect("ReadyState seq=100 response");
@@ -5378,6 +5445,7 @@ mod tests {
                 invite_expires_at_ms: expires_at_ms,
                 peers: super::AuthenticatedPeers::default(),
                 live: std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
+                direct_video: None,
                 provider_room: std::sync::Arc::new(std::sync::Mutex::new(
                     crate::providers::selection::ProviderRoomAuthority::default(),
                 )),

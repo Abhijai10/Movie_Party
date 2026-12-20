@@ -1,3 +1,4 @@
+import { DirectVideoLink } from "../components/mp/DirectVideoLink";
 import { formatMs } from "../playback/formatMs";
 import { YoutubeSlot, YoutubePanel } from "../youtube/YoutubePanel";
 import { useCallback, useEffect, useMemo, useRef, useState, type SyntheticEvent } from "react";
@@ -143,8 +144,8 @@ export function CinemaView({
   const { camera: localCameraEnabled, mic: localMicrophoneEnabled,
     peers: callPeers, localStream: callLocalStream } = call;
   const callMode = snapshot.call.mode;
-  const movieTitle = snapshot.media?.filename ?? snapshot.provider.url ?? "Movie";
-  const localMediaId = snapshot.media?.mediaId;
+  const movieTitle = snapshot.directVideo ? (isPrivacyMode ? "Video link" : snapshot.directVideo.title) : (snapshot.media?.filename ?? snapshot.provider.url ?? "Movie");
+  const localMediaId = snapshot.media?.mediaId ?? snapshot.directVideo?.mediaId;
   const playerHasFailed = snapshot.player.state === "PLAYER_ERROR";
   const playerIsPreparing =
     playerHasFailed ||
@@ -471,7 +472,7 @@ export function CinemaView({
       // an action it would refuse. The dock's own `disabled` attribute is
       // what stops the handler firing; the `playbackToggleAction` guard
       // above is the second line of defence.
-      playbackDisabled={!playbackControlsEnabled(snapshot.sync.roomState)}
+      playbackDisabled={snapshot.directVideo?.ready === false || !playbackControlsEnabled(snapshot.sync.roomState)}
       currentMs={snapshot.player.positionMs}
       durationMs={snapshot.player.durationMs}
       onSeekRelative={(deltaMs) => {
@@ -615,7 +616,9 @@ export function CinemaView({
               </span>
               <h1>{movieTitle}</h1>
               {playerHasFailed ? (
-                <p>The local player reported an error. Playback is paused for the room.</p>
+                snapshot.directVideo && !isPrivacyMode
+                  ? <DirectVideoLink room={snapshot.directVideo} onSnapshot={onSnapshot} />
+                  : <p>The local player reported an error. Playback is paused for the room.</p>
               ) : playerIsPreparing ? (
                 <p>Setting up the local player and synchronizing the room.</p>
               ) : null}
@@ -722,11 +725,11 @@ export function CinemaView({
             but `bufferingParticipant` is a second, independent input that can
             still be set as the credits roll — so the flag alone was not
             enough to keep this overlay off the end of the movie. */}
-        {showBufferingOverlay ? (
+        {showBufferingOverlay && !(snapshot.directVideo && playerHasFailed) ? (
           <BufferingOverlay
             bufferingParticipant={snapshot.buffer.bufferingParticipant}
             peerName={peerName}
-            percent={snapshot.buffer.percent}
+            percent={snapshot.directVideo ? undefined : snapshot.buffer.percent}
             strictSyncPaused={snapshot.sync.strictSyncPaused}
           />
         ) : null}

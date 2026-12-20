@@ -136,7 +136,10 @@ describe("generic page playback surface (M6A)", () => {
     const chooser = code(readFileSync("src/providers/GenericMediaChooser.tsx", "utf8"));
     const panel = code(readFileSync("src/providers/GenericSourcePanel.tsx", "utf8"));
     expect(chooser).toContain("websiteSupportLabel(media?.website)");
-    expect(panel).toContain("websiteSupportLabel(media?.website)");
+    // Lobby already renders this supported/limited label from the chooser.
+    // The adjacent source actions must not repeat the same status.
+    expect(code(readFileSync("src/views/LobbyView.tsx", "utf8"))).toContain("<GenericMediaChooser snapshot={snapshot}");
+    expect(panel).not.toContain("websiteSupportLabel(media?.website)");
     expect(readFileSync("src/views/CreatePartyView.tsx", "utf8")).not.toContain(
       "HLS (.m3u8) and MP4 preferred",
     );

@@ -54,7 +54,7 @@ export function ReadyCheckView({
 
   const everyoneReady =
     snapshot.participants.every((participant) => participant.mediaReady) &&
-    (snapshot.media != null || snapshot.provider.url != null) &&
+    (snapshot.media != null || snapshot.provider.url != null || snapshot.directVideo?.ready === true) &&
     snapshot.network.connected &&
     snapshot.room.strictSync;
 

@@ -15,6 +15,13 @@ use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::path::Path;
 use std::ptr;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::{Duration, Instant};
+
+use crate::media::direct::{DirectError, DirectMedia};
 
 use super::tracks::{assemble_tracks, external_subtitle_flags, RawTrack};
 use super::{
@@ -24,6 +31,103 @@ use super::{
 
 type MpvHandle = *mut c_void;
 type MpvEvent = *const c_void;
+const DIRECT_PROTOCOL: &CStr = c"moviepartydirect";
+const DIRECT_RESOURCE: &CStr = c"moviepartydirect://movie";
+const MPV_ERROR_LOADING_FAILED: c_int = -13;
+
+type StreamOpen = unsafe extern "C" fn(*mut c_void, *mut c_char, *mut StreamCallbacks) -> c_int;
+#[repr(C)]
+struct StreamCallbacks {
+    cookie: *mut c_void,
+    read: Option<unsafe extern "C" fn(*mut c_void, *mut c_char, u64) -> i64>,
+    seek: Option<unsafe extern "C" fn(*mut c_void, i64) -> i64>,
+    size: Option<unsafe extern "C" fn(*mut c_void) -> i64>,
+    close: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+// libmpv before 1.106 has only the stable prefix above.
+#[repr(C)]
+struct CancellableStreamCallbacks {
+    base: StreamCallbacks,
+    cancel: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+struct DirectRegistration {
+    source: Arc<DirectMedia>,
+    cancellable: bool,
+}
+struct DirectCursor {
+    source: Arc<DirectMedia>,
+    offset: u64, // only accessed by the serial mpv demux callbacks
+    cancelled: AtomicBool,
+}
+unsafe extern "C" fn direct_open(
+    data: *mut c_void,
+    uri: *mut c_char,
+    info: *mut StreamCallbacks,
+) -> c_int {
+    if CStr::from_ptr(uri) != DIRECT_RESOURCE {
+        return MPV_ERROR_LOADING_FAILED;
+    }
+    let registration = &*(data.cast::<DirectRegistration>());
+    let cursor = Box::new(DirectCursor {
+        source: registration.source.clone(),
+        offset: 0,
+        cancelled: AtomicBool::new(false),
+    });
+    info.write(StreamCallbacks {
+        cookie: Box::into_raw(cursor).cast(),
+        read: Some(direct_read),
+        seek: Some(direct_seek),
+        size: Some(direct_size),
+        close: Some(direct_close),
+    });
+    if registration.cancellable {
+        ptr::addr_of_mut!((*info.cast::<CancellableStreamCallbacks>()).cancel)
+            .write(Some(direct_cancel));
+    }
+    0
+}
+
+unsafe extern "C" fn direct_read(cookie: *mut c_void, out: *mut c_char, max: u64) -> i64 {
+    // The cancel callback accesses only the atomic flag. Do not take an
+    // exclusive reference to the entire cursor on the demux thread.
+    let cursor = cookie.cast::<DirectCursor>();
+    let cancelled = &*ptr::addr_of!((*cursor).cancelled);
+    if cancelled.load(Ordering::Relaxed) {
+        return -1;
+    }
+    let source = &*ptr::addr_of!((*cursor).source);
+    let offset = &mut *ptr::addr_of_mut!((*cursor).offset);
+    let buffer = std::slice::from_raw_parts_mut(out.cast::<u8>(), max.min(1024 * 1024) as usize);
+    match source.read(*offset, buffer, cancelled) {
+        Ok(count) => {
+            *offset += count as u64;
+            count as i64
+        }
+        Err(_) => -1,
+    }
+}
+unsafe extern "C" fn direct_seek(cookie: *mut c_void, position: i64) -> i64 {
+    let cursor = cookie.cast::<DirectCursor>();
+    if position < 0
+        || position as u64 > (*cursor).source.length()
+        || (*cursor).cancelled.load(Ordering::Relaxed)
+    {
+        return -1;
+    }
+    (*cursor).offset = position as u64;
+    position
+}
+unsafe extern "C" fn direct_size(cookie: *mut c_void) -> i64 {
+    (*cookie.cast::<DirectCursor>()).source.length() as i64
+}
+unsafe extern "C" fn direct_cancel(cookie: *mut c_void) {
+    (*cookie.cast::<DirectCursor>())
+        .cancelled
+        .store(true, Ordering::Relaxed);
+}
+unsafe extern "C" fn direct_close(cookie: *mut c_void) {
+    drop(Box::from_raw(cookie.cast::<DirectCursor>()));
+}
 
 #[derive(Clone, Copy)]
 struct MpvFns {
@@ -253,10 +357,21 @@ unsafe fn mpv_result(result: c_int, fns: &MpvFns, fallback: &str) -> Result<(), 
     Err(PlayerError::PlaybackError { message })
 }
 
+fn direct_player_error(error: PlayerError) -> DirectError {
+    // This helper only wraps static setup failures; never report curl
+    // stderr or a private remote input from the decoder.
+    tracing::debug!(%error, "native direct media setup did not complete");
+    #[cfg(test)]
+    eprintln!("P1 native setup: {error}");
+    DirectError::Unsupported
+}
+
 pub struct MpvPlayer {
     handle: Option<MpvHandle>,
     fns: Option<MpvFns>,
     loaded_path: Option<std::path::PathBuf>,
+    direct: Option<Box<DirectRegistration>>,
+    first_direct_frame: bool,
     snapshot: PlayerSnapshot,
     surface_handle: Option<usize>,
     unavailable: bool,
@@ -273,6 +388,8 @@ impl MpvPlayer {
             handle: None,
             fns: None,
             loaded_path: None,
+            direct: None,
+            first_direct_frame: false,
             snapshot: PlayerSnapshot::default(),
             surface_handle: None,
             unavailable: false,
@@ -454,6 +571,129 @@ impl MpvPlayer {
         Ok((mpv, fns, render_ctx))
     }
 
+    /// Register a file-like source, not a URL supplied to the decoder. mpv
+    /// sees only our fixed internal URI; it cannot address any other origin.
+    fn register_direct(&mut self) -> Result<(), PlayerError> {
+        let (handle, fns) = self.ensure_ready()?;
+        let registration = self.direct.as_mut().ok_or(PlayerError::NotReady)?;
+        let library = Self::open_mpv_library()?;
+        unsafe {
+            let version = library
+                .get::<unsafe extern "C" fn() -> std::ffi::c_ulong>(b"mpv_client_api_version\0")
+                .map_err(|_| PlayerError::LibMpvUnavailable)?;
+            registration.cancellable = version() >= ((1 << 16) | 106);
+            let add = library.get::<unsafe extern "C" fn(
+                MpvHandle, *const c_char, *mut c_void, StreamOpen
+            ) -> c_int>(b"mpv_stream_cb_add_ro\0").map_err(|_| PlayerError::LibMpvUnavailable)?;
+            mpv_result(
+                add(
+                    handle,
+                    DIRECT_PROTOCOL.as_ptr(),
+                    (&mut **registration as *mut DirectRegistration).cast(),
+                    direct_open,
+                ),
+                &fns,
+                "direct stream registration failed",
+            )?;
+            // Apply before load and fail if mpv refuses any isolation setting.
+            // Bundled macOS disables the ytdl script at build time (its
+            // property is absent). Compatible builds that include it must
+            // switch it off for this route.
+            if mpv_get_string(handle, &fns, "ytdl").is_some() {
+                mpv_set_string(handle, &fns, "ytdl", "no")
+                    .map_err(|message| PlayerError::InitFailed { reason: message })?;
+            }
+            for (name, value) in [
+                ("demuxer-lavf-format", "mov"),
+                (
+                    "demuxer-lavf-o",
+                    "enable_drefs=0,use_absolute_path=0,protocol_whitelist=moviepartydirect",
+                ),
+                ("load-unsafe-playlists", "no"),
+                ("autoload-files", "no"),
+                ("cache", "yes"),
+                ("demuxer-max-bytes", "16MiB"),
+                ("demuxer-max-back-bytes", "8MiB"),
+            ] {
+                mpv_set_string(handle, &fns, name, value).map_err(|message| {
+                    PlayerError::InitFailed {
+                        reason: format!("direct player option {name}: {message}"),
+                    }
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn prepare_direct(source: Arc<DirectMedia>) -> Result<Self, DirectError> {
+        let mut player = Self::new();
+        player.direct = Some(Box::new(DirectRegistration {
+            source: source.clone(),
+            cancellable: false,
+        }));
+        player.snapshot.state = PlayerState::Ready;
+        let (handle, fns, render) = Self::load_library(0).map_err(direct_player_error)?;
+        player.handle = Some(handle);
+        player.fns = Some(fns);
+        player.render_ctx = Some(render);
+        player.register_direct().map_err(direct_player_error)?;
+        player.load_current_media().map_err(direct_player_error)?;
+        // Unlike local placeholder readiness, a direct URL must have opened,
+        // discovered its actual timeline, and decoded a picture while paused.
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            if let Some(error) = source.failure() {
+                return Err(error);
+            }
+            let snapshot = player.snapshot();
+            let seekable = unsafe { mpv_get_flag(handle, &fns, "seekable") == Some(true) };
+            if let Some(duration) = snapshot.duration_ms.filter(|value| *value > 0) {
+                if seekable
+                    && player.video_height().is_some()
+                    && player.render_next_frame().is_some()
+                {
+                    player.snapshot.duration_ms = Some(duration);
+                    player.snapshot.state = PlayerState::Paused;
+                    player.first_direct_frame = true;
+                    return Ok(player);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(DirectError::Unsupported);
+            }
+            unsafe {
+                (fns.mpv_wait_event)(handle, 0.05);
+            }
+        }
+    }
+
+    /// Confirm a saved/recovery position against the live seekable decoder
+    /// before publishing a room at that time. Keeps the preview frame too.
+    pub fn verify_direct_seek(&mut self, position_ms: u64) -> Result<(), DirectError> {
+        self.first_direct_frame = false;
+        self.seek(position_ms)
+            .map_err(|_| DirectError::NotSeekable)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut frame_seen = false;
+        while Instant::now() < deadline {
+            if let Some(error) = self
+                .direct
+                .as_ref()
+                .and_then(|direct| direct.source.failure())
+            {
+                return Err(error);
+            }
+            frame_seen |= self.render_next_frame().is_some();
+            if frame_seen && self.snapshot().position_ms.abs_diff(position_ms) <= 150 {
+                self.pause().map_err(|_| DirectError::NotSeekable)?;
+                self.first_direct_frame = true;
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        Err(DirectError::NotSeekable)
+    }
+
     fn open_mpv_library() -> Result<libloading::Library, PlayerError> {
         let candidates = super::candidate_libmpv_paths();
         for candidate in &candidates {
@@ -473,13 +713,17 @@ impl MpvPlayer {
 
     fn load_current_media(&mut self) -> Result<(), PlayerError> {
         let (handle, fns) = self.ensure_ready()?;
-        let local_path = self.loaded_path.clone().ok_or(PlayerError::NotReady)?;
-        let path_str = local_path.to_str().ok_or_else(|| PlayerError::LoadFailed {
-            reason: "path contains invalid UTF-8".to_string(),
-        })?;
-        let c_path = CString::new(path_str).map_err(|_| PlayerError::LoadFailed {
-            reason: "path contains null byte".to_string(),
-        })?;
+        let c_path = if self.direct.is_some() {
+            DIRECT_RESOURCE.to_owned()
+        } else {
+            let local_path = self.loaded_path.as_ref().ok_or(PlayerError::NotReady)?;
+            let path_str = local_path.to_str().ok_or_else(|| PlayerError::LoadFailed {
+                reason: "path contains invalid UTF-8".to_string(),
+            })?;
+            CString::new(path_str).map_err(|_| PlayerError::LoadFailed {
+                reason: "path contains null byte".to_string(),
+            })?
+        };
         // A remembered position set before a reload must be applied by mpv
         // itself (`start` option): a separate `seek` command races the demuxer
         // while the file is still loading, and ranged/network sources fail it.
@@ -604,6 +848,10 @@ impl LocalPlayer for MpvPlayer {
         if self.unavailable {
             return Err(PlayerError::LibMpvUnavailable);
         }
+        if self.direct.is_some() {
+            // Destroy the core before releasing its registered userdata.
+            self.close();
+        }
         if !is_streaming_media_source(path) && !path.exists() {
             return Err(PlayerError::MissingMedia {
                 path: path.display().to_string(),
@@ -689,7 +937,11 @@ impl LocalPlayer for MpvPlayer {
         let seek_cmd = CString::new("seek").unwrap();
         let position_seconds = position_ms as f64 / 1_000.0;
         let pos_str = CString::new(format!("{position_seconds:.3}")).unwrap();
-        let absolute = CString::new("absolute").unwrap();
+        let absolute = if self.direct.is_some() {
+            c"absolute+exact"
+        } else {
+            c"absolute"
+        };
         let args = [
             seek_cmd.as_ptr(),
             pos_str.as_ptr(),
@@ -784,6 +1036,33 @@ impl LocalPlayer for MpvPlayer {
                 }
             }
         }
+        if let Some(direct) = &self.direct {
+            if let Some(error) = direct.source.failure() {
+                snap.state = PlayerState::Error;
+                snap.error_message = Some(error.to_string());
+            } else if let (Some(handle), Some(fns)) = (self.handle, &self.fns) {
+                unsafe {
+                    snap.buffered_ahead_ms = mpv_get_double(handle, fns, "demuxer-cache-duration")
+                        .filter(|duration| duration.is_finite() && *duration >= 0.0)
+                        .map(|duration| (duration * 1000.0) as u64);
+                    if snap.state == PlayerState::Seeking
+                        && mpv_get_flag(handle, fns, "seeking") == Some(false)
+                    {
+                        snap.state = if mpv_get_flag(handle, fns, "pause") == Some(true) {
+                            PlayerState::Paused
+                        } else {
+                            PlayerState::Playing
+                        };
+                    }
+                    if snap.state != PlayerState::Completed
+                        && mpv_get_flag(handle, fns, "paused-for-cache") == Some(true)
+                        && mpv_get_flag(handle, fns, "pause") != Some(true)
+                    {
+                        snap.state = PlayerState::Buffering;
+                    }
+                }
+            }
+        }
         snap
     }
 
@@ -810,7 +1089,11 @@ impl LocalPlayer for MpvPlayer {
     }
 
     fn buffered_ahead_ms(&self) -> Option<u64> {
-        None
+        if self.direct.is_some() {
+            self.snapshot().buffered_ahead_ms
+        } else {
+            None
+        }
     }
     fn error_message(&self) -> Option<String> {
         self.snapshot.error_message.clone()
@@ -834,6 +1117,8 @@ impl LocalPlayer for MpvPlayer {
             unsafe { (fns.mpv_terminate_destroy)(handle) };
         }
         self.loaded_path = None;
+        self.direct = None;
+        self.first_direct_frame = false;
         self.snapshot = PlayerSnapshot::default();
         self.surface_handle = None;
         self.render_w = 640;
@@ -862,6 +1147,7 @@ impl LocalPlayer for MpvPlayer {
             unsafe { (fns.mpv_terminate_destroy)(handle) };
         }
         self.surface_handle = None;
+        self.first_direct_frame = false;
         self.render_w = 640;
         self.render_h = 480;
         self.render_stride = 0;
@@ -876,6 +1162,12 @@ impl LocalPlayer for MpvPlayer {
             });
         }
         if self.surface_handle == Some(surface_handle) && self.handle.is_some() {
+            return Ok(());
+        }
+        if self.direct.is_some() && self.surface_handle.is_none() && self.handle.is_some() {
+            // Preparation already rendered a frame in the same software
+            // context. Adopt the real native surface without reopening media.
+            self.surface_handle = Some(surface_handle);
             return Ok(());
         }
         if self.handle.is_some() {
@@ -917,7 +1209,10 @@ impl LocalPlayer for MpvPlayer {
         let empty_stride = (self.render_w * 4).div_ceil(64) * 64;
         self.render_stride = empty_stride;
         self.render_buf.resize(empty_stride * self.render_h, 0);
-        if self.loaded_path.is_some() {
+        if self.loaded_path.is_some() || self.direct.is_some() {
+            if self.direct.is_some() {
+                self.register_direct()?;
+            }
             self.load_current_media()?;
             if desired.state == PlayerState::Playing {
                 self.play()?;
@@ -944,6 +1239,17 @@ impl LocalPlayer for MpvPlayer {
             _ => return None,
         };
         let ctx = self.render_ctx?;
+        if let Some(surface) = self.surface_handle {
+            if std::mem::take(&mut self.first_direct_frame) && !self.render_buf.is_empty() {
+                return Some((
+                    surface,
+                    self.render_buf.clone(),
+                    self.render_w,
+                    self.render_h,
+                    self.render_stride,
+                ));
+            }
+        }
         // Pump events to keep the mpv core alive during playback. Non-blocking:
         // the loop ticks every 30 ms anyway, and a 10 ms blocking wait held the
         // player lock for a third of every tick, delaying pause/seek behind it.

@@ -70,6 +70,15 @@ fn interrupted_candidate(state: &AppRuntimeState, now_ms: i64) -> Option<Continu
             "localFile".to_string(),
             None,
         ),
+        None if state.direct_video.is_some() => {
+            let media = state.direct_video.as_ref()?.view(false);
+            (
+                Some(media.media_id),
+                media.title.chars().take(120).collect(),
+                "directVideo".into(),
+                None,
+            )
+        }
         None if state.provider.mode == "PROVIDER_SYNC" => {
             let selection = AppRuntime::selected_provider(state)?;
             (
@@ -151,6 +160,24 @@ pub struct ProviderResume {
 }
 
 impl AppRuntime {
+    pub(super) fn direct_resume_candidate(&self, id: &str) -> Result<(String, u64, u64), String> {
+        let entry = self
+            .continue_watching_db()?
+            .list_continue_watching()
+            .map_err(|_| "Could not read the saved video.")?
+            .into_iter()
+            .find(|entry| entry.session_id == id && entry.source_kind == "directVideo")
+            .ok_or("This video is no longer saved.")?;
+        if !continue_watching::resume_decision(&entry, |_| false).can_resume {
+            return Err("The saved video or its position could not be verified.".into());
+        }
+        entry
+            .media_id
+            .zip(entry.duration_ms)
+            .map(|(media, duration)| (media, duration, entry.position_ms))
+            .ok_or_else(|| "The saved video has no matching timeline.".into())
+    }
+
     pub fn provider_resume_candidate(&self, session_id: &str) -> Result<ProviderResume, String> {
         let db = self.continue_watching_db()?;
         let entries = db

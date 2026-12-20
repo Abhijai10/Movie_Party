@@ -13,6 +13,8 @@ const panel = readFileSync(
   "utf8",
 );
 
+const form = readFileSync(new URL("../components/mp/VideoLinkForm.tsx", import.meta.url), "utf8");
+
 function callsOf(name: string): string[] {
   return panel.match(new RegExp(`${name}\\([^)]*\\)`, "g")) ?? [];
 }
@@ -21,10 +23,11 @@ describe("the guest's shared-source panel", () => {
   it("opens nothing until the guest presses a control", () => {
     expect(panel).not.toMatch(/useEffect/);
     expect(panel).not.toMatch(/onMount|autoOpen|autoplay/i);
-    for (const call of [
-      ...callsOf("approveGenericSource"),
-      ...callsOf("openGenericSourceLocally"),
-    ]) {
+    expect(panel).toContain("onLink={(url) => void run(() => openGenericSourceLocally(url))}");
+    expect(form).toContain("onSubmit=");
+    expect(form).toContain('type="submit"');
+    expect(form).not.toMatch(/useEffect|autoOpen/);
+    for (const call of callsOf("approveGenericSource")) {
       expect(panel).toMatch(
         new RegExp(`onClick=\\{[^}]*${call.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`),
       );
@@ -49,15 +52,17 @@ describe("the guest's shared-source panel", () => {
   });
 
   it("explains an address that cannot be shared instead of inventing one", () => {
-    expect(panel).toContain("cannot be shared safely");
+    expect(panel).toContain("Open the same movie using your own address.");
     expect(panel).toContain("Address on this device");
     expect(panel).toContain("stays on this device");
   });
 
   it("takes the address from the guest's own input, never from a snapshot", () => {
     for (const call of callsOf("openGenericSourceLocally")) {
-      expect(call).toContain("local.trim()");
+      expect(call).toContain("(url)");
     }
-    expect(panel).not.toMatch(/shareable\s*\?\s*local/s);
+    expect(form).toContain("if (!busy && url.trim()) onLink(url.trim())");
+    expect(form).toContain("setUrl(event.target.value)");
+    expect(panel).not.toMatch(/openGenericSourceLocally\(shareable/);
   });
 });

@@ -177,6 +177,7 @@ pub fn run() {
             init_listener,
             create_local_party,
             create_owned_party,
+            supply_direct_video,
             complete_owned_party,
             cancel_owned_party,
             get_provider_capabilities,
@@ -559,7 +560,6 @@ async fn create_local_party(
 
 #[tauri::command]
 async fn create_owned_party(
-    app: tauri::AppHandle,
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
     request_id: String,
     request: app_runtime::creation_tx::PartyCreationRequest,
@@ -591,33 +591,26 @@ async fn create_owned_party(
                 )
                 .await
         }
-        PartyCreationRequest::Link { url } => {
-            let destination = url.clone();
-            runtime
-                .create_owned_generic(&attempt, url, move || {
-                    use crate::providers::chrome::{
-                        build_launch_plan, default_chrome_candidates, find_chrome,
-                        launch_managed_chrome,
-                    };
-                    let operations = app.state::<ChromeOperations>();
-                    let _operation = operations
-                        .0
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner());
-                    let chrome = find_chrome(&default_chrome_candidates())
-                        .map_err(|error| error.to_string())?;
-                    let profiles = prepare_managed_profile(&app, "generic-link")?;
-                    let launch = build_launch_plan(chrome, &profiles, "generic-link", &destination)
-                        .map_err(|error| error.to_string())?;
-                    launch_managed_chrome(launch).map_err(|error| error.to_string())
-                })
-                .await
+        PartyCreationRequest::Link { url, resume_id } => {
+            runtime.create_owned_direct(&attempt, url, resume_id).await
         }
     };
     if result.is_err() {
         runtime.cancel_owned_creation(&request_id);
     }
     result
+}
+
+#[tauri::command]
+async fn supply_direct_video(
+    url: String,
+    window: tauri::WebviewWindow,
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> Result<app_runtime::AppSnapshot, String> {
+    if window.label() != "main" {
+        return Err("Only the main Movie Party window can check a video link.".into());
+    }
+    runtime.supply_direct_video(url).await
 }
 
 #[tauri::command]

@@ -179,7 +179,10 @@ pub fn provider_source(raw: &str) -> Option<crate::providers::content::ContentId
 }
 
 fn is_valid_source_kind(kind: &str) -> bool {
-    matches!(kind, "localFile" | "provider" | "link" | "companion")
+    matches!(
+        kind,
+        "localFile" | "provider" | "link" | "companion" | "directVideo"
+    )
 }
 
 /// Validate and normalize a session the UI (or the runtime itself) records.
@@ -207,7 +210,10 @@ pub fn new_candidate(
             return Err(ContinueWatchingError::InvalidPosition);
         }
     }
-    let source_label = if matches!(input.source_kind.as_str(), "provider" | "companion") {
+    let source_label = if input.source_kind == "directVideo" {
+        // Resume always requires a fresh local selection and verification.
+        None
+    } else if matches!(input.source_kind.as_str(), "provider" | "companion") {
         input
             .source_label
             .as_deref()
@@ -271,6 +277,20 @@ pub fn resume_decision(
         };
     }
     match candidate.source_kind.as_str() {
+        "directVideo" => {
+            let known = candidate.media_id.as_deref().is_some_and(|id| {
+                id.strip_prefix("direct-v1:").is_some_and(|value| {
+                    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                }) && candidate.session_id == format!("media:{id}")
+            }) && candidate
+                .duration_ms
+                .is_some_and(|duration| duration > position_ms);
+            ResumeDecision {
+                can_resume: known,
+                blocked: (!known).then_some(BlockReason::UnknownSource),
+                position_ms,
+            }
+        }
         "localFile" => {
             let exists = candidate
                 .media_id
@@ -447,6 +467,23 @@ mod tests {
         let decision = resume_decision(&recorded, |_| false);
         assert!(decision.can_resume);
         assert_eq!(decision.blocked, None);
+    }
+
+    #[test]
+    fn p1_resume_identifies_the_video_without_retaining_any_url() {
+        let mut input = candidate(
+            "directVideo",
+            Some("https://example.com/path?private=ignored"),
+        );
+        input.media_id = Some(format!("direct-v1:{}", "a".repeat(64)));
+        input.session_id = format!("media:{}", input.media_id.as_deref().unwrap());
+        input.duration_ms = Some(600_000);
+        input.position_ms = 180_000;
+        let mut stored = new_candidate(input, 1).unwrap();
+        assert!(stored.source_label.is_none());
+        assert!(resume_decision(&stored, |_| false).can_resume);
+        stored.media_id = Some("title or file path is not identity".into());
+        assert!(!resume_decision(&stored, |_| false).can_resume);
     }
 
     #[test]

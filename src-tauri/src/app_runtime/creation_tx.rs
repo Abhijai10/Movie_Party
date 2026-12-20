@@ -46,6 +46,7 @@ pub(crate) enum PartyCreationRequest {
     },
     Link {
         url: String,
+        resume_id: Option<String>,
     },
 }
 
@@ -87,10 +88,19 @@ impl AppRuntime {
         if path.trim().is_empty() {
             return Err("Choose a movie file before creating a room.".into());
         }
-        self.create_local_party_checked(Some(path), false, position_ms, None, Some(attempt), None)
-            .await
+        self.create_local_party_checked(
+            Some(path),
+            false,
+            position_ms,
+            None,
+            Some(attempt),
+            None,
+            None,
+        )
+        .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn create_owned_generic(
         &self,
         attempt: &OwnedPartyCreation,
@@ -123,6 +133,7 @@ impl AppRuntime {
             None,
             Some(attempt),
             Some((url, session)),
+            None,
         )
         .await
     }

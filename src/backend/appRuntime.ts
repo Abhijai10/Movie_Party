@@ -246,6 +246,7 @@ export type AppSnapshot = {
   };
   participants: ParticipantSnapshot[];
   media: MediaManifest | null;
+  directVideo?: { mediaId: string; title: string; durationMs: number; ready: boolean; checking: boolean } | null;
   transfer: TransferProgress | null;
   buffer: {
     guestBufferAheadMs: number;
@@ -810,10 +811,11 @@ export async function createLocalParty(
 export type PartyCreationSource =
   | { source: "local"; mediaPath: string; startPositionMs?: number }
   | { source: "provider"; providerId: string; url: string; selectionKey: string; resumeId?: string }
-  | { source: "link"; url: string };
+  | { source: "link"; url: string; resumeId?: string };
 
 export const createOwnedParty = (requestId: string, request: PartyCreationSource) =>
   invokeSnapshot("create_owned_party", { requestId, request });
+export const supplyDirectVideo = (url: string) => invokeSnapshot("supply_direct_video", { url });
 export const completeOwnedParty = (requestId: string) =>
   invokeSnapshot("complete_owned_party", { requestId });
 export const cancelOwnedParty = (requestId: string) =>
@@ -1579,6 +1581,7 @@ function classifyFailure(code: string): BackendFailureKind {
 
 export function commandErrorMessage(error: unknown, fallback: string): string {
   if (error instanceof BackendCommandError) {
+    if (error.code.startsWith("MP-DIRECT-")) return error.message.split(error.code + " ").at(-1) ?? fallback;
     return `${error.kind}: ${error.message}`;
   }
 

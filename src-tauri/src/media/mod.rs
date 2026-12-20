@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod direct;
 pub mod encode;
 pub mod local_perfect;
 pub mod manifest;

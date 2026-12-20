@@ -2,6 +2,7 @@ pub mod browser_preferences;
 pub mod companion;
 pub mod continue_watching;
 pub(crate) mod creation_tx;
+mod direct_video;
 pub mod friendship;
 mod guest_media_tx;
 #[cfg(test)]
@@ -220,6 +221,8 @@ pub struct AppSnapshot {
     pub room: RoomSnapshot,
     pub participants: Vec<ParticipantSnapshot>,
     pub media: Option<MediaManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_video: Option<direct_video::DirectVideoView>,
     pub transfer: Option<TransferProgress>,
     pub buffer: BufferSnapshot,
     pub sync: SyncSnapshot,
@@ -317,6 +320,7 @@ impl Default for AppSnapshot {
             },
             participants: vec![],
             media: None,
+            direct_video: None,
             transfer: None,
             watchlist: Vec::new(),
             continue_watching: Vec::new(),
@@ -832,6 +836,7 @@ struct HostSession {
 
 struct AppRuntimeState {
     room_creation: creation_tx::RoomCreationState,
+    direct_video: Option<direct_video::DirectRoom>,
     #[cfg(test)]
     creation_before_publish: Option<guest_media_tx::RuntimeCheckpoint>,
     #[cfg(test)]
@@ -1550,6 +1555,7 @@ impl AppRuntime {
                 guest_media_gate: tokio::sync::Mutex::new(()),
                 state: Mutex::new(AppRuntimeState {
                     room_creation: creation_tx::RoomCreationState::default(),
+                    direct_video: None,
                     #[cfg(test)]
                     creation_before_publish: None,
                     #[cfg(test)]
@@ -4087,10 +4093,12 @@ impl AppRuntime {
             None,
             None,
             None,
+            None,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn create_local_party_checked(
         &self,
         media_path: Option<String>,
@@ -4099,6 +4107,7 @@ impl AppRuntime {
         prepared: Option<(&str, &str, &str, Option<u64>)>,
         owned: Option<&creation_tx::OwnedPartyCreation>,
         mut generic: Option<(String, crate::providers::chrome::ManagedChromeSession)>,
+        direct: Option<direct_video::PreparedDirect>,
     ) -> Result<AppSnapshot, String> {
         let maybe_media_path = media_path
             .as_ref()
@@ -4317,6 +4326,7 @@ impl AppRuntime {
         .map_err(|e| e.to_string())?
         .with_invite_expiry(invite_expires_at_ms)
         .with_max_guests(capacity.guests)
+        .with_direct_video(direct.as_ref().map(|value| value.identity.clone()))
         .with_provider_room(provider_room.clone());
 
         let bound_addr = server.local_addr().map_err(|e| e.to_string())?;
@@ -4493,7 +4503,13 @@ impl AppRuntime {
                 }
             }
 
-            if let Some(ref m) = manifest {
+            if let Some(direct) = direct {
+                state.provider = AppSnapshot::default().provider;
+                state.direct_video = Some(direct_video::DirectRoom::awaiting_link(
+                    direct.identity.clone(),
+                ));
+                direct.install(&mut state);
+            } else if let Some(ref m) = manifest {
                 state.local_participant.media_ready = true;
                 state.local_participant.buffer_ahead_ms = 5_000;
                 state.media = Some(m.clone());
@@ -4842,6 +4858,13 @@ impl AppRuntime {
             descriptor.validate(&credentials.room_id)?;
         }
         let provider_descriptor = auth_accept.provider_room.clone();
+        if auth_accept
+            .direct_video
+            .as_ref()
+            .is_some_and(|source| !source.valid())
+        {
+            return Err(crate::media::direct::DirectError::Mismatch.to_string());
+        }
         {
             let mut state = self.lock();
             if state.session_generation != join_generation {
@@ -4850,6 +4873,9 @@ impl AppRuntime {
             state.credentials = Some(credentials);
             state.invite = Some(invite.clone());
             state.client = Some(client);
+            state.direct_video = auth_accept
+                .direct_video
+                .map(direct_video::DirectRoom::awaiting_link);
             state.local_participant.role = "Guest".to_string();
             // A guest's roster always has exactly one member: its host. Joining
             // replaces any roster left over from a previous room.
@@ -4897,6 +4923,7 @@ impl AppRuntime {
             (state.session_generation == join_generation
                 && state.client.is_some()
                 && state.provider.mode == "LOCAL_PERFECT"
+                && state.direct_video.is_none()
                 && state.guest_provider.selection().is_none()
                 && state.media.is_none())
             .then(|| guest_media_tx::GuestMediaClaim::begin(&mut state, false))
@@ -5758,11 +5785,36 @@ impl AppRuntime {
         if !origin.owns(&self.lock()) {
             return Err(ReconnectFailure::Retryable);
         }
+        let direct_vote = {
+            let state = self.lock();
+            let authoritative = auth_accept.direct_video.as_ref();
+            match (&state.direct_video, authoritative) {
+                (None, None) => None,
+                (Some(local), Some(expected))
+                    if &local.expected == expected && expected.valid() =>
+                {
+                    Self::local_media_genuinely_ready(&state)
+                        .then(|| local.vote())
+                        .flatten()
+                }
+                _ => {
+                    return Err(ReconnectFailure::Terminal(
+                        crate::media::direct::DirectError::Mismatch.to_string(),
+                    ))
+                }
+            }
+        };
         if let Some(descriptor) = auth_accept.provider_room.clone() {
             self.receive_provider_descriptor_from(descriptor, Some(&origin))
                 .map_err(ReconnectFailure::Terminal)?;
         } else if self.lock().guest_provider.selection().is_some() {
             return Err(ReconnectFailure::Terminal("Provider selection negotiation was lost. Rejoin with compatible Movie Party versions.".into()));
+        }
+        if let Some(direct) = direct_vote {
+            client
+                .send_media_ready(true, 5_000, Some(direct))
+                .await
+                .map_err(reconnect_failure)?;
         }
         let canonical_room_state = client
             .heartbeat_room_state()
@@ -5798,6 +5850,7 @@ impl AppRuntime {
             let state = self.lock();
             reconnected.owns(&state)
                 && state.provider.mode == "LOCAL_PERFECT"
+                && state.direct_video.is_none()
                 && state.guest_provider.selection().is_none()
         };
         if native_reconnect {
@@ -7326,6 +7379,14 @@ impl AppRuntime {
                 // The later of the two will re-enter this path.
                 return snapshot_from_state(&state);
             }
+            if state.direct_video.is_some() && !Self::local_media_genuinely_ready(&state) {
+                state.error = state
+                    .player_snapshot
+                    .error_message
+                    .clone()
+                    .or_else(|| Some("Check a video link before starting playback.".into()));
+                return snapshot_from_state(&state);
+            }
             if state.provider_gesture_required {
                 state.error = Some(
                     "Click to enable playback in managed Chrome before retrying Ready.".into(),
@@ -7505,6 +7566,14 @@ impl AppRuntime {
     pub fn request_play_countdown(&self) -> AppSnapshot {
         let snapshot = {
             let mut state = self.lock();
+            if state.direct_video.is_some() && !Self::local_media_genuinely_ready(&state) {
+                state.error = state
+                    .player_snapshot
+                    .error_message
+                    .clone()
+                    .or_else(|| Some("Check a video link before starting playback.".into()));
+                return snapshot_from_state(&state);
+            }
             if state.provider_gesture_required {
                 state.error = Some(
                     "Click to enable playback in managed Chrome before retrying Ready.".into(),
@@ -7742,8 +7811,20 @@ impl AppRuntime {
     // Host-side buffer starvation report — canonical strict-sync pause plus a
     // BufferLow broadcast so the guest stops at the same position.
     pub fn report_buffer_low(&self, position_ms: u64, buffer_ahead_ms: u64) -> AppSnapshot {
+        self.report_buffer_low_if(position_ms, buffer_ahead_ms, |_| true)
+    }
+
+    fn report_buffer_low_if(
+        &self,
+        position_ms: u64,
+        buffer_ahead_ms: u64,
+        current: impl FnOnce(&AppRuntimeState) -> bool,
+    ) -> AppSnapshot {
         let snapshot = {
             let mut state = self.lock();
+            if !current(&state) {
+                return snapshot_from_state(&state);
+            }
             let _ = state
                 .sync_coordinator
                 .lock()
@@ -7777,8 +7858,19 @@ impl AppRuntime {
     // PROTOCOL_SPEC §30: it never resumes playback by itself; resume is a
     // fresh host play-protocol cycle.
     pub fn report_buffer_recovered(&self, buffer_ahead_ms: u64) -> AppSnapshot {
+        self.report_buffer_recovered_if(buffer_ahead_ms, |_| true)
+    }
+
+    fn report_buffer_recovered_if(
+        &self,
+        buffer_ahead_ms: u64,
+        current: impl FnOnce(&AppRuntimeState) -> bool,
+    ) -> AppSnapshot {
         let snapshot = {
             let mut state = self.lock();
+            if !current(&state) {
+                return snapshot_from_state(&state);
+            }
             let _ = state
                 .sync_coordinator
                 .lock()
@@ -8151,6 +8243,12 @@ impl AppRuntime {
     /// when the media/player/provider prerequisite is genuinely usable. This
     /// never fabricates readiness from metadata or a user click alone.
     fn local_media_genuinely_ready(state: &AppRuntimeState) -> bool {
+        if let Some(direct) = &state.direct_video {
+            return direct.vote().is_some()
+                && !direct.checking()
+                && state.player.is_some()
+                && state.player_snapshot.error_message.is_none();
+        }
         if state.provider_gesture_required {
             return false;
         }
@@ -8963,13 +9061,23 @@ impl AppRuntime {
                 let position_changed = snap.position_ms != last_position;
                 let state_changed = format!("{:?}", snap.state) != last_state_name;
                 if position_changed || state_changed {
-                    let buffering_now =
+                    let mut buffering_now =
                         matches!(snap.state, crate::media::player::PlayerState::Buffering);
                     let mut buffer_transition = None;
                     let mut correction: Option<crate::sync::policy::SyncDecision> = None;
                     let mut state = inner.lock();
                     if !current(&state) {
                         break;
+                    }
+                    if state.direct_video.is_some()
+                        && snap.state == crate::media::player::PlayerState::Error
+                    {
+                        // A failed origin stalls this exact decoder; use the
+                        // same coordinator strict pause rather than keep
+                        // projecting an advancing movie behind an error.
+                        buffering_now = true;
+                        state.local_participant.media_ready = false;
+                        state.error = snap.error_message.clone();
                     }
                     state
                         .player_snapshot
@@ -9296,6 +9404,10 @@ impl AppRuntime {
             if state.guest_source_recovery_required {
                 return snapshot_from_state(&state);
             }
+            if state.direct_video.is_some() && !Self::local_media_genuinely_ready(&state) {
+                state.error = Some("Paste a compatible video link before the ready check.".into());
+                return snapshot_from_state(&state);
+            }
             state.screen = "READY_CHECK".to_string();
             let is_host = Self::is_host_role(&state);
 
@@ -9338,8 +9450,9 @@ impl AppRuntime {
                 // ReadyState over QUIC (fire-and-forget; the host coordinator
                 // is the canonical source and drives consensus back to us).
                 if let Some(client) = state.client.clone() {
+                    let direct_vote = state.direct_video.as_ref().and_then(|direct| direct.vote());
                     tokio::spawn(async move {
-                        let _ = client.send_ready_state(true, 5_000).await;
+                        let _ = client.send_media_ready(true, 5_000, direct_vote).await;
                     });
                 }
             }
@@ -9386,6 +9499,14 @@ impl AppRuntime {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .retract_readiness();
             state.local_participant.media_ready = false;
+            if state.direct_video.is_some() {
+                if let Some(client) = state.client.clone() {
+                    tokio::spawn(async move {
+                        let _ = client.send_media_ready(false, 0, None).await;
+                    });
+                }
+                state.commit_scheduled_for = None;
+            }
             if let Some(record) = state.last_rendition_commit.as_mut() {
                 record.resume_requested = false;
             }
@@ -9407,6 +9528,11 @@ impl AppRuntime {
     pub fn enter_cinema(&self) -> AppSnapshot {
         let mut state = self.lock();
         state.screen = "CINEMA".to_string();
+        if state.direct_video.is_some() && !Self::local_media_genuinely_ready(&state) {
+            state.screen = "LOBBY".into();
+            state.error = Some("Check your video link before opening Cinema.".into());
+            return snapshot_from_state(&state);
+        }
         if state.player_snapshot.error_message.is_some() {
             state.room_state = RoomState::Error;
             state.sync.strict_sync_paused = true;
@@ -10715,22 +10841,26 @@ impl AppRuntime {
         buffer_ahead_ms: u64,
         stalled: bool,
     ) -> AppSnapshot {
+        let current = |state: &AppRuntimeState| {
+            expected.is_none_or(|(generation, player)| {
+                state.session_generation == generation
+                    && state
+                        .player
+                        .as_ref()
+                        .is_some_and(|active| Arc::ptr_eq(active, player))
+            })
+        };
         let mut state = self.lock();
-        if expected.is_some_and(|(generation, player)| {
-            state.session_generation != generation
-                || state
-                    .player
-                    .as_ref()
-                    .is_none_or(|current| !Arc::ptr_eq(current, player))
-        }) {
+        if !current(&state) {
             return snapshot_from_state(&state);
         }
         if Self::is_host_role(&state) {
             drop(state);
+            let owns = |state: &AppRuntimeState| Self::is_host_role(state) && current(state);
             return if stalled {
-                self.report_buffer_low(position_ms, buffer_ahead_ms)
+                self.report_buffer_low_if(position_ms, buffer_ahead_ms, owns)
             } else {
-                self.report_buffer_recovered(buffer_ahead_ms)
+                self.report_buffer_recovered_if(buffer_ahead_ms, owns)
             };
         }
         state.buffer.percent = Self::transfer_percent(&state);
@@ -11240,8 +11370,14 @@ impl AppRuntime {
         // One bounded stage at a time; the current room player, cache and
         // range worker remain live until the replacement passes preflight.
         let _staging = self.inner.guest_media_gate.lock().await;
-        if !claim.still_preparing(&self.lock()) {
-            return Err(Self::stale_transfer_session_error());
+        {
+            let state = self.lock();
+            if !claim.still_preparing(&state) {
+                return Err(Self::stale_transfer_session_error());
+            }
+            if state.direct_video.is_some() {
+                return Err("This room uses a video link. Check your own link rather than requesting a transfer.".into());
+            }
         }
         let client = claim
             .origin
@@ -12166,6 +12302,7 @@ fn party_capacity_snapshot(state: &AppRuntimeState) -> PartyCapacitySnapshot {
 /// reinsert a Chrome session that teardown already closed and dropped.
 fn bump_session_generation(state: &mut AppRuntimeState) {
     state.session_generation = state.session_generation.wrapping_add(1);
+    state.direct_video = None;
     // A retired room's membership handle may own the last QUIC connection
     // reference. It must not outlive the room that issued it.
     state.member_control = None;
@@ -12397,6 +12534,10 @@ fn snapshot_from_state(state: &AppRuntimeState) -> AppSnapshot {
         },
         participants,
         media: state.media.clone(),
+        direct_video: state
+            .direct_video
+            .as_ref()
+            .map(|room| room.view(state.player_snapshot.error_message.is_some())),
         transfer: state.transfer.clone(),
         buffer: state.buffer.clone(),
         sync: {

@@ -74,6 +74,11 @@ pub enum MediaSource {
     LocalFile { path: String },
     /// A provider page or stream URL the adapter is responsible for opening.
     Url { url: String },
+    /// Independent authorized HTTP media. The coordinator receives stable
+    /// identity; the already-bound native source owns the private URL.
+    ValidatedDirect {
+        identity: crate::media::direct::DirectIdentity,
+    },
 }
 
 /// The six playback technologies behind the contract.
