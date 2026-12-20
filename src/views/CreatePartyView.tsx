@@ -317,14 +317,15 @@ export function CreatePartyView({
           </span>
 
           <AnimatePresence mode="wait">
-            {selected === "local" && !preparing && (
+            {selected === "local" && (
               <m.div
                 key="local"
                 initial={{ opacity: 0, y: 10 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -10 }}
                 transition={{ duration: 0.3 }}
-                className="flex-1 flex flex-col"
+                hidden={preparing}
+                className={preparing ? "hidden" : "flex-1 flex flex-col"}
               >
                 <div
                   onDragOver={(e) => {

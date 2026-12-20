@@ -222,7 +222,7 @@ export function StreamingPartySetup({ capabilities, resume, onCreateParty, creat
       {service && externalOffer && (
         <section aria-label="External streaming" className="provider-chooser-find">
           <h3>{service.displayName}{offer ? ` · ${offerLabels[offer.kind]}` : ""}</h3>
-          <p className="pc-help">The catalogue is not a playback link. Find {selectedTitle ?? "the exact title"} on the provider’s site. Each viewer uses their own access and controls.</p>
+          <p className="pc-help">The catalogue is not a playback link. Find {selectedTitle ?? "the exact title"} on the provider’s site and watch in your browser, not in Cinema. Each viewer uses their own access and controls.</p>
           <CinemaButton size="settings" variant="neutral" disabled={creating || opening}
             onClick={() => { void openSite(() => openOfficialProviderSite(service.id)); }}>Open service home page</CinemaButton>
           <CinemaButton size="settings" disabled={creating || opening}

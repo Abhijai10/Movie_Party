@@ -168,9 +168,9 @@ async function matrix(chromePath, destination) {
     }
     const pickOffer = (name) => js(`Array.from(document.querySelectorAll("[aria-label='Where to watch'] button")).find(b => b.textContent.includes(${JSON.stringify(name)})).click()`);
     await pickOffer("Amazon Prime Video");
-    assert(await textIn("[aria-label='External streaming']", "plays in your browser, not in Cinema"));
+    assert(await textIn("[aria-label='External streaming']", "watch in your browser, not in Cinema"));
     assert.equal(await js("document.body.dataset.explicitProvider ?? null"), null, "selection must not open a browser");
-    await clickText("Open official site");
+    await clickText("Open service home page");
     await wait(() => js("document.body.dataset.explicitProvider === 'prime'"), "provider handoff needs a distinct click");
     await clickText("Start manual website room");
     await wait(() => textIn("aside", "Creating manualWebsite"), "external provider uses a social-only manual room");
@@ -279,7 +279,7 @@ async function matrix(chromePath, destination) {
           if (name === "settings" && ratio === 1 && width === 900) {
             await keyboard("Tab", "Tab", 9);
             assert(await focused(), "explicit keyboard focus not visible");
-            for (const [labelText, fn] of [["Playback", "playback"], ["Network", "network"], ["Call", "call"], ["Storage", "storage"], ["Providers", "providers"], ["Browser setup", "browser"], ["Phone remote", "phone"], ["Privacy", "privacy"], ["Diagnostics", "diagnostics"]]) {
+            for (const [labelText, fn] of [["Playback", "playback"], ["Network", "network"], ["Call", "call"], ["Storage", "storage"], ["Connected Services", "providers"], ["Browser setup", "browser"], ["Phone remote", "phone"], ["Privacy", "privacy"], ["Diagnostics", "diagnostics"]]) {
               await js("Array.from(document.querySelectorAll('[aria-label=\u0022Settings sections\u0022] button')).find(b => b.textContent.trim() === " + JSON.stringify(labelText) + ").click()");
               await wait(() => js("Boolean(document.querySelector('[data-testid=settings-section-title-" + fn + "]'))"), "settings " + fn);
             }

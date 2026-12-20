@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   newCompanionCode, startCompanion, getCompanionStatus, stopCompanion, unlinkCompanion,
   removeCompanionHost, type CompanionStatus,
@@ -29,9 +29,13 @@ const messages: Record<NonNullable<CompanionStatus["connectionState"]>, string> 
 
 export function CompanionSettings({ preferences, availability, saving, onPreferences }: Props) {
   const [status, setStatus] = useState<CompanionStatus | null>(null);
+  const [statusUnavailable, setStatusUnavailable] = useState(false);
   const [extensionId, setExtensionId] = useState("");
   const [installedPath, setInstalledPath] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // Even epochs are idle; a mutation owns the intervening odd epoch.
+  // An older poll cannot overwrite the result of pairing or unlinking.
+  const operation = useRef(0);
   const [notice, setNotice] = useState<string | null>(null);
   const [label, setLabel] = useState("");
   const preferred = preferences.preferred;
@@ -42,11 +46,14 @@ export function CompanionSettings({ preferences, availability, saving, onPrefere
     let active = true;
     let timer: number | undefined;
     async function check() {
+      const epoch = operation.current;
+      const current = () => active && operation.current === epoch;
       try {
+        if (epoch % 2 !== 0) return;
         const next = await getCompanionStatus();
-        if (active) setStatus(next);
+        if (current()) { setStatus(next); setStatusUnavailable(false); }
       } catch {
-        if (active) setStatus(null);
+        if (current()) { setStatus(null); setStatusUnavailable(true); }
       } finally {
         if (active) timer = window.setTimeout(() => { void check(); }, 1400);
       }
@@ -59,14 +66,17 @@ export function CompanionSettings({ preferences, availability, saving, onPrefere
   }, []);
 
   const run = async (action: (() => Promise<CompanionStatus>) | (() => Promise<void>)) => {
+    if (operation.current % 2 !== 0) return;
+    operation.current++;
     setBusy(true);
     setNotice(null);
     try {
       const next = await action();
-      if (typeof next === "object") setStatus(next);
+      if (typeof next === "object") { setStatus(next); setStatusUnavailable(false); }
     } catch (reason) {
       setNotice(reason instanceof Error ? reason.message : String(reason));
     } finally {
+      operation.current++;
       setBusy(false);
     }
   };
@@ -104,8 +114,9 @@ export function CompanionSettings({ preferences, availability, saving, onPrefere
             <li><strong>Allow the intended site.</strong> Open the provider, allow this site in the browser, and choose that tab in the popup.</li>
           </ol>
           <p>Pairing only connects the extension locally. Sign in separately on the provider’s own page.</p>
-          <p role="status">{status ? messages[phase] : "Checking the local companion…"}</p>
-          {status?.paired && status.browser && <p>Browser connected to Movie Party: {status.browser}. One connection at a time.</p>}
+          <p role="status">{status ? messages[phase] : statusUnavailable
+            ? "Could not check the local companion. Retrying…" : "Checking the local companion…"}</p>
+          {status?.paired && status.browser && <p>Paired browser: {status.browser}. One pairing at a time.</p>}
           {code && <p className="companion-code">Pairing code: <strong>{code}</strong></p>}
           <div className="companion-actions">
             {!status?.listening ? (

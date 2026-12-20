@@ -31,7 +31,7 @@ struct MoviePartyInstructionsView: View {
                 Text("3. Tick the provider sites you want to allow, then Enable")
             }
             .font(.callout.monospacedDigit())
-            Text("Then in Movie Party: Settings › Companion › Pair this browser.")
+            Text("Then in Movie Party: Settings › Browser setup › Start pairing.")
                 .frame(maxWidth: 420, alignment: .leading)
             Text("The extension reports only the tab you pick, and only provider pages. It never reads passwords, cookies or history.")
                 .font(.footnote)

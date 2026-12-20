@@ -5,10 +5,11 @@
 // browser. This harness answers the same commands with a paired Safari status,
 // which is the state the M7A work added, so the browser line and the Safari
 // guidance can be looked at at phone and desktop widths.
+import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { MotionProvider } from "../components/mp/MotionProvider";
 import { mockIPC } from "@tauri-apps/api/mocks";
-import { DEFAULT_BROWSER } from "../backend/browserPreferences";
+import { DEFAULT_BROWSER, type BrowserPreferences } from "../backend/browserPreferences";
 import { CompanionSettings } from "../views/CompanionSettings";
 import type { CompanionStatus } from "../backend/appRuntime";
 import "../styles.css";
@@ -29,12 +30,29 @@ const paired: CompanionStatus = {
   guidance: null,
 };
 
+const phase = new URLSearchParams(window.location.search).get("phase");
+let historicalChecks = 0;
+let released = false;
+let releaseStatus: ((status: CompanionStatus) => void) | undefined;
+const waiting: CompanionStatus = { ...paired, paired: false, browser: null, connectionState: "waiting" };
+const connected: CompanionStatus = { ...paired, connectionState: "connected" };
 mockIPC((command) => {
-  if (command === "companion_status") return paired;
+  if (command === "companion_status") {
+    if (phase === "unavailable") throw new Error("Synthetic status IPC unavailable");
+    if (phase === "disconnected") return { ...paired, connectionState: "disconnected" };
+    if (phase === "connected") return connected;
+    if (phase === "stale") {
+      if (released) return waiting;
+      if (++historicalChecks === 1) return connected;
+      document.body.dataset.statusReadStarted = "true";
+      return new Promise<CompanionStatus>((resolve) => { releaseStatus = resolve; });
+    }
+    return paired;
+  }
   if (command === "companion_new_code") return paired;
   if (command === "companion_start") return paired;
   if (command === "companion_stop") return { ...paired, listening: false };
-  if (command === "companion_unlink") return { ...paired, paired: false, browser: null };
+  if (command === "companion_unlink") return waiting;
   if (command === "companion_install_chosen_host") {
     return "/Users/someone/Library/Application Support/Google/Chrome/NativeMessagingHosts/desktop.movieparty.companion.json";
   }
@@ -44,12 +62,18 @@ mockIPC((command) => {
 
 const rootElement = document.getElementById("root");
 if (!rootElement) throw new Error("companion fixture: no #root element");
-createRoot(rootElement).render(
-  <MotionProvider>
+function Fixture() {
+  const [preferences, setPreferences] = useState<BrowserPreferences>({ ...DEFAULT_BROWSER, preferred: "safari" });
+  return <MotionProvider>
     <main style={{ padding: "24px", maxWidth: "720px" }}>
       <h1>Companion</h1>
-      <CompanionSettings preferences={{ ...DEFAULT_BROWSER, preferred: "safari" }} availability={[]}
-        onPreferences={() => {}} saving={false} />
+      <CompanionSettings preferences={preferences} availability={[]}
+        onPreferences={setPreferences} saving={false} />
+      {phase === "stale" && <button type="button" onClick={() => {
+        released = true;
+        releaseStatus?.(connected);
+      }}>Release earlier status read</button>}
     </main>
-  </MotionProvider>,
-);
+  </MotionProvider>;
+}
+createRoot(rootElement).render(<Fixture />);

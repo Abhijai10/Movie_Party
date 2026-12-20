@@ -20,7 +20,7 @@ import { EndPartyConfirmView } from "../views/EndPartyConfirmView";
 import { IncomingInvitation } from "../invites/IncomingInvitation";
 import { ReconnectOverlay } from "../overlays/ReconnectOverlay";
 import { providerRoomSnapshot } from "./room-fixture-state";
-import type { AppSnapshot, ProviderCapability, TailscaleReadiness } from "../backend/appRuntime";
+import type { AppMetadataInfo, AppSnapshot, ProviderCapability, TailscaleReadiness } from "../backend/appRuntime";
 import "../styles.css";
 
 const offline: TailscaleReadiness = {
@@ -83,7 +83,10 @@ mockIPC((name, args) => {
       pairingCode: null, pairingSecondsLeft: null, devices: [], protocolVersion: 1, maxDevices: 2, error: null };
     case "companion_status": return { listening: false, port: 0, pairingCode: null,
       paired: false, browser: null, protocol: 1, granted: [], refused: [], error: null, guidance: null };
-    case "app_metadata": return { version: "0.9.10", platform: "fixture", arch: "fixture" };
+    case "app_metadata": return {
+      appName: "Movie Party", appVersion: "0.9.10", gitSha: "fixture-build",
+      protocolMajor: 1, protocolMinor: 0,
+    } satisfies AppMetadataInfo;
     default: return null;
   }
 }, { shouldMockEvents: true });

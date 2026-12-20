@@ -434,3 +434,12 @@ See [M31B report](../M31B_REPORT.md).
 | MP-207 | Medium | Documented playback/call/window shortcuts were not wired consistently with authorized Cinema dock actions. | Fixed locally with same guarded callbacks; exact installed focus/keyboard checks remain open. |
 | MP-208 | Medium | Long-room snapshots kept redundant old call signaling history; playback settings duplicated optional reads. | Fixed locally; newest signals retained in order, unchanged active delivery, one bounded panel reader. [Measured effects and non-wins](M34A_PERFORMANCE_COMPARISON.md). |
 | MP-209 | Release gate | Control inventory and local controls do not prove physical/installed acceptance or multi-hour stability. | Open for packaged verification. The [measured follow-up](M34A_PERFORMANCE_COMPARISON.md#follow-up-real-built-shell-event-commits-idle-and-native-room-turnover) now covers real built frontend paint, React root commits, owned WebKit process cost and eight bounded native room teardowns. Remaining physical controls and unsupported/enabled distinctions: [control matrix](PRODUCTION_CONTROL_REACHABILITY.md). |
+
+
+### M35A — independent engineering acceptance
+
+| ID | Priority | Finding | Status / evidence |
+|---|---|---|---|
+| MP-210 | Medium | Desktop companion could describe a retained pairing as connected, failed status stayed “Checking…”, and an old poll could replace an acknowledged unlink. | Closed locally with truthful status/retry copy and an operation epoch. Managed-WebKit delayed response reproduced before and did not replace status after the patch. No native permission or pairing change. |
+| MP-211 | Medium | The local picker exit animation briefly left the old filename/actions visible alongside the confirmation. | Reproduced in actual isolated WebKit with two visible filename copies. Old panel now hides immediately while retaining its file selection, so Change works without re-picking. |
+| MP-212 | Low | Browser-only provider flow did not explicitly name the Cinema boundary in its confirmation; fixture selectors used obsolete titles and an incomplete Diagnostics metadata mock triggered errors. | Clear browser-only copy and exact current fixture contracts; real account/provider, Chromium and installed Safari remain separate. See [M35A evidence](../M35A_FINAL_ENGINEERING_ACCEPTANCE.md). |
