@@ -1,5 +1,4 @@
 import { formatMs } from "../../playback/formatMs";
-import { useRef } from "react";
 import {
   Pause,
   Play,
@@ -54,9 +53,6 @@ type CinemaControlsProps = {
   reactionTrayOpen: boolean;
   hasUnreadChat: boolean;
   socialControlsHidden: boolean;
-  ghost: boolean;
-  privacy: boolean;
-  onMode: (mode: "ghost" | "privacy") => void;
   callTileHidden: boolean;
   onShowCallTile: () => void;
   isHost: boolean;
@@ -83,9 +79,6 @@ export function CinemaControls({
   reactionTrayOpen,
   hasUnreadChat,
   socialControlsHidden,
-  ghost,
-  privacy,
-  onMode,
   callTileHidden,
   onShowCallTile,
   isHost,
@@ -93,7 +86,6 @@ export function CinemaControls({
   onToggleSharedControls,
   onLeave,
 }: CinemaControlsProps) {
-  const more = useRef<HTMLDetailsElement>(null);
   const pct = durationMs && durationMs > 0 ? (currentMs / durationMs) * 100 : 0;
 
   return (
@@ -271,24 +263,6 @@ export function CinemaControls({
                 )}
               </>
             ) : null}
-            <details ref={more} className="cinema-options" onKeyDown={(event) => {
-              if (event.key !== "Escape" || !more.current?.open) return;
-              event.stopPropagation();
-              more.current.open = false;
-              more.current.querySelector("summary")?.focus();
-            }}>
-              <summary className="cinema-options-trigger" aria-label="More cinema controls">More</summary>
-              <div className="cinema-options-menu">
-                <button type="button" aria-pressed={ghost && !privacy} disabled={privacy}
-                  onClick={() => { if (more.current) more.current.open = false; onMode("ghost"); }}>
-                  Ghost Mode <small>Hide social overlays only</small>
-                </button>
-                <button type="button" aria-pressed={privacy}
-                  onClick={() => { if (more.current) more.current.open = false; onMode("privacy"); }}>
-                  Privacy Mode <small>Hide overlays and switch off camera and microphone</small>
-                </button>
-              </div>
-            </details>
             <IconBtn onClick={onLeave} label="Leave cinema" testId="cinema-leave-btn">
               <LogOut className="w-4 h-4" strokeWidth={1.6} />
             </IconBtn>

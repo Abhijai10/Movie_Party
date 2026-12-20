@@ -28,6 +28,7 @@ type ReadyCheckViewProps = {
   error?: string | null;
   callTileSession: CallTileSessionState;
   call?: RoomCall;
+  roomModes?: React.ReactNode;
   onCallTileSessionChange: (next: CallTileSessionState) => void;
 };
 
@@ -39,6 +40,7 @@ export function ReadyCheckView({
   error,
   callTileSession,
   call = idleRoomCall,
+  roomModes,
   onCallTileSessionChange,
 }: ReadyCheckViewProps) {
   // §25: the countdown comes from the backend's scheduled operation —
@@ -115,7 +117,7 @@ export function ReadyCheckView({
     >
       <SilkBackground variant="dim" />
 
-      <header className="relative z-10 flex items-center justify-between px-12 pt-8">
+      <header className="relative z-30 flex flex-wrap items-center justify-between gap-2 px-4 pt-4 sm:px-12 sm:pt-8">
         <button
           type="button"
           disabled={transitionActive}
@@ -131,7 +133,7 @@ export function ReadyCheckView({
         >
           <ArrowLeft className="w-4 h-4" strokeWidth={1.6} /> Back to lobby
         </button>
-        <span className="text-[11px] tracking-[0.28em] uppercase mp-text-muted">Final check</span>
+        {roomModes ?? <span className="text-[11px] tracking-[0.28em] uppercase mp-text-muted">Final check</span>}
       </header>
 
       <main
@@ -238,8 +240,6 @@ export function ReadyCheckView({
           and (reservedBottomPx) never cover the Enter Cinema button. */}
       {!snapshot.ghostMode && !snapshot.privacyMode && <CallTile
         peerName={peerName}
-        remoteCameraEnabled={peer?.cameraEnabled ?? false}
-        remoteMicrophoneEnabled={peer?.microphoneEnabled ?? false}
         remoteConnected={roomPeer?.state === "connected"}
         remoteStream={roomPeer?.stream ?? null}
         localStream={call.localStream}

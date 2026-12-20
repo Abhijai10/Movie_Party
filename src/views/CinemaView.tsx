@@ -11,15 +11,13 @@ import {
   resizeNativeVideoSurface,
   sendReaction as sendBackendReaction,
   seekRelative,
-  setGhostMode,
-  setPrivacyMode,
   setSharedControls,
   removePartyMember,
   type AppSnapshot,
 } from "../backend/appRuntime";
 import { CallTile } from "../overlays/CallTile";
 import { GroupCallStrip, type GroupCallMemberView } from "../overlays/GroupCallStrip";
-import type { CallTileSessionState } from "../overlays/callTileState";
+import { receivesLiveTrack, type CallTileSessionState } from "../overlays/callTileState";
 import { BufferingOverlay } from "../overlays/BufferingOverlay";
 import { MovieFinishedOverlay } from "../overlays/MovieFinishedOverlay";
 import { ProviderStatusOverlay } from "../overlays/ProviderStatusOverlay";
@@ -73,17 +71,9 @@ type CinemaViewProps = {
   onLeave: () => void;
   callTileSession: CallTileSessionState;
   call?: RoomCall;
+  roomModes?: React.ReactNode;
   onCallTileSessionChange: (next: CallTileSessionState) => void;
 };
-
-export function cinemaModeShortcut(event: Pick<KeyboardEvent, "metaKey" | "ctrlKey" | "shiftKey" | "key">) {
-  if (!(event.metaKey || event.ctrlKey) || !event.shiftKey) return null;
-  switch (event.key.toLowerCase()) {
-    case "m": return "ghost";
-    case "p": return "privacy";
-    default: return null;
-  }
-}
 
 const privacyNoticeMs = 2_600;
 /**
@@ -101,6 +91,7 @@ export function CinemaView({
   onLeave,
   callTileSession,
   call = idleRoomCall,
+  roomModes,
   onCallTileSessionChange,
 }: CinemaViewProps) {
   const [draft, setDraft] = useState("");
@@ -132,8 +123,6 @@ export function CinemaView({
   const [focusedCallDeviceId, setFocusedCallDeviceId] = useState<string | null>(null);
   const [callStripCollapsed, setCallStripCollapsed] = useState(false);
   const prefersReducedMotion = useReducedMotion();
-  const modePending = useRef(false);
-  const exitMode = useRef<HTMLButtonElement>(null);
   const controlsTimer = useRef<number | null>(null);
   const movieFrameRef = useRef<HTMLDivElement | null>(null);
   const ghostUiSnapshotRef = useRef<GhostUiSnapshot | null>(null);
@@ -165,8 +154,6 @@ export function CinemaView({
           role: participant.role === "HOST" ? ("HOST" as const) : ("GUEST" as const),
           displayName: participant.displayName,
           connected: participant.connected,
-          cameraEnabled: participant.cameraEnabled,
-          microphoneEnabled: participant.microphoneEnabled,
         })),
     [snapshot.participants, selfDeviceId],
   );
@@ -184,8 +171,8 @@ export function CinemaView({
       displayName: member?.displayName ?? "Guest",
       stream: entry.stream,
       state: entry.state,
-      cameraEnabled: member?.cameraEnabled ?? entry.state === "connected",
-      microphoneEnabled: member?.microphoneEnabled ?? entry.state === "connected",
+      cameraEnabled: receivesLiveTrack(entry.stream, "video"),
+      microphoneEnabled: receivesLiveTrack(entry.stream, "audio"),
       errorCode: entry.errorCode,
       outboundKbps: entry.stats ? entry.stats.outboundKbps : null,
     };
@@ -278,7 +265,7 @@ export function CinemaView({
     }
 
     controlsTimer.current = window.setTimeout(() => {
-      if (document.activeElement?.closest(".cinema-dock") || document.querySelector(".cinema-options[open]")) return;
+      if (document.activeElement?.closest(".cinema-dock")) return;
       setControlsVisible(false);
     }, 3_200);
 
@@ -368,25 +355,6 @@ export function CinemaView({
    */
   const showControlNotice = setPrivacyNotice;
 
-  const setSocialMode = useCallback((mode: "ghost" | "privacy") => {
-    if (modePending.current || (mode === "ghost" && isPrivacyMode)) return;
-    modePending.current = true;
-    const enable = mode === "privacy" ? !isPrivacyMode : !isGhostMode;
-    if (mode === "privacy" && enable) call.suspend();
-    const command = mode === "privacy" ? setPrivacyMode : setGhostMode;
-    void command(enable, snapshot.sessionGeneration).then((next) => {
-      onSnapshot(next);
-      setPrivacyNotice(mode === "ghost"
-        ? (enable ? "Ghost Mode on. Camera and microphone are unchanged." : "Ghost Mode ended.")
-        : (enable ? "Privacy Mode: camera and microphone are off." : "Privacy Mode off. Camera and microphone stay off."));
-    }).catch(() => {
-      setPrivacyNotice("The mode could not be changed. Try again.");
-    }).finally(() => { modePending.current = false; });
-  }, [isGhostMode, isPrivacyMode, call, onSnapshot, snapshot.sessionGeneration]);
-
-  useEffect(() => {
-    if (isSocialHiddenMode) exitMode.current?.focus({ preventScroll: true });
-  }, [isSocialHiddenMode]);
   useEffect(() => {
     if (!privacyNotice) return;
     const timer = window.setTimeout(() => { setPrivacyNotice(""); }, privacyNoticeMs);
@@ -399,12 +367,6 @@ export function CinemaView({
         event.target.closest("input, textarea, select, button, summary, a, [contenteditable=true], [role=slider]");
       if (!interactive) setControlsVisible(true);
       const key = event.key.toLowerCase();
-      const mode = cinemaModeShortcut(event);
-      if (mode) {
-        event.preventDefault();
-        if (!event.repeat) setSocialMode(mode);
-        return;
-      }
       if (key === "escape") setChatVisibility(closedChatOverlay);
       if (interactive || !canToggleChat(isSocialHiddenMode)) return;
       if (key === "enter" || key === "c") {
@@ -414,7 +376,7 @@ export function CinemaView({
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => { window.removeEventListener("keydown", handleKeyDown); };
-  }, [isSocialHiddenMode, setSocialMode, toggleChatVisibility]);
+  }, [isSocialHiddenMode, toggleChatVisibility]);
 
   const sendMessage = (event: SyntheticEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -504,9 +466,6 @@ export function CinemaView({
       onToggleMicrophone={() => { call.toggle("audio"); }}
       cameraEnabled={localCameraEnabled}
       onToggleCamera={() => { call.toggle("video"); }}
-      ghost={isGhostMode}
-      privacy={isPrivacyMode}
-      onMode={setSocialMode}
       chatOpen={isComposing || isHistoryOpen}
       hasUnreadChat={chat.unread}
       onToggleChat={() => {
@@ -570,12 +529,7 @@ export function CinemaView({
   return (
     <main className={`cinema-shell ${youtube ? "youtube-cinema" : ""}`} aria-label="Cinema mode">
       <SilkBackground variant="dim" />
-      {isSocialHiddenMode && (
-        <button ref={exitMode} type="button" className="cinema-mode-exit"
-          onClick={() => { setSocialMode(isPrivacyMode ? "privacy" : "ghost"); }}>
-          {isPrivacyMode ? "Exit Privacy Mode" : "Exit Ghost Mode"}
-        </button>
-      )}
+      {roomModes && <div className="room-mode-cinema">{roomModes}</div>}
       {youtube && (
         <div className="youtube-stage">
           {snapshot.youtube?.enabled && <YoutubeSlot />}
@@ -648,12 +602,6 @@ export function CinemaView({
         )}
         {!isSocialHiddenMode && <CallTile
           peerName={focusedCallMember?.displayName ?? peerName}
-          remoteCameraEnabled={
-            focusedCallMember?.cameraEnabled ?? peer?.cameraEnabled ?? false
-          }
-          remoteMicrophoneEnabled={
-            focusedCallMember?.microphoneEnabled ?? peer?.microphoneEnabled ?? false
-          }
           remoteConnected={
             focusedCallPeer ? focusedCallPeer.state === "connected" : (peer?.connected ?? false)
           }
@@ -663,6 +611,7 @@ export function CinemaView({
           onSessionChange={onCallTileSessionChange}
           callMode={callMode}
           reservedBottomPx={CINEMA_DOCK_RESERVED_BOTTOM_PX}
+          reservedTopPx={roomModes ? 52 : 0}
         />}
         {!isSocialHiddenMode && callPeers.length > 1 ? (
           <GroupCallStrip

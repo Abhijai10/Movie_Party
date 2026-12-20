@@ -7,6 +7,7 @@ import {
   clampCameraCardHeight,
   saveCallTilePosition,
   deriveRemoteCallPresentation,
+  receivesLiveTrack,
   minimizeCallTile,
   restoreCallTile,
   withModeDefaultHeight,
@@ -15,8 +16,6 @@ import {
 
 type CallTileProps = {
   peerName: string;
-  remoteCameraEnabled: boolean;
-  remoteMicrophoneEnabled: boolean;
   remoteConnected: boolean;
   /** Live remote media from the cross-device session. */
   remoteStream: MediaStream | null;
@@ -34,14 +33,14 @@ type CallTileProps = {
    * the final action button). 0 = nothing reserved.
    */
   reservedBottomPx?: number;
+  /** Keep the app’s always-visible mode controls clear. */
+  reservedTopPx?: number;
   /** Lobby placement is in flow and cannot cover readiness actions. */
   placement?: "floating" | "inline";
 };
 
 export function CallTile({
   peerName,
-  remoteCameraEnabled,
-  remoteMicrophoneEnabled,
   remoteConnected,
   remoteStream,
   localStream,
@@ -49,6 +48,7 @@ export function CallTile({
   onSessionChange,
   callMode = "VIDEO_VOICE",
   reservedBottomPx = 0,
+  reservedTopPx = 0,
   placement = "floating",
 }: CallTileProps) {
   const tileRef = useRef<HTMLElement>(null);
@@ -75,28 +75,15 @@ export function CallTile({
   // video. Suppressed shows the avatar instead — the feed is still
   // attached (audio keeps playing), just not displayed.
   const [videoSuppressed, setVideoSuppressed] = useState(false);
+  // A seated person is not necessarily sending media. Use the existing
+  // call connection's tracks, not optimistic flags from the room roster.
   const remote = deriveRemoteCallPresentation(
-    remoteCameraEnabled,
-    remoteMicrophoneEnabled,
+    receivesLiveTrack(remoteStream, "video"),
+    receivesLiveTrack(remoteStream, "audio"),
     remoteConnected,
   );
-  const hasRemoteVideoTrack =
-    remoteStream?.getVideoTracks().some((track) => track.readyState === "live") ?? false;
-  // Presentation matrix:
-  // - wire video + remote camera on  → live <video>
-  // - remote camera on, no wire yet  → placeholder icon (pre-connect)
-  // - remote camera off             → avatar (element unmounts; the peer
-  //   re-enabling remounts it and autoplay resumes immediately)
-  const showLiveRemoteVideo = hasRemoteVideoTrack && remote.showVideo && !videoSuppressed;
-
-  // Attach live media: the wire has media whenever the session exists, so
-  // the remote video renders whenever the peer actually sends frames.
-  // remoteCameraEnabled only governs presentation when no wire media
-  // exists yet (keep the avatar/muted indicators meaningful pre-connect).
-  // showLiveRemoteVideo is a dep because the <video> element UNMOUNTS on
-  // camera-off and REMOUNTS on camera-back-on — a remounted element has
-  // no srcObject until this effect re-runs, and remoteStream alone would
-  // not change in that flip.
+  const showLiveRemoteVideo = remote.showVideo && !videoSuppressed;
+  // A recovered video element may mount onto the same stream object.
   useEffect(() => {
     const element = remoteVideoRef.current;
     if (!element) {
@@ -135,9 +122,10 @@ export function CallTile({
         },
         { width: rect?.width ?? 260, height: rect?.height ?? 220 },
         reservedBottomPx,
+        reservedTopPx,
       );
     },
-    [reservedBottomPx],
+    [reservedBottomPx, reservedTopPx],
   );
 
   const updateSession = useCallback(
@@ -150,14 +138,18 @@ export function CallTile({
   useEffect(() => {
     if (placement === "inline") return;
     const handleResize = () => {
-      updateSession({ position: clampPosition(session.position.x, session.position.y) });
+      const position = clampPosition(session.position.x, session.position.y);
+      if (position.x !== session.position.x || position.y !== session.position.y) {
+        updateSession({ position });
+      }
     };
 
+    if (reservedTopPx) handleResize();
     window.addEventListener("resize", handleResize);
     return () => {
       window.removeEventListener("resize", handleResize);
     };
-  }, [clampPosition, placement, session, updateSession]);
+  }, [clampPosition, placement, reservedTopPx, session, updateSession]);
 
   useEffect(() => {
     document.body.classList.toggle("call-tile-dragging", isDragging);
@@ -279,6 +271,7 @@ export function CallTile({
                   },
                   { width: sizePx, height: heightPx },
                   reservedBottomPx,
+                  reservedTopPx,
                 ),
               });
             };
@@ -333,10 +326,6 @@ export function CallTile({
             playsInline
             aria-label={`${peerName} video`}
           />
-        ) : remote.showVideo && !videoSuppressed ? (
-          <div className="camera-video-placeholder" aria-label={`${peerName} video`}>
-            <Video className="w-7 h-7" strokeWidth={1.4} />
-          </div>
         ) : (
           <div className="camera-avatar" aria-label={videoSuppressed ? `${peerName} video hidden` : `${peerName} camera off`}>
             {initials}

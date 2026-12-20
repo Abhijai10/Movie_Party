@@ -38,6 +38,7 @@ type LobbyViewProps = {
   error?: string | null;
   callTileSession: CallTileSessionState;
   call?: RoomCall;
+  roomModes?: React.ReactNode;
   onCallTileSessionChange: (next: CallTileSessionState) => void;
   /** Saved friends the host can prepare a room invitation for. */
   friends?: readonly StoredFriend[];
@@ -69,6 +70,7 @@ export function LobbyView({
   error,
   callTileSession,
   call = idleRoomCall,
+  roomModes,
   onCallTileSessionChange,
   friends = [],
 }: LobbyViewProps) {
@@ -174,12 +176,9 @@ export function LobbyView({
         >
           <ArrowLeft className="w-4 h-4" strokeWidth={1.6} /> Leave lobby
         </button>
-        <div className="flex items-center gap-6">
+        <div className="flex flex-wrap items-center gap-3">
           <StatusIndicator state="sync" label="Strict sync" />
-          <span className="w-px h-4 mp-bg-rule" />
-          <span className="text-[11px] tracking-[0.28em] uppercase mp-text-muted">
-            Cinema lobby
-          </span>
+          {roomModes}
         </div>
       </header>
 
@@ -459,8 +458,6 @@ export function LobbyView({
 
             {!hideChat && <CallTile
               peerName={peerName}
-              remoteCameraEnabled={peer?.cameraEnabled ?? false}
-              remoteMicrophoneEnabled={peer?.microphoneEnabled ?? false}
               remoteConnected={roomPeer?.state === "connected"}
               remoteStream={roomPeer?.stream ?? null}
               localStream={call.localStream}

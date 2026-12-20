@@ -16,7 +16,7 @@ export function roomCallScope(snapshot: AppSnapshot | null): string {
       !snapshot.participants.slice(1).some((p) => p.connected) ||
       snapshot.privacyMode || snapshot.call.mode === "OFF") return "";
   return [snapshot.room.roomId, snapshot.sessionGeneration, snapshot.participants[0].id,
-    snapshot.call.mode].join(":");
+    snapshot.call.mode, snapshot.call.captureRevision ?? 0].join(":");
 }
 
 export function useRoomCall(snapshot: AppSnapshot | null, apply: (value: AppSnapshot) => boolean) {
@@ -25,6 +25,7 @@ export function useRoomCall(snapshot: AppSnapshot | null, apply: (value: AppSnap
   const current = useRef({ scope, snapshot });
   const desired = useRef<Vote>(blank);
   const pending = useRef(new Map<Kind, object>());
+  const privacyEntry = useRef<object | null>(null);
   const cursor = useRef<{ scope: string; tail?: AppSnapshot["callSignals"][number]; processed: number }>({
     scope: "",
     processed: 0,
@@ -69,10 +70,23 @@ export function useRoomCall(snapshot: AppSnapshot | null, apply: (value: AppSnap
     setLocalStream(null);
   }
 
-  function suspend() {
+  function stopCapture() {
     pending.current.clear();
     publishVote(blank);
     shut();
+  }
+
+  function suspend() {
+    const attempt = {};
+    privacyEntry.current = attempt;
+    stopCapture();
+    return () => {
+      if (privacyEntry.current !== attempt) return;
+      privacyEntry.current = null;
+      // A failed command leaves the room public, but reopening the lease
+      // must still be receive-only. No previous capture intent survives.
+      setRetry((n) => n + 1);
+    };
   }
 
   useLayoutEffect(() => {
@@ -80,7 +94,7 @@ export function useRoomCall(snapshot: AppSnapshot | null, apply: (value: AppSnap
   }, [scope, snapshot]);
 
   useLayoutEffect(() => {
-    if (desired.current.scope !== scope) suspend();
+    if (desired.current.scope !== scope) stopCapture();
     setNotice("");
     // Do not restart acquisition for movie, provider, navigation or roster changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -88,18 +102,19 @@ export function useRoomCall(snapshot: AppSnapshot | null, apply: (value: AppSnap
 
   useEffect(() => {
     const value = current.current.snapshot;
-    if (!scope || !value || !self) return;
+    if (!scope || !value || !self || privacyEntry.current) return;
     const generation = value.sessionGeneration;
+    const captureRevision = value.call.captureRevision ?? 0;
     const controller = new AbortController();
     const active: Lease = { scope, controller };
     owner.current = active;
-    const isCurrent = () => owner.current === active && current.current.scope === scope;
+    const isCurrent = () => !privacyEntry.current && owner.current === active && current.current.scope === scope;
     let timer: number | undefined;
     function captureEnded(kind: Kind) {
       if (!isCurrent()) return;
       pending.current.delete(kind);
       publishVote({ ...desired.current, scope, [kind === "audio" ? "microphone" : "camera"]: false });
-      void cameraControl(kind)(false, generation).then((next) => {
+      void cameraControl(kind)(false, generation, captureRevision).then((next) => {
         if (isCurrent()) apply(next);
       }).catch(() => undefined);
     }
@@ -221,7 +236,7 @@ export function useRoomCall(snapshot: AppSnapshot | null, apply: (value: AppSnap
   }, [live]);
 
   function toggle(kind: Kind) {
-    if (!scope || !snapshot || pending.current.has(kind) || current.current.scope !== scope) return;
+    if (!scope || !snapshot || privacyEntry.current || pending.current.has(kind) || current.current.scope !== scope) return;
     const field = kind === "audio" ? "microphone" : "camera";
     const enabled = !desired.current[field];
     if (enabled && kind === "video" && snapshot.call.mode !== "VIDEO_VOICE") return;
@@ -232,7 +247,7 @@ export function useRoomCall(snapshot: AppSnapshot | null, apply: (value: AppSnap
       publishVote({ ...desired.current, scope, [field]: false });
       owner.current?.mesh?.setLocalTracksEnabled(kind === "video" ? false : effectiveCamera, kind === "audio" ? false : mic);
     }
-    void cameraControl(kind)(enabled, snapshot.sessionGeneration).then((next) => {
+    void cameraControl(kind)(enabled, snapshot.sessionGeneration, snapshot.call.captureRevision ?? 0).then((next) => {
       if (pending.current.get(kind) !== request || current.current.scope !== scope) return;
       // A newer unrelated room event can outrun this receipt. Apply only ordered
       // snapshots; settle this exact device intent independently of that event.
@@ -253,4 +268,4 @@ export function useRoomCall(snapshot: AppSnapshot | null, apply: (value: AppSnap
 
 export type RoomCall = ReturnType<typeof useRoomCall>;
 export const idleRoomCall: RoomCall = { peers: idle, localStream: null, notice: "", available: false,
-  camera: false, mic: false, toggle: () => undefined, suspend: () => undefined, capacityNote: null };
+  camera: false, mic: false, toggle: () => undefined, suspend: () => () => undefined, capacityNote: null };

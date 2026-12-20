@@ -703,7 +703,7 @@ export function SettingsView({ snapshot, onBack, onSnapshot, showPhone }: Settin
               <Row label="Ghost Mode" hint="Ctrl/Cmd + Shift + M — hides social surfaces">
                 {snapshot.ghostMode ? "Active" : "Off"}
               </Row>
-              <Row label="Privacy Mode" hint="Ctrl/Cmd + Shift + P — camera/mic off for both">
+              <Row label="Privacy Mode" hint="Ctrl/Cmd + Shift + P — your camera and microphone turn off">
                 {snapshot.privacyMode ? "Active" : "Off"}
               </Row>
               <Row label="Chat retention" hint="Chats live only for this party (§34–36)">

@@ -415,3 +415,11 @@ See [M31B report](../M31B_REPORT.md).
 |---|---|---|---|
 | MP-199 | High | Native history used a content ID as a file path; generic site history opened the MP4 form; exact YouTube history was not offered. | Local fix: explicit distinct actions and backend-owned native resolver with manifest check, no generic/streaming autoplay. Local and legacy rows are honestly classified. |
 | MP-200 | Medium | Same-provider offer categories shared selection state, and a list URL/series offer did not bind exact catalogue identity. | Local fix: distinct offer keys, exact catalogue listing validation, separate episode/season lookup and label. Real provider entitlement remains external. |
+
+### M33B amendment — room communication and visible modes
+
+| ID | Priority | Finding | Status / evidence |
+|---|---|---|---|
+| MP-201 | High | Mode selection could re-arm camera state; a delayed desk action was only room-bound; a failed Privacy request could strand the local call owner. | Local fix: explicit room/revision device consent, immediate capture retirement/relisten (no capture), mode switches do not turn devices on. Synthetic tracks, native ordinary transitions, paired-phone HTTP refusal. |
+| MP-202 | Medium | Mode entry was inside a Cinema-only More menu; a player iframe could take a separate fullscreen. Receiver UI inferred device state from room presence. | Local fix: common compact toolbar and main-window fullscreen, no embedded capture or fullscreen delegation, receiver media uses the same connection's track state. Installed and physical evidence open. |
+| MP-203 | Medium | Native picture-in-picture status queried a webview rather than the actual floating window; the movie-only native surface carried no call overlay. | Native-window lookup and visible return fixed locally in code; floating call-tile support and actual PiP window acceptance still OPEN. |

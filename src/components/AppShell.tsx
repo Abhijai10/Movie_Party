@@ -51,8 +51,6 @@ import {
   type SharePlanView,
   type OnboardingView,
   setSharedControls,
-  setGhostMode,
-  setPrivacyMode,
   showHome,
   showJoinParty,
   showJoinPartyForInvite,
@@ -61,6 +59,7 @@ import {
   type TailscaleReadiness,
   type TailscaleSetupAction,
 } from "../backend/appRuntime";
+import { RoomModeControls, useRoomModes } from "./mp/RoomModeControls";
 import { useAppSnapshot } from "../hooks/useAppSnapshot";
 import { useRoomChat } from "../chat/useRoomChat";
 import { newChatMessageId } from "../chat/roomChat";
@@ -139,7 +138,7 @@ const DiscoverView = lazy(() => import("../views/DiscoverView").then(({ Discover
 export function AppShell() {
   const { snapshot, setSnapshot } = useAppSnapshot();
   const [isCreating, setIsCreating] = useState(false);
-  const roomCall = useRoomCall(isCreating ? null : snapshot, setSnapshot);
+  const roomCall = useRoomCall(snapshot, setSnapshot);
   return (
     <>
       <AppShellContent
@@ -994,6 +993,8 @@ function AppShellContent({
     backendScreen: snapshot?.screen ?? "",
   });
 
+  const modes = useRoomModes(snapshot, setSnapshot, roomCall.suspend);
+  const roomModes = modes.active ? <RoomModeControls modes={modes} /> : null;
   const queuedInvite = nativeInvites.next;
   const showNewInvite = queuedInvite !== undefined && firstRunDone && tailscaleReady
     && snapshot !== null && retentionPrompt === null
@@ -1010,13 +1011,9 @@ function AppShellContent({
   return (
     <>
       {renderScreen()}
-      {snapshot && (snapshot.ghostMode || snapshot.privacyMode) &&
-        (appScreen === "LOBBY" || appScreen === "READY_CHECK") && (
-          <button type="button" className="cinema-mode-exit" onClick={() => {
-            const change = snapshot.privacyMode ? setPrivacyMode : setGhostMode;
-            runSnapshotCommand(() => change(false, snapshot.sessionGeneration), "Could not exit the mode.");
-          }}>{snapshot.privacyMode ? "Exit Privacy Mode" : "Exit Ghost Mode"}</button>
-        )}
+      {modes.active && (modes.ghost || modes.privacy) &&
+        appScreen !== "LOBBY" && appScreen !== "READY_CHECK" && appScreen !== "CINEMA" &&
+        <div className="room-mode-cinema"><RoomModeControls modes={modes} /></div>}
       {queuedInvite && review ? (
         <IncomingInvitation
           key={queuedInvite.id}
@@ -1390,6 +1387,7 @@ function AppShellContent({
           onSnapshot={applySnapshot}
           error={commandError}
           call={roomCall}
+          roomModes={roomModes}
           callTileSession={callTileSession}
           onCallTileSessionChange={setCallTileSession}
           friends={friends}
@@ -1429,6 +1427,7 @@ function AppShellContent({
         }}
         error={commandError}
         call={roomCall}
+        roomModes={roomModes}
         callTileSession={callTileSession}
         onCallTileSessionChange={setCallTileSession}
       />
@@ -1447,6 +1446,7 @@ function AppShellContent({
         onSnapshot={setSnapshot}
         onLeave={requestLeaveOrEnd}
         call={roomCall}
+        roomModes={modes.active ? <RoomModeControls modes={modes} fullscreen /> : null}
         callTileSession={callTileSession}
         onCallTileSessionChange={setCallTileSession}
       />

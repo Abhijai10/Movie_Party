@@ -296,6 +296,7 @@ export type AppSnapshot = {
   };
   call: {
     mode: CallMode;
+    captureRevision?: number;
     status: "connecting" | "connected" | "degraded" | "reconnecting" | "unavailable" | "ended";
     connected: boolean;
     camera: {
@@ -1220,12 +1221,12 @@ export async function submitCallSignal(
     ...(sessionGeneration === undefined ? {} : { sessionGeneration }) });
 }
 
-export async function setMicrophoneEnabled(enabled: boolean, sessionGeneration?: number): Promise<AppSnapshot> {
-  return invokeSnapshot("set_microphone_enabled", { enabled, ...(sessionGeneration === undefined ? {} : { sessionGeneration }) });
+export async function setMicrophoneEnabled(enabled: boolean, sessionGeneration: number, captureRevision: number): Promise<AppSnapshot> {
+  return invokeSnapshot("set_microphone_enabled", { enabled, sessionGeneration, captureRevision });
 }
 
-export async function setCameraEnabled(enabled: boolean, sessionGeneration?: number): Promise<AppSnapshot> {
-  return invokeSnapshot("set_camera_enabled", { enabled, ...(sessionGeneration === undefined ? {} : { sessionGeneration }) });
+export async function setCameraEnabled(enabled: boolean, sessionGeneration: number, captureRevision: number): Promise<AppSnapshot> {
+  return invokeSnapshot("set_camera_enabled", { enabled, sessionGeneration, captureRevision });
 }
 
 /** M8A: duck the movie while a voice/video conversation is audible. */

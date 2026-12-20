@@ -383,9 +383,9 @@ export function PlaybackPersonalizationPanel() {
           Picture-in-picture
         </h3>
         <p className="mt-1 text-xs mp-text-muted">
-          The native surface floats its own window; a web player uses the page&apos;s own
-          picture-in-picture. The YouTube iframe and a companion&apos;s browser window are not ours
-          to move.
+          On Mac, this floats the movie only. Your call and privacy controls stay
+          in the main window. Close the floating window to return to the room.
+          For YouTube, use Movie Party fullscreen instead.
         </p>
         <button
           type="button"

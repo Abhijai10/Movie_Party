@@ -213,20 +213,21 @@ async function matrix(chromePath, destination) {
     await send("Emulation.setDeviceMetricsOverride", {
       width: 1280, height: 800, deviceScaleFactor: 1, mobile: false,
     });
-    await navigate("M33B modes", ownFixture("call-modes"), ".cinema-options summary");
-    await click(".cinema-options summary");
-    await click(".cinema-options-menu button:first-child");
-    await wait(() => js("document.querySelector('.cinema-mode-exit')?.textContent?.includes('Ghost')"), "Ghost from menu");
-    assert(await js("document.activeElement === document.querySelector('.cinema-mode-exit')"), "mode exit is not focused");
+    await navigate("M33B modes", ownFixture("call-modes"), "[data-testid=room-ghost-mode]");
+    await click("[data-testid=room-fullscreen]");
+    await wait(() => js("document.querySelector('[data-testid=room-fixture-scene]')?.dataset.fullscreen === 'true'"), "app fullscreen request");
+    await click("[data-testid=room-ghost-mode]");
+    await wait(() => js("document.querySelector('[data-testid=room-ghost-mode]')?.getAttribute('aria-label') === 'Exit Ghost Mode'"), "Ghost from visible control");
+    assert(await js("document.activeElement === document.querySelector('[data-testid=room-ghost-mode]')"), "mode exit is not focused");
     assert.equal(await js("Boolean(document.querySelector('[data-testid=cinema-chat-btn]'))"), false);
     assert(await js("Boolean(document.querySelector('[data-testid=cinema-play-btn]'))"), "Ghost removed playback controls");
     await send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "P", code: "KeyP", windowsVirtualKeyCode: 80, modifiers: 10 });
     await send("Input.dispatchKeyEvent", { type: "keyUp", key: "P", code: "KeyP", windowsVirtualKeyCode: 80, modifiers: 10 });
-    await wait(() => js("document.querySelector('.cinema-mode-exit')?.textContent?.includes('Privacy')"), "Privacy by keyboard");
+    await wait(() => js("document.querySelector('[data-testid=room-privacy-mode]')?.getAttribute('aria-pressed') === 'true'"), "Privacy by keyboard");
     assert.equal(await js("document.querySelector('[data-testid=m31b-fixture-note]').textContent"), "capture-stopped");
-    await click(".cinema-mode-exit");
-    await wait(() => js("document.querySelector('.cinema-mode-exit')?.textContent?.includes('Ghost')"), "prior Ghost restored");
-    await click(".cinema-mode-exit");
+    await click("[data-testid=room-privacy-mode]");
+    await wait(() => js("document.querySelector('[data-testid=room-ghost-mode]')?.getAttribute('aria-pressed') === 'true'"), "prior Ghost restored");
+    await click("[data-testid=room-ghost-mode]");
     await wait(() => js("document.querySelector('[data-testid=cinema-mic-btn]')?.getAttribute('aria-label') === 'Unmute microphone'"), "Privacy did not restore the microphone");
     console.log("M33B browser fixture: phone authority/theme and cinema mode controls verified");
 

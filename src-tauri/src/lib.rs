@@ -946,18 +946,28 @@ fn submit_call_signal(
 fn set_microphone_enabled(
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
     enabled: bool,
-    session_generation: Option<u64>,
+    session_generation: u64,
+    capture_revision: u64,
 ) -> Result<app_runtime::AppSnapshot, String> {
-    runtime.set_microphone_enabled_for_session(enabled, session_generation)
+    runtime.set_microphone_enabled_for_session(
+        enabled,
+        Some(session_generation),
+        Some(capture_revision),
+    )
 }
 
 #[tauri::command]
 fn set_camera_enabled(
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
     enabled: bool,
-    session_generation: Option<u64>,
+    session_generation: u64,
+    capture_revision: u64,
 ) -> Result<app_runtime::AppSnapshot, String> {
-    runtime.set_camera_enabled_for_session(enabled, session_generation)
+    runtime.set_camera_enabled_for_session(
+        enabled,
+        Some(session_generation),
+        Some(capture_revision),
+    )
 }
 
 #[tauri::command]

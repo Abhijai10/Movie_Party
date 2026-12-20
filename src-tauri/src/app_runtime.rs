@@ -208,7 +208,7 @@ pub struct RenditionSwitch {
 /// closed by hand is gone from the manager, so nothing can claim otherwise.
 pub fn pip_window_is_open(app: &tauri::AppHandle) -> bool {
     use tauri::Manager;
-    app.get_webview_window("pip").is_some()
+    app.get_window("pip").is_some()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -348,8 +348,9 @@ impl Default for AppSnapshot {
                 mode: CallMode::VideoVoice,
                 status: CallRuntimeStatus::Unavailable,
                 connected: false,
-                camera: CameraState::tier_b_enabled(),
+                camera: CameraState::disabled(),
                 microphone: MicState::default(),
+                capture_revision: 0,
                 camera_notice: None,
                 ducking: CallDuckingSnapshot::default(),
             },
@@ -553,6 +554,9 @@ pub struct CallSnapshot {
     pub connected: bool,
     pub camera: CameraState,
     pub microphone: MicState,
+    /// Device actions cannot outlive local privacy or call-mode transitions.
+    #[serde(default)]
+    pub capture_revision: u64,
     /// Once-per-event camera degradation notice
     /// (PRD §41 movie-first policy). Set when the ladder downgrades or
     /// disables the camera to protect movie continuity; cleared by the
@@ -1610,7 +1614,7 @@ impl AppRuntime {
                         role: "Host".to_string(),
                         connected: false,
                         media_ready: false,
-                        camera_enabled: true,
+                        camera_enabled: false,
                         microphone_enabled: false,
                         buffer_ahead_ms: 0,
                     },
@@ -1642,8 +1646,9 @@ impl AppRuntime {
                         mode: CallMode::VideoVoice,
                         status: CallRuntimeStatus::Unavailable,
                         connected: false,
-                        camera: CameraState::tier_b_enabled(),
+                        camera: CameraState::disabled(),
                         microphone: MicState::default(),
+                        capture_revision: 0,
                         camera_notice: None,
                         ducking: CallDuckingSnapshot::default(),
                     },
@@ -4928,7 +4933,7 @@ impl AppRuntime {
                 role: "Host".to_string(),
                 connected: true,
                 media_ready: false,
-                camera_enabled: true,
+                camera_enabled: false,
                 microphone_enabled: false,
                 buffer_ahead_ms: 0,
             });
@@ -5089,7 +5094,7 @@ impl AppRuntime {
                     role: "Guest".to_string(),
                     connected: true,
                     media_ready: false,
-                    camera_enabled: true,
+                    camera_enabled: false,
                     microphone_enabled: false,
                     buffer_ahead_ms: 0,
                 });
@@ -6162,6 +6167,15 @@ impl AppRuntime {
                         return;
                     }
                 }
+            }
+
+            // A room keeps talking normally while this device is private.
+            // Do not reopen its local signaling ledger from a late or
+            // reconnecting peer, or let discarded frames move its watermark.
+            if matches!(&event, QuicServerEvent::CallSignal { .. })
+                && (state.privacy_mode || state.call.mode == CallMode::Off)
+            {
+                return;
             }
 
             // Authenticated chat is ordered by canonical room arrival and
@@ -11124,39 +11138,27 @@ impl AppRuntime {
 
     pub fn set_call_mode(&self, mode: CallMode) -> AppSnapshot {
         let mut state = self.lock();
+        if state.call.mode == mode {
+            return snapshot_from_state(&state);
+        }
         state.call.mode = mode;
+        state.call.capture_revision = state.call.capture_revision.wrapping_add(1);
+        state.call.camera = CameraState::disabled();
+        state.call.microphone.enabled = false;
         state.call.connected = false;
         state.call_signals.clear();
         state.call_signal_ledger.reset();
         match mode {
-            CallMode::VideoVoice => {
+            CallMode::VideoVoice | CallMode::VoiceOnly => {
                 state.call.status = if state.privacy_mode {
                     CallRuntimeStatus::Unavailable
                 } else {
                     CallRuntimeStatus::Connecting
                 };
-                state.call.camera = if state.privacy_mode {
-                    CameraState::disabled()
-                } else {
-                    CameraState::tier_b_enabled()
-                };
-            }
-            CallMode::VoiceOnly => {
-                state.call.status = if state.privacy_mode {
-                    CallRuntimeStatus::Unavailable
-                } else {
-                    CallRuntimeStatus::Connecting
-                };
-                state.call.camera = CameraState::disabled();
             }
             CallMode::Off => {
                 state.call.status = CallRuntimeStatus::Ended;
-                state.call.camera = CameraState::disabled();
-                state.call.microphone.enabled = false;
             }
-        }
-        if state.privacy_mode {
-            state.call.microphone.enabled = false;
         }
         state.local_participant.camera_enabled = state.call.camera.enabled;
         state.local_participant.microphone_enabled = state.call.microphone.enabled;
@@ -11282,8 +11284,19 @@ impl AppRuntime {
         }
     }
 
+    fn check_capture_revision(
+        state: &AppRuntimeState,
+        capture_revision: Option<u64>,
+    ) -> Result<(), String> {
+        if capture_revision.is_some_and(|revision| revision != state.call.capture_revision) {
+            Err("MP-CALL-009 the call changed before this device action".into())
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn set_microphone_enabled(&self, enabled: bool) -> AppSnapshot {
-        self.set_microphone_enabled_for_session(enabled, None)
+        self.set_microphone_enabled_for_session(enabled, None, None)
             .expect("a call action without a generation guard cannot be stale")
     }
 
@@ -11291,10 +11304,13 @@ impl AppRuntime {
         &self,
         enabled: bool,
         session_generation: Option<u64>,
+        capture_revision: Option<u64>,
     ) -> Result<AppSnapshot, String> {
         let mut state = self.lock();
         Self::check_call_generation(&state, session_generation)?;
-        state.call.microphone.enabled = enabled && !state.privacy_mode;
+        Self::check_capture_revision(&state, capture_revision)?;
+        state.call.microphone.enabled =
+            enabled && !state.privacy_mode && state.call.mode != CallMode::Off;
         if state.privacy_mode {
             state.call.status = CallRuntimeStatus::Unavailable;
             state.call.connected = false;
@@ -11316,7 +11332,7 @@ impl AppRuntime {
     }
 
     pub fn set_camera_enabled(&self, enabled: bool) -> AppSnapshot {
-        self.set_camera_enabled_for_session(enabled, None)
+        self.set_camera_enabled_for_session(enabled, None, None)
             .expect("a call action without a generation guard cannot be stale")
     }
 
@@ -11324,14 +11340,17 @@ impl AppRuntime {
         &self,
         enabled: bool,
         session_generation: Option<u64>,
+        capture_revision: Option<u64>,
     ) -> Result<AppSnapshot, String> {
         let mut state = self.lock();
         Self::check_call_generation(&state, session_generation)?;
-        state.call.camera = if enabled && !state.privacy_mode {
-            CameraState::tier_b_enabled()
-        } else {
-            CameraState::disabled()
-        };
+        Self::check_capture_revision(&state, capture_revision)?;
+        state.call.camera =
+            if enabled && !state.privacy_mode && state.call.mode == CallMode::VideoVoice {
+                CameraState::tier_b_enabled()
+            } else {
+                CameraState::disabled()
+            };
         if state.privacy_mode {
             state.call.status = CallRuntimeStatus::Unavailable;
             state.call.connected = false;
@@ -11361,6 +11380,7 @@ impl AppRuntime {
             state.manual_website_privacy_epoch = state.manual_website_privacy_epoch.wrapping_add(1);
         }
         state.privacy_mode = enabled;
+        state.call.capture_revision = state.call.capture_revision.wrapping_add(1);
         if enabled {
             state.ghost_mode = true;
             state.call.camera = CameraState::disabled();
@@ -14089,6 +14109,39 @@ mod tests {
     }
 
     #[test]
+    fn m33b_private_room_ignores_late_normal_signaling_and_listens_again_only_on_exit() {
+        use crate::call::CallRuntimeStatus;
+        let runtime = AppRuntime::new_without_emitter();
+        let envelope = crate::network::quic::EventEnvelope {
+            v_major: crate::protocol::ENVELOPE_V_MAJOR,
+            v_minor: crate::protocol::ENVELOPE_V_MINOR,
+            room_id: "private-call-fixture".into(),
+            seq: 1,
+            sender: "synthetic-peer".into(),
+            sent_mono_us: 1,
+            event: crate::network::quic::ServerEvent::CallSignal {
+                signal_type: "OFFER".into(),
+                data: r#"{"type":"offer","sdp":"v=0\r\n"}"#.into(),
+                to_device_id: None,
+            },
+        };
+        runtime.set_privacy_mode(true);
+        AppRuntime::apply_peer_event(&runtime.inner, &envelope, envelope.event.clone());
+        let private = runtime.snapshot();
+        assert!(private.privacy_mode);
+        assert_eq!(private.call.status, CallRuntimeStatus::Unavailable);
+        assert!(private.call_signals.is_empty());
+        assert!(!private.call.connected);
+
+        runtime.set_privacy_mode(false);
+        AppRuntime::apply_peer_event(&runtime.inner, &envelope, envelope.event.clone());
+        let restored = runtime.snapshot();
+        assert_eq!(restored.call.status, CallRuntimeStatus::Connecting);
+        assert_eq!(restored.call_signals.len(), 1);
+        assert!(!restored.call.camera.enabled && !restored.call.microphone.enabled);
+    }
+
+    #[test]
     fn privacy_mode_blocks_call_mode_from_reenabling_devices() {
         let runtime = AppRuntime::new();
         let private = runtime.set_privacy_mode(true);
@@ -14132,10 +14185,10 @@ mod tests {
         let new = runtime.snapshot().session_generation;
         assert_ne!(old, new);
         assert!(runtime
-            .set_microphone_enabled_for_session(true, Some(old))
+            .set_microphone_enabled_for_session(true, Some(old), None)
             .is_err());
         assert!(runtime
-            .set_camera_enabled_for_session(true, Some(old))
+            .set_camera_enabled_for_session(true, Some(old), None)
             .is_err());
         assert!(runtime.set_ghost_mode_for_session(true, Some(old)).is_err());
         assert!(runtime
@@ -14178,7 +14231,7 @@ mod tests {
             .set_privacy_mode_for_session(true, Some(room))
             .unwrap();
         let still_private = runtime
-            .set_camera_enabled_for_session(true, Some(room))
+            .set_camera_enabled_for_session(true, Some(room), None)
             .unwrap();
         assert!(!still_private.call.camera.enabled && !still_private.call.microphone.enabled);
         let restored = runtime
@@ -14188,12 +14241,97 @@ mod tests {
         assert!(!restored.call.camera.enabled && !restored.call.microphone.enabled);
         assert!(
             runtime
-                .set_microphone_enabled_for_session(true, Some(room))
+                .set_microphone_enabled_for_session(true, Some(room), None)
                 .unwrap()
                 .call
                 .microphone
                 .enabled
         );
+    }
+
+    #[test]
+    fn m33b_old_device_intent_cannot_survive_a_privacy_or_call_mode_round_trip() {
+        use crate::call::CallMode;
+        let runtime = AppRuntime::new_without_emitter();
+        let initial = runtime.snapshot();
+        assert!(!initial.call.camera.enabled && !initial.call.microphone.enabled);
+        let generation = Some(initial.session_generation);
+        let desktop = Some(initial.call.capture_revision);
+        assert!(
+            runtime
+                .set_camera_enabled_for_session(true, generation, desktop)
+                .unwrap()
+                .call
+                .camera
+                .enabled
+        );
+        assert!(
+            runtime
+                .set_microphone_enabled_for_session(true, generation, desktop)
+                .unwrap()
+                .call
+                .microphone
+                .enabled
+        );
+        runtime.set_ghost_mode(true);
+        assert_eq!(
+            runtime.snapshot().call.capture_revision,
+            initial.call.capture_revision
+        );
+
+        let private = runtime.set_privacy_mode(true);
+        let after_request = runtime
+            .set_microphone_enabled_for_session(
+                true,
+                generation,
+                Some(private.call.capture_revision),
+            )
+            .unwrap();
+        assert!(!after_request.call.microphone.enabled);
+        assert!(!after_request.call.camera.enabled);
+        let left = runtime.set_privacy_mode(false);
+        assert!(!left.call.microphone.enabled && !left.call.camera.enabled);
+        for retired in [desktop, Some(private.call.capture_revision)] {
+            assert!(runtime
+                .set_microphone_enabled_for_session(true, generation, retired)
+                .is_err());
+            assert!(runtime
+                .set_camera_enabled_for_session(true, generation, retired)
+                .is_err());
+        }
+
+        let off = runtime.set_call_mode(CallMode::Off);
+        assert!(
+            !runtime
+                .set_microphone_enabled_for_session(
+                    true,
+                    generation,
+                    Some(off.call.capture_revision)
+                )
+                .unwrap()
+                .call
+                .microphone
+                .enabled
+        );
+        let voice = runtime.set_call_mode(CallMode::VoiceOnly);
+        assert!(
+            !runtime
+                .set_camera_enabled_for_session(true, generation, Some(voice.call.capture_revision))
+                .unwrap()
+                .call
+                .camera
+                .enabled
+        );
+        let video = runtime.set_call_mode(CallMode::VideoVoice);
+        assert!(!video.call.camera.enabled && !video.call.microphone.enabled);
+        assert!(runtime
+            .set_camera_enabled_for_session(true, generation, Some(voice.call.capture_revision))
+            .is_err());
+        let explicitly_enabled = runtime
+            .set_microphone_enabled_for_session(true, generation, Some(video.call.capture_revision))
+            .unwrap();
+        assert!(explicitly_enabled.call.microphone.enabled);
+        assert!(!explicitly_enabled.call.camera.enabled);
     }
 
     #[test]
@@ -16701,8 +16839,17 @@ fn local_device_toggles_never_mutate_peer_snapshot() {
         .expect("local host present")
         .clone();
 
-    // Local toggles: camera ON then OFF, mic OFF then ON.
-    runtime.set_camera_enabled(true);
+    // Local toggles: OFF by default; observe the camera's ON intermediate
+    // state as well as its final OFF state, independently of the mic.
+    assert!(!local_before.camera_enabled && !local_before.microphone_enabled);
+    let camera_on = runtime.set_camera_enabled(true);
+    let local_on = camera_on
+        .participants
+        .iter()
+        .find(|p| p.role == "HOST")
+        .expect("local host present");
+    assert!(local_on.camera_enabled && camera_on.call.camera.enabled);
+    assert!(!local_on.microphone_enabled);
     runtime.set_camera_enabled(false);
     runtime.set_microphone_enabled(false);
     runtime.set_microphone_enabled(true);
@@ -16746,8 +16893,8 @@ fn local_device_toggles_never_mutate_peer_snapshot() {
         "final local microphone state is ON"
     );
     assert_ne!(
-        local_after.camera_enabled, local_before.camera_enabled,
-        "local toggles must visibly change local state"
+        local_after.microphone_enabled, local_before.microphone_enabled,
+        "the explicit microphone toggle must visibly change local state"
     );
 }
 

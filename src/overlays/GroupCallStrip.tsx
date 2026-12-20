@@ -156,7 +156,7 @@ export function GroupCallStrip({
                 }}
               >
                 <VideoSurface
-                  stream={member.stream}
+                  stream={member.cameraEnabled ? member.stream : null}
                   muted
                   label={`${member.displayName}'s camera`}
                 />

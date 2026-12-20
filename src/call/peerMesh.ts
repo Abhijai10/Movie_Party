@@ -285,6 +285,7 @@ class PeerLink {
   private readonly onSignal: (signal: MeshSignal) => void;
   private readonly onChange: () => void;
   private readonly sendersByKind = new Map<"audio" | "video", RTCRtpSender>();
+  private readonly trackListeners = new Map<MediaStreamTrack, () => void>();
   private queue: Promise<void> = Promise.resolve();
   private generation = 0;
   private lastOfferSdp: string | null = null;
@@ -345,9 +346,25 @@ class PeerLink {
     }
     this.connection.ontrack = (event: RTCTrackEvent) => {
       for (const track of event.streams[0]?.getTracks() ?? [event.track]) {
-        if (!this.remoteStream.getTracks().includes(track)) {
-          this.remoteStream.addTrack(track);
-        }
+        if (this.trackListeners.has(track) || track.readyState === "ended") continue;
+        this.remoteStream.addTrack(track);
+        // Reserved receive lanes exist before a peer starts sending, and
+        // the same receiver track can later become muted or live again.
+        const changed = () => { if (!this.closed) this.onChange(); };
+        const ended = () => {
+          this.trackListeners.get(track)?.();
+          this.trackListeners.delete(track);
+          this.remoteStream.removeTrack(track);
+          changed();
+        };
+        track.addEventListener("mute", changed);
+        track.addEventListener("unmute", changed);
+        track.addEventListener("ended", ended);
+        this.trackListeners.set(track, () => {
+          track.removeEventListener("mute", changed);
+          track.removeEventListener("unmute", changed);
+          track.removeEventListener("ended", ended);
+        });
       }
       this.onChange();
     };
@@ -835,9 +852,11 @@ class PeerLink {
     this.connection.onicecandidate = null;
     this.connection.onconnectionstatechange = null;
     this.connection.close();
-    for (const track of this.remoteStream.getTracks()) {
+    for (const [track, remove] of this.trackListeners) {
+      remove();
       this.remoteStream.removeTrack(track);
     }
+    this.trackListeners.clear();
     this.onChange();
   }
 }

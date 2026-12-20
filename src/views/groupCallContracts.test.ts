@@ -2,6 +2,8 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 const CINEMA = readFileSync(new URL("./CinemaView.tsx", import.meta.url), "utf8");
+const MODES = readFileSync(new URL("../components/mp/RoomModeControls.tsx", import.meta.url), "utf8");
+const YOUTUBE = readFileSync(new URL("../youtube/YoutubeRuntime.tsx", import.meta.url), "utf8");
 const HOOK = readFileSync(new URL("../call/useRoomCall.ts", import.meta.url), "utf8");
 const SHELL = readFileSync(new URL("../components/AppShell.tsx", import.meta.url), "utf8");
 const MESH = readFileSync(new URL("../call/peerMesh.ts", import.meta.url), "utf8");
@@ -53,10 +55,19 @@ describe("M19C — the group call is wired, not just available", () => {
   it("aborts a pending or live capture in the owned call and retains native sender guards", () => {
     expect(HOOK).toContain("signal: controller.signal");
     expect(HOOK).toContain("controller.abort()");
-    expect(CINEMA).toContain("call.suspend()");
+    expect(MODES).toContain('mode === "privacy" && entering ? suspend()');
+    expect(MODES).toContain("restoreListener?.()");
+    expect(HOOK).toContain("privacyEntry.current || pending.current.has(kind)");
+    expect(HOOK).toContain("snapshot.call.captureRevision ?? 0");
     expect(MESH).toContain('"MP-CALL-013"');
     expect(MESH).toContain("iceRestartAttempted");
     expect(MESH).toContain("stopCallStream");
+  });
+
+  it("keeps fullscreen at the trusted room shell rather than the playback iframe", () => {
+    expect(MODES).toContain("main.setFullscreen(!(await main.isFullscreen()))");
+    expect(YOUTUBE).not.toContain("allowFullScreen");
+    expect(YOUTUBE).toContain("camera 'none'; microphone 'none'; fullscreen 'none'; picture-in-picture 'none'");
   });
 
   it("gates video on the measured capacity without applying that gate to voice", () => {

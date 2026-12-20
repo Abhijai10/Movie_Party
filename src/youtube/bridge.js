@@ -193,6 +193,7 @@
       playerVars: {
         autoplay: 0,
         controls: 1,
+        fs: 0,
         playsinline: 1,
         origin: location.origin,
         widget_referrer: "https://app.movieparty.desktop",

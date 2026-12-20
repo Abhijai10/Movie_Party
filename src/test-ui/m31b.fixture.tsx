@@ -1,6 +1,6 @@
 // Isolated hosted-UI fixture. Uses production views and synthetic IPC, not the desktop runtime.
 import { createRoot } from "react-dom/client";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { useRoomChat } from "../chat/useRoomChat";
 import { createCallTileSessionState } from "../overlays/callTileState";
@@ -11,6 +11,7 @@ import { SettingsView } from "../views/SettingsView";
 import { TailscaleSetupView } from "../views/TailscaleSetupView";
 import { FirstRunView } from "../views/FirstRunView";
 import { CinemaView } from "../views/CinemaView";
+import { RoomModeControls, useRoomModes } from "../components/mp/RoomModeControls";
 import { idleRoomCall } from "../call/useRoomCall";
 import { LobbyView } from "../views/LobbyView";
 import { ReadyCheckView } from "../views/ReadyCheckView";
@@ -47,10 +48,16 @@ let callFixture = {
     microphone: { enabled: true } },
 };
 let ghostBeforePrivacy = false;
+let fullscreen = false;
 mockWindows("main");
 mockIPC((name, args) => {
   const enabled = Boolean((args as { enabled?: boolean } | undefined)?.enabled);
   switch (name) {
+    case "plugin:window|is_fullscreen": return fullscreen;
+    case "plugin:window|set_fullscreen":
+      fullscreen = Boolean((args as { value?: boolean } | undefined)?.value);
+      window.dispatchEvent(new Event("fixture-fullscreen"));
+      return null;
     case "set_ghost_mode":
       callFixture = { ...callFixture, ghostMode: enabled };
       return callFixture;
@@ -89,6 +96,16 @@ function Fixture() {
   const [call, setCall] = useState({ ...createCallTileSessionState(), isHidden: true });
   const chat = useRoomChat(state, setState);
   const [error, setError] = useState(params.has("error") ? "Movie Party could not start Tailscale. Open it from your apps, then try again." : null);
+  const [fullscreenDemo, setFullscreenDemo] = useState(false);
+  const modes = useRoomModes(view === "call-modes" ? state : null, setState, () => {
+    setNote("capture-stopped");
+    return () => undefined;
+  });
+  useEffect(() => {
+    const changed = () => { setFullscreenDemo(fullscreen); };
+    window.addEventListener("fixture-fullscreen", changed);
+    return () => { window.removeEventListener("fixture-fullscreen", changed); };
+  }, []);
   const onBack = () => { setNote("back"); };
   const onAction = () => { setNote("accepted"); };
   let page;
@@ -127,10 +144,12 @@ function Fixture() {
         onDismiss={async () => { await Promise.resolve(); onBack(); }} />;
       break;
     case "call-modes":
-      page = <CinemaView snapshot={state} chat={chat} onSnapshot={setState}
-        onLeave={onBack} callTileSession={call} onCallTileSessionChange={setCall}
-        call={{ ...idleRoomCall, mic: state.call.microphone.enabled,
-          suspend: () => { setNote("capture-stopped"); } }} />;
+      page = <div data-testid="room-fixture-scene" data-fullscreen={fullscreenDemo}>
+        <CinemaView snapshot={state} chat={chat} onSnapshot={setState}
+          onLeave={onBack} callTileSession={call} onCallTileSessionChange={setCall}
+          roomModes={<RoomModeControls modes={modes} fullscreen />}
+          call={{ ...idleRoomCall, mic: state.call.microphone.enabled }} />
+      </div>;
       break;
     case "cinema":
       // Chrome + the production overlay on a black matte, not libmpv footage.

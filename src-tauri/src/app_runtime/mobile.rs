@@ -2110,6 +2110,32 @@ mod tests {
     }
 
     #[test]
+    fn a_paired_phone_cannot_switch_on_capture_or_leave_desktop_privacy() {
+        let runtime = runtime_with_db();
+        let port = start_server(&runtime);
+        let (token, _) = pair(port, &runtime, "Synthetic phone");
+        runtime.set_privacy_mode(true);
+        for action in ["camera", "microphone", "privacy"] {
+            let (status, body) = call(
+                port,
+                "POST",
+                "/api/command",
+                Some(&token),
+                Some(&json!({ "action": action }).to_string()),
+            );
+            assert_eq!(status, 400);
+            assert!(body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Unknown action"));
+        }
+        let snapshot = runtime.snapshot();
+        assert!(snapshot.privacy_mode);
+        assert!(!snapshot.call.camera.enabled && !snapshot.call.microphone.enabled);
+        runtime.mobile_stop();
+    }
+
+    #[test]
     fn a_paired_phone_keeps_access_across_a_listener_restart() {
         let runtime = runtime_with_db();
         let first_port = start_server(&runtime);

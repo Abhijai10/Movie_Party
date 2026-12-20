@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Default window capability for the Movie Party application shell.",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "core:window:allow-set-fullscreen"]
 }

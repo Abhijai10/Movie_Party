@@ -177,13 +177,12 @@ export function clampCallTilePosition(
   viewport: { width: number; height: number },
   tile: { width: number; height: number },
   reservedBottomPx = 0,
+  reservedTopPx = 0,
 ): CallTilePosition {
-  const reserved = Math.max(
-    0,
-    Math.min(reservedBottomPx, viewport.height - tile.height - tileMargin * 2),
-  );
-  const minY = tileMargin;
-  const maxY = viewport.height - tile.height - tileMargin - reserved;
+  const free = Math.max(0, viewport.height - tile.height - tileMargin * 2);
+  const reservedBottom = Math.max(0, Math.min(reservedBottomPx, free));
+  const minY = tileMargin + Math.max(0, Math.min(reservedTopPx, free - reservedBottom));
+  const maxY = viewport.height - tile.height - tileMargin - reservedBottom;
   return {
     x: Math.min(
       Math.max(tileMargin, position.x),
@@ -191,6 +190,11 @@ export function clampCallTilePosition(
     ),
     y: Math.min(Math.max(minY, position.y), Math.max(minY, maxY)),
   };
+}
+
+export function receivesLiveTrack(stream: MediaStream | null, kind: "audio" | "video"): boolean {
+  const tracks = kind === "video" ? stream?.getVideoTracks() : stream?.getAudioTracks();
+  return tracks?.some((track) => track.readyState === "live" && !track.muted) ?? false;
 }
 
 export function deriveRemoteCallPresentation(

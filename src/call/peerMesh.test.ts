@@ -9,6 +9,7 @@ import {
 import type { CallMode } from "./webrtc";
 import type { CameraTierState } from "./callSession";
 import { DEFAULT_CALL_DEVICE_PREFERENCES } from "./mediaDevices";
+import { receivesLiveTrack } from "../overlays/callTileState";
 
 /**
  * A synthetic WebRTC network: real signalling routing (each mesh sends a
@@ -16,47 +17,30 @@ import { DEFAULT_CALL_DEVICE_PREFERENCES } from "./mediaDevices";
  * was applied to them. Nothing here touches a browser, a camera or a network.
  */
 
-class FakeTrack {
+class FakeTrack extends EventTarget {
   static nextId = 1;
   readonly id: string;
   readonly kind: "audio" | "video";
   enabled = true;
   readyState: "live" | "ended" = "live";
   stopCount = 0;
-  private readonly endedListeners: Array<() => void> = [];
+  muted = false;
 
   constructor(kind: "audio" | "video") {
+    super();
     this.kind = kind;
     this.id = `${kind}-${String(FakeTrack.nextId++)}`;
   }
 
-  addEventListener(
-    type: string,
-    listener: () => void,
-    options?: { once?: boolean },
-  ): void {
-    if (type !== "ended") {
-      return;
-    }
-    const once = Boolean(options?.once);
-    const entry = () => {
-      if (once) {
-        const index = this.endedListeners.indexOf(entry);
-        if (index >= 0) {
-          this.endedListeners.splice(index, 1);
-        }
-      }
-      listener();
-    };
-    this.endedListeners.push(entry);
+  setMuted(muted: boolean): void {
+    this.muted = muted;
+    this.dispatchEvent(new Event(muted ? "mute" : "unmute"));
   }
 
   /** M27B: simulate the platform withdrawing the device (permission revoked). */
   endExternally(): void {
     this.readyState = "ended";
-    for (const listener of [...this.endedListeners]) {
-      listener();
-    }
+    this.dispatchEvent(new Event("ended"));
   }
 
   stop(): void {
@@ -772,6 +756,72 @@ describe("M27B — capture ownership, sender identity and signaling hygiene", ()
     expect(acquireMedia).toHaveBeenCalledTimes(1);
     expect(after.localStream.getTracks()).toHaveLength(0);
     after.close();
+  });
+
+  it("M33B late camera and microphone are stopped; after Privacy only the explicit device can send", async () => {
+    const controller = new AbortController();
+    const opts = {
+      selfId: "host", role: "HOST" as const, mode: "VIDEO_VOICE" as const,
+      cameraEnabled: false, microphoneEnabled: false, explicitDevices: true,
+      onSignal: () => undefined,
+    };
+    const mesh = await startPeerMesh({ ...opts, signal: controller.signal });
+    mesh.reconcile([{ deviceId: "guest", role: "GUEST" }]);
+    const waiting = deferred<ReturnType<typeof acquisition>>();
+    const held = localStream("both");
+    acquireMedia.mockImplementationOnce(() => waiting.promise);
+    mesh.setLocalTracksEnabled(true, true);
+    expect(acquireMedia.mock.calls[0]?.slice(1, 3)).toEqual([true, true]);
+    controller.abort();
+    mesh.close();
+    await mesh.setPreferences(DEFAULT_CALL_DEVICE_PREFERENCES);
+    waiting.resolve(acquisition(held));
+    await settle();
+    expect(held.getTracks().map((track) => track.stopCount)).toEqual([1, 1]);
+    expect(mesh.localStream.getTracks()).toHaveLength(0);
+    expect(FakePeerConnection.instances[0]?.closed).toBe(true);
+
+    const listener = await startPeerMesh(opts);
+    listener.reconcile([{ deviceId: "guest", role: "GUEST" }]);
+    await listener.setPreferences(DEFAULT_CALL_DEVICE_PREFERENCES);
+    expect(acquireMedia).toHaveBeenCalledTimes(1);
+    const voice = localStream("audio");
+    acquireMedia.mockImplementationOnce(() => Promise.resolve(acquisition(voice)));
+    listener.setLocalTracksEnabled(false, true);
+    await settle();
+    expect(acquireMedia.mock.calls[1]?.slice(1, 3)).toEqual([false, true]);
+    expect(FakePeerConnection.instances.at(-1)?.senders.map((sender) => sender.track))
+      .toEqual([voice.getAudioTracks()[0], null]);
+    listener.close();
+  });
+
+  it("M33B updates existing call surfaces as the same receiver track mutes and resumes", async () => {
+    const changed = vi.fn();
+    const mesh = await startPeerMesh({
+      selfId: "guest", role: "GUEST", mode: "VIDEO_VOICE", explicitDevices: true,
+      cameraEnabled: false, microphoneEnabled: false, onSignal: () => undefined,
+      onPeersChange: changed,
+    });
+    mesh.reconcile([{ deviceId: "host", role: "HOST" }]);
+    const connection = required(FakePeerConnection.instances[0], "connection");
+    const camera = new FakeTrack("video");
+    camera.muted = true;
+    connection.ontrack?.({ track: camera, streams: [] });
+    const stream = required(mesh.peer("host"), "peer").stream;
+    expect(receivesLiveTrack(stream, "video")).toBe(false);
+    changed.mockClear();
+    camera.setMuted(false);
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(receivesLiveTrack(stream, "video")).toBe(true);
+    expect(mesh.peer("host")?.stream).toBe(stream);
+    camera.setMuted(true);
+    expect(receivesLiveTrack(stream, "video")).toBe(false);
+    camera.endExternally();
+    expect(stream.getTracks()).toHaveLength(0);
+    mesh.close();
+    changed.mockClear();
+    camera.setMuted(false);
+    expect(changed).not.toHaveBeenCalled();
   });
 
   it("M33B a device selection overtakes a pending acquisition and permission withdrawal blocks refresh", async () => {

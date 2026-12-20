@@ -256,8 +256,7 @@ export function YoutubeRuntime({
           src={attachment.url}
           title="YouTube video player"
           className="youtube-owned-frame"
-          allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
-          allowFullScreen
+          allow="autoplay; encrypted-media; camera 'none'; microphone 'none'; fullscreen 'none'; picture-in-picture 'none'"
           referrerPolicy="strict-origin-when-cross-origin"
           sandbox="allow-scripts allow-same-origin allow-presentation allow-popups allow-popups-to-escape-sandbox"
           style={{

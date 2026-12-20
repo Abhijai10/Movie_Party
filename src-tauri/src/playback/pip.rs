@@ -10,7 +10,7 @@
 //! * The native libmpv surface floats its own always-on-top window.
 //! * A web player in the managed Chromium window or a generic `<video>` uses
 //!   the page's document picture-in-picture.
-//! * The YouTube iframe owns its own PiP button — we do not drive it.
+//! * YouTube stays inside the app so the room controls remain reachable.
 //! * A companion tab is the user's own browser window: moving it around is not
 //!   ours to do.
 
@@ -77,7 +77,8 @@ pub fn support_for(adapter: AdapterKind) -> PipSupport {
         AdapterKind::NativeLibmpv => PipSupport::NativeWindow,
         AdapterKind::ManagedChromium | AdapterKind::GenericWeb => PipSupport::WebDocument,
         AdapterKind::YoutubeEmbed => PipSupport::Unsupported(
-            "the iframe exposes its own picture-in-picture control".to_string(),
+            "YouTube stays inside Movie Party; use app fullscreen for the room controls"
+                .to_string(),
         ),
         AdapterKind::CompanionBrowser | AdapterKind::SafariCompanion => {
             PipSupport::Unsupported("that window belongs to the user's own browser".to_string())

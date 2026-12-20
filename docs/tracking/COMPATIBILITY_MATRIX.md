@@ -191,3 +191,11 @@ provider routes; earlier measurements remain historical.
 | TMDB metadata | Movie/series identities, exact episode response, regional movie/series/season offers, attribution and no generated deep links. Synthetic public catalogue data only. | Live authorized TMDB account, current regional availability per service and per-episode entitlement. |
 | Local/Direct/Public YouTube continuation | Manifest-rechecked local history, fresh authorized direct URL, exact public video recheck without synthetic seek. | Installed and cross-device playback acceptance. |
 | Website/legacy provider continuation | Manual room or explicit saved official title, never guessed playback or a verified connected account. | Browser/device/provider acceptance, actual authorization or watch-position restore. |
+
+### M33B amendment — visible modes and communication
+
+| Surface | Local scope verified | Not signed off |
+|---|---|---|
+| Room screens and app fullscreen | Room-owned call identity, synthetic receiver lifecycles, labelled room controls and official embed permission boundary | Actual packaged fullscreen, hardware camera/mic in both themes and two-device peer acceptance |
+| macOS native picture-in-picture | Existing native video layer, real window-state type and standard return control; no second capture owner | Actual PiP window operation; call tile/stream stays in the main app, not in native PiP |
+| Web embed, manual site and secondary platforms | Public YouTube source/room fixture and explicit manual website do not share capture or narrow owner access; no automatic external launch | Actual YouTube/installed browser/phone; no arbitrary embedded website or Windows native PiP |

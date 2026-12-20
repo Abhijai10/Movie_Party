@@ -303,3 +303,11 @@ requirement earns a status" says.
 | R-254 | Exact normalized title/episode, scope-correct regional offers and attribution | TMDB movie/series/season contracts, synthetic episode mismatch/region/offer and rendered attribution tests. Season offers are explicitly not per-episode playback. |
 | R-255 | Explicit supported source handoff, no automatic or fictional service claims | Actual saved provider IDs resolved server-side; user choices for existing official web, manual room and public YouTube. Only a genuine connected status affects ordering. No account or browser acceptance. |
 | R-256 | Distinct native, direct, YouTube, site and provider continuation | SQLite fixture mapping and real file changed-at-path refusal, native path/content validation, source-type UI. YouTube and external positions are not automatically restored. |
+
+### M33B amendment — room communication and visible modes
+
+| ID | Requirement | Evidence / limits |
+|---|---|---|
+| R-257 | One call owner through Lobby, Ready, Cinema and playback/presentation changes | App shell owns one mesh and audio sink. Native, direct, YouTube and manual room authority fixtures; receiver mute/unmute/ended and rendered call tile tests. Physical voice/video not run. |
+| R-258 | Distinct visible Ghost/Privacy and explicit device re-enable | Room toolbar, app fullscreen, anchored shortcuts. Capture revision applies to the desktop and an already-paired phone has no capture controls; late dual-track result stopped. Installed UI pending. |
+| R-259 | Report real PiP capability, preserve the app controls | Native window state and Close affordance, display-only Mac window truthfully described. No call video/tile in native floating window; unsupported Windows and arbitrary integrated-web appropriately separate. |

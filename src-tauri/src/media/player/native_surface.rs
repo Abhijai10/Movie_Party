@@ -252,9 +252,9 @@ impl NativeVideoSurfaceState {
                 let window = match app.get_window(Self::PIP_WINDOW_LABEL) {
                     Some(window) => window,
                     None => tauri::window::WindowBuilder::new(&app, Self::PIP_WINDOW_LABEL)
-                        .title("Movie Party — Picture in picture")
+                        .title("Movie Party — Movie only")
                         .inner_size(480.0, 270.0)
-                        .decorations(false)
+                        .decorations(true)
                         .resizable(true)
                         .always_on_top(true)
                         .shadow(true)
