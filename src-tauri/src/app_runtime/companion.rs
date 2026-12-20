@@ -357,6 +357,7 @@ impl AppRuntime {
         if state.companion.secret.is_none() {
             return Err("No browser is paired with Movie Party yet.".into());
         }
+        Self::expire_companion_commands(state);
         let binding =
             companion_binding(state, tab_id).ok_or("Choose the current browser tab again.")?;
         if state.credentials.is_some()
@@ -387,6 +388,15 @@ impl AppRuntime {
 
     fn expire_companion_commands(state: &mut AppRuntimeState) {
         use crate::playback::contract::CommandOutcome;
+        if let Some(stale) = state.companion.last_report_at.filter(|seen| {
+            seen.elapsed() > REPORT_TTL
+                && (!state.provider_chooser.tabs.is_empty()
+                    || state.companion.last_report.is_some())
+        }) {
+            Self::clear_companion_selection(state);
+            // Keep the disconnected state visible until a fresh observed tab.
+            state.companion.last_report_at = Some(stale);
+        }
         for delivered in [false, true] {
             let slot = if delivered {
                 &state.companion.delivered_command
@@ -599,6 +609,9 @@ impl AppRuntime {
                 .iter()
                 .any(|tab| tab.target_id.starts_with("companion:"))
         {
+            if state.credentials.is_some() && state.provider_chooser.content_ready {
+                Self::invalidate_provider_content(state);
+            }
             state.provider_chooser.reconcile(Vec::new());
             state.local_participant.media_ready = false;
             state.provider.readiness = crate::providers::sync::ProviderReadiness::Navigating;
@@ -647,6 +660,7 @@ impl AppRuntime {
             crate::playback::contract::CommandOutcome::Cancelled,
         );
         state.companion.attempts = 0;
+        state.companion.last_error = None;
         state.companion.secret = None;
         state.companion.sequence = None;
         Ok(code)
@@ -856,6 +870,7 @@ impl AppRuntime {
         state.companion.secret = Some(secret_offered);
         state.companion.sequence = Some(request.sequence);
         state.companion.attempts = 0;
+        state.companion.last_error = None;
         state.companion.browser = Some(sanitized_browser(request.browser.as_deref()));
         // The key is returned here by design, not by accident: the extension is
         // the side that signs every later command, so it has to hold the key.
@@ -903,6 +918,7 @@ impl AppRuntime {
             }
         };
         state.companion.sequence = Some(request.sequence);
+        Self::expire_companion_commands(&mut state);
         let paired = super::browser_preferences::BrowserChoice::from_paired_browser(
             state.companion.browser.as_deref(),
         );
@@ -944,6 +960,9 @@ impl AppRuntime {
                 Some(provider) => match parse_content(provider, url) {
                     Ok(identity) => identity,
                     Err(_) if provider_page(provider, url) => {
+                        if state.credentials.is_some() && state.provider_chooser.content_ready {
+                            Self::invalidate_provider_content(&mut state);
+                        }
                         state.provider_chooser.reconcile(Vec::new());
                         Self::expire_companion_commands(&mut state);
                         return refuse(kind, CompanionErrorCode::TabChanged);
@@ -1037,11 +1056,18 @@ impl AppRuntime {
             .and_then(|tab| tab.evidence.clone());
         let content_changed = !same_content && previous.is_some()
             || previous_evidence.as_ref().is_some_and(|older| {
-                evidence.as_ref().is_some_and(|current| {
-                    !older.matches(current, &identity.provider_id, &identity.content_id)
-                })
+                // A short replacement video or an ambiguous observation is not
+                // permission to control it. Do not seek past it; clear the old
+                // selection and wait for the intended title to be confirmed.
+                request.media_count.is_some_and(|count| count != 1)
+                    || evidence.as_ref().is_some_and(|current| {
+                        !older.matches(current, &identity.provider_id, &identity.content_id)
+                    })
             });
         if content_changed {
+            if state.credentials.is_some() && state.provider_chooser.content_ready {
+                Self::invalidate_provider_content(&mut state);
+            }
             state.provider_chooser.reconcile(Vec::new());
             settle_outstanding(
                 &mut state,
@@ -1067,11 +1093,11 @@ impl AppRuntime {
             issue: None,
         };
         tab.selection_key = tab.selection_key();
+        state.companion.last_report_at = Some(Instant::now());
         state.provider_chooser.reconcile(vec![tab]);
         Self::expire_companion_commands(&mut state);
         // Only the exact delivered document may acknowledge this command.
         Self::settle_companion_command(&mut state, tab_id, document_id, request);
-        state.companion.last_report_at = Some(Instant::now());
         state.companion.last_error = None;
         if request.position_ms.is_some() {
             state.companion.last_report = Some(report.clone());
@@ -1089,7 +1115,10 @@ impl AppRuntime {
             "contentReady": state.provider_chooser.content_ready,
             "title": byte_title,
         });
-        if state.credentials.is_none() || state.provider_chooser.content_ready {
+        // Discovery and popup metadata reads must never consume delivery.
+        if authorised == Capability::ReportPlayback
+            && (state.credentials.is_none() || state.provider_chooser.content_ready)
+        {
             if let Some(command) = Self::take_companion_command(&mut state, tab_id, document_id) {
                 if let Ok(value) = serde_json::to_value(command) {
                     body["command"] = value;
@@ -2112,6 +2141,249 @@ mod tests {
         let current = runtime.refresh_provider_content("netflix").unwrap();
         assert_ne!(current.tabs[0].selection_key(), old_key);
         assert!(!current.content_ready);
+        runtime.companion_stop();
+    }
+
+    fn supported_player(duration_ms: u64) -> serde_json::Value {
+        serde_json::json!({
+            "url": "https://www.netflix.com/watch/80181170",
+            "title": "Fixture programme",
+            "tabId": 12,
+            "durationMs": duration_ms,
+            "positionMs": 1_000,
+            "readyState": 4,
+            "mediaCount": 1,
+            "paused": true,
+        })
+    }
+
+    fn confirm_supported_player(runtime: &AppRuntime, secret: &[u8; 32], sequence: u64) {
+        let result = command(
+            runtime,
+            secret,
+            sequence,
+            "reportContent",
+            supported_player(90_000),
+        );
+        assert_eq!(result["ok"], true);
+        let tab = runtime
+            .refresh_provider_content("netflix")
+            .unwrap()
+            .tabs
+            .remove(0);
+        assert!(
+            runtime
+                .confirm_provider_content("netflix", &tab.target_id, &tab.selection_key())
+                .unwrap()
+                .content_ready
+        );
+    }
+
+    #[test]
+    fn a_tab_that_stopped_reporting_loses_desktop_authority_before_recovery() {
+        use crate::playback::contract::{CommandId, CommandOutcome};
+        let (runtime, code) = companion_ready("netflix");
+        let (secret, seq) = paired(&runtime, &code);
+        confirm_supported_player(&runtime, &secret, seq + 1);
+        let receipt = runtime
+            .companion_queue_command(CommandId(1), 12, "play", None)
+            .unwrap();
+        runtime.lock().companion.last_report_at =
+            Some(Instant::now() - REPORT_TTL - Duration::from_secs(1));
+        assert_eq!(runtime.companion_status().connection_state, "disconnected");
+        assert!(runtime
+            .companion_queue_command(CommandId(2), 12, "play", None)
+            .is_err());
+        assert_eq!(
+            runtime.companion_operation_outcome(receipt),
+            Some(CommandOutcome::Cancelled)
+        );
+        assert!(runtime.lock().provider_chooser.selected.is_none());
+        let resumed = command(
+            &runtime,
+            &secret,
+            seq + 2,
+            "reportContent",
+            supported_player(90_000),
+        );
+        assert_eq!(resumed["ok"], true);
+        assert_eq!(resumed["contentReady"], false);
+        assert!(resumed["command"].is_null());
+        runtime.companion_stop();
+    }
+
+    #[test]
+    fn short_replacement_media_and_next_episode_never_inherit_room_control() {
+        use crate::playback::contract::{CommandId, CommandOutcome};
+        let (runtime, code) = companion_ready("netflix");
+        let (secret, seq) = paired(&runtime, &code);
+        confirm_supported_player(&runtime, &secret, seq + 1);
+        runtime.lock().credentials = Some(RoomCredentials::generate());
+        let receipt = runtime
+            .companion_queue_command(CommandId(1), 12, "seek", Some(30_000))
+            .unwrap();
+        let interruption = command(
+            &runtime,
+            &secret,
+            seq + 2,
+            "reportPlayback",
+            supported_player(12_000),
+        );
+        assert_eq!(interruption["ok"], true);
+        assert_eq!(interruption["contentReady"], false);
+        assert!(interruption["command"].is_null());
+        assert_eq!(
+            runtime.companion_operation_outcome(receipt),
+            Some(CommandOutcome::Cancelled)
+        );
+        assert!(runtime.lock().provider_chooser.selected.is_none());
+        let restored = command(
+            &runtime,
+            &secret,
+            seq + 3,
+            "reportPlayback",
+            supported_player(90_000),
+        );
+        assert_eq!(restored["contentReady"], false);
+        confirm_supported_player(&runtime, &secret, seq + 4);
+        let next_receipt = runtime
+            .companion_queue_command(CommandId(2), 12, "play", None)
+            .unwrap();
+        let episode = command(
+            &runtime,
+            &secret,
+            seq + 5,
+            "identifyTab",
+            serde_json::json!({
+                "url": "https://www.netflix.com/watch/80181171",
+                "tabId": 12,
+            }),
+        );
+        assert_eq!(episode["ok"], true);
+        assert_eq!(episode["contentReady"], false);
+        assert!(episode["command"].is_null());
+        assert_eq!(
+            runtime.companion_operation_outcome(next_receipt),
+            Some(CommandOutcome::Cancelled)
+        );
+        assert!(runtime.lock().provider_chooser.selected.is_none());
+        runtime.companion_stop();
+    }
+
+    #[test]
+    fn rapid_play_pause_seek_settle_only_the_matching_terminal_ids() {
+        use crate::{playback::contract::CommandOutcome, providers::playback::Action};
+        let (runtime, code) = companion_ready("netflix");
+        let (secret, seq) = paired(&runtime, &code);
+        confirm_supported_player(&runtime, &secret, seq + 1);
+        let generation = runtime.lock().session_generation;
+        let play = runtime
+            .dispatch_companion_playback(Action::Play, 1_000, generation, None, None)
+            .unwrap();
+        let discovery = command(
+            &runtime,
+            &secret,
+            seq + 2,
+            "identifyTab",
+            serde_json::json!({
+                "url": "https://www.netflix.com/watch/80181170",
+                "tabId": 12,
+            }),
+        );
+        assert!(
+            discovery["command"].is_null(),
+            "a discovery reply is not a delivery"
+        );
+        let delivery = command(
+            &runtime,
+            &secret,
+            seq + 3,
+            "reportPlayback",
+            supported_player(90_000),
+        );
+        assert_eq!(delivery["command"]["id"], play);
+        let pause = runtime
+            .dispatch_companion_playback(Action::Pause, 1_000, generation, None, None)
+            .unwrap();
+        let seek = runtime
+            .dispatch_companion_playback(Action::Seek, 20_000, generation, None, None)
+            .unwrap();
+        assert_eq!(
+            runtime.companion_operation_outcome(play),
+            Some(CommandOutcome::Superseded)
+        );
+        assert_eq!(
+            runtime.companion_operation_outcome(pause),
+            Some(CommandOutcome::Superseded)
+        );
+        let report = |sequence, id, position| {
+            let mut fields = supported_player(90_000);
+            fields["positionMs"] = serde_json::json!(position);
+            fields["appliedCommand"] = serde_json::json!(id);
+            command(&runtime, &secret, sequence, "reportPlayback", fields)
+        };
+        let late_play = report(seq + 4, play, 1_000);
+        assert_eq!(late_play["command"]["id"], seek);
+        assert_eq!(late_play["command"]["positionMs"], 20_000);
+        assert_eq!(runtime.companion_operation_outcome(seek), None);
+        assert_eq!(report(seq + 5, seek, 20_000)["ok"], true);
+        assert_eq!(
+            runtime.companion_operation_outcome(seek),
+            Some(CommandOutcome::Applied)
+        );
+        assert!(!runtime.companion_command_pending());
+        runtime.companion_stop();
+    }
+
+    #[test]
+    fn switching_profiles_pairs_afresh_without_promoting_safari_to_installed_support() {
+        use crate::{
+            app_runtime::browser_preferences::BrowserChoice,
+            playback::{
+                contract::{AdapterKind, CommandId, CommandOutcome},
+                registry::{descriptor, AdapterAvailability},
+                runtime::PlaybackRoute,
+            },
+            providers::playback::Action,
+        };
+        let (runtime, code) = companion_ready("netflix");
+        let (chrome, seq) = paired(&runtime, &code);
+        confirm_supported_player(&runtime, &chrome, seq + 1);
+        let old = runtime
+            .companion_queue_command(CommandId(1), 12, "pause", None)
+            .unwrap();
+        let next = runtime.companion_new_code().unwrap();
+        assert_eq!(runtime.companion_status().connection_state, "waiting");
+        assert!(runtime.lock().provider_chooser.selected.is_none());
+        assert_eq!(
+            runtime.companion_operation_outcome(old),
+            Some(CommandOutcome::Cancelled)
+        );
+        runtime.stage_existing_provider("netflix".into(), BrowserChoice::Safari);
+        let (safari, sequence) = paired_as(&runtime, &next, Some("safari"));
+        assert_eq!(
+            runtime.companion_status().browser.as_deref(),
+            Some("Safari")
+        );
+        assert!(
+            !runtime
+                .refresh_provider_content("netflix")
+                .unwrap()
+                .content_ready
+        );
+        confirm_supported_player(&runtime, &safari, sequence + 1);
+        let generation = runtime.lock().session_generation;
+        runtime
+            .dispatch_companion_playback(Action::Pause, 1_000, generation, None, None)
+            .unwrap();
+        assert_eq!(
+            runtime.lock().playback.route(),
+            Some(PlaybackRoute::SafariCompanion)
+        );
+        assert_eq!(
+            descriptor(AdapterKind::SafariCompanion).availability,
+            AdapterAvailability::Scaffolding
+        );
         runtime.companion_stop();
     }
 

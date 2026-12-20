@@ -33,6 +33,11 @@ browser's profile database or transfers browser sign-in information.
    open the host's title in their *own* configured browser, then choose their own
    tab. No profile lookup or automatic sign-in is performed.
 
+Closing the selected tab or backing out of it forgets the selection. If the
+desktop has restarted, the popup requests a new pairing instead of claiming the
+old tab is connected. A change of title or a media interruption requiring
+reconfirmation never triggers a skip command.
+
 If access is refused, use the browser's extension site-permission settings for
 that provider and select the tab again. If the connection changed, use **New
 code** or **Unlink**, and pair the intended profile. Select Managed Chromium

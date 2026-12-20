@@ -40,3 +40,27 @@ desktop application or Keychain was accessed.
 Hosted workflow was not manually started for this prompt. The owner wants local
 CI-equivalent work for each prompt and one hosted CI at the end; do not use an
 older result as evidence for this change.
+
+## Lifecycle follow-up
+
+This is part of #04, not the next batch. The synthetic provider URLs are used as
+fixture identifiers only. No personal or installed browser was opened.
+
+| Acceptance item | Local proof |
+|---|---|
+| Closing a selected tab versus recycling its ID | The worker drops the saved tab, displayed media, grants and any late reply immediately on closure. The desktop cancels stale selection/receipts when observations stop, and a fresh report cannot resurrect the old confirmation. Existing recycled-ID coverage still requires a different document to be selected. See `a_tab_that_stopped_reporting_loses_desktop_authority_before_recovery` and the worker close/reuse tests. |
+| Extension worker, full browser and desktop restarts | An unchanged document can resume after worker eviction while desktop observations are fresh; after the six-second freshness window the room requires confirmation again. A different document needs fresh selection. When the desktop reports that pairing is gone, the popup clears the obsolete pairing and offers a fresh code instead of claiming the tab is active. Reopening the popup does not reset a working tab; stepping back cannot silently restore it. |
+| Profile change | An isolated second profile begins unpaired and is not probed before its own code is entered. Desktop regeneration cancels the previous selection and outstanding commands. Browser profiles and account information are not read. |
+| Ordinary interruption and next episode | Replacement/ambiguous media drops old playback authority. A short synthetic replacement receives no skip, seek or play command; switching to the next episode invalidates the selected title. Scope is observable media changes, not detecting every advertisement. |
+| Rapid commands / terminal settlement | A delivered Play and pending Pause become individually Superseded. Their receipts cannot settle the later Seek, which reaches Applied only on its matching acknowledgement. Metadata/identify responses cannot consume normal command delivery. Existing lost-ack and unlink cases remain green. |
+| Safari support wording | Synthetic Safari pairing selects the distinct Safari adapter. Its published availability remains Scaffolding; the actual containing app, signing, enablement, permissions, playback and profile lifecycle still require full Xcode and owner-operated testing. |
+
+Final local checks: 844 frontend tests, strict lint/build, unchanged frozen locks,
+69 focused companion tests and 1523 Rust workspace tests (16 existing
+ignored; the standard 18 real-media fixture exclusions), Rust 1.98 format and
+workspace-wide strict Clippy. The unpacked Chromium package was refreshed and
+checked against the changed worker files; it was not installed.
+
+Physical Chrome/Edge and Safari profile transitions, real provider media and
+advertising transitions, sign-in, and two-device synchronization were not tested.
+No hosted workflow was dispatched, per the owner's local-per-prompt schedule.

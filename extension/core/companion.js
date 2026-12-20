@@ -77,13 +77,17 @@ export function createCompanion(api, options = {}) {
 
   /** One message to Movie Party, through the bridge. Failures become states. */
   let outgoing = Promise.resolve();
+  let authority = 0;
+  const retired = () => ({ ok: false, error: "TabChanged", guidance: guidanceFor("TabChanged") });
   function send(kind, fields = {}) {
-    const call = outgoing.then(() => sendOne(kind, fields));
+    const captured = authority;
+    const call = outgoing.then(() => sendOne(kind, fields, captured));
     outgoing = call.catch(() => {});
     return call;
   }
 
-  async function sendOne(kind, fields = {}) {
+  async function sendOne(kind, fields, captured) {
+    if (captured !== authority) return retired();
     if (secret === null) {
       session = reduce(session, { type: "PAIRING_REJECTED" });
       return { ok: false, error: "NotPaired", guidance: guidanceFor("NotPaired") };
@@ -96,26 +100,34 @@ export function createCompanion(api, options = {}) {
     // URL, title or position was rewritten after signing is refused, even though
     // the sequence and kind still match.
     const token = await deriveToken(secret, sequence, kind, canonicalPayload(fields));
+    if (captured !== authority) return retired();
     const message = buildMessage({ kind, sequence, token, ...fields });
     session = { ...session, sequence };
     // Persist before sending: if the worker dies mid-command, resuming must skip
     // the spent sequence rather than replay it and be refused as stale.
     await persistSequence(sequence);
+    if (captured !== authority) return retired();
     let reply;
     try {
       reply = await api.runtime.sendNativeMessage(HOST_NAME, message);
     } catch {
       // The bridge is unreachable: no manifest, no app, or the browser closed it.
-      session = reduce(session, { type: "HOST_UNREACHABLE" });
+      if (captured !== authority) return retired();
+      await retireTab("HOST_UNREACHABLE");
       return { ok: false, error: "ExtensionMissing", guidance: guidanceFor("ExtensionMissing") };
     }
+    if (captured !== authority) return retired();
     const parsed = parseResponse(reply);
     if (!parsed) {
-      session = reduce(session, { type: "VERSION_MISMATCH" });
+      await retireTab("VERSION_MISMATCH");
       return { ok: false, error: "MalformedFrame", guidance: guidanceFor("MalformedFrame") };
     }
-    if (!parsed.ok && parsed.error === "VersionMismatch") {
-      session = reduce(session, { type: "VERSION_MISMATCH" });
+    if (!parsed.ok && parsed.error === "NotPaired") {
+      // Desktop restart or explicit re-pair in another profile. A stored grant
+      // cannot recreate a pairing the desktop no longer recognizes.
+      await disconnect();
+    } else if (!parsed.ok && parsed.error === "VersionMismatch") {
+      await retireTab("VERSION_MISMATCH");
     }
     return parsed;
   }
@@ -156,6 +168,18 @@ export function createCompanion(api, options = {}) {
     }
   }
 
+  function retireTab(event) {
+    authority += 1;
+    stopTicking();
+    selectedDocument = null;
+    pendingAck = null;
+    lastProbe = null;
+    lastCommandError = null;
+    misses = 0;
+    session = reduce(session, { type: event });
+    return forgetTab();
+  }
+
   function startTicking() {
     stopTicking();
     timer = setInterval(() => {
@@ -176,22 +200,21 @@ export function createCompanion(api, options = {}) {
     inFlight = true;
     try {
       const tabId = session.tabId;
+      const captured = authority;
       const tab = await api.tabs.get(tabId).catch(() => null);
+      if (captured !== authority) return;
       if (!isProviderUrl(tab?.url)) {
-        stopTicking();
-        await forgetTab();
-        session = reduce(session, { type: "TAB_CHANGED" });
+        await retireTab(tab === null ? "BROWSER_CLOSED" : "TAB_CHANGED");
         return;
       }
       const probe = await observeTab(api, tabId);
-      if (session.tabId !== tabId || session.phase !== Phase.Active) return;
+      if (captured !== authority || session.phase !== Phase.Active) return;
       if (probe === null || typeof probe.documentId !== "string") {
         // A page mid-navigation refuses scripting for a moment. Only a run of
         // failures means the tab is really gone.
         misses += 1;
         if (misses >= 5) {
-          stopTicking();
-          session = reduce(session, { type: "TAB_CHANGED" });
+          await retireTab("TAB_CHANGED");
         }
         return;
       }
@@ -199,9 +222,7 @@ export function createCompanion(api, options = {}) {
       lastProbe = probe;
       const url = publicProviderUrl(probe.url);
       if (url === null) {
-        stopTicking();
-        await forgetTab();
-        session = reduce(session, { type: "TAB_CHANGED" });
+        await retireTab("TAB_CHANGED");
         return;
       }
       // A reload or in-tab title switch is observable, but it is not authority
@@ -209,11 +230,7 @@ export function createCompanion(api, options = {}) {
       // confirmed by Movie Party.
       if (selectedDocument?.documentId !== probe.documentId || selectedDocument.url !== url) {
         await send("identifyTab", { url, tabId, documentId: probe.documentId });
-        selectedDocument = null;
-        pendingAck = null;
-        stopTicking();
-        await forgetTab();
-        session = reduce(session, { type: "TAB_CHANGED" });
+        if (captured === authority) await retireTab("TAB_CHANGED");
         return;
       }
       const fields = { tabId, ...reportFromProbe(probe), url };
@@ -221,10 +238,10 @@ export function createCompanion(api, options = {}) {
         Object.assign(fields, pendingAck.fields);
       }
       const reply = await send("reportPlayback", fields);
+      if (captured !== authority) return;
       if (!reply.ok) {
-        if (["NotPaired", "ExtensionMissing", "VersionMismatch", "TabChanged"].includes(reply.error)) {
-          stopTicking();
-        }
+        if (reply.error === "TabChanged") await retireTab("TAB_CHANGED");
+        if (reply.error === "PermissionDenied") await retireTab("PERMISSION_DENIED");
         return;
       }
       pendingAck = null;
@@ -233,6 +250,7 @@ export function createCompanion(api, options = {}) {
           || session.tabId !== tabId || selectedDocument?.documentId !== probe.documentId) return;
 
       const outcome = await applyCommand(api, tabId, { ...command, observedUrl: probe.url });
+      if (captured !== authority) return;
       const ack = ackFromOutcome(command.id, outcome);
       pendingAck = { tabId, documentId: probe.documentId, fields: ack };
       lastCommandError = ack.commandError ?? null;
@@ -254,12 +272,14 @@ export function createCompanion(api, options = {}) {
    * session has to be able to come back without the user doing anything.
    */
   async function resumeTab() {
+    const captured = authority;
     let stored;
     try {
       stored = (await api.storage.local.get(["companionTab"])).companionTab;
     } catch {
       return false;
     }
+    if (captured !== authority) return false;
     const tabId = stored && Number.isSafeInteger(stored.tabId) ? stored.tabId : null;
     if (tabId === null) return false;
     let tab;
@@ -277,41 +297,53 @@ export function createCompanion(api, options = {}) {
       return false;
     }
     const probe = await observeTab(api, tabId);
+    if (captured !== authority) return false;
     if (probe?.documentId !== stored.documentId || publicProviderUrl(probe.url) !== url) {
       await forgetTab();
       return false;
     }
     session = reduce(session, { type: "SELECT_TAB", tabId, url });
     const identified = await send("identifyTab", { url, tabId, documentId: probe.documentId });
+    if (captured !== authority) return false;
     if (!identified.ok) {
-      await forgetTab();
+      await retireTab("TAB_CHANGED");
       return false;
     }
     selectedDocument = { documentId: probe.documentId, url };
     await rememberTab(tabId, url, probe.documentId);
+    if (captured !== authority) return false;
     startTicking();
     void tick();
     return true;
   }
 
   async function activateTab(tabId, url) {
+    if (secret === null) {
+      return { ok: false, error: "NotPaired", guidance: guidanceFor("NotPaired") };
+    }
+    const cleared = retireTab("BACK_TO_READY");
+    const captured = authority;
+    await cleared;
+    if (captured !== authority) return retired();
     if (!isProviderUrl(url)) {
-      session = reduce(session, { type: "SELECT_TAB", tabId, url });
       return { ok: false, error: "OriginNotAllowed", guidance: guidanceFor("OriginNotAllowed") };
     }
     const probe = await observeTab(api, tabId);
+    if (captured !== authority) return retired();
     const publicUrl = publicProviderUrl(probe?.url);
     if (publicUrl === null || typeof probe?.documentId !== "string") {
       return { ok: false, error: "PermissionDenied", guidance: guidanceFor("PermissionDenied") };
     }
     session = reduce(session, { type: "SELECT_TAB", tabId, url: publicUrl });
     const identified = await send("identifyTab", { url: publicUrl, tabId, documentId: probe.documentId });
+    if (captured !== authority) return identified;
     if (!identified.ok) {
-      await forgetTab();
+      await retireTab("TAB_CHANGED");
       return identified;
     }
     selectedDocument = { documentId: probe.documentId, url: publicUrl };
     await rememberTab(tabId, publicUrl, probe.documentId);
+    if (captured !== authority) return retired();
     startTicking();
     void tick();
     return {
@@ -323,10 +355,8 @@ export function createCompanion(api, options = {}) {
   }
 
   async function disconnect() {
-    session = reduce(session, { type: "DISCONNECT" });
     secret = null;
-    selectedDocument = null;
-    pendingAck = null;
+    await retireTab("DISCONNECT");
     await api.storage.local.remove([
       "companionSecret",
       "companionProtocol",
@@ -347,6 +377,12 @@ export function createCompanion(api, options = {}) {
           granted: [...session.granted],
         };
       case "BEGIN": {
+        if (session.phase === Phase.Active && selectedDocument !== null) {
+          return {
+            ok: true, phase: session.phase, capabilities: [...session.available],
+            granted: [...session.granted], host: new URL(selectedDocument.url).host,
+          };
+        }
         const stored = await loadPairedSecret();
         if (stored) {
           secret = stored.secret;
@@ -373,7 +409,8 @@ export function createCompanion(api, options = {}) {
           }
           return { ok: true, phase: session.phase, capabilities: [...session.available] };
         }
-        session = reduce(session, { type: "ENABLE" });
+        secret = null;
+        await retireTab("DISCONNECT");
         return { ok: true, phase: session.phase };
       }
       case "PAIR": {
@@ -384,7 +421,8 @@ export function createCompanion(api, options = {}) {
         if (code.length < 6 || code.length > 24) {
           return { ok: false, error: "PairingFailed", guidance: guidanceFor("PairingFailed") };
         }
-        session = reduce(session, { type: "ENABLE" });
+        await disconnect();
+        const captured = authority;
         const sequence = nextSequence(session);
         let reply;
         try {
@@ -393,13 +431,15 @@ export function createCompanion(api, options = {}) {
             buildMessage({ kind: "handshake", sequence, code, browser }),
           );
         } catch {
-          session = reduce(session, { type: "HOST_UNREACHABLE" });
+          if (captured !== authority) return retired();
+          await retireTab("HOST_UNREACHABLE");
           return {
             ok: false,
             error: "ExtensionMissing",
             guidance: guidanceFor("ExtensionMissing"),
           };
         }
+        if (captured !== authority) return retired();
         const parsed = parseResponse(reply);
         const secretBytes = parsed?.ok ? decodeSecret(parsed.secret) : null;
         if (!parsed?.ok || secretBytes === null) {
@@ -416,6 +456,7 @@ export function createCompanion(api, options = {}) {
           companionCapabilities: capabilities,
           companionSequence: sequence,
         });
+        if (captured !== authority) return retired();
         session = reduce(session, { type: "PAIRED", startSequence: sequence, capabilities });
         return { ok: true, phase: session.phase, capabilities };
       }
@@ -431,10 +472,12 @@ export function createCompanion(api, options = {}) {
         return activateTab(tab.id, tab.url);
       }
       case "REPORT_CONTENT": {
+        const captured = authority;
         const observed = await observeTab(api, session.tabId);
+        if (captured !== authority) return retired();
         if (observed !== null) lastProbe = observed;
         const url = publicProviderUrl(observed?.url);
-        if (url === null || observed.documentId !== selectedDocument?.documentId) {
+        if (url === null || !selectedDocument || observed.documentId !== selectedDocument.documentId || url !== selectedDocument.url) {
           return { ok: false, error: "TabChanged", guidance: guidanceFor("TabChanged") };
         }
         return send("reportContent", { ...reportFromProbe(observed), url, tabId: session.tabId });
@@ -442,10 +485,12 @@ export function createCompanion(api, options = {}) {
       case "REPORT_PLAYBACK": {
         // A manual report still reads the page: the popup's numbers must be the
         // ones the app has, not a stale copy.
+        const captured = authority;
         const probe = await observeTab(api, session.tabId);
+        if (captured !== authority) return retired();
         if (probe !== null) lastProbe = probe;
         const url = publicProviderUrl(probe?.url);
-        if (url === null || probe.documentId !== selectedDocument?.documentId) {
+        if (url === null || !selectedDocument || probe.documentId !== selectedDocument.documentId || url !== selectedDocument.url) {
           return { ok: false, error: "TabChanged", guidance: guidanceFor("TabChanged") };
         }
         return send("reportPlayback", { ...reportFromProbe(probe), url, tabId: session.tabId });
@@ -459,15 +504,11 @@ export function createCompanion(api, options = {}) {
           tabId: session.tabId,
         });
       case "BACK":
-        session = reduce(session, { type: "BACK_TO_READY" });
-        // Nothing may keep reading a tab the user has stepped back from.
-        stopTicking();
+        // Stepping back removes the saved selection as well as the timer.
+        await retireTab(secret === null ? "DISCONNECT" : "BACK_TO_READY");
         return { ok: true, phase: session.phase };
-      case "DISCONNECT": {
-        stopTicking();
-        await forgetTab();
+      case "DISCONNECT":
         return disconnect();
-      }
       case "SESSION_STATUS":
         return {
           ok: true,
@@ -492,32 +533,28 @@ export function createCompanion(api, options = {}) {
     api.tabs.onUpdated.addListener((tabId, changeInfo) => {
       if (session.phase !== Phase.Active || tabId !== session.tabId) return;
       if (changeInfo.status !== "complete" && !changeInfo.url) return;
+      const captured = authority;
       api.tabs
         .get(tabId)
         .then((tab) => {
+          if (captured !== authority) return;
           if (typeof tab.url === "string" && isProviderUrl(tab.url)) {
             // The tick observes the real active document; a navigation
             // event's URL alone cannot re-authorize the new document.
             misses = 0;
             void tick();
           } else {
-            stopTicking();
-            void forgetTab();
-            session = reduce(session, { type: "TAB_CHANGED" });
+            void retireTab("TAB_CHANGED");
           }
         })
         .catch(() => {
-          stopTicking();
-          void forgetTab();
-          session = reduce(session, { type: "TAB_CHANGED" });
+          if (captured === authority) void retireTab("BROWSER_CLOSED");
         });
     });
 
     api.tabs.onRemoved.addListener((tabId) => {
       if (session.phase === Phase.Active && tabId === session.tabId) {
-        stopTicking();
-        void forgetTab();
-        session = reduce(session, { type: "BROWSER_CLOSED" });
+        void retireTab("BROWSER_CLOSED");
       }
     });
 
@@ -527,9 +564,7 @@ export function createCompanion(api, options = {}) {
     if (api.permissions?.onRemoved?.addListener) {
       api.permissions.onRemoved.addListener(() => {
         if (session.phase === Phase.Active) {
-          stopTicking();
-          void forgetTab();
-          session = reduce(session, { type: "TAB_CHANGED" });
+          void retireTab("PERMISSION_DENIED");
         }
       });
     }

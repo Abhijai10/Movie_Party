@@ -30,7 +30,7 @@ export function initialState() {
 }
 
 function withError(state, code) {
-  return { ...state, phase: Phase.Error, tabId: null, url: null, error: code };
+  return { ...state, phase: Phase.Error, tabId: null, url: null, granted: new Set(), error: code };
 }
 
 /**
@@ -122,7 +122,7 @@ export function reduce(state, event) {
 
     case "BACK_TO_READY":
       return state.phase === Phase.Error || state.phase === Phase.Active
-        ? { ...state, phase: Phase.Ready, tabId: null, url: null, error: null }
+        ? { ...state, phase: Phase.Ready, tabId: null, url: null, granted: new Set(), error: null }
         : state;
 
     case "DISCONNECT":

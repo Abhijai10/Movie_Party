@@ -44,6 +44,8 @@ function chromeStub({
   const sent = [];
   const scriptCalls = [];
   let removable = null;
+  let onTabRemoved = null;
+  let onTabUpdated = null;
   let onMessage = null;
 
   const chrome = {
@@ -75,13 +77,13 @@ function chromeStub({
       },
     },
     tabs: {
-      onUpdated: { addListener: () => undefined },
-      onRemoved: { addListener: () => undefined },
+      onUpdated: { addListener(listener) { onTabUpdated = listener; } },
+      onRemoved: { addListener(listener) { onTabRemoved = listener; } },
       async query() {
         return [{ id: 4, url: PROVIDER_URL }];
       },
       async get() {
-        return { id: 4, url: tabUrl };
+        return { id: 4, url: typeof tabUrl === "function" ? tabUrl() : tabUrl };
       },
     },
     permissions: {
@@ -105,6 +107,12 @@ function chromeStub({
     /** The listener the extension registered for a permission change. */
     revokePermission() {
       removable?.();
+    },
+    closeTab() {
+      onTabRemoved?.(4);
+    },
+    updateTab(url) {
+      onTabUpdated?.(4, { url });
     },
     ask(message) {
       return new Promise((resolve) => {
@@ -333,6 +341,101 @@ describe("companion service worker", () => {
     // The tab still exists, but it is not the page the user allowed any more.
     expect(begun.phase).toBe("READY");
     expect(mock.storage.has("companionTab")).toBe(false);
+  });
+
+  it("retires a closed tab even if its last playback reply finishes after closure", async () => {
+    const { text } = urlCharSecret();
+    let release;
+    await startWorker({
+      nativeReply: (message) => {
+        if (message.kind === "handshake") return handshakeReply(text)();
+        if (message.kind === "reportPlayback") return new Promise((resolve) => { release = resolve; });
+        return { kind: message.kind, ok: true };
+      },
+    });
+    await mock.ask({ type: "PAIR", code: "ABCD2345" });
+    expect((await mock.ask({ type: "USE_ACTIVE_TAB" })).phase).toBe("ACTIVE");
+    await vi.waitFor(() => expect(release).toBeTypeOf("function"));
+    mock.closeTab();
+    release({ kind: "reportPlayback", ok: true, command: { id: 1, action: "pause", documentId: DOCUMENT } });
+    await Promise.resolve();
+    expect(await mock.ask({ type: "STATUS" })).toMatchObject({ error: "BrowserClosed", granted: [] });
+    expect(await mock.ask({ type: "SESSION_STATUS" })).toMatchObject({ tabId: null, media: null });
+    expect(mock.storage.has("companionTab")).toBe(false);
+    expect(mock.scriptCalls.filter((c) => c.func?.name === "applyMediaCommand")).toEqual([]);
+    expect((await mock.ask({ type: "BEGIN" })).phase).toBe("READY");
+  });
+
+  it("requires a new pairing after the desktop restarts without restoring the stored tab", async () => {
+    const { text } = urlCharSecret();
+    await startWorker({ nativeReply: handshakeReply(text) });
+    await mock.ask({ type: "PAIR", code: "ABCD2345" });
+    await mock.ask({ type: "USE_ACTIVE_TAB" });
+    const stored = mock.storage;
+    vi.resetModules();
+    await startWorker({
+      nativeReply: (message) => message.kind === "handshake"
+        ? handshakeReply(text)()
+        : { kind: message.kind, ok: false, error: "NotPaired" },
+    }, stored);
+    expect((await mock.ask({ type: "BEGIN" })).phase).toBe("NEEDS_PAIRING");
+    expect((await mock.ask({ type: "SESSION_STATUS" })).tabId).toBeNull();
+    expect(stored.has("companionTab")).toBe(false);
+    expect(stored.has("companionSecret")).toBe(false);
+    expect((await mock.ask({ type: "PAIR", code: "ABCD2345" })).phase).toBe("READY");
+  });
+
+  it("keeps a second browser profile unpaired until its own explicit code entry", async () => {
+    const { text } = urlCharSecret();
+    await startWorker({ nativeReply: handshakeReply(text) });
+    await mock.ask({ type: "PAIR", code: "ABCD2345" });
+    const firstProfile = mock.storage;
+    expect(firstProfile.has("companionSecret")).toBe(true);
+    vi.resetModules();
+    await startWorker({ nativeReply: handshakeReply(text) }, new Map());
+    expect((await mock.ask({ type: "BEGIN" })).phase).toBe("NEEDS_PAIRING");
+    expect(await mock.ask({ type: "USE_ACTIVE_TAB" })).toMatchObject({ error: "NotPaired" });
+    expect(mock.scriptCalls).toHaveLength(0);
+    expect(mock.sent).toHaveLength(0);
+    expect((await mock.ask({ type: "PAIR", code: "WXYZ6789" })).phase).toBe("READY");
+    expect(mock.storage).not.toBe(firstProfile);
+  });
+
+  it("observes a new title in the same document without operating its player", async () => {
+    const { text } = urlCharSecret();
+    let url = PROVIDER_URL;
+    const next = "https://www.youtube.com/watch?v=abcdefghijk";
+    await startWorker({
+      tabUrl: () => url,
+      scripting: (request) => request.func?.name === "probeMedia"
+        ? [{ result: { ok: true, documentId: DOCUMENT, url, count: 0 } }]
+        : [{ result: { ok: true } }],
+      nativeReply: (message) => message.kind === "handshake"
+        ? handshakeReply(text)()
+        : { kind: message.kind, ok: true },
+    });
+    await mock.ask({ type: "PAIR", code: "ABCD2345" });
+    await mock.ask({ type: "USE_ACTIVE_TAB" });
+    await vi.waitFor(() => expect(mock.sent.some(({ message }) => message.kind === "reportPlayback")).toBe(true));
+    url = next;
+    mock.updateTab(next);
+    await vi.waitFor(async () => expect((await mock.ask({ type: "STATUS" })).error).toBe("TabChanged"));
+    const notices = mock.sent.map(({ message }) => message).filter((message) => message.url === next);
+    expect(notices.map(({ kind }) => kind)).toEqual(["identifyTab"]);
+    expect(mock.scriptCalls.filter((c) => c.func?.name === "applyMediaCommand")).toEqual([]);
+    expect(mock.storage.has("companionTab")).toBe(false);
+  });
+
+  it("stepping back forgets the selection, but opening the popup by itself does not restart it", async () => {
+    const { text } = urlCharSecret();
+    await startWorker({ nativeReply: handshakeReply(text) });
+    await mock.ask({ type: "PAIR", code: "ABCD2345" });
+    await mock.ask({ type: "USE_ACTIVE_TAB" });
+    expect((await mock.ask({ type: "BEGIN" })).phase).toBe("ACTIVE");
+    expect(mock.sent.filter(({ message }) => message.kind === "identifyTab")).toHaveLength(1);
+    expect((await mock.ask({ type: "BACK" })).phase).toBe("READY");
+    expect(mock.storage.has("companionTab")).toBe(false);
+    expect((await mock.ask({ type: "BEGIN" })).phase).toBe("READY");
   });
 
   it("requires explicit selection after a browser restart reuses the same tab and URL with another document", async () => {
