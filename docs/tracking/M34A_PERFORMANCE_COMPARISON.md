@@ -62,10 +62,11 @@ live on the designated SSD.
 
 ## Open measurements
 
-- No launched installed desktop/browser, account or physical device in this
-  batch. Thus installed app first paint, OS process counts outside our test
-  fixtures, real GPU/compositor and React commit counts, actual call codec
-  bandwidth and CPU, paired devices, system sleep, and developer-profile
+- No installed desktop app, system browser, account or physical device was
+  launched. The managed frontend fixture below provides paint, root-commit
+  and owned-process measurements, not installed startup or complete OS
+  process accounting. Real GPU/compositor attribution, per-component render
+  attempts, call codec bandwidth/CPU, paired devices, system sleep and
   cross-platform setup remain unmeasured. No automated fake equivalence.
 - Source proof only: the current movie never pays for animated Silk underneath
   it; Balanced/Low remove repeated blur from its overlays, Low suppresses
@@ -83,3 +84,71 @@ live on the designated SSD.
   growth under real long-haul usage, memory while connected to real devices
   and the independent multi-hour soak are unmeasured. No target-cache or
   user-dataset cleanup was attempted.
+
+## Follow-up: real built shell, event commits, idle, and native room turnover
+
+This measures the exact compiled frontend from the original baseline
+`41f1a2c9a7c0171843992081e6219cc999b92482` and audited candidate
+`3b33e042c82e94dc7b3de3125c6ae0c158b9d16b`, not an imitation of the
+UI. Rebuilt the baseline from an isolated Git archive with its Vite config
+and the same already-pinned dependencies (manifest and lockfile unchanged
+between the two SHAs); reused the audited candidate build. Neither was
+packaged or installed. Entry asset names: baseline `index-CyA9FmIU.js`
+and `index-CpzU1BIS.css`; candidate `index-sHtOvVS_.js` and
+`index-BlWEFug9.css`. Reported aggregate browser-offline test scope:
+one existing managed Playwright WebKit 27.2 process at a time, an anonymous
+1280×800 reduced-motion context with a fresh HTTP cache for each trial,
+loopback only, synthetic regular Tauri IPC replies, no actual Tailscale
+or provider access. Host load was approximately `5.14/4.94/4.59` then
+`5.14/4.95/4.62`. Forward A-B-B-A-A-B and reverse B-A-A-B-B-A both ran
+fully, for **six observations per version**. No unbound IPC or uncaught
+page errors appeared in either series. Browser launch/connect overhead
+separately was 505.19 and 235.65 ms, one process launch per series, not
+Movie Party's launch time.
+
+| Measured field | Baseline | Candidate | Interpretation |
+|---|---:|---:|---|
+| Browser first contentful paint (may be the HTML splash) | 38 ms median (28–158 ms) | 45 ms (29–169 ms) | Mixed small samples, not a startup gain |
+| First real Home DOM | 60 ms (56–200 ms) | 61.5 ms (54–142 ms) | Similar medians; renderer/fixture only |
+| Home after two animation frames | 118.5 ms (114–470 ms) | 123 ms (113–237 ms) | Visual-ready proxy only, not a paint/compositor timestamp |
+| React production root startup commits, settled after 0.5 s | 3 on every trial | 4 on every trial | One additional boot commit; no decrease claimed |
+| React commits over 8 s calm Home idle | 0 in each series | 0 in each series | No idle React updates in this window |
+| 12 fresh revisions at 5 Hz / 12 same-revision duplicates | 12 / 0 | 12 / 0 | Actual production listener unchanged; no invented render-count win |
+| Browser process-tree count at boot and during idle | 2 | 2 | Owned browser PID and descendants only; no owner/system or unattributed XPC processes counted |
+| Idle CPU (% of one core), forward / reverse | 5.23% / 6.22% | 5.72% / 4.23% | Eight seconds each; directions disagree, no optimization claim |
+| Browser-tree RSS over forward / reverse idle | 121.44→121.22 / 123.48→123.34 MiB | 122.88→122.75 / 122.09→121.88 MiB | No growth in these brief samples; not whole-app RAM or leak evidence |
+
+The first navigation after launching WebKit was much slower in both orders,
+including 158 and 169 ms paint and 470 and 237 ms Home frame proxies. Both
+results remain included. Timing covers the full real production frontend
+assets with a fake native contract, not the native renderer, a live call,
+render durations on individual components or the standalone app process.
+The Home boot's extra commit was observed consistently, but no new product
+defect or narrow optimization was established from six samples.
+
+Separately reused the exact prebuilt Rust `a2_runtime_profile` integration
+binary for `a2_repeated_owned_rooms_release_their_socket_and_measure_snapshot_cost`.
+Eight real isolated host/guest room creates, joins and leaves ran serially;
+the test verified loopback UDP rebind on every teardown, the production
+chat-history limit on the first populated room, and no prior chat after
+leave. It passed in 3.48 s. Candidate-only cold/warm runtime constructor +
+SQLite **37.85/2.04 ms**, median create/join/UDP-release
+**2.71/13.25/314.48 ms**. Native snapshot empty/full chat fixture
+**2,195/95,370 bytes**. This is an eight-room bounded check, not a
+multi-hour tailnet/call/cache/installed soak. The earlier 480-signal
+serialization fixture and sampled real reconnect telemetry remain their
+own observations.
+
+Reproduction: archive the above SHAs on the test SSD; build each with its
+pinned Vite config and locked dependencies, or reuse those exact compiled
+assets. Set `TMPDIR`, `PLAYWRIGHT_BROWSERS_PATH` and `MP_PLAYWRIGHT_MODULE`
+to existing controlled test locations on T7. Run
+`node scripts/profile-m34a-shell.mjs /absolute/baseline/dist /absolute/candidate/dist`
+and repeat with `--reverse`. Use managed WebKit only, never an installed
+browser/owner profile. Existing Rust test can be run with `cargo test
+--locked --offline --test a2_runtime_profile
+a2_repeated_owned_rooms_release_their_socket_and_measure_snapshot_cost
+-- --exact --nocapture --test-threads=1`; give it its own local temp path
+and no active timing benchmark. Reports intentionally do not infer absolute
+installed startup, session behavior after OS suspension, full WebKit
+process ownership, actual codec data, or cache/memory behavior over hours.

@@ -87,3 +87,16 @@ playback, restricted browser or unsupported native platform is presented as
 verified. No rule was weakened for acceptance. This remains one local
 reviewed prompt at a time; the repository owner has deferred publication
 and exact hosted CI until later.
+
+### Focused verification follow-up
+
+[Counterbalanced managed-WebKit timing and the native room fixture](tracking/M34A_PERFORMANCE_COMPARISON.md#follow-up-real-built-shell-event-commits-idle-and-native-room-turnover)
+now cover the real built frontend over synthetic IPC, observed paint and
+Home readiness, React root commits, bounded idle costs and owned process
+count. The twelve matched navigations do not show a startup improvement;
+one extra boot commit was observed, but both versions had zero idle and
+duplicate-revision commits. Eight candidate native room turnovers checked
+bounded chat retention, state reset and release of every owned UDP binding.
+No production behavior was changed in this follow-up. Packaged first paint
+and whole-app idle/process accounting and all physical acceptance gaps
+above remain open.

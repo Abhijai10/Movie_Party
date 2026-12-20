@@ -52,3 +52,11 @@ boundary are not closed. Whole-app control labels/feature states can be
 compared against current source and fixture evidence in the reachability
 matrix; unverified dynamic gestures, platform handlers and large-room
 measurements stay separate from verified local components.
+
+The [focused timing follow-up](M34A_PERFORMANCE_COMPARISON.md#follow-up-real-built-shell-event-commits-idle-and-native-room-turnover)
+narrows startup, idle and ownership uncertainty without closing packaged
+acceptance. One extra startup root commit and mixed small timing movements
+were observed; no supported optimization or production defect was confirmed.
+Tests did not exercise the suspended long-running renderer tail or an
+actual installed second device. No production source was changed in that
+follow-up.
