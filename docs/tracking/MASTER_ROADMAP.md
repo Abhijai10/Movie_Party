@@ -6,17 +6,19 @@ master instructions require; every claim here links to evidence in
 `docs/tracking/ISSUE_REGISTER.md`, `docs/tracking/PHYSICAL_VALIDATION_MATRIX.md`
 or one of the audit reports listed at the bottom of this file.
 
-**Active development branch (since M27A, 2026-12-16): `main`.** New batches
-commit to `main` and push to `origin/main`. The historical
-`integration/m0a-baseline` branch named below is retained for provenance; its
-name in earlier rows describes where that batch was built, not where current
-development lands.
+**Active development branch (since M27A, 2026-12-16): `main`.** Movie Party
+batches are reviewed one at a time and committed locally to `main`. The owner
+will push the remaining commits at the end; do not push during these batches
+or repeatedly dispatch hosted CI. The historical `integration/m0a-baseline`
+branch remains provenance for earlier batches, not the development target.
 
-**Product vision (unchanged, from `docs/core_docs/MASTER_PRD.md`):** a
-decentralized, two-person private cinema. Tauri + React + TypeScript + Rust.
-Tailscale + QUIC networking. Local SQLite. No cloud backend, no relay server, no
-paid service. The PRD's Phase ladder (0–32) stays the engineering source of
-truth; the milestones below group those phases into shippable batches.
+**Current product direction:** a standalone, decentralized private cinema.
+Use supported, authorized in-app playback first; external browsers are an
+explicit compatibility fallback. Keep Tauri + React + TypeScript + Rust,
+Tailscale + QUIC, local SQLite and the existing no-paid-infrastructure rule.
+The [#08 decision](../P08_REVISED_MASTER_REPORT.md) supersedes older
+browser-first product instructions; the historical V1 ladder below retains
+its original evidence and numbering.
 
 ## Evidence classes used throughout
 

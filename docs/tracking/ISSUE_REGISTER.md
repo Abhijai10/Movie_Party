@@ -377,3 +377,11 @@ See [M31B report](../M31B_REPORT.md).
 | MP-185 | Medium | Phone remote lacked Home entry, theme choice and robust duplicate-intent display | FIXED (local evidence) | R-242/R-243; command lifecycle and actual production asset projection tests. |
 | MP-186 | Medium | Packaged call and mobile companion physical acceptance remains separate | OPEN (physical/hosted) | [M33B evidence](../M33B_REPORT.md); no installed app, personal device or live Tailscale used. |
 | MP-187 | Medium | A local native performance run can exceed the 3 s first-frame limit in attach without dropping steady frames | OBSERVED (quiet retests pass; cause unconfirmed) | [M33B evidence](../M33B_REPORT.md); both 5.7–6.4 s misses preserved; unchanged player fixture later passed at 2.539 s and 2.310 s without changing the guard. |
+
+## Prompt #08 — In-app cinema direction
+
+| ID | Priority | Finding or acceptance gap | Disposition | Evidence / closure condition |
+|---|---|---|---|---|
+| MP-188 | High | Generic and subscription browser flows are not themselves proof of a supported in-app cinema. | OPEN (planned implementation; not started in #08) | Current `GenericWeb` route can be installed from a managed Chrome session; see [#08 report](../P08_REVISED_MASTER_REPORT.md). Close with real permitted direct media and supported in-app website route evidence, explicit browser fallback and retained room behavior. |
+| MP-189 | High | Regional metadata, login and synthetic readiness do not establish provider entitlement or in-app support. | OPEN (official integration / external acceptance) | Keep the decision from [#08](../P08_REVISED_MASTER_REPORT.md) separate from implementation. Only promote named provider/platform/region combinations after a permitted live positive and failure run; otherwise keep unsupported or explicit fallback. |
+| MP-190 | Medium | Adapter changes must preserve real room behavior and current #07 social controls; fixture results cannot sign off physical WebView, hardware or both devices. | OPEN (later regression and physical acceptance) | [#08 gates](../P08_REVISED_MASTER_REPORT.md) cover real playback, ordered generation-bound outcomes, room continuity and no duplicate capture. Preserve M33B hosted/device exceptions and both observed startup misses without weakening the guard. |

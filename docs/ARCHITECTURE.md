@@ -32,9 +32,9 @@ on a Tailscale network.
 | `src/` React | Rendering, local view state, user intent | Decide playback truth, hold secrets, talk to the network directly |
 | `src-tauri/src/app_runtime` | Room lifecycle, host authority, command surface exposed to the UI | Decode media or contain provider-specific parsing |
 | `sync` | Clock calibration, projected position, drift guard, consensus, hysteresis | Know which player it is driving |
-| `playback` | One contract (`contract.rs`), one coordinator (`session.rs`, `runtime.rs`), adapters per player (`adapter.rs`) | Let two paths issue the same command |
+| `playback` | One contract (`contract.rs`), one generation-scoped room session (`session.rs`, `runtime.rs`), adapters per player (`adapter.rs`) | Decide the room clock or let two paths issue the same command |
 | `media` | Range server, chunk transfer, cache, libmpv handle | Encode policy about who may play |
-| `providers` | Provider identity, tab discovery, readiness, per-provider adapters, gated capture | Speak to the UI directly |
+| `providers` | Source identity, route discovery, readiness and capability enforcement | Speak to the UI directly or imply support from metadata |
 | `companion` | Native-messaging bridge (`stdio`), manifest/auth, extension protocol | Hold provider credentials or widen access |
 | `storage` | SQLite schema, migrations, retention | Be called from the UI without a command |
 
@@ -43,6 +43,56 @@ synchronization authority**. The UI renders state it is given. Adapters report f
 and accept commands; they never invent a position. Where a player cannot do
 something (rate, seekable ranges, capture), the contract says `Unsupported` rather
 than simulating it.
+
+
+## Revised cinema direction (prompt #08)
+
+This is the current product direction. It supersedes earlier decisions to
+make browser playback the primary cinema, not their evidence about what
+actually worked. [The #08 decision and acceptance plan](P08_REVISED_MASTER_REPORT.md)
+defines what is still unimplemented or unverified.
+
+- **Prefer in-app playback when supported and authorized.** Preserve local
+  libmpv and the supported in-app YouTube route while implementing authorized
+  direct media and owner-permitted embeddable sites. Finish these routes before
+  relying on subscription integration. An accepted URL or a successful
+  metadata lookup is not proof of playable media.
+- **One cinema, one authority.** The React cinema sends user intent and
+  consumes snapshots. Rust's existing `AppRuntime` and `sync` own the room's
+  authority, clock and canonical playback decisions. A room's
+  `playback::RoomPlayback` runs these through a single `PlaybackAdapter` at a
+  time per local generation. Engines decode, execute supported actions and
+  report observed outcomes; an adapter or web view never owns consensus or a
+  second clock. Source exchange stays generation- and identity-bound. A
+  transport receipt is not proof that a pause, seek or load actually happened.
+- **Keep room features independent of the player.** Membership, chat,
+  reactions, and the #07 room-scoped call stay in the existing room/app
+  lifecycle. A change of presentation keeps that room and its cinema controls;
+  it does not create a second party, resurrect retired capture or imply a
+  participant has a different title or episode. Ghost hides local social UI;
+  Privacy also stops local camera and microphone until explicitly re-enabled.
+- **External playback is opt-in compatibility.** Offer Chrome, Edge or Safari
+  only where the chosen fallback is actually supported. Say explicitly that
+  the movie is playing outside the app. Never auto-launch the owner's browser,
+  use the owner's everyday profile or make an external launch appear to be
+  in-app. Disallow or report unavailable when no lawful supported route exists.
+- **Provider control and consent remain intact.** Use supported official
+  integrations where available or the provider's own login in a permitted
+  isolated session. Keep provider authentication inside that boundary; no
+  provider passwords, cookies, authorization headers or DRM keys in Movie
+  Party data, traffic or diagnostics. Embedded playback must be allowed by
+  the service/content owner; do not circumvent its playback/DRM, origin,
+  subscription or region restrictions.
+- **Keep local-first infrastructure.** Keep Tauri, React, Rust, SQLite, QUIC,
+  WebRTC, libmpv and Tailscale. Any future dependency replacement needs a
+  measured, documented reason. No paid server, cloud backend, hosted relay or
+  added TURN infrastructure. Continue using the external SSD workspace.
+
+This is not a runtime cutover. In the #07 baseline, `store_launched_generic_link`
+still installs a managed browser-backed `GenericWeb` route; that route name
+does not make it an embedded renderer. Prior provider-browser paths and
+reported limitations remain until their separately authorized migrations
+pass acceptance.
 
 ## Group calls, rendition switching and the companion (M19C–M20B)
 
@@ -81,9 +131,10 @@ newer one.
   cannot overwrite the current one.
 - **Core ↔ other device**: QUIC streams for control and media, authenticated with
   device identities; the host's commands are canonical.
-- **Core ↔ browser**: managed Chromium through its debugging protocol; an existing
-  browser through the companion's native-messaging bridge and an HMAC-signed
-  protocol over loopback. The bridge itself authorises nothing.
+- **Core ↔ external browser**: only a selected, supported compatibility route.
+  The existing managed-browser or companion transport carries observations and
+  allowed intent over its established boundaries. The transport authorizes
+  nothing on its own and cannot supply an account or provider entitlement.
 - **Core ↔ disk**: SQLite with explicit migrations; the database is never touched by
   the UI layer.
 
@@ -92,8 +143,9 @@ newer one.
 One local SQLite database holds identity, preferences, friendships, pending
 invitations, schedules, watchlist, continue-watching and permitted conversation
 history. Migrations run in place on first launch after an upgrade and are refused
-rather than half-applied. Nothing leaves the device except what the two peers
-exchange in a room.
+rather than half-applied. Room traffic stays on authorized peer transports.
+Supported service integrations may make their own authorized requests without
+copying provider authentication material into app storage, logs or peer traffic.
 
 ## Why this shape
 

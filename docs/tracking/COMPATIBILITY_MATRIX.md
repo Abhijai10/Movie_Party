@@ -4,6 +4,12 @@ Created 2026-12-09 by batch M0A. This matrix states what Movie Party actually
 supports — not what providers claim. PRD §110 defines "supported": observed
 working, on a named OS and date, with the failure half also handled.
 
+**Current direction (prompt #08):** the target is authorized in-app playback.
+Historical browser and provider rows below are records for those routes, not
+endorsements of browser-first behavior, subscription integrations, or current
+platform support. See the [#08 direction matrix](#prompt-08--playback-direction-and-evidence-boundaries)
+and [acceptance plan](../P08_REVISED_MASTER_REPORT.md).
+
 **At the M22A release candidate (2026-12-13):** no row below was re-observed at the
 release commit. The last live provider observation is the Y1 YouTube check on
 2026-10-26; the ten-scenario browser matrix remains `#[ignore]`d because launching a
@@ -127,3 +133,23 @@ rows describe the current tree. Carried evidence stands exactly as written.
 | Cinema social controls and pre-playback call | Rendered markup, shortcut/state checks, exact generation fencing, synthetic peer/capture/replacement and native media playback tests | Actual packaged WebView keyboard/focus, native permission prompts, audible two-device call, wireless handoff |
 | Phone remote | Real bundled HTML/CSS/JS, isolated native phone HTTP suite and fake projected data. Desktop serves authorized private address only; no Android/iOS application or service worker. | iOS Safari and Android device pairing, QR scanner, touch/shortcut behavior, private Tailscale reachability |
 | Hosted visual fixture | Actual control markup and real mobile assets extended in existing CI fixture | Running the hosted visual/browser matrix; deferred to final workflow |
+
+## Prompt #08 — Playback direction and evidence boundaries
+
+No route or platform was newly verified in this documentation batch.
+
+| Route | Current evidence, not release signoff | Target and missing acceptance |
+|---|---|---|
+| Local media via native libmpv | Existing genuine Apple Silicon player, encoding/range and loopback tests at #07. | Keep the in-app first-party local path. Verify installed builds, platform-specific formats/controls and two physical participants separately. |
+| In-app YouTube | Existing embed code and simulated control fixtures, with a historical provider observation tracked above. | Use the official supported embed for eligible videos, respect refusal and native ads. A live permitted video, actual packaged WebView and two-seat behavior remain separate tests. |
+| Authorized direct video URL | Current generic-link flow includes a managed browser path; the presence of a `GenericWeb` adapter is not a native URL playback signoff. | Prove genuinely authorized compatible audio/video in an in-app surface, with duration, pause/seek, observed synchronization and truthful failures, using owned media first. |
+| Authorized compatible website | Existing generic-browser fixtures and previous observations apply only to that route. | Only a supported integration or embedding explicitly allowed by the site/content owner. Prove in-app render and supported commands; origin, restriction and unsupported outcomes stay honest. No new site is marked supported. |
+| Subscription provider discovery and account link | Existing browser preparation/discovery, synthetic regional metadata and provider identity tests do not prove entitlement, an official account link or in-app playback. | Only a supported official integration or permitted isolated provider-operated login. Verify each named provider per tested OS, route and authorized account/region before promoting. Otherwise report unavailable or offer an explicitly selected, supported fallback. |
+| External Chrome, Edge or Safari | Existing companion/managed-browser state remains; desktop and Safari physical/signing checks are separately pending where recorded above. | Optional visible fallback only. Verify each platform/mode separately through normal consent; no auto-launch of a personal browser or profile use. |
+| Shared cinema, chat and calls | Room-owned controls and call regressions were locally verified in #07; no new device evidence here. | Keep the same cinema and room behavior with all eligible routes. Actual two-device hardware calls, playback route handoff, hosted browser and physical pairing remain pending. |
+
+A status must name its evidence level (source inspection, mock, isolated
+fixture, real local component, packaged platform, or physical live run),
+revision and the conditions tested. A mock, successful build, regional offer,
+login redirect, declared adapter capability, or a single happy path is not
+provider/platform verification.

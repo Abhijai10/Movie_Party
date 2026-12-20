@@ -11,6 +11,15 @@
 **Primary connectivity layer:** Tailscale
 **Document date:** August 15, 2026
 
+> **Current playback direction (prompt #08):** Movie Party targets a standalone
+> cinema. Prefer supported, authorized in-app playback; external Chrome, Edge
+> or Safari is a clearly labeled, explicitly selected compatibility fallback.
+> This decision supersedes conflicting older browser-first directions,
+> including the browser-primary framing of the M32B amendment, but does not
+> replace the record of which routes exist or were verified. The
+> [architecture decision](../ARCHITECTURE.md) and
+> [#08 report](../P08_REVISED_MASTER_REPORT.md) define the current target and gates.
+
 ---
 
 # 0. PURPOSE OF THIS DOCUMENT
