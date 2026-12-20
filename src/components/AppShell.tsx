@@ -84,13 +84,11 @@ import { CinemaView } from "../views/CinemaView";
 import { DebugHud } from "./DebugHud";
 import { FirstRunView } from "../views/FirstRunView";
 import { ScheduleView } from "../views/ScheduleView";
-import { SettingsView } from "../views/SettingsView";
 import { CreatePartyView, type CreatePartyRequest } from "../views/CreatePartyView";
 import { EndPartyConfirmView } from "../views/EndPartyConfirmView";
 import { HomeView } from "../views/HomeView";
 import { FriendsView } from "../views/FriendsView";
 import { WatchlistView } from "../views/WatchlistView";
-import { DiscoverView } from "../views/DiscoverView";
 import { OnboardingWizardView } from "../views/OnboardingWizardView";
 import { JoinPartyView } from "../views/JoinPartyView";
 import { LobbyView } from "../views/LobbyView";
@@ -102,7 +100,8 @@ import { RoomCallAudio } from "../call/RoomCallAudio";
 import { createCallTileSessionState, type CallTileSessionState } from "../overlays/callTileState";
 import { listRecentMedia, localStorageOrNull } from "../schedule/recentMedia";
 import { LoadingState } from "./LoadingState";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { ErrorBoundary } from "./ErrorBoundary";
 import { handleFailureEvent } from "../backend/appRuntime";
 import {
   createSingleFlight,
@@ -132,6 +131,10 @@ type DevScreen = "HOME" | "CREATE" | "JOIN" | "LOBBY" | "READY" | "CINEMA" | nul
 const developmentPreviewEnabled =
   import.meta.env.DEV && typeof window !== "undefined" &&
   (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1");
+
+// These secondary screens do not belong on Home's eager module graph.
+const SettingsView = lazy(() => import("../views/SettingsView").then(({ SettingsView }) => ({ default: SettingsView })));
+const DiscoverView = lazy(() => import("../views/DiscoverView").then(({ DiscoverView }) => ({ default: DiscoverView })));
 
 export function AppShell() {
   const { snapshot, setSnapshot } = useAppSnapshot();
@@ -1141,7 +1144,11 @@ function AppShellContent({
   if (appScreen === "SETTINGS") {
     return (
       <>
-        <SettingsView snapshot={snapshot} onBack={goHome} onSnapshot={applySnapshot} showPhone={openPhoneSettings} />
+        <ErrorBoundary onBack={goHome}>
+          <Suspense fallback={<LoadingState title="Opening settings" message="Loading your settings." />}>
+            <SettingsView snapshot={snapshot} onBack={goHome} onSnapshot={applySnapshot} showPhone={openPhoneSettings} />
+          </Suspense>
+        </ErrorBoundary>
         {debugHudEnabled ? <DebugHud snapshot={snapshot} /> : null}
       </>
     );
@@ -1204,7 +1211,11 @@ function AppShellContent({
   if (appScreen === "DISCOVER") {
     return (
       <>
-        <DiscoverView onBack={goHome} />
+        <ErrorBoundary onBack={goHome}>
+          <Suspense fallback={<LoadingState title="Opening Discover" message="Loading recommendations." />}>
+            <DiscoverView onBack={goHome} />
+          </Suspense>
+        </ErrorBoundary>
         {debugHudEnabled ? <DebugHud snapshot={snapshot} /> : null}
       </>
     );

@@ -447,7 +447,7 @@ fn summarize_with(label: &str, session: &Session, assert_budgets: bool) {
         decoder_dropped
     );
     eprintln!(
-        "PERF[{label}] frame_cost_us render={:.0} display={:.0} (p50 over delivered frames)",
+        "PERF[{label}] frame_cost_us render={:.0} display={:.0} (mean over delivered frames)",
         session.frame_render_us, session.frame_display_us
     );
     eprintln!(
@@ -667,6 +667,65 @@ fn plays_representative_media_within_budget() {
     summarize("single", &session);
 }
 
+/// Isolate the normal software renderer's no-new-frame polling path. A
+/// measured fixture is required; existing FPS and startup tests are unchanged.
+#[test]
+fn a2_paused_native_renderer_reports_idle_cost() {
+    let Some(media) = media_path() else {
+        eprintln!("A2 IDLE: not measured, no MP_PERF_MEDIA");
+        return;
+    };
+    let libmpv = common::require_libmpv();
+    std::env::set_var("MOVIE_PARTY_LIBMPV_PATH", libmpv);
+    let layer = RealLayer::new();
+    let mut player = MpvPlayer::new();
+    player.open(&media).expect("open fixture");
+    player
+        .attach_native_surface(layer.layer as usize)
+        .expect("attach real layer");
+    player.play().expect("start fixture");
+    let started = Instant::now();
+    loop {
+        if let Some((surface, pixels, w, h, stride)) = player.render_next_frame() {
+            movie_party_lib::media::player::native_surface::display_frame(
+                surface, w, h, stride, pixels,
+            );
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "missing first frame"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    player.pause().expect("pause playback");
+    std::thread::sleep(Duration::from_millis(200));
+    let cpu = cpu_seconds();
+    let rss_at_pause = rss_kb().unwrap_or(0);
+    let idle_start = Instant::now();
+    let mut polls = 0;
+    let mut frames = 0;
+    while idle_start.elapsed() < Duration::from_secs(4) {
+        if let Some((surface, pixels, w, h, stride)) = player.render_next_frame() {
+            movie_party_lib::media::player::native_surface::display_frame(
+                surface, w, h, stride, pixels,
+            );
+            frames += 1;
+        }
+        polls += 1;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let cpu_used = (cpu_seconds() - cpu) / idle_start.elapsed().as_secs_f64() * 100.0;
+    eprintln!(
+        "A2 IDLE: paused {:.2}% of one core, {polls} polls / {frames} frames; RSS {:.1}→{:.1} MiB",
+        cpu_used,
+        rss_at_pause as f64 / 1024.0,
+        rss_kb().unwrap_or(0) as f64 / 1024.0
+    );
+    assert!(polls > 100 && frames <= 4, "pause must remain idle");
+    player.close();
+}
+
 /// Transport measurement over the production QUIC server on loopback: goodput
 /// at three payload sizes and the cost of a fresh authenticated connection.
 ///
@@ -731,6 +790,52 @@ async fn quic_transport_goodput_and_reconnect_are_measured() {
             wire_bps / 1e6
         );
     }
+    // Ordinary authenticated control streams while the same connection is
+    // carrying bulk bytes. This is a local fixture, not Internet congestion.
+    let mut idle_rtt = Vec::new();
+    for _ in 0..12 {
+        idle_rtt.push(client.rtt_probe().await.expect("idle RTT").rtt_us as f64);
+    }
+    let active = std::sync::atomic::AtomicBool::new(false);
+    let time = Instant::now();
+    let (loaded, during) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            async {
+                active.store(true, std::sync::atomic::Ordering::Release);
+                let result = client.upload_synthetic_payload(32 << 20, 64 * 1024).await;
+                active.store(false, std::sync::atomic::Ordering::Release);
+                result.expect("mixed transport upload")
+            },
+            async {
+                let mut during = Vec::new();
+                for _ in 0..32 {
+                    let overlapping = active.load(std::sync::atomic::Ordering::Acquire);
+                    let sample = client
+                        .rtt_probe()
+                        .await
+                        .expect("concurrent room RTT")
+                        .rtt_us;
+                    if overlapping {
+                        during.push(sample as f64);
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                during
+            }
+        )
+    })
+    .await
+    .expect("control and transfer both settle within the fixture deadline");
+    assert_eq!(loaded.bytes, 32 << 20);
+    assert!(
+        !during.is_empty(),
+        "no control samples overlapped the bulk request"
+    );
+    eprintln!(
+        "A2 NET: idle RTT median/max {:.0}/{:.0} us; overlapping RTT median/max {:.0}/{:.0} us ({} probes, aggregate {:.1} ms)",
+        percentile(&idle_rtt, 0.5), percentile(&idle_rtt, 1.0),
+        percentile(&during, 0.5), percentile(&during, 1.0), during.len(), time.elapsed().as_secs_f64()*1000.0
+    );
     client.wait_idle().await;
 
     // Reconnect latency, measured the way a guest recovers after a network
@@ -764,6 +869,116 @@ async fn quic_transport_goodput_and_reconnect_are_measured() {
     );
 
     server_task.abort();
+}
+
+/// Mixed downlink uses the real ChunkRequest (local file, per-chunk hash,
+/// authenticated binary packet), not just the synthetic upload. The
+/// disposable sparse byte fixture is for transport timing, not media.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a2_room_controls_complete_during_real_chunk_downloads() {
+    use movie_party_lib::identity::DeviceIdentity;
+    use movie_party_lib::network::quic::{
+        loopback_bind_addr, QuicClient, QuicServer, RoomCredentials,
+    };
+    struct FileFixture(PathBuf);
+    impl Drop for FileFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let file =
+        FileFixture(std::env::temp_dir().join(format!("mp-a2-downlink-{}", uuid::Uuid::now_v7())));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&file.0)
+        .unwrap()
+        .set_len(32 << 20)
+        .unwrap();
+    let credentials = RoomCredentials::new_for_tests();
+    let server = QuicServer::bind_with_local_media(
+        loopback_bind_addr(),
+        credentials.clone(),
+        "Host".into(),
+        "0198c3d0-7c55-7f82-9af2-36c9946b2976".into(),
+        file.0.clone(),
+    )
+    .expect("owned media server");
+    let addr = server.local_addr().unwrap();
+    let fingerprint = server.certificate_fingerprint();
+    let server_task = tokio::spawn(server.run(None));
+    let (client, _) = QuicClient::connect(
+        addr,
+        fingerprint,
+        credentials,
+        DeviceIdentity::from_seed_for_tests("0198c3d0-7c55-7f82-9af2-36c9946b2977", [9; 32]),
+        "Fixture guest".into(),
+    )
+    .await
+    .expect("join local media room");
+    let manifest = client
+        .fetch_local_media_manifest_for(None)
+        .await
+        .expect("get owned media id");
+    let media_id = &manifest.media_id;
+
+    let active = std::sync::atomic::AtomicBool::new(false);
+    let transfer_started = Instant::now();
+    let (bytes, probes) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(
+            async {
+                active.store(true, std::sync::atomic::Ordering::Release);
+                let mut bytes = 0;
+                for index in (0..32).step_by(4) {
+                    let (a, b, c, d) = tokio::join!(
+                        client.fetch_local_media_chunk(media_id, index),
+                        client.fetch_local_media_chunk(media_id, index + 1),
+                        client.fetch_local_media_chunk(media_id, index + 2),
+                        client.fetch_local_media_chunk(media_id, index + 3)
+                    );
+                    for (n, packet) in [a, b, c, d].into_iter().enumerate() {
+                        let packet = packet.expect("ordinary verified chunk");
+                        assert_eq!(u64::from(packet.chunk_index), index + n as u64);
+                        bytes += packet.payload.len();
+                    }
+                }
+                active.store(false, std::sync::atomic::Ordering::Release);
+                bytes
+            },
+            async {
+                let mut probes = Vec::new();
+                while !active.load(std::sync::atomic::Ordering::Acquire) {
+                    tokio::task::yield_now().await;
+                }
+                while active.load(std::sync::atomic::Ordering::Acquire) {
+                    probes.push(
+                        client
+                            .rtt_probe()
+                            .await
+                            .expect("control while downloading")
+                            .rtt_us as f64,
+                    );
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                probes
+            }
+        )
+    })
+    .await
+    .expect("real chunk traffic must not stall control or teardown");
+    assert_eq!(bytes, 32 << 20);
+    assert!(!probes.is_empty());
+    eprintln!(
+        "A2 DOWNLINK: {} MiB/{:.1} ms, control RTT median/max {:.0}/{:.0} us ({} probes)",
+        bytes >> 20,
+        transfer_started.elapsed().as_secs_f64() * 1000.0,
+        percentile(&probes, 0.5),
+        percentile(&probes, 1.0),
+        probes.len()
+    );
+    client.wait_idle().await;
+    server_task.abort();
+    assert!(server_task.await.unwrap_err().is_cancelled());
 }
 
 /// The multi-hour session. Ignored by default because it takes hours; the job

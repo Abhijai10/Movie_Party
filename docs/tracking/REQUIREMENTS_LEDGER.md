@@ -279,3 +279,11 @@ requirement earns a status" says.
 | R-245 | Treat regional distribution offers separately from authorization and exact content | Existing TMDB/JustWatch categories; actual provider/player-confirmed public YouTube identity; other options browser only. Automated; no entitled service verified. |
 | R-246 | Start eligible public embeds with no prerequisite system-browser launch | Owned creation and lease-bound official player observations enter the existing authority. Two-runtime standard QUIC fixture and current-ID/gate coverage; physical platforms remain unverified. |
 | R-247 | Leave credentials, purchases, protected access and account controls on official services | No new account-link SDK, data store, capture, or purchase route. Explicit manual-room alternative; report [P3 evidence](../P3_CONNECTED_SERVICES_REPORT.md). |
+
+## A2 — Measured performance and resource resilience
+
+| ID | Requirement | Evidence and limits |
+|---|---|---|
+| R-248 | Reduce paused native render work without changing surfaces or gates | Pinned 1080p fixture, interleaved paused CPU samples and strict production libmpv/CALayer tests. Windows and physical screen acceptance remain unverified. |
+| R-249 | Do not ship Settings and Discover on Home's eager graph | Vite before/after initial module bytes; aggregate under existing CI cap. Loading/error surfaces preserve the parent call/room shell. Native UI paint and hosted browser run are unverified. |
+| R-250 | Prove ordinary control and teardown under bounded traffic | Real loopback transfers plus concurrent control, isolated roommate socket reuse and existing recovery suites; no claim about WAN shaping or sustained device usage. See [A2 report](../A2_PERFORMANCE_RESILIENCE_REPORT.md). |

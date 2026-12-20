@@ -165,3 +165,12 @@ provider/platform verification.
 See the [P3 platform matrix and acceptance gates](../P3_CONNECTED_SERVICES_REPORT.md).
 This classification supersedes older assertions about the currently offered
 provider routes; earlier measurements remain historical.
+
+## A2 — Performance and resilience
+
+| Environment | Latest evidence | Still unverified |
+|---|---|---|
+| M2 macOS, actual bundled libmpv software rendering into CALayer | Strict local 1080p/30 FPS and encode gates; repeatable paused CPU improvement; real local cleanup and short soak | Packaged startup, system sleep/reconnect, true 4K/load behavior, physical display/call, multi-hour soak |
+| Windows software GDI/WebView2 | Same library-side no-frame guard, no platform presentation redesign | Windows runtime, Chromium/Edge/Safari product matrix and physical hardware |
+| Web shell | Smaller eager Home graph at the unchanged aggregate budget; isolated first-load/errors | Native app timing and DOM commit/paint; installed or hosted browser not run |
+| QUIC flow and snapshots | Same wire authority, ordinary mixed-transfer and eight repeated socket-release workloads | Shaped WAN/device timings, hardware capture scheduling, full app IPC overhead |

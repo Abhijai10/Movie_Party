@@ -1250,28 +1250,23 @@ impl LocalPlayer for MpvPlayer {
                 ));
             }
         }
-        // Pump events to keep the mpv core alive during playback. Non-blocking:
-        // the loop ticks every 30 ms anyway, and a 10 ms blocking wait held the
-        // player lock for a third of every tick, delaying pause/seek behind it.
+        // Keep pumping events, but do not ask the core for frame dimensions
+        // or touch the software buffer on a paused/buffering tick with no
+        // new frame. The legacy API without an update signal still probes.
         unsafe { (fns.mpv_wait_event)(handle, 0.0) };
-        self.ensure_render_buf(handle, &fns);
-        // Ask mpv whether there is anything new to draw before copying a frame.
-        // The render loop calls this ~33 times a second, and a paused or idle
-        // film has no new frame at all: without this check every tick allocated
-        // and copied a full RGBA buffer (8 MB at 1080p) for identical pixels.
         if let Some(update) = fns.mpv_render_context_update {
-            // MPV_RENDER_UPDATE_FRAME = 1: "a new frame should be rendered".
+            // MPV_RENDER_UPDATE_FRAME = 1.
             if unsafe { update(ctx) } & 1 == 0 {
                 return None;
             }
         }
+        self.ensure_render_buf(handle, &fns);
         let w = self.render_w;
         let h = self.render_h;
         let stride = self.render_stride;
         if stride == 0 || w == 0 || h == 0 || self.render_buf.is_empty() {
             return None;
         }
-        let sw_fmt = CString::new("bgr0").unwrap();
         let mut sw_size = [w as i32, h as i32];
         let mut stride_val = stride;
         let block_for_target: i32 = 0;
@@ -1282,7 +1277,7 @@ impl LocalPlayer for MpvPlayer {
             }, // SW_SIZE
             MpvRenderParam {
                 type_: 18,
-                data: sw_fmt.as_ptr() as *mut c_void,
+                data: c"bgr0".as_ptr() as *mut c_void,
             }, // SW_FORMAT
             MpvRenderParam {
                 type_: 19,

@@ -135,3 +135,21 @@ implementation, track real route performance (native first frame 3,000 ms,
 90% steady delivery, 1× encode; frontend caps 760/160/128 KiB), and don't
 repeat hosted tests to discover local failures. Earlier timing misses remain
 documented; a quiet fixture is not a latency guarantee for all devices.
+
+## A2: Measured runtime and startup boundaries
+
+- The single libmpv software renderer remains authoritative. mpv events are
+  drained even while idle; with its native update signal present, empty
+  ticks must not read geometry or resize a frame buffer. Continue to validate
+  delivery and visual behavior on the existing CALayer/GDI paths before
+  changing buffer lifetime or platform decoding.
+- Home and recovery flows stay eager. Settings and Discover load only when
+  requested, underneath their own suspense/failure surface. A secondary
+  screen failing to load must not tear down the outer room audio, invitation
+  ingestion or snapshot lifecycle.
+- The measured benefit does not require changing QUIC scheduling, wire or
+  snapshot semantics. Advance a change there only with both bulk throughput
+  and concurrent control results; retain receiver-authoritative ACKs and
+  room generations. The [A2 report](../A2_PERFORMANCE_RESILIENCE_REPORT.md)
+  records the rejected stream-priority prototype and unverified platform
+  boundaries.

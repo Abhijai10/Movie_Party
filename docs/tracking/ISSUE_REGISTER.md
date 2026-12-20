@@ -393,3 +393,11 @@ See [M31B report](../M31B_REPORT.md).
 | MP-191 | High | Settings presented a browser launch/manual confirmation as provider connection setup. | FIXED in the local UI. No linked state; authenticated controls are not simulated. |
 | MP-192 | High | Regional search led YouTube through a mandatory browser before normal selection. | FIXED for eligible public-embed preparation and isolated authoritative room checks. Actual IFrame behavior on installed macOS/Windows remains open. |
 | MP-193 | High | No verified authorized desktop account/entitlement pathway for paid providers. | EXTERNAL ONLY, not a launch defect to bypass. Do not promote to supported without provider permission and positive/negative owner-operated validation. |
+
+## A2 — Performance and resilience
+
+| ID | Priority | Finding | Disposition |
+|---|---|---|---|
+| MP-194 | Medium | Paused render polling queried inactive libmpv frame geometry. | FIXED on the measured local path; required rendering/encode thresholds unchanged. |
+| MP-195 | Medium | Settings and Discover contributed to eager startup JS. | FIXED in the build graph with isolated loading/error fallback; actual installed paint not claimed. |
+| MP-196 | Medium | Local bulk traffic can inflate control RTT; simple priority tuning did not consistently help tails. | MEASURED, optimization rejected; retain hard ordinary liveness regression and avoid claiming WAN certification. |
