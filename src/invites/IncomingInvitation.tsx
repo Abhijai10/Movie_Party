@@ -1,6 +1,7 @@
 import { useCallback, useRef, useState } from "react";
 import { Button } from "../components/Button";
 import { useDialogFocus } from "../components/useDialogFocus";
+import { InviteReviewNotice } from "./nativeInvitePresentation";
 
 type Props = {
   title: string;
@@ -24,8 +25,10 @@ export function IncomingInvitation({ title, description, openLabel, onOpen, onDi
     setError(null);
     try {
       await action();
-    } catch {
-      setError("Movie Party could not apply that choice. Try again.");
+    } catch (error) {
+      setError(error instanceof InviteReviewNotice
+        ? error.message
+        : "Movie Party could not apply that choice. Try again.");
     } finally {
       busyRef.current = false;
       setBusy(false);

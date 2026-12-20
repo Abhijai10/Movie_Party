@@ -26,6 +26,7 @@ import {
   navigateProviderTitle,
   openProviderBrowser,
   providerSessionErrorMessage,
+  previewFriendInvite,
   openTailscaleSetup,
   onboardingBegin,
   onboardingCancel,
@@ -68,6 +69,7 @@ import { useUpcomingSchedules } from "../hooks/useUpcomingSchedules";
 import { parseMoviePartyInvite } from "../invites/deepLinks";
 import { useNativeInvites } from "../invites/useNativeInvites";
 import { IncomingInvitation } from "../invites/IncomingInvitation";
+import { checkFriendBeforeSwitch, describeNativeInvite, InviteReviewNotice, pendingInviteNotice } from "../invites/nativeInvitePresentation";
 import {
   classifyInviteLink,
   rememberPendingRoomInvite,
@@ -1050,41 +1052,31 @@ function AppShellContent({
   const currentRoom = snapshot && snapshot.room.roomId !== null && snapshot.room.active === true
     ? { id: snapshot.room.roomId, generation: snapshot.sessionGeneration, isHost: snapshot.room.role === "HOST" }
     : null;
-  const target = showNewInvite ? classifyInviteLink(queuedInvite.url) : null;
-  const invalidInvite = target?.kind === "invalid" ? target.message
-    : target?.kind === "room" && !target.preview.ok ? target.preview.message : null;
-  const sameRoom = target?.kind === "room" && target.preview.ok
-    && target.preview.roomCode === currentRoom?.id;
-  const title = invalidInvite ? "Invitation unavailable"
-    : sameRoom ? "You’re already in this party"
-    : target?.kind === "friend" ? "Friend invitation" : "Party invitation";
-  const description = invalidInvite ?? (sameRoom
-    ? "This link is for the party you already have open."
-    : currentRoom?.isHost
-      ? "Opening this invitation will end your current party for everyone. The invitation still needs your review."
-      : currentRoom
-        ? "Opening this invitation will leave your current party. The invitation still needs your review."
-        : "Review the invitation before choosing whether to accept.");
+  const localDeviceId = snapshot?.participants[0]?.id;
+  const review = showNewInvite ? describeNativeInvite(queuedInvite.url, currentRoom, localDeviceId) : null;
+  const inviteNotice = pendingInviteNotice(queuedInvite !== undefined, firstRunDone, tailscaleReady);
 
   return (
     <>
       {renderScreen()}
-      {showNewInvite ? (
+      {queuedInvite && review ? (
         <IncomingInvitation
           key={queuedInvite.id}
-          title={title}
-          description={description}
-          openLabel={invalidInvite || sameRoom ? null : currentRoom
-            ? currentRoom.isHost ? "End party and review" : "Leave and review"
-            : "Review invitation"}
+          title={review.title}
+          description={review.description}
+          openLabel={review.openLabel}
           onDismiss={() => nativeInvites.acknowledge(queuedInvite.id)}
           onOpen={async () => {
-            if (invalidInvite || sameRoom) return;
             // The link may have expired while the review dialog was open.
-            if (routeInviteTarget(classifyInviteLink(queuedInvite.url)).error) {
-              throw new Error("The invitation is no longer available.");
-            }
+            const fresh = describeNativeInvite(queuedInvite.url, currentRoom, localDeviceId);
+            if (fresh.openLabel === null) throw new InviteReviewNotice(fresh.description);
             if (currentRoom) {
+              // Preview can reject expiry, self links, or a locally known
+              // revocation without leaving the current party. Remote
+              // revocation still needs the issuer's normal signed decision.
+              if (fresh.route.screen === "FRIENDS") {
+                await checkFriendBeforeSwitch(fresh.route.friendInvite, previewFriendInvite);
+              }
               const ended = await leavePartyForInvite(currentRoom.id, currentRoom.generation);
               applySnapshot(ended);
               // Keep the new link queued until the previous party's file
@@ -1126,6 +1118,7 @@ function AppShellContent({
   if (appScreen === "TAILSCALE_SETUP") {
     return (
       <TailscaleSetupView
+        inviteNotice={inviteNotice}
         readiness={tailscaleReadiness}
         isRefreshing={isRefreshingConnectivity}
         openError={setupOpenError}
@@ -1191,7 +1184,7 @@ function AppShellContent({
 
   // (§10/§11): First Run — one-time welcome + truthful checks.
   if (appScreen === "FIRST_RUN") {
-    return <FirstRunView onContinue={completeFirstRun} />;
+    return <FirstRunView inviteNotice={inviteNotice} onContinue={completeFirstRun} />;
   }
 
   // (§55–§62): Settings — always reachable from the shell.
@@ -1569,6 +1562,9 @@ function joinFailureMessage(error: unknown): string {
   if (error instanceof BackendCommandError) {
     if (error.code === "MP-ROOM-001") {
       return "That invite is invalid, expired, or incomplete. Ask the host to copy a fresh invite.";
+    }
+    if (error.code === "MP-ROOM-018") {
+      return "You cannot join a party from your own invitation.";
     }
     if (error.code.startsWith("MP-NET-")) {
       if (error.code === "MP-NET-TS-005") {

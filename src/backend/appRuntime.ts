@@ -707,7 +707,7 @@ export function friendErrorCopy(error: unknown, fallback: string): string {
     return "You blocked this identity. Unblock them from the list before accepting anything from them.";
   }
   if (detail.includes("MP-FRIEND-009")) {
-    return "That invitation was addressed to a different device than this one.";
+    return "You cannot accept your own invitation or a link addressed to another device.";
   }
   if (detail.includes("MP-FRIEND-010")) {
     return "That invitation's display name isn't usable. Ask them to set a different name and resend.";

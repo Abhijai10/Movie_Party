@@ -38,7 +38,7 @@ export function useRoomChat(
       setDeliveryAttempt(null);
     }
     const ownAttempt = attemptRef.current;
-    const nowMs = Date.now();
+    const nowMs = performance.now();
     setRoomChat((current) => ingestRoomChat(current, key, history, hidden, nowMs, ownAttempt?.id));
     if (ownAttempt && ownAttempt.delivery !== "sent" &&
         history.some(({ id }) => id === ownAttempt.id)) {
@@ -94,7 +94,7 @@ export function useRoomChat(
   }, []);
 
   const prune = useCallback(() => {
-    const nowMs = Date.now();
+    const nowMs = performance.now();
     setRoomChat((current) => {
       const queue = pruneChatBubbles(current.queue, nowMs);
       return queue === current.queue ? current : { ...current, queue };

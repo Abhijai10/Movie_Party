@@ -328,4 +328,4 @@ rows remain owner-operated; no browser or packaged app was launched.
 | MP-165 | High | Operating-system invitations | FIXED LOCALLY (M31A) | Accountless native queue ownership tests and guarded review route. Actual cold/warm/minimized handling on installed Mac and Windows is owner-operated; no silent join or friendship acceptance. |
 | MP-166 | High | Snapshot freshness | FIXED LOCALLY (M31A) | Monotonic process revision and delayed-initial/old-command tests; room lifecycle changes do not reset the order. |
 
-See [M31A report](../M31A_REPORT.md).
+See the [M31A report](../M31A_REPORT.md) and [targeted follow-up evidence](../M31A_FOLLOWUP_REPORT.md), including late chat after a room switch, restart ordering, invitation states and remaining packaged acceptance.

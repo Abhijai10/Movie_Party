@@ -4185,6 +4185,24 @@ input[type="range"].mp-range::-webkit-slider-thumb {
   line-height: 1.35;
   box-shadow: 0 10px 30px rgba(0, 0, 0, 0.28);
 }
+.chat-bubble-fade {
+  animation: chat-bubble-fade linear both;
+}
+.chat-bubble-float {
+  animation: chat-bubble-float linear both;
+}
+@keyframes chat-bubble-fade {
+  0%, 100% { opacity: 0; }
+  5%, 95% { opacity: 1; }
+}
+@keyframes chat-bubble-float {
+  0% { opacity: 0; transform: translateY(12px); }
+  5%, 95% { opacity: 1; transform: translateY(0); }
+  100% { opacity: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat-bubble-float { animation-name: chat-bubble-fade; }
+}
 .chat-bubble-item span {
   display: inline-block;
   margin-right: 8px;

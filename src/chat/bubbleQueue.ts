@@ -107,13 +107,19 @@ export function enqueueChatBubble(
  * Drop bubbles whose lifetime has elapsed at `nowMs`.
  */
 export function pruneChatBubbles(queue: ChatBubbleQueue, nowMs: number): ChatBubbleQueue {
-  const bubbles = queue.bubbles.filter(
+  const bubbles = renderableChatBubbles(queue, nowMs);
+  const lastRetired = queue.lastRetired?.filter(
     (bubble) => nowMs < bubble.shownAtMs + bubble.lifetimeMs,
   );
-  if (bubbles.length === queue.bubbles.length) {
+  if (bubbles.length === queue.bubbles.length && lastRetired?.length === queue.lastRetired?.length) {
     return queue;
   }
-  return { bubbles, version: queue.version + 1 };
+  return { bubbles, version: queue.version + 1, ...(lastRetired?.length ? { lastRetired } : {}) };
+}
+
+/** The UI never renders an expired message, even when a timer was delayed. */
+export function renderableChatBubbles(queue: ChatBubbleQueue, nowMs: number): ChatBubble[] {
+  return queue.bubbles.filter((bubble) => nowMs < bubble.shownAtMs + bubble.lifetimeMs);
 }
 
 /**

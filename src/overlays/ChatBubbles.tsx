@@ -1,8 +1,8 @@
-import { AnimatePresence, m } from "framer-motion";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import {
   bubbleMotion,
   bubbleStackOffsetPx,
+  renderableChatBubbles,
   type ChatBubbleQueue,
 } from "../chat/bubbleQueue";
 import { useReducedMotion } from "../hooks/useReducedMotion";
@@ -24,7 +24,8 @@ type ChatBubblesProps = {
  * lower-third ephemeral bubbles — never a permanent sidebar (§27).
  * The stack rises above the subtitle-sensitive bottom-15 % zone when
  * subtitles are active, and respects reduced motion with a plain fade.
- * The retiring bubbles (displaced by the max-3 cap) get one exit pass.
+ * CSS handles the fade only; removing the DOM element never waits for an
+ * animation event. A displaced bubble leaves immediately to preserve the cap.
  */
 export function ChatBubbles({
   queue,
@@ -36,13 +37,17 @@ export function ChatBubbles({
 }: ChatBubblesProps) {
   const prefersReducedMotion = useReducedMotion();
   const motionMode = bubbleMotion(prefersReducedMotion);
+  const nowMs = performance.now();
+  const initialRenderMs = useRef(nowMs);
+  const bubbles = renderableChatBubbles(queue, nowMs);
+  const hasRetained = queue.bubbles.length > 0 || Boolean(queue.lastRetired?.length);
   // The room owner prunes the current queue, not a view's older snapshot.
   useEffect(() => {
-    if (queue.bubbles.length === 0) return;
+    if (!hasRetained) return;
     onPrune();
     const timer = window.setInterval(onPrune, 400);
     return () => { window.clearInterval(timer); };
-  }, [queue.bubbles.length, onPrune]);
+  }, [hasRetained, onPrune]);
 
   const offsetPx = bubbleStackOffsetPx(
     movieHeightPx,
@@ -59,21 +64,21 @@ export function ChatBubbles({
       aria-live="polite"
       aria-label="Chat messages"
     >
-      <AnimatePresence initial={false}>
-        {queue.bubbles.map((bubble) => (
-          <m.div
-            key={bubble.id}
-            initial={motionMode === "float" ? { opacity: 0, y: 12 } : { opacity: 0 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.25, ease: "easeOut" }}
-            className="chat-bubble-item"
-          >
-            <span>{bubble.sender}</span>
-            {bubble.body}
-          </m.div>
-        ))}
-      </AnimatePresence>
+      {bubbles.map((bubble) => (
+        <div
+          key={bubble.id}
+          className={`chat-bubble-item chat-bubble-${motionMode}`}
+          style={{
+            animationDuration: `${String(bubble.lifetimeMs)}ms`,
+            // When Lobby/Cinema remounts, continue the same lifetime instead
+            // of replaying the entrance of an already visible message.
+            animationDelay: `${String(-Math.max(0, initialRenderMs.current - bubble.shownAtMs))}ms`,
+          }}
+        >
+          <span>{bubble.sender}</span>
+          {bubble.body}
+        </div>
+      ))}
     </div>
   );
 }

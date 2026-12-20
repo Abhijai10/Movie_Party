@@ -20,6 +20,7 @@ import { refreshLabelFor } from "../backend/tailscaleOnboarding";
 
 type TailscaleSetupViewProps = {
   readiness: TailscaleReadiness;
+  inviteNotice?: string | null;
   isRefreshing: boolean;
   openError: string | null;
   onRefresh: () => void;
@@ -142,6 +143,7 @@ export function helpLinksFor(state: TailscaleState): HelpLink[] {
 
 export function TailscaleSetupView({
   readiness,
+  inviteNotice,
   isRefreshing,
   openError,
   onRefresh,
@@ -181,6 +183,7 @@ export function TailscaleSetupView({
             </p>
           )}
 
+          {inviteNotice && <p role="status" className="mt-4 text-sm text-white/80">{inviteNotice}</p>}
           <div className="mt-10 flex flex-wrap items-center justify-center gap-3">
             <CinemaButton
               icon={ExternalLink}

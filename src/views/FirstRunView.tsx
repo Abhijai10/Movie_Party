@@ -25,6 +25,7 @@ export type { PrerequisiteStatus };
  */
 type FirstRunViewProps = {
   onContinue: () => void;
+  inviteNotice?: string | null;
 };
 
 function stateIcon(state: PrerequisiteStatus["state"]) {
@@ -53,7 +54,7 @@ export function stateLabelFor(state: PrerequisiteStatus["state"]): string {
   }
 }
 
-export function FirstRunView({ onContinue }: FirstRunViewProps) {
+export function FirstRunView({ onContinue, inviteNotice }: FirstRunViewProps) {
   const [checks, setChecks] = useState<PrerequisiteStatus[] | null>(null);
 
   useEffect(() => {
@@ -127,6 +128,7 @@ export function FirstRunView({ onContinue }: FirstRunViewProps) {
             )}
           </div>
 
+          {inviteNotice && <p role="status" className="mt-6 text-sm text-white/80">{inviteNotice}</p>}
           <div className="mt-12">
             <CinemaButton onClick={onContinue} data-testid="first-run-continue">
               Get Started

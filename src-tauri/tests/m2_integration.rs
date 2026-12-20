@@ -502,6 +502,75 @@ async fn m31a_acknowledged_retries_keep_one_entry_at_both_ends() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m31a_incoming_chat_and_outgoing_ack_can_overlap() {
+    let (host, guest, invite) = setup_host_guest().await;
+    let active = guest.snapshot();
+    let room_id = active.room.room_id.expect("authenticated room");
+    let guest_id = uuid::Uuid::now_v7();
+    // Both actions are in flight against the same room: the host has an
+    // incoming message for the guest as the guest awaits its own ACK.
+    let (outgoing, incoming) = tokio::join!(
+        guest.send_chat_message_for_room(
+            guest_id,
+            "Guest's outgoing".to_owned(),
+            &room_id,
+            active.session_generation,
+        ),
+        async { host.host_send_chat("Host's incoming".to_owned()) },
+    );
+    assert!(outgoing
+        .expect("guest acknowledged")
+        .chat
+        .iter()
+        .any(|m| m.id == guest_id.to_string()));
+    assert!(incoming
+        .expect("host accepted")
+        .chat
+        .iter()
+        .any(|m| m.body == "Host's incoming"));
+    let host_view = poll_host(&host, std::time::Duration::from_secs(5), |s| {
+        s.chat.len() == 2
+    })
+    .await;
+    let guest_view = poll_guest(&guest, std::time::Duration::from_secs(5), |s| {
+        s.chat.len() == 2
+    })
+    .await;
+    for snapshot in [&host_view, &guest_view] {
+        assert_eq!(
+            snapshot
+                .chat
+                .iter()
+                .filter(|m| m.id == guest_id.to_string())
+                .count(),
+            1
+        );
+        assert_eq!(
+            snapshot
+                .chat
+                .iter()
+                .filter(|m| m.body == "Host's incoming")
+                .count(),
+            1
+        );
+    }
+
+    let failure = host
+        .join_party(invite)
+        .await
+        .expect_err("the host cannot join its own party");
+    assert!(failure.contains("MP-ROOM-018"));
+    let host_after = host.snapshot();
+    assert!(host_after.room.active);
+    assert_eq!(host_after.session_generation, host_view.session_generation);
+    assert_eq!(
+        host_after.chat.len(),
+        2,
+        "the refused self link did not tear down the room"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn m31a_host_history_is_bounded_and_evicted_retry_stays_evicted() {
     let (host, _guest, _invite) = setup_host_guest().await;
     let original = host.snapshot();

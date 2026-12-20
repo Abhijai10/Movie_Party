@@ -5808,6 +5808,123 @@ mod tests {
         server_task.abort();
     }
 
+    // Ordinary application packet loss: the host can take a chat message even
+    // if the guest never gets to read the acknowledgement.
+    #[tokio::test]
+    async fn m31a_lost_ack_retry_across_same_room_reconnect_is_not_rebroadcast() {
+        use std::time::Duration;
+
+        let credentials = RoomCredentials::new_for_tests();
+        let (events, mut host_history) = tokio::sync::broadcast::channel(32);
+        let server = bind_test_server(&credentials).with_event_broadcast(Arc::new(events));
+        let addr = server.local_addr().expect("bound fixture");
+        let fingerprint = server.certificate_fingerprint();
+        let server_task = tokio::spawn(server.run(None));
+
+        let (guest, _) = QuicClient::connect(
+            addr,
+            fingerprint.clone(),
+            credentials.clone(),
+            test_identity(),
+            "Guest".to_owned(),
+        )
+        .await
+        .expect("first connection");
+        let id = uuid::Uuid::now_v7();
+        let body = "é".repeat(crate::chat::MAX_CHAT_BODY_BYTES / 2);
+        let (mut send, mut response) = guest.connection.open_bi().await.expect("open chat request");
+        super::write_request(
+            &mut send,
+            &ClientRequest::ChatMessage {
+                seq: guest.next_seq(),
+                sender: TEST_GUEST_DEVICE_ID.to_owned(),
+                message_id: id.to_string(),
+                body: body.clone(),
+                created_host_time_us: monotonic_us(),
+            },
+        )
+        .await
+        .expect("write ordinary chat request");
+        send.finish().expect("complete guest send");
+        let accepted = tokio::time::timeout(Duration::from_secs(5), host_history.recv())
+            .await
+            .expect("first chat is relayed")
+            .expect("first chat event");
+        assert!(
+            matches!(accepted.event, ServerEvent::ChatMessage { message_id, .. } if message_id == id.to_string())
+        );
+
+        // Intentionally do not read the response, then close only this test's
+        // connection as a local network drop would. The room stays running.
+        let _ = response.stop(0_u32.into());
+        guest
+            .connection
+            .close(0_u32.into(), b"test guest link dropped");
+
+        let (reconnected, _) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let result = QuicClient::connect(
+                    addr,
+                    fingerprint.clone(),
+                    credentials.clone(),
+                    test_identity(),
+                    "Guest".to_owned(),
+                )
+                .await;
+                if let Ok(session) = result {
+                    break session;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("reconnect to the same host room");
+
+        let retry = reconnected
+            .send_chat_message(id, body.clone(), monotonic_us())
+            .await
+            .expect("same-message retry");
+        assert!(
+            matches!(retry, ServerResponse::ChatAccepted { message_id } if message_id == id.to_string())
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), host_history.recv())
+                .await
+                .is_err(),
+            "retrying the unconfirmed message does not broadcast it again"
+        );
+
+        let new_id = uuid::Uuid::now_v7();
+        let too_long = format!("{body}é");
+        let rejection = reconnected
+            .send_chat_message(new_id, too_long, monotonic_us())
+            .await
+            .expect("ordinary length refusal");
+        assert!(
+            matches!(rejection, ServerResponse::ChatRejected { code, .. } if code.contains("MP-CHAT-002"))
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), host_history.recv())
+                .await
+                .is_err()
+        );
+        let repeated_text = reconnected
+            .send_chat_message(new_id, body, monotonic_us())
+            .await
+            .expect("legitimate second message");
+        assert!(
+            matches!(repeated_text, ServerResponse::ChatAccepted { message_id } if message_id == new_id.to_string())
+        );
+        let new_event = tokio::time::timeout(Duration::from_secs(5), host_history.recv())
+            .await
+            .expect("legitimate repeat relayed")
+            .expect("new chat event");
+        assert!(
+            matches!(new_event.event, ServerEvent::ChatMessage { message_id, .. } if message_id == new_id.to_string())
+        );
+        server_task.abort();
+    }
+
     // ── MP-14: received chat/reaction validation at the host boundary ────
 
     #[tokio::test]

@@ -4211,7 +4211,7 @@ impl AppRuntime {
         let coordinator_for_run = Arc::clone(&coordinator);
         let server_handle = tokio::spawn(server.run(Some(coordinator_for_run)));
 
-        {
+        let host_event_generation = {
             let mut state = self.lock();
             state.provider_room = provider_room;
             state.shared_controls_flag = shared_controls_flag;
@@ -4298,7 +4298,8 @@ impl AppRuntime {
                 state.media = None;
             }
             sync_room_snapshot(&mut state);
-        }
+            state.session_generation
+        };
 
         // M3: Start the background player event loop so position/duration/
         // buffering state flows from the live player to the frontend.
@@ -4323,10 +4324,9 @@ impl AppRuntime {
         // source of truth) without needing the round trip through QUIC.
         {
             let inner_for_listener = Arc::clone(&self.inner);
-            let tx_for_listener = event_tx_arc.clone();
+            let mut rx = event_tx_arc.subscribe();
             let task = tokio::spawn(async move {
                 use crate::network::quic::{classify_event_poll, EventPoll};
-                let mut rx = tx_for_listener.subscribe();
                 loop {
                     let envelope = match classify_event_poll(rx.recv().await) {
                         EventPoll::Item(envelope) => envelope,
@@ -4342,7 +4342,12 @@ impl AppRuntime {
                         }
                         EventPoll::Closed => break,
                     };
-                    Self::apply_peer_event(&inner_for_listener, &envelope, envelope.event.clone());
+                    Self::apply_peer_event_from_session(
+                        &inner_for_listener,
+                        &envelope,
+                        envelope.event.clone(),
+                        Some(host_event_generation),
+                    );
                 }
             });
             self.lock().host_event_task = Some(task);
@@ -4359,6 +4364,10 @@ impl AppRuntime {
         // Validate the invite before touching any existing session: an
         // invalid invite must never tear down a room the user is already in.
         let invite = room::parse_invite(&invite_url).map_err(|e| e.to_string())?;
+        let identity = self.inner.identity();
+        if invite.host_device_id == identity.device_id {
+            return Err("MP-ROOM-018 You cannot join from your own party invitation.".to_string());
+        }
         let addr = room::invite_socket_addr(&invite).map_err(|e| e.to_string())?;
         quic::validate_quic_bind_addr(addr)
             .map_err(|e| format!("MP-NET-001 invalid peer endpoint: {e}"))?;
@@ -4498,7 +4507,6 @@ impl AppRuntime {
         }
 
         let credentials = room::invite_to_credentials(&invite);
-        let identity = self.inner.identity();
         let display_name = self.lock().local_participant.display_name.clone();
 
         let (client, auth_accept) = QuicClient::connect(
@@ -5323,24 +5331,20 @@ impl AppRuntime {
     // M2: Guest background task — receives host-originated ServerEvent messages
     async fn peer_event_listener(&self) {
         loop {
-            let (client_opt, should_continue) = {
+            let (client, generation) = {
                 let state = self.inner.lock();
-                if let Some(ref c) = state.client {
-                    (Some(c.clone()), true)
-                } else {
-                    (None, false)
-                }
+                (state.client.clone(), state.session_generation)
             };
-
-            if !should_continue {
-                break;
-            }
-
-            let Some(client) = client_opt else { break };
+            let Some(client) = client else { break };
 
             match client.listen_for_server_event().await {
                 Ok(envelope) => {
-                    Self::apply_peer_event(&self.inner, &envelope, envelope.event.clone());
+                    Self::apply_peer_event_from_session(
+                        &self.inner,
+                        &envelope,
+                        envelope.event.clone(),
+                        Some(generation),
+                    );
                 }
                 Err(_) => {
                     let _ = Self::apply_disconnect(&self.inner);
@@ -5582,10 +5586,20 @@ impl AppRuntime {
         runtime.apply_host_event(event);
     }
 
+    #[cfg(test)]
     fn apply_peer_event(
         inner: &Arc<RuntimeInner>,
         envelope: &EventEnvelope,
         event: QuicServerEvent,
+    ) {
+        Self::apply_peer_event_from_session(inner, envelope, event, None);
+    }
+
+    fn apply_peer_event_from_session(
+        inner: &Arc<RuntimeInner>,
+        envelope: &EventEnvelope,
+        event: QuicServerEvent,
+        origin_generation: Option<u64>,
     ) {
         let event = match event {
             QuicServerEvent::ProviderPlayback { context, event } => {
@@ -5668,6 +5682,24 @@ impl AppRuntime {
 
         let snapshot = {
             let mut state = inner.lock();
+            let is_chat = matches!(&event, QuicServerEvent::ChatMessage { .. });
+            // A transport task can already have returned an event even if
+            // leave/rejoin aborted that task. Its queued chat must not
+            // repopulate cleared history, even when rejoining the same room ID.
+            // All production event listeners stamp the generation; None is
+            // reserved for direct unit-test fixtures without a transport.
+            if is_chat
+                && origin_generation.is_some_and(|generation| {
+                    generation != state.session_generation
+                        || !Self::has_live_room(&state)
+                        || state
+                            .credentials
+                            .as_ref()
+                            .is_none_or(|room| room.room_id != envelope.room_id)
+                })
+            {
+                return;
+            }
 
             // §10: an event envelope from another room must
             // never be applied, even though the QUIC layer already checked
@@ -5682,7 +5714,12 @@ impl AppRuntime {
                 }
             }
 
-            if sender != &state.local_participant.id {
+            // Authenticated chat is ordered by canonical room arrival and
+            // deduplicated by its room-stable message ID. Transport sequence
+            // numbers reset on reconnect and differ across peers; sharing the
+            // playback watermark with chat would silently drop valid messages
+            // or future control events. Wire authorization remains unchanged.
+            if !is_chat && sender != &state.local_participant.id {
                 if seq
                     <= state
                         .sync_coordinator
@@ -11701,6 +11738,19 @@ where
 // change cannot reset it, so late commands cannot revive an old room.
 static SNAPSHOT_REVISION: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(test)]
+#[test]
+fn m31a_reinitialized_runtime_keeps_a_process_wide_snapshot_order() {
+    let previous = AppRuntime::new_without_emitter();
+    previous.lock().session_generation = 37;
+    let before = previous.snapshot();
+    let replacement = AppRuntime::new_without_emitter();
+    let after = replacement.snapshot();
+    assert_eq!(before.session_generation, 37);
+    assert_eq!(after.session_generation, 0);
+    assert!(after.revision > before.revision);
+}
+
 fn snapshot_from_state(state: &AppRuntimeState) -> AppSnapshot {
     let mut participants = vec![state.local_participant.clone()];
     participants.extend(state.peers.iter().cloned());
@@ -16572,6 +16622,66 @@ mod scheduling_tests {
         let chat = runtime.lock().chat.clone();
         assert_eq!(chat.len(), 1, "a valid received message must be applied");
         assert_eq!(chat[0].body, "hello");
+    }
+
+    #[test]
+    fn m31a_chat_rejects_old_room_generation_and_does_not_share_the_playback_watermark() {
+        let (runtime, _dir) = runtime_with_db();
+        let inner = runtime.inner_for_events();
+        let event = ServerEvent::ChatMessage {
+            message_id: uuid::Uuid::now_v7().to_string(),
+            sender: "Peer".to_owned(),
+            body: "A fresh message after reconnect".to_owned(),
+            created_host_time_us: 1,
+        };
+        let mut delivery = envelope(event.clone());
+        delivery.seq = 2;
+        {
+            let mut state = runtime.lock();
+            let credentials = crate::network::quic::RoomCredentials::new_for_tests();
+            delivery.room_id = credentials.room_id.clone();
+            state.invite = Some(crate::room::MoviePartyInvite {
+                v: crate::room::INVITE_VERSION_V1,
+                protocol_major: crate::PROTOCOL_MAJOR,
+                protocol_minor: crate::PROTOCOL_MINOR,
+                room_id: credentials.room_id.clone(),
+                join_secret: credentials.join_secret.clone(),
+                host_device_id: delivery.sender.clone(),
+                host_ip: "127.0.0.1".to_owned(),
+                host_port: 45678,
+                server_certificate_fingerprint: "synthetic fixture".to_owned(),
+                expires_at_ms: i64::MAX,
+            });
+            state.credentials = Some(credentials);
+            state.screen = "LOBBY".to_owned();
+            state.session_generation = 20;
+            state
+                .sync_coordinator
+                .lock()
+                .expect("coordinator")
+                .record_peer_seq(100);
+        }
+        AppRuntime::apply_peer_event_from_session(&inner, &delivery, event.clone(), Some(19));
+        assert!(
+            runtime.snapshot().chat.is_empty(),
+            "old room generation cannot add chat"
+        );
+        AppRuntime::apply_peer_event_from_session(&inner, &delivery, event.clone(), Some(20));
+        AppRuntime::apply_peer_event_from_session(&inner, &delivery, event, Some(20));
+        assert_eq!(
+            runtime.snapshot().chat.len(),
+            1,
+            "new transport's legitimate message appears once"
+        );
+        assert_eq!(
+            runtime
+                .lock()
+                .sync_coordinator
+                .lock()
+                .expect("coordinator")
+                .last_peer_seq_received(),
+            100
+        );
     }
 
     /// MP-14: a received reaction must be one of the v1 set, not merely

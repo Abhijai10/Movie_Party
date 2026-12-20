@@ -21,6 +21,8 @@ export type RoomInvitePreview =
       protocolMajor: number;
       protocolMinor: number;
       hostAddress: string | null;
+      /** Advisory identity hint for review only; Rust validates the actual link. */
+      hostDeviceId: string | null;
       expiresAtMs: number;
       expiresInMs: number;
     }
@@ -35,6 +37,7 @@ type DescriptorShape = {
   protocol_major?: unknown;
   protocol_minor?: unknown;
   room_id?: unknown;
+  host_device_id?: unknown;
   host_ip?: unknown;
   host_port?: unknown;
   expires_at_ms?: unknown;
@@ -158,6 +161,7 @@ export function previewRoomInvite(input: string, nowMs = Date.now()): RoomInvite
     protocolMajor: descriptor.protocol_major,
     protocolMinor: descriptor.protocol_minor,
     hostAddress,
+    hostDeviceId: typeof descriptor.host_device_id === "string" ? descriptor.host_device_id : null,
     expiresAtMs: descriptor.expires_at_ms,
     expiresInMs,
   };

@@ -30,7 +30,7 @@ export function classifyInviteLink(input: string, nowMs = Date.now()): InviteLin
   }
 
   if (isFriendInviteLink(value)) {
-    const payload = value.slice(value.indexOf("friend/") + "friend/".length);
+    const payload = value.slice(FRIEND_INVITE_PREFIX.length);
     if (!payload || /\s/.test(value)) {
       return {
         kind: "invalid",

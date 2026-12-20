@@ -29,6 +29,15 @@ describe("M31A async result ordering", () => {
     expect(latestSnapshot(current, newest)).toBe(newest);
   });
 
+  it("retains process revision ordering across runtime reinitialization and accepts a fresh webview baseline", () => {
+    const preReset = snapshot(700, 179, "CINEMA");
+    const runtimeReset = snapshot(701, 0, "HOME");
+    const webviewAfterProcessRestart = snapshot(1, 0, "HOME");
+    expect(latestSnapshot(preReset, runtimeReset)).toBe(runtimeReset);
+    expect(latestSnapshot(runtimeReset, preReset)).toBe(runtimeReset);
+    expect(latestSnapshot(null, webviewAfterProcessRestart)).toBe(webviewAfterProcessRestart);
+  });
+
   it("cannot resurrect an acknowledged invitation with a late read", () => {
     const stale = { revision: 1, links: [{ id: 1, url: "movieparty://friend/fixture" }] };
     const confirmed = { revision: 2, links: [] };
