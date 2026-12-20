@@ -2332,10 +2332,10 @@ async fn advance_episode(
     // it just named, then the room collects readiness and playback starts
     // through the same coordinator every other start uses.
     if let Some(episode_id) = advance_target {
-        runtime
-            .host_load_episode_media(&playlist_id, &episode_id)
+        let owner = runtime
+            .host_load_owned_episode(&playlist_id, &episode_id)
             .await?;
-        runtime.host_begin_transition_playback();
+        runtime.host_begin_transition_playback_for(&owner);
     }
     Ok(EpisodeTransitionView::from_transition(transition))
 }

@@ -862,6 +862,16 @@ pub struct QuicServer {
     auth_deadline: Duration,
 }
 
+impl Drop for QuicServer {
+    fn drop(&mut self) {
+        // Aborting the accept task does not by itself end its already
+        // accepted, independently spawned connections. Close the owned
+        // endpoint so those connections drain and release its UDP socket.
+        self.endpoint.close(0u32.into(), b"room closed");
+        self.live.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
 /// M13: the host's handle on party membership after the server has been moved
 /// into its run task. Cheap to clone; shares the live seat registry and the
 /// connection map with the server.
@@ -1411,6 +1421,16 @@ impl HostAuthorization {
         }
         live.insert(device_id.to_owned(), connection.clone());
     }
+
+    fn forget_connection(&self, device_id: &str, connection: &Connection) {
+        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        if live
+            .get(device_id)
+            .is_some_and(|current| current.stable_id() == connection.stable_id())
+        {
+            live.remove(device_id);
+        }
+    }
 }
 
 /// MP-16: current wall-clock time in epoch milliseconds.
@@ -1431,6 +1451,10 @@ pub struct QuicClient {
 }
 
 impl QuicClient {
+    pub(crate) fn close_room_transport(&self) {
+        self.endpoint.close(0u32.into(), b"room closed");
+    }
+
     pub(crate) fn is_same_connection(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.next_seq, &other.next_seq)
     }
@@ -2251,13 +2275,19 @@ async fn handle_connection(
 
     if let Some(ref tx) = event_tx {
         let connection_for_events = connection.clone();
-        let tx_for_events = tx.clone();
+        let mut rx = tx.subscribe();
         let session_for_events = session.clone();
         tokio::spawn(async move {
-            let mut rx = tx_for_events.subscribe();
             let session = session_for_events;
             loop {
-                let envelope = match classify_event_poll(rx.recv().await) {
+                // Never keep this receiver's sender alive by capturing it.
+                // A quiet room may emit nothing after a guest disconnects;
+                // that guest's old forwarder must still drop its connection.
+                let received = tokio::select! {
+                    _ = connection_for_events.closed() => break,
+                    received = rx.recv() => received,
+                };
+                let envelope = match classify_event_poll(received) {
                     EventPoll::Item(envelope) => envelope,
                     // Falling behind is not the channel closing. Breaking here
                     // used to end the guest's event stream for the rest of the
@@ -2298,11 +2328,19 @@ async fn handle_connection(
         let stream = match stream {
             Ok(stream) => stream,
             Err(quinn::ConnectionError::ApplicationClosed { .. }) => {
+                let device = lock_session(&session).authenticated_device_id.clone();
+                if let Some(device) = device {
+                    authorization.forget_connection(&device, &connection);
+                }
                 fire_peer_disconnected(&session, &event_callback);
                 release_authenticated_peer(&session);
                 return Ok(());
             }
             Err(error) => {
+                let device = lock_session(&session).authenticated_device_id.clone();
+                if let Some(device) = device {
+                    authorization.forget_connection(&device, &connection);
+                }
                 fire_peer_disconnected(&session, &event_callback);
                 release_authenticated_peer(&session);
                 return Err(QuicError::Connection(error));

@@ -4190,7 +4190,7 @@ impl AppRuntime {
                 task.abort();
             }
             if let Some(client) = state.client.take() {
-                let _ = client;
+                client.close_room_transport();
             }
             if let Some(range) = state.range_server_handle.take() {
                 range.shutdown();
@@ -4736,7 +4736,7 @@ impl AppRuntime {
                 task.abort();
             }
             if let Some(client) = state.client.take() {
-                let _ = client;
+                client.close_room_transport();
             }
             if let Some(range) = state.range_server_handle.take() {
                 range.shutdown();
@@ -7283,8 +7283,19 @@ impl AppRuntime {
     }
 
     fn host_play_after_rendition(&self, deferred: Option<(u64, &str)>) -> AppSnapshot {
+        self.host_play_if(deferred, |_| true)
+    }
+
+    fn host_play_if(
+        &self,
+        deferred: Option<(u64, &str)>,
+        current: impl FnOnce(&AppRuntimeState) -> bool,
+    ) -> AppSnapshot {
         let snapshot = {
             let mut state = self.lock();
+            if !current(&state) {
+                return snapshot_from_state(&state);
+            }
             // A phone command carries the room it was authorized against; this
             // is the same critical section that would apply it (M16B R-04).
             if mobile::take_stale_room(&mut state) {
@@ -9273,8 +9284,15 @@ impl AppRuntime {
     }
 
     pub fn set_ready(&self) -> AppSnapshot {
+        self.set_ready_if(|_| true)
+    }
+
+    fn set_ready_if(&self, current: impl FnOnce(&AppRuntimeState) -> bool) -> AppSnapshot {
         let snapshot = {
             let mut state = self.lock();
+            if !current(&state) {
+                return snapshot_from_state(&state);
+            }
             if state.guest_source_recovery_required {
                 return snapshot_from_state(&state);
             }
@@ -9451,12 +9469,14 @@ impl AppRuntime {
     /// another native surface" PLAYER_ERROR, no frozen paused room.
     pub fn detach_native_video_surface(&self) -> AppSnapshot {
         let mut state = self.lock();
+        // A view may disappear while the room is still loading its first
+        // player. Clear the remembered handle before Tauri frees that view.
+        state.native_surface_handle = None;
         if let Some(player) = state.player.clone() {
             let mut player = player
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             player.detach_native_surface();
-            state.native_surface_handle = None;
             state.player_snapshot = PlayerSnapshot::from_player(&*player);
         }
         sync_room_snapshot(&mut state);
@@ -10376,7 +10396,7 @@ impl AppRuntime {
             task.abort();
         }
         if let Some(client) = state.client.take() {
-            let _ = client;
+            client.close_room_transport();
         }
         if let Some(range) = state.range_server_handle.take() {
             range.shutdown();
@@ -12146,6 +12166,9 @@ fn party_capacity_snapshot(state: &AppRuntimeState) -> PartyCapacitySnapshot {
 /// reinsert a Chrome session that teardown already closed and dropped.
 fn bump_session_generation(state: &mut AppRuntimeState) {
     state.session_generation = state.session_generation.wrapping_add(1);
+    // A retired room's membership handle may own the last QUIC connection
+    // reference. It must not outlive the room that issued it.
+    state.member_control = None;
     state.chrome_generation = state.chrome_generation.wrapping_add(1);
     // M28A §1: an applied-switch proof belongs to the room generation it was
     // applied under; a new generation must never replay the old acknowledgement.

@@ -5,14 +5,14 @@ use super::*;
 use std::io::Write;
 use tokio::io::AsyncWriteExt;
 
-struct Scratch(PathBuf);
+pub(super) struct Scratch(PathBuf);
 impl Scratch {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let path = std::env::temp_dir().join(format!("movie-party-m33a-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&path).unwrap();
         Self(path)
     }
-    fn file(&self, filename: &str, byte: u8, chunks: usize) -> PathBuf {
+    pub(super) fn file(&self, filename: &str, byte: u8, chunks: usize) -> PathBuf {
         let path = self.0.join(filename);
         let mut file = std::fs::File::create(&path).unwrap();
         let data = vec![byte; crate::media::manifest::DEFAULT_CHUNK_SIZE_BYTES as usize];
@@ -475,5 +475,81 @@ async fn m33a_play_waits_for_exact_rendition_proof_and_readiness_in_either_order
             assert!(!s.last_rendition_commit.as_ref().unwrap().resume_requested);
         }
         r.leave_party();
+    }
+}
+
+#[tokio::test]
+async fn a1_closeout_repeated_loopback_rooms_release_their_owned_players_workers_and_ports() {
+    let _network = super::tests::loopback_env_lock().lock().await;
+    let _loopback = Loopback::start();
+    let dir = Scratch::new();
+    let media = dir.file("repeated-owned-loopback.mp4", 42, 2);
+    let host = runtime(&dir.0, "repeated-host");
+    let guest = runtime(&dir.0, "repeated-guest");
+    let mut generations = None;
+    for round in 0..3 {
+        let live = host
+            .create_local_party(Some(media.display().to_string()), false)
+            .await
+            .unwrap();
+        let invite = live.room.invite_code.clone().expect("owned invite");
+        guest.join_party(invite).await.unwrap();
+        wait_for(|| guest.lock().range_server_handle.is_some()).await;
+        let (tcp, guest_player, guest_generation) = {
+            let state = guest.lock();
+            (
+                state.range_server_handle.as_ref().unwrap().addr,
+                Arc::downgrade(state.player.as_ref().unwrap()),
+                state.session_generation,
+            )
+        };
+        let (udp, host_player, host_generation) = {
+            let state = host.lock();
+            (
+                state.host_session.as_ref().unwrap().bound_addr,
+                Arc::downgrade(state.player.as_ref().unwrap()),
+                state.session_generation,
+            )
+        };
+        if let Some((old_guest, old_host)) = generations {
+            assert!(guest_generation > old_guest && host_generation > old_host);
+        }
+        generations = Some((guest_generation, host_generation));
+        let started = Instant::now();
+        guest.leave_party();
+        host.leave_party();
+        let ownership = || {
+            let owners = [guest.debug_session_owned(), host.debug_session_owned()];
+            (
+                owners.iter().all(|s| {
+                    !s.cache_owned
+                        && !s.range_server_owned
+                        && !s.transfer_worker_owned
+                        && !s.player_event_worker_owned
+                        && !s.player_owned
+                        && !s.old_worker_alive
+                }),
+                guest_player.strong_count(),
+                host_player.strong_count(),
+                std::net::TcpListener::bind(tcp).is_ok(),
+                std::net::UdpSocket::bind(udp).is_ok(),
+            )
+        };
+        let settled = tokio::time::timeout(Duration::from_secs(5), async {
+            while ownership() != (true, 0, 0, true, true) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(settled.is_ok(),
+            "cycle {} failed to release (runtime resources, guest player owners, host player owners, TCP port, UDP port): {:?}",
+            round + 1, ownership());
+        assert!(guest.client_for_test().is_none() && host.client_for_test().is_none());
+        assert!(host.lock().member_control.is_none());
+        println!(
+            "cycle {}: room owners, player handles and listener ports released in {} ms",
+            round + 1,
+            started.elapsed().as_millis()
+        );
     }
 }

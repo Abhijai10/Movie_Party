@@ -1,6 +1,9 @@
 # A1 — room and playback ownership (prompt #10)
 
 Baseline: local main `6b270f83261920ce1742ae719a50c91a4dccc224`.
+The [same-stage lifecycle closeout](A1_CLOSEOUT_REPORT.md) records the later
+fixes and measurements separately; gate counts below are for this first A1 pass.
+
 Scope: internal boundaries and existing routes only. No new player, provider
 access, platform dependency, external infrastructure or release artifact.
 

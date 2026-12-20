@@ -9,8 +9,11 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::net::SocketAddr;
-use std::sync::{Arc, Condvar, Mutex as StdMutex};
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Condvar, Mutex as StdMutex, Weak,
+};
 use std::time::{Duration, Instant};
 
 use tokio::net::TcpListener;
@@ -130,10 +133,45 @@ pub struct RangeServerConfig {
     pub max_response_bytes: u64,
 }
 
+#[derive(Default)]
+struct RangeLifetime {
+    stopped: AtomicBool,
+    readers: StdMutex<Vec<Weak<TcpStream>>>,
+}
+
+impl RangeLifetime {
+    fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    fn register(&self, reader: &Arc<TcpStream>) -> bool {
+        let mut readers = self.readers.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stopped() {
+            return false;
+        }
+        readers.retain(|item| item.strong_count() > 0);
+        readers.push(Arc::downgrade(reader));
+        true
+    }
+
+    fn stop(&self) {
+        if self.stopped.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let readers = std::mem::take(&mut *self.readers.lock().unwrap_or_else(|e| e.into_inner()));
+        for reader in readers.into_iter().filter_map(|reader| reader.upgrade()) {
+            // This is a duplicate of our accepted socket, not another
+            // listener. Waking this read/write touches no other route.
+            let _ = reader.shutdown(Shutdown::Both);
+        }
+    }
+}
+
 pub struct RangeServerHandle {
     pub addr: SocketAddr,
     pub media_url: String,
     shutdown: Arc<Notify>,
+    lifetime: Arc<RangeLifetime>,
     pub chunk_wake: Arc<ChunkWake>,
 }
 
@@ -150,7 +188,9 @@ impl RangeServerHandle {
     pub fn shutdown(&self) {
         // There is one accept loop. Retain a permit even if a staged
         // server is dropped before that loop starts polling.
+        self.lifetime.stop();
         self.shutdown.notify_one();
+        self.chunk_wake.notify();
     }
     pub fn notify_chunk_written(&self) {
         self.chunk_wake.notify();
@@ -170,6 +210,8 @@ pub async fn start_range_server(
     let addr = listener.local_addr()?;
     let shutdown = Arc::new(Notify::new());
     let shutdown_clone = shutdown.clone();
+    let lifetime = Arc::new(RangeLifetime::default());
+    let accept_lifetime = lifetime.clone();
     let token = config.session_token.clone();
     let media_id = config.manifest.media_id.clone();
     let manifest = Arc::new(config.manifest);
@@ -206,16 +248,24 @@ pub async fn start_range_server(
                             let token = token.clone();
                             let demand = demand.clone();
                             let chunk_wake = chunk_wake_for_task.clone();
+                            let Ok(stream) = tokio_stream.into_std() else { continue };
+                            let timeout = Some(Duration::from_millis(connection_timeout_ms));
+                            if stream.set_nonblocking(false).is_err()
+                                || stream.set_read_timeout(timeout).is_err()
+                                || stream.set_write_timeout(timeout).is_err()
+                            {
+                                continue;
+                            }
+                            let Ok(control) = stream.try_clone() else { continue };
+                            let control = Arc::new(control);
+                            if !accept_lifetime.register(&control) {
+                                break;
+                            }
+                            let lifetime = accept_lifetime.clone();
                             tokio::task::spawn_blocking(move || {
                                 let _permit = permit;
-                                if let Ok(std_stream) = tokio_stream.into_std() {
-                                    let _ = std_stream.set_nonblocking(false);
-                                    let timeout =
-                                        Some(std::time::Duration::from_millis(connection_timeout_ms));
-                                    let _ = std_stream.set_read_timeout(timeout);
-                                    let _ = std_stream.set_write_timeout(timeout);
-                                    handle_connection(std_stream, peer_addr, &manifest, &cache, &token, &demand, &chunk_wake, wait_timeout_ms, max_response_bytes);
-                                }
+                                let _control = control;
+                                handle_connection(stream, peer_addr, &manifest, &cache, &token, &demand, &chunk_wake, wait_timeout_ms, max_response_bytes, &lifetime);
                             });
                         }
                         Err(_) => break,
@@ -230,6 +280,7 @@ pub async fn start_range_server(
         addr,
         media_url,
         shutdown,
+        lifetime,
         chunk_wake,
     })
 }
@@ -245,7 +296,11 @@ fn handle_connection(
     chunk_wake: &Arc<ChunkWake>,
     wait_timeout_ms: u64,
     max_response_bytes: u64,
+    lifetime: &RangeLifetime,
 ) {
+    if lifetime.stopped() {
+        return;
+    }
     let mut method = String::new();
     let mut path = String::new();
     let mut headers: HashMap<String, String> = HashMap::new();
@@ -314,7 +369,11 @@ fn handle_connection(
                     demand,
                     chunk_wake,
                     wait_timeout_ms,
+                    lifetime,
                 );
+                if lifetime.stopped() {
+                    return;
+                }
                 match serve {
                     RangeServe::Available(bytes) | RangeServe::Partial(bytes) => {
                         // Never computed on an empty body: an empty result is
@@ -350,8 +409,19 @@ fn handle_connection(
             // continues from.
             let whole_file_fits = manifest.file_size <= max_response_bytes;
             let len = manifest.file_size.min(max_response_bytes);
-            let serve =
-                wait_for_range(cache, manifest, 0, len, demand, chunk_wake, wait_timeout_ms);
+            let serve = wait_for_range(
+                cache,
+                manifest,
+                0,
+                len,
+                demand,
+                chunk_wake,
+                wait_timeout_ms,
+                lifetime,
+            );
+            if lifetime.stopped() {
+                return;
+            }
             match serve {
                 RangeServe::Available(bytes) if whole_file_fits => {
                     let response = format!(
@@ -404,6 +474,7 @@ fn parse_path_and_token(path: &str) -> (String, Option<String>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wait_for_range(
     cache: &Arc<Mutex<SparseCache>>,
     manifest: &MediaManifest,
@@ -412,10 +483,18 @@ fn wait_for_range(
     demand: &ChunkDemandHandle,
     chunk_wake: &Arc<ChunkWake>,
     wait_timeout_ms: u64,
+    lifetime: &RangeLifetime,
 ) -> RangeServe {
     let deadline = Instant::now() + Duration::from_millis(wait_timeout_ms);
     let mut demand_enqueued = false;
     loop {
+        // Capture the notification generation before the cache observation.
+        // A write or shutdown between that observation and sleeping must not
+        // leave this request waiting out the full deadline.
+        let from = chunk_wake.generation();
+        if lifetime.stopped() {
+            return RangeServe::Unavailable;
+        }
         let result = {
             let g = cache.blocking_lock();
             g.read_range(start, len)
@@ -436,10 +515,6 @@ fn wait_for_range(
                         RangeServe::Partial(partial)
                     };
                 }
-                // Record the generation BEFORE sleeping; the transfer worker
-                // bumps it after each chunk write, so a genuine notify wakes
-                // us immediately (no polling).
-                let from = chunk_wake.generation();
                 let remaining = deadline - now;
                 chunk_wake.wait_until_changed(from, remaining);
             }
@@ -584,6 +659,48 @@ mod tests {
             connection_timeout_ms: DEFAULT_CONNECTION_TIMEOUT_MS,
             max_response_bytes: MAX_RESPONSE_BYTES,
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a1_closeout_range_stop_releases_a_parked_playback_reader() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let root = std::env::temp_dir().join(Uuid::now_v7().to_string());
+        std::fs::create_dir_all(&root).unwrap();
+        let manifest = test_manifest();
+        let cache = Arc::new(Mutex::new(
+            SparseCache::open(&root, manifest.clone()).unwrap(),
+        ));
+        let config = RangeServerConfig {
+            wait_timeout_ms: 5_000,
+            ..make_config(manifest, cache, "local-playback-fixture")
+        };
+        let demand = config.demand.clone();
+        let server = start_range_server(config).await.unwrap();
+        let mut reader = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+        reader.write_all(b"GET /media/range-test?token=local-playback-fixture HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-3\r\n\r\n").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while demand.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the real range worker is awaiting missing bytes");
+        let started = Instant::now();
+        server.shutdown();
+        let mut bytes = [0u8; 1];
+        let received = tokio::time::timeout(Duration::from_secs(1), reader.read(&mut bytes))
+            .await
+            .expect("shutdown must not wait out the 5 s range deadline");
+        assert!(
+            matches!(received, Ok(0))
+                || matches!(received, Err(ref e) if e.kind() == std::io::ErrorKind::ConnectionReset)
+        );
+        println!(
+            "parked range reader closed in {} ms",
+            started.elapsed().as_millis()
+        );
+        drop(server);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

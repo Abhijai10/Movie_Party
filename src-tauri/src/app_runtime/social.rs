@@ -7,11 +7,14 @@
 //! and travels as soon as a room connects — there is no separate outbox to
 //! rot.
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 
-use super::{sync_room_snapshot, wall_now_ms, AppRuntime, AppSnapshot, QuicServerEvent};
+use super::{
+    sync_room_snapshot, wall_now_ms, AppRuntime, AppRuntimeState, AppSnapshot, QuicServerEvent,
+};
+use crate::media::manifest::MediaManifest;
 use crate::social::{
     episodes::{EpisodeInput, EpisodePlaylist, EpisodeTransition},
     history::{self, WatchHistoryEntry, WatchHistoryInput},
@@ -39,6 +42,32 @@ pub struct EpisodeCursor {
     pub episode_id: String,
     pub ordinal: u32,
 }
+
+/// A transition owns effects only while its original room and launch do.
+#[derive(Clone, Debug)]
+pub(crate) struct EpisodeTransitionOwner {
+    room_generation: u64,
+    transition_id: String,
+}
+
+impl EpisodeTransitionOwner {
+    fn current(state: &AppRuntimeState) -> Option<Self> {
+        Some(Self {
+            room_generation: state.session_generation,
+            transition_id: state.episode_launch.as_ref()?.transition_id.clone(),
+        })
+    }
+
+    fn owns(&self, state: &AppRuntimeState) -> bool {
+        state.session_generation == self.room_generation
+            && state
+                .episode_launch
+                .as_ref()
+                .is_some_and(|launch| launch.transition_id == self.transition_id)
+    }
+}
+
+const EPISODE_OVERTAKEN: &str = "MP-EP-016 that episode or room is no longer current";
 
 /// Everything the Discover screen renders in one payload.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -506,7 +535,7 @@ impl AppRuntime {
             let at_ms = wall_now_ms().max(1);
             let transition_id =
                 crate::social::episodes::EpisodeLaunch::mint_id(playlist_id, episode_id, at_ms);
-            {
+            let owner = {
                 let mut state = self.lock();
                 state.episode_launch = Some(crate::social::episodes::EpisodeLaunch {
                     transition_id: transition_id.clone(),
@@ -522,12 +551,18 @@ impl AppRuntime {
                     episode_id: episode_id.clone(),
                     ordinal: *ordinal,
                 });
-            }
+                EpisodeTransitionOwner::current(&state).expect("launch just announced")
+            };
             // The old session is over before anything new is announced: no
             // media from the finished episode may leak into the next one.
-            self.end_session_for_episode_transition();
+            if !self.end_session_for_episode_transition(&owner) {
+                return Err(EPISODE_OVERTAKEN.into());
+            }
             {
                 let mut state = self.lock();
+                if !owner.owns(&state) {
+                    return Err(EPISODE_OVERTAKEN.into());
+                }
                 Self::send_host_event(
                     &mut state,
                     QuicServerEvent::EpisodeAdvance {
@@ -682,8 +717,11 @@ impl AppRuntime {
     /// transfer worker, the player, the track state and every readiness vote
     /// are cleared, so the room cannot start the new episode on the old
     /// buffer or claim readiness it has not earned.
-    fn end_session_for_episode_transition(&self) {
+    fn end_session_for_episode_transition(&self, owner: &EpisodeTransitionOwner) -> bool {
         let mut state = self.lock();
+        if !owner.owns(&state) {
+            return false;
+        }
         if let Some(task) = state.transfer_task.take() {
             task.abort();
             state.old_transfer_task = Some(task);
@@ -697,12 +735,7 @@ impl AppRuntime {
         if let Some(range) = state.range_server_handle.take() {
             range.shutdown();
         }
-        if let Some(player) = state.player.take() {
-            player
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .close();
-        }
+        let retired_player = state.player.take();
         state.player_tracks = None;
         state.guest_cache = None;
         // The playback runtime holds its own clone of the player it was
@@ -734,8 +767,20 @@ impl AppRuntime {
         // next episode's start (MP-098: episode two began at 3000 ms, the end
         // of episode one's three-second clip).
         state.sync.position_ms = 0;
+        state.playback_intent_epoch = state.playback_intent_epoch.wrapping_add(1);
+        state.pending_operation_id = None;
+        state.pending_operation_kind = None;
+        state.commit_scheduled_for = None;
+        state.last_committed_operation_id = None;
         state.committed_playback = None;
         sync_room_snapshot(&mut state);
+        drop(state);
+        // libmpv can block while releasing the old renderer. The new room
+        // and read-only snapshots must remain operable while it settles.
+        if let Some(player) = retired_player {
+            player.lock().unwrap_or_else(|e| e.into_inner()).close();
+        }
+        owner.owns(&self.lock())
     }
 
     /// The host loads the episode it just announced, then opens the room.
@@ -748,70 +793,123 @@ impl AppRuntime {
         playlist_id: &str,
         episode_id: &str,
     ) -> Result<(), String> {
-        let (media_id, _transition_id) = {
+        self.host_load_owned_episode(playlist_id, episode_id)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn host_load_owned_episode(
+        &self,
+        playlist_id: &str,
+        episode_id: &str,
+    ) -> Result<EpisodeTransitionOwner, String> {
+        self.host_load_episode_with_manifest(playlist_id, episode_id, |path| {
+            crate::media::manifest::build_manifest(&path)
+                .map_err(|error| format!("MP-EP-017 could not read the episode: {error}"))
+        })
+        .await
+    }
+
+    async fn host_load_episode_with_manifest(
+        &self,
+        playlist_id: &str,
+        episode_id: &str,
+        build: impl FnOnce(PathBuf) -> Result<MediaManifest, String> + Send + 'static,
+    ) -> Result<EpisodeTransitionOwner, String> {
+        let (owner, media_id) = {
             let state = self.lock();
-            let Some(launch) = state.episode_launch.clone() else {
-                return Err("MP-EP-016 no episode transition is in flight".to_string());
-            };
-            if launch.playlist_id != playlist_id || launch.identity.episode_id != episode_id {
-                return Err("MP-EP-016 that announcement is no longer current".to_string());
+            let launch = state.episode_launch.as_ref().ok_or(EPISODE_OVERTAKEN)?;
+            if !Self::is_host_role(&state)
+                || launch.playlist_id != playlist_id
+                || launch.identity.episode_id != episode_id
+            {
+                return Err(EPISODE_OVERTAKEN.into());
             }
-            let media_id = state
+            let media = state
                 .episode_playlists
                 .iter()
                 .find(|playlist| playlist.playlist_id == playlist_id)
                 .and_then(|playlist| playlist.episode(episode_id))
                 .and_then(|episode| episode.media_id.clone());
-            (media_id, launch.transition_id)
+            (
+                EpisodeTransitionOwner::current(&state).expect("current launch"),
+                media,
+            )
         };
-
-        let Some(path) = media_id else {
-            self.record_transition_refusal(
-                "MP-EP-004 this episode has no source on this device; add the file and try again",
-            );
-            return Err(
+        let staged = if let Some(path) = media_id.as_ref() {
+            let file = PathBuf::from(path);
+            tokio::task::spawn_blocking(move || {
+                if !file.is_file() {
+                    return Err("MP-EP-004 the episode file is missing on this device".to_string());
+                }
+                build(file)
+            })
+            .await
+            .unwrap_or_else(|_| Err("MP-EP-017 the episode could not be prepared".into()))
+        } else {
+            Err(
                 "MP-EP-004 this episode has no source on this device; add the file and try again"
-                    .to_string(),
-            );
+                    .into(),
+            )
         };
-        let media_path = std::path::PathBuf::from(&path);
-        if !media_path.is_file() {
-            self.record_transition_refusal(
-                "MP-EP-004 the episode file is missing on this device; the room stays put",
-            );
-            return Err(
-                "MP-EP-004 the episode file is missing on this device; the room stays put"
-                    .to_string(),
-            );
-        }
-        let manifest = crate::media::manifest::build_manifest(&media_path)
-            .map_err(|error| format!("MP-EP-017 could not read the episode: {error}"))?;
-
         {
             let mut state = self.lock();
+            if !owner.owns(&state) || !Self::is_host_role(&state) {
+                return Err(EPISODE_OVERTAKEN.into());
+            }
+            let current_media = state
+                .episode_playlists
+                .iter()
+                .find(|playlist| playlist.playlist_id == playlist_id)
+                .and_then(|playlist| playlist.episode(episode_id))
+                .and_then(|episode| episode.media_id.as_deref());
+            if current_media != media_id.as_deref() {
+                return Err(EPISODE_OVERTAKEN.into());
+            }
+            if state.episode_launch.as_ref().is_some_and(|launch| {
+                matches!(
+                    launch.phase,
+                    crate::social::episodes::LaunchPhase::Loading
+                        | crate::social::episodes::LaunchPhase::Playing
+                )
+            }) && state.media.is_some()
+                && state.player.is_some()
+            {
+                return Ok(owner);
+            }
+            let manifest = match staged {
+                Ok(manifest) => manifest,
+                Err(error) => {
+                    Self::set_episode_refusal(&mut state, &error);
+                    return Err(error);
+                }
+            };
+            let path = media_id.expect("a successful manifest has a source");
+            // The raw native surface is still protected by state ownership
+            // during the short publication section. A file is not served or
+            // made ready if its player failed to open.
+            if let Err(error) = Self::open_host_source(&mut state, &PathBuf::from(&path), 0) {
+                state.local_participant.media_ready = false;
+                let message = Self::media_load_error_message(&error);
+                Self::set_player_diagnostic_error(&mut state, message.clone());
+                Self::set_episode_refusal(&mut state, &message);
+                return Err(message);
+            }
             if let Some(handle) = state.served_media.clone() {
                 *handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.clone());
             }
+            state.local_media_path = Some(path);
             state.media = Some(manifest);
             if let Some(launch) = state.episode_launch.as_mut() {
                 launch.phase = crate::social::episodes::LaunchPhase::Loading;
             }
-            // M19A follow-up: the host plays its own copy of the new episode.
-            // The transition already closed the old player, so without this the
-            // room could never pass its own readiness gate.
-            if let Err(error) = Self::open_host_source(&mut state, &media_path, 0) {
-                state.local_participant.media_ready = false;
-                Self::set_player_diagnostic_error(
-                    &mut state,
-                    Self::media_load_error_message(&error),
-                );
-            }
             sync_room_snapshot(&mut state);
         }
-        if self.lock().player.is_some() {
-            self.spawn_player_event_loop();
-        }
-        Ok(())
+        self.spawn_player_event_loop();
+        // Retirement cancelled both workers. The new source needs its own
+        // render worker even when Cinema retained the same native view.
+        self.spawn_player_render_loop();
+        Ok(owner)
     }
 
     /// Host: the episode that was playing ended, so the playlist moves on.
@@ -844,11 +942,7 @@ impl AppRuntime {
         } = &transition
         {
             let next = next.clone();
-            if self
-                .host_load_episode_media(playlist_id, &next)
-                .await
-                .is_ok()
-            {
+            if let Ok(owner) = self.host_load_owned_episode(playlist_id, &next).await {
                 // Readiness before playback: the participants have to load
                 // and report ready for the new source first. The room stays
                 // on Ready Check if they never do, and a person can press
@@ -860,6 +954,9 @@ impl AppRuntime {
                 loop {
                     let ready = {
                         let mut state = self.lock();
+                        if !owner.owns(&state) {
+                            break;
+                        }
                         // The host votes on the same terms as everyone else:
                         // its own new source is loaded, so it records the
                         // readiness it would have pressed for by hand. Without
@@ -884,7 +981,7 @@ impl AppRuntime {
                         coordinator.all_ready(5_000)
                     };
                     if ready {
-                        self.host_begin_transition_playback();
+                        self.host_begin_transition_playback_for(&owner);
                         break;
                     }
                     if std::time::Instant::now() >= deadline {
@@ -904,73 +1001,75 @@ impl AppRuntime {
     /// host now serves and opens it — so an episode change is the same path as
     /// joining, not a second implementation of it.
     pub async fn follow_host_episode_transition(&self) {
-        let launch = self.episode_launch();
-        let Some(launch) = launch else {
+        let Some(owner) = EpisodeTransitionOwner::current(&self.lock()) else {
             return;
         };
-        self.end_session_for_episode_transition();
+        if !self.end_session_for_episode_transition(&owner) {
+            return;
+        }
         match self.guest_prepare_media(true, 0).await {
             Ok(_) => {
-                // Readiness is only ever claimed from genuinely usable media:
-                // `set_ready` recomputes it from the live player and manifest
-                // and refuses when it is not there. The returned snapshot's
-                // `error` field is sticky, so a load that has just succeeded
-                // must not be judged by an `MP-MEDIA-001` left over from the
-                // previous session (MP-098).
-                self.set_ready();
-                let ready = self.lock().local_participant.media_ready;
-                if !ready {
-                    let detail = {
-                        let state = self.lock();
-                        state
-                            .player_snapshot
-                            .error_message
-                            .clone()
-                            .unwrap_or_else(|| "no live player".to_string())
-                    };
-                    self.record_transition_refusal(&format!(
-                        "MP-EP-018 the new episode did not load on this device; the room holds \
-                         ({detail})"
+                // Readiness comes from the current loaded player, not a
+                // sticky error or a result from a superseded transition.
+                self.set_ready_if(|state| owner.owns(state));
+                let mut state = self.lock();
+                if owner.owns(&state) && !state.local_participant.media_ready {
+                    let detail = state
+                        .player_snapshot
+                        .error_message
+                        .clone()
+                        .unwrap_or_else(|| "no live player".to_string());
+                    Self::set_episode_refusal(&mut state, &format!(
+                        "MP-EP-018 the new episode did not load on this device; the room holds ({detail})"
                     ));
                 }
             }
             Err(error) => {
-                self.record_transition_refusal(&format!(
-                    "MP-EP-018 the new episode did not load on this device: {error}"
-                ));
+                let mut state = self.lock();
+                if owner.owns(&state) {
+                    Self::set_episode_refusal(
+                        &mut state,
+                        &format!("MP-EP-018 the new episode did not load on this device: {error}"),
+                    );
+                }
             }
         }
-        let _ = launch;
     }
 
     /// Host: after its own load, collect readiness and start playback.
-    pub fn host_begin_transition_playback(&self) -> Option<AppSnapshot> {
-        let launch = self.episode_launch()?;
-        if launch.phase != crate::social::episodes::LaunchPhase::Loading {
-            return None;
+    #[cfg(test)]
+    pub(crate) fn host_begin_transition_playback(&self) -> Option<AppSnapshot> {
+        let owner = EpisodeTransitionOwner::current(&self.lock())?;
+        self.host_begin_transition_playback_for(&owner)
+    }
+
+    pub(crate) fn host_begin_transition_playback_for(
+        &self,
+        owner: &EpisodeTransitionOwner,
+    ) -> Option<AppSnapshot> {
+        let current = |state: &AppRuntimeState| {
+            owner.owns(state)
+                && Self::is_host_role(state)
+                && state.episode_launch.as_ref().is_some_and(|launch| {
+                    launch.phase == crate::social::episodes::LaunchPhase::Loading
+                })
+        };
+        let ready = self.set_ready_if(current);
+        {
+            let mut state = self.lock();
+            if !current(&state) {
+                return None;
+            }
+            if !Self::local_media_genuinely_ready(&state) {
+                Self::set_episode_refusal(
+                    &mut state,
+                    "MP-EP-019 the new episode did not open on the host; the room stays put",
+                );
+                return Some(ready);
+            }
         }
-        let is_host = { Self::is_host_role(&self.lock()) };
-        if !is_host {
-            return None;
-        }
-        let ready = self.set_ready();
-        // Judge the *new* source by its own player state, not by the sticky
-        // snapshot error: `state.error` survives from the previous session,
-        // and an MP-MEDIA-001 left there by the old episode must not refuse the
-        // new one (the host-side twin of the MP-098 guest fix). The same
-        // genuine-readiness predicate the transition vote used is the honest
-        // signal; a real failed open still refuses.
-        let genuinely_ready = Self::local_media_genuinely_ready(&self.lock());
-        if !genuinely_ready {
-            self.record_transition_refusal(
-                "MP-EP-019 the new episode did not open on the host; the room stays put",
-            );
-            return Some(ready);
-        }
-        // A play request only schedules the commit; the launch leaves Loading
-        // when that commit lands (MP-098, `on_guest_play_ready`). Marking it
-        // watched here would race the room and read a stale READYCHECK.
-        Some(self.host_play())
+        // The existing coordinator starts only the source that just loaded.
+        Some(self.host_play_if(None, current))
     }
 
     /// Guest: record why an announced episode was not followed.
@@ -995,15 +1094,13 @@ impl AppRuntime {
         sync_room_snapshot(&mut state);
     }
 
-    /// Record why a transition stopped, without pretending it succeeded.
-    pub(crate) fn record_transition_refusal(&self, message: &str) {
-        let mut state = self.lock();
+    fn set_episode_refusal(state: &mut AppRuntimeState, message: &str) {
         if let Some(launch) = state.episode_launch.as_mut() {
             launch.phase = crate::social::episodes::LaunchPhase::Refused;
             launch.refusal = Some(message.to_string());
         }
         state.error = Some(message.to_string());
-        sync_room_snapshot(&mut state);
+        sync_room_snapshot(state);
     }
 
     // ── Peer sync ──────────────────────────────────────────────────────────
@@ -1159,5 +1256,210 @@ mod tests {
         assert_eq!(view.totals.minutes_watched, 0);
         assert_eq!(view.share_policy, SharePolicy::default());
         assert!(view.current_episode.is_none());
+    }
+}
+
+#[cfg(test)]
+mod a1_lifecycle_closeout {
+    use super::super::m33a_regressions::Scratch;
+    use super::*;
+    use crate::media::player::{LocalPlayer, PlayerError, PlayerSnapshot as LibPlayerSnapshot};
+    use std::{
+        path::Path,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            Mutex,
+        },
+        time::Duration,
+    };
+
+    fn fixture(runtime: &AppRuntime, path: &Path) -> (String, String) {
+        let playlist = EpisodePlaylist::new(
+            "Synthetic episodes",
+            vec![crate::social::episodes::EpisodeInput {
+                title: "Fixture".into(),
+                source_kind: "localFile".into(),
+                media_id: Some(path.display().to_string()),
+                duration_ms: Some(3_000),
+            }],
+            "fixture-device",
+            1,
+        )
+        .unwrap();
+        let playlist_id = playlist.playlist_id.clone();
+        let item = &playlist.items[0];
+        let episode = item.episode_id.clone();
+        let launch = crate::social::episodes::EpisodeLaunch {
+            transition_id: "first-launch".into(),
+            playlist_id: playlist_id.clone(),
+            identity: item.source_identity(),
+            from_episode_id: None,
+            announced_at_ms: 1,
+            phase: crate::social::episodes::LaunchPhase::Announced,
+            refusal: None,
+        };
+        let mut state = runtime.lock();
+        state.episode_playlists = vec![playlist];
+        state.episode_launch = Some(launch);
+        (playlist_id, episode)
+    }
+
+    #[tokio::test]
+    async fn a1_closeout_late_episode_success_and_error_cannot_publish_into_a_replacement() {
+        let dir = Scratch::new();
+        let file = dir.file("ordinary-synthetic-episode.mp4", 21, 1);
+        for result in [
+            Ok(crate::media::manifest::build_manifest(&file).unwrap()),
+            Err("old read error".into()),
+        ] {
+            let runtime = AppRuntime::new_without_emitter();
+            let (playlist, episode) = fixture(&runtime, &file);
+            let (entered, ready) = tokio::sync::oneshot::channel();
+            let (release, resume) = std::sync::mpsc::channel();
+            let previous = runtime.clone();
+            let loading = tokio::spawn(async move {
+                previous
+                    .host_load_episode_with_manifest(&playlist, &episode, move |path| {
+                        assert!(path.is_file());
+                        entered.send(()).unwrap();
+                        resume.recv_timeout(Duration::from_secs(3)).unwrap();
+                        result
+                    })
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(3), ready)
+                .await
+                .unwrap()
+                .unwrap();
+            let replacement_slot = Arc::new(Mutex::new(Some("replacement.mp4".into())));
+            {
+                let mut state = runtime.lock();
+                // A new title in the same room is sufficient to overtake an
+                // old disk read; changing the room is not required.
+                state.episode_launch.as_mut().unwrap().transition_id = "new-launch".into();
+                state.served_media = Some(replacement_slot.clone());
+                state.error = Some("current status only".into());
+            }
+            release.send(()).unwrap();
+            assert_eq!(loading.await.unwrap().unwrap_err(), EPISODE_OVERTAKEN);
+            let state = runtime.lock();
+            assert!(state.media.is_none() && state.player.is_none());
+            assert_eq!(state.error.as_deref(), Some("current status only"));
+            assert_eq!(
+                state.episode_launch.as_ref().unwrap().phase,
+                crate::social::episodes::LaunchPhase::Announced
+            );
+            assert_eq!(
+                replacement_slot.lock().unwrap().as_deref(),
+                Some("replacement.mp4")
+            );
+        }
+    }
+
+    struct BlockingClose {
+        entered: std::sync::mpsc::SyncSender<()>,
+        resume: std::sync::mpsc::Receiver<()>,
+        closed: Arc<AtomicBool>,
+    }
+    // The player trait requires Sync; guard our test's receiver as we would
+    // any backend state instead of using an unsafe thread-safety assertion.
+    struct ParkedPlayer(Mutex<BlockingClose>);
+
+    impl LocalPlayer for ParkedPlayer {
+        fn open(&mut self, _: &Path) -> Result<(), PlayerError> {
+            Ok(())
+        }
+        fn play(&mut self) -> Result<(), PlayerError> {
+            Ok(())
+        }
+        fn pause(&mut self) -> Result<(), PlayerError> {
+            Ok(())
+        }
+        fn seek(&mut self, _: u64) -> Result<(), PlayerError> {
+            Ok(())
+        }
+        fn set_volume(&mut self, _: f32) -> Result<(), PlayerError> {
+            Ok(())
+        }
+        fn set_playback_rate(&mut self, _: f32) -> Result<(), PlayerError> {
+            Ok(())
+        }
+        fn snapshot(&self) -> LibPlayerSnapshot {
+            LibPlayerSnapshot::default()
+        }
+        fn duration(&self) -> Option<u64> {
+            None
+        }
+        fn buffered_ahead_ms(&self) -> Option<u64> {
+            None
+        }
+        fn error_message(&self) -> Option<String> {
+            None
+        }
+        fn close(&mut self) {
+            let effect = self.0.get_mut().unwrap();
+            effect.entered.send(()).unwrap();
+            effect.resume.recv_timeout(Duration::from_secs(3)).unwrap();
+            effect.closed.store(true, Ordering::Release);
+        }
+    }
+
+    #[test]
+    fn a1_closeout_episode_retirement_releases_shared_state_before_blocking_close() {
+        let runtime = AppRuntime::new_without_emitter();
+        fixture(&runtime, Path::new("fixture-not-opened.mp4"));
+        let (entered, ready) = std::sync::mpsc::sync_channel(1);
+        let (release, resume) = std::sync::mpsc::channel();
+        let closed = Arc::new(AtomicBool::new(false));
+        let (owner, generation) = {
+            let mut state = runtime.lock();
+            let player: Arc<Mutex<dyn LocalPlayer + Send + Sync>> =
+                Arc::new(Mutex::new(ParkedPlayer(Mutex::new(BlockingClose {
+                    entered,
+                    resume,
+                    closed: closed.clone(),
+                }))));
+            state.player = Some(player.clone());
+            state.playback.install_native(player);
+            state.pending_operation_id = Some("old-command".into());
+            (
+                EpisodeTransitionOwner::current(&state).unwrap(),
+                state.session_generation,
+            )
+        };
+        let worker = runtime.clone();
+        let retired = std::thread::spawn(move || worker.end_session_for_episode_transition(&owner));
+        ready.recv_timeout(Duration::from_secs(3)).unwrap();
+        {
+            let mut state = runtime
+                .inner
+                .state
+                .try_lock()
+                .expect("a parked player close must not hold shared state");
+            assert_eq!(state.session_generation, generation);
+            assert!(state.playback_intent_epoch > 0);
+            assert!(state.pending_operation_id.is_none());
+            assert!(state.player.is_none());
+            assert_eq!(state.playback.pending_len(), 0);
+            state.episode_launch.as_mut().unwrap().transition_id = "new-launch".into();
+        }
+        release.send(()).unwrap();
+        assert!(
+            !retired.join().unwrap(),
+            "the old owner cannot publish after its close"
+        );
+        assert!(closed.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a1_closeout_detach_before_player_does_not_leave_a_stale_surface() {
+        let runtime = AppRuntime::new_without_emitter();
+        // This sentinel is remembered only; no OS surface or backend receives it.
+        runtime.attach_native_video_surface(1);
+        assert_eq!(runtime.lock().native_surface_handle, Some(1));
+        runtime.detach_native_video_surface();
+        let state = runtime.lock();
+        assert!(state.player.is_none());
+        assert!(state.native_surface_handle.is_none());
     }
 }
