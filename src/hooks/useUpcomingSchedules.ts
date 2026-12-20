@@ -23,31 +23,33 @@ export function useUpcomingSchedules(params: {
   transfer: AppSnapshot["transfer"];
 }) {
   const [upcoming, setUpcoming] = useState<StoredSchedule[]>([]);
+  const [upcomingState, setUpcomingState] = useState<"loading" | "ready" | "error">("loading");
+  const request = useRef(0);
   const [preloadProgress, setPreloadProgress] = useState<Record<string, number>>({});
   const mediaNameCache = useRef<Record<string, string>>({});
   const { homeVisible, media, transfer } = params;
 
   // One filter for every refresh: a cancelled/completed/stale schedule must
   // never reappear in Upcoming, wherever the refresh came from.
-  const refreshUpcoming = useCallback(() => {
-    return listSchedules().then((schedules) => {
-      setUpcoming(filterUpcoming(schedules));
-    });
+  const refreshUpcoming = useCallback(async () => {
+    const version = ++request.current;
+    setUpcomingState("loading");
+    try {
+      const loaded = filterUpcoming(await listSchedules());
+      if (request.current !== version) return;
+      setUpcoming(loaded);
+      setUpcomingState("ready");
+    } catch {
+      if (request.current === version) setUpcomingState("error");
+    }
   }, []);
 
-  // (§53): refresh upcoming schedules when home is visible.
+  const retireRead = useCallback(() => { request.current++; }, []);
   useEffect(() => {
-    if (!homeVisible) return undefined;
-    let cancelled = false;
-    void listSchedules().then((schedules) => {
-      if (!cancelled) {
-        setUpcoming(filterUpcoming(schedules));
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [homeVisible]);
+    if (!homeVisible) return;
+    void refreshUpcoming();
+    return retireRead;
+  }, [homeVisible, refreshUpcoming, retireRead]);
 
   // Media filenames by id — feeds the Upcoming cards' honest titles.
   useEffect(() => {
@@ -82,5 +84,5 @@ export function useUpcomingSchedules(params: {
     [],
   );
 
-  return { upcoming, preloadProgress, mediaName, refreshUpcoming };
+  return { upcoming, upcomingState, preloadProgress, mediaName, refreshUpcoming };
 }

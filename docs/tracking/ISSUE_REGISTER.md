@@ -423,3 +423,14 @@ See [M31B report](../M31B_REPORT.md).
 | MP-201 | High | Mode selection could re-arm camera state; a delayed desk action was only room-bound; a failed Privacy request could strand the local call owner. | Local fix: explicit room/revision device consent, immediate capture retirement/relisten (no capture), mode switches do not turn devices on. Synthetic tracks, native ordinary transitions, paired-phone HTTP refusal. |
 | MP-202 | Medium | Mode entry was inside a Cinema-only More menu; a player iframe could take a separate fullscreen. Receiver UI inferred device state from room presence. | Local fix: common compact toolbar and main-window fullscreen, no embedded capture or fullscreen delegation, receiver media uses the same connection's track state. Installed and physical evidence open. |
 | MP-203 | Medium | Native picture-in-picture status queried a webview rather than the actual floating window; the movie-only native surface carried no call overlay. | Native-window lookup and visible return fixed locally in code; floating call-tile support and actual PiP window acceptance still OPEN. |
+
+### M34A — current product controls and bounded work
+
+| ID | Priority | Finding | Status / evidence |
+|---|---|---|---|
+| MP-204 | Medium | Discovery rejection was presented as a legitimate empty result. | Fixed locally, Retry and independent empty/failed test. |
+| MP-205 | High | Home upcoming-schedule reads hid errors, actions failed silently and history command failures were not visible. | Fixed locally at the UI/IPC boundary; durable mutation enforcement stays native. Failure/stale read remain visible. |
+| MP-206 | Medium | Companion popup could imply stale Active or successful unlink after a failed worker response. | Fixed locally in shipped popup; three detached-worker DOM contracts. Actual installed extension acceptance remains open. |
+| MP-207 | Medium | Documented playback/call/window shortcuts were not wired consistently with authorized Cinema dock actions. | Fixed locally with same guarded callbacks; exact installed focus/keyboard checks remain open. |
+| MP-208 | Medium | Long-room snapshots kept redundant old call signaling history; playback settings duplicated optional reads. | Fixed locally; newest signals retained in order, unchanged active delivery, one bounded panel reader. [Measured effects and non-wins](M34A_PERFORMANCE_COMPARISON.md). |
+| MP-209 | Release gate | Control inventory and local controls do not prove physical/installed acceptance or multi-hour stability. | Open for packaged verification: remaining controls and unsupported/enabled distinctions in [actual control matrix](PRODUCTION_CONTROL_REACHABILITY.md). |

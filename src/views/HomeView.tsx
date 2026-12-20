@@ -18,6 +18,11 @@ type HomeViewProps = {
   onJoin: () => void;
   /** (§53): persisted upcoming schedules. */
   upcoming: StoredSchedule[];
+  upcomingState?: "loading" | "ready" | "error";
+  onRefreshUpcoming?: () => void;
+  scheduleNotice?: string;
+  commandError?: string | null;
+  scheduleActionBusy?: boolean;
   /** Latest preload progress per schedule id (0..1), from PRELOAD_STATE. */
   preloadProgress: Record<string, number>;
   /** Local media names by media id, for honest card titles. */
@@ -145,6 +150,11 @@ export function HomeView({
   onCreate,
   onJoin,
   upcoming,
+  upcomingState = "ready",
+  onRefreshUpcoming,
+  scheduleNotice,
+  commandError,
+  scheduleActionBusy,
   preloadProgress,
   mediaNameById,
   onOpenSettings,
@@ -423,6 +433,13 @@ export function HomeView({
               Honest states only: a card shows the REAL schedule status
               from storage; "Waiting for partner to come online" when the
               guest is offline (§19). Nothing is faked. */}
+          {scheduleNotice && <p className="qi-note" role="alert">{scheduleNotice}</p>}
+          {commandError && <p className="qi-note" role="alert">{commandError}</p>}
+          {upcomingState === "loading" && <p className="qi-note" role="status">Reading upcoming parties…</p>}
+          {upcomingState === "error" && <div className="qi-note" role="alert">
+            Could not read upcoming parties. {onRefreshUpcoming &&
+              <button type="button" className="qi-btn" onClick={onRefreshUpcoming}>Try again</button>}
+          </div>}
           {upcoming.length > 0 ? (
             <section className="mt-10" data-testid="home-upcoming" aria-label="Upcoming parties">
               <p className="text-[11px] tracking-[0.28em] uppercase mp-text-muted mb-3">Upcoming</p>
@@ -472,6 +489,7 @@ export function HomeView({
                                 onEditSchedule(schedule.scheduleId);
                               }}
                               className="text-xs tracking-wider uppercase mp-text-muted hover:mp-text-fg transition"
+                              disabled={scheduleActionBusy || upcomingState !== "ready"}
                               data-testid={`edit-schedule-${schedule.scheduleId}`}
                             >
                               Edit
@@ -484,6 +502,7 @@ export function HomeView({
                                 onDeleteSchedule(schedule.scheduleId);
                               }}
                               className="text-xs tracking-wider uppercase mp-text-muted hover:mp-text-fg transition"
+                              disabled={scheduleActionBusy || upcomingState !== "ready"}
                               data-testid={`delete-schedule-${schedule.scheduleId}`}
                             >
                               Delete
@@ -495,6 +514,7 @@ export function HomeView({
                               onCancelSchedule(schedule.scheduleId);
                             }}
                             className="text-xs tracking-wider uppercase mp-text-muted hover:mp-text-fg transition"
+                            disabled={scheduleActionBusy || upcomingState !== "ready"}
                             data-testid={`cancel-schedule-${schedule.scheduleId}`}
                           >
                             Cancel

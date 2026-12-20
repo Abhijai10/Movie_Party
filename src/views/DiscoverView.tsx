@@ -16,6 +16,7 @@ import {
 import {
   addPlaylistEpisode,
   addRecommendation,
+  BackendCommandError,
   advanceEpisode,
   clearWatchHistory,
   createEpisodePlaylist,
@@ -56,6 +57,41 @@ export type DiscoverViewProps = {
   onBack: () => void;
 };
 
+type SearchResults =
+  | { kind: "loading" }
+  | { kind: "ready"; hits: SocialSearchHit[] }
+  | { kind: "error" };
+
+export async function runDiscoverSearch(query: string): Promise<SearchResults> {
+  try {
+    return { kind: "ready", hits: await searchSocial(query) };
+  } catch (error) {
+    // The IPC wrapper logs the stable code; the user gets a separate failure state.
+    const code = error instanceof BackendCommandError ? error.code : "unavailable";
+    console.warn("Discover search did not complete:", code);
+    return { kind: "error" };
+  }
+}
+
+export function SearchStatus({ result, retry }: { result: SearchResults; retry: () => void }) {
+  switch (result.kind) {
+    case "loading": return <p className="qi-lead" role="status">Searching…</p>;
+    case "error": return <div className="qi-note" role="alert">
+      Could not search your lists. <button type="button" className="qi-btn" onClick={retry}>Try again</button>
+    </div>;
+    case "ready": return result.hits.length === 0
+      ? <p className="qi-note">No matches. Your search stayed on this device.</p>
+      : <ul className="ds-list">{result.hits.map((hit) => (
+        <li key={`${hit.kind}-${hit.documentId}`} className="ds-row">
+          <div className="ds-row__main">
+            <p className="ds-row__title">{hit.title}</p>
+            <p className="ds-row__meta">{searchHitLine(hit)}</p>
+          </div>
+        </li>
+      ))}</ul>;
+  }
+}
+
 const TABS: Array<{ id: DiscoverTab; label: string; icon: typeof Film }> = [
   { id: "recommendations", label: "Recommendations", icon: Film },
   { id: "history", label: "History", icon: History },
@@ -69,8 +105,11 @@ export function DiscoverView({ onBack }: DiscoverViewProps) {
   const [notice, setNotice] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [query, setQuery] = useState("");
-  const [results, setResults] = useState<SocialSearchHit[] | null>(null);
-  const [searching, setSearching] = useState(false);
+  const [search, setSearch] = useState<{ query: string; attempt: number; result: SearchResults } | null>(null);
+  const [searchAttempt, setSearchAttempt] = useState(0);
+  const trimmedQuery = query.trim();
+  const searchResult = search?.query === trimmedQuery && search.attempt === searchAttempt
+    ? search.result : { kind: "loading" as const };
 
   const load = useCallback(async () => {
     try {
@@ -86,31 +125,18 @@ export function DiscoverView({ onBack }: DiscoverViewProps) {
 
   // The query is answered by the local index, so the only delay is the debounce.
   useEffect(() => {
-    const trimmed = query.trim();
-    if (trimmed.length < 2) {
-      setResults(null);
-      setSearching(false);
-      return;
-    }
+    if (trimmedQuery.length < 2) return;
     let cancelled = false;
-    setSearching(true);
     const timer = window.setTimeout(() => {
-      void (async () => {
-        try {
-          const hits = await searchSocial(trimmed);
-          if (!cancelled) setResults(hits);
-        } catch {
-          if (!cancelled) setResults([]);
-        } finally {
-          if (!cancelled) setSearching(false);
-        }
-      })();
+      void runDiscoverSearch(trimmedQuery).then((result) => {
+        if (!cancelled) setSearch({ query: trimmedQuery, attempt: searchAttempt, result });
+      });
     }, 180);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [query]);
+  }, [trimmedQuery, searchAttempt]);
 
   const run = useCallback((work: () => Promise<SocialView>, done?: string): void => {
     void (async () => {
@@ -203,29 +229,10 @@ export function DiscoverView({ onBack }: DiscoverViewProps) {
           />
         </label>
       </div>
-      {query.trim().length >= 2 ? (
+      {trimmedQuery.length >= 2 ? (
         <section className="ds-search__results" aria-label="Search results">
           <h2 className="ds-section">Results</h2>
-          {searching ? (
-            <p className="qi-lead" role="status">
-              Searching…
-            </p>
-          ) : null}
-          {!searching && results !== null && results.length === 0 ? (
-            <p className="qi-note">
-              No matches. The index is local, so nothing about this search left the device.
-            </p>
-          ) : null}
-          <ul className="ds-list">
-            {(results ?? []).map((hit) => (
-              <li key={`${hit.kind}-${hit.documentId}`} className="ds-row">
-                <div className="ds-row__main">
-                  <p className="ds-row__title">{hit.title}</p>
-                  <p className="ds-row__meta">{searchHitLine(hit)}</p>
-                </div>
-              </li>
-            ))}
-          </ul>
+          <SearchStatus result={searchResult} retry={() => { setSearchAttempt((n) => n + 1); }} />
         </section>
       ) : null}
 

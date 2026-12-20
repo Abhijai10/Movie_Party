@@ -15,15 +15,28 @@ describe("Movie Party appearance", () => {
       const getItem = vi.fn(() => saved);
       runInNewContext(bootstrap, { document, window: { localStorage: { getItem } } });
       expect(getItem).toHaveBeenCalledWith(THEME_STORAGE_KEY);
-      expect(document.documentElement.dataset).toEqual({ theme: expected });
+      expect(document.documentElement.dataset).toEqual({ theme: expected, performance: "balanced" });
     },
   );
 
-  it("uses dark when boot storage is unavailable", () => {
+  it.each(["balanced", "cinematic", "low"])("keeps %s decoration independent from the saved theme", (preset) => {
+    const document = { documentElement: { dataset: {} } };
+    const getItem = vi.fn((key: string) => key === THEME_STORAGE_KEY ? "light" : preset);
+    runInNewContext(bootstrap, { document, window: { localStorage: { getItem } } });
+    expect(document.documentElement.dataset).toEqual({ theme: "light", performance: preset });
+  });
+
+  it("suppresses decorative pseudo-elements only with the direct Low selectors", () => {
+    const css = readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+    expect(css).toMatch(/:root\[data-performance="low"\] \.silk-bg::before,\s*:root\[data-performance="low"\] \.silk-bg::after,/);
+    expect(css).toMatch(/:is\(\.silk-grain, \.movie-carousel-ambient\)\s*\{\s*display: none;\s*animation: none;/);
+  });
+
+  it("uses dark and Balanced when boot storage is unavailable", () => {
     const document = { documentElement: { dataset: { theme: "dark" } } };
     const window = { get localStorage() { throw new Error("storage denied"); } };
     runInNewContext(bootstrap, { document, window });
-    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(document.documentElement.dataset).toEqual({ theme: "dark", performance: "balanced" });
   });
 
   it("updates the existing root and persists a local choice; storage failure does not undo it", () => {

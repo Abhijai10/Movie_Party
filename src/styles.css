@@ -4006,7 +4006,6 @@ input[type="range"].mp-range::-webkit-slider-thumb {
   box-shadow: inset 0 -24px 42px rgba(0, 0, 0, 0.32);
 }
 
-.camera-video-placeholder,
 .camera-avatar {
   display: grid;
   width: 68px;
@@ -4078,7 +4077,6 @@ input[type="range"].mp-range::-webkit-slider-thumb {
   height: 100%;
 }
 
-.camera-card.is-minimized .camera-video-placeholder,
 .camera-card.is-minimized .camera-avatar {
   width: 48px;
   height: 48px;
@@ -8956,4 +8954,18 @@ input[type="range"].mp-range::-webkit-slider-thumb {
   position: absolute; right: 0; top: calc(100% + .4rem); z-index: 1;
   width: max-content; max-width: min(16rem, 72vw); padding: .6rem;
   border-radius: .6rem; background: var(--mp-elevated); color: var(--mp-text); font-size: .83rem;
+}
+
+/* Keep the movie surface and player quality independent of the visual preset. */
+:root:not([data-performance="cinematic"]) .cinema-shell
+  :is(.camera-card, .chat-compose-bar, .cinema-chat-overlay, .group-call-strip) {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+/* Pseudo-elements need their own selector branches; :is() would drop them. */
+:root[data-performance="low"] .silk-bg::before,
+:root[data-performance="low"] .silk-bg::after,
+:root[data-performance="low"] :is(.silk-grain, .movie-carousel-ambient) {
+  display: none;
+  animation: none;
 }

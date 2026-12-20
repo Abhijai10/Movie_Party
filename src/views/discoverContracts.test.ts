@@ -86,7 +86,7 @@ describe("Discover is reachable", () => {
 describe("Discover search runs on the local index", () => {
   it("asks the backend for ranked hits instead of filtering in React", () => {
     expect(VIEW).toContain("searchSocial(");
-    expect(VIEW).toContain("(results ?? []).map(");
+    expect(VIEW).toContain("result.hits.map(");
     expect(VIEW).not.toContain("entry.title.includes(");
   });
 

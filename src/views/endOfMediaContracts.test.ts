@@ -102,10 +102,13 @@ describe("AUD-16 / 3 — the dock wiring that the decisions cannot cover", () =>
   const controlsSource = (): string =>
     readFileSync(resolve(__dirname, "../components/mp/CinemaControls.tsx"), "utf8");
 
-  it("CinemaView asks the decision, rather than comparing the state inline", () => {
-    expect(cinemaViewSource()).toContain(
-      "playbackDisabled={snapshot.directVideo?.ready === false || !playbackControlsEnabled(snapshot.sync.roomState)}",
-    );
+  it("the dock and shortcut handlers share the same source, authority and end-state decision", () => {
+    const source = cinemaViewSource();
+    expect(source).toContain("const playbackDisabled = !(isHost || sharedControls)");
+    expect(source).toContain("snapshot.directVideo?.ready === false || !playbackControlsEnabled(snapshot.sync.roomState)");
+    expect(source).toContain("playbackDisabled={playbackDisabled}");
+    expect(source.match(/if \(playbackDisabled\) return;/g) ?? []).toHaveLength(2);
+    expect(source).toContain("cinemaShortcut(event.key, !playbackDisabled");
   });
 
   it("the dock applies a real disabled attribute to play and both seek buttons", () => {

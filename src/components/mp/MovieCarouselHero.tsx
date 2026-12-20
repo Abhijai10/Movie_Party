@@ -1,3 +1,4 @@
+import { usePerformancePreset } from "../../app/performancePreset";
 import { useEffect, useMemo, useState } from "react";
 import { AnimatePresence, m, useReducedMotion } from "framer-motion";
 import {
@@ -40,6 +41,8 @@ export function MovieCarouselHero() {
   // Reduced motion: the wall holds a single still feature — no rotation,
   // no slide transitions. Auto-advance is decorative, so it pauses first.
   const prefersReducedMotion = useReducedMotion() ?? false;
+  const preset = usePerformancePreset();
+  const showMotion = !prefersReducedMotion && preset !== "low";
 
   useEffect(() => {
     const stop = loadTmdbTrending((next) => {
@@ -83,7 +86,7 @@ export function MovieCarouselHero() {
   );
 
   useEffect(() => {
-    if (prefersReducedMotion) {
+    if (!showMotion) {
       return;
     }
     const timer = window.setInterval(() => {
@@ -92,7 +95,7 @@ export function MovieCarouselHero() {
     return () => {
       window.clearInterval(timer);
     };
-  }, [prefersReducedMotion, wall.length]);
+  }, [showMotion, wall.length]);
 
   const feature = featureAt(wall, index);
   const next = featureAt(wall, index + 1);
@@ -105,7 +108,7 @@ export function MovieCarouselHero() {
       data-testid="movie-carousel-hero"
     >
       <div
-        className="absolute inset-0 pointer-events-none"
+        className="movie-carousel-ambient absolute inset-0 pointer-events-none"
         style={{
           background:
             "radial-gradient(circle at 60% 40%, rgba(159,122,234,0.30) 0%, transparent 55%), radial-gradient(circle at 30% 70%, rgba(107,70,193,0.24) 0%, transparent 60%)",

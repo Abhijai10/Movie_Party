@@ -1,3 +1,4 @@
+import { optionalCallStatsInterval, usePerformancePreset } from "../app/performancePreset";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { setCameraEnabled, setMicrophoneEnabled, submitCallSignal, type AppSnapshot } from "../backend/appRuntime";
 import { callCapacityAdvice, callCapacityNote, partyCameraAllowed } from "./callCapacity";
@@ -21,6 +22,7 @@ export function roomCallScope(snapshot: AppSnapshot | null): string {
 
 export function useRoomCall(snapshot: AppSnapshot | null, apply: (value: AppSnapshot) => boolean) {
   const scope = roomCallScope(snapshot);
+  const statsIntervalMs = optionalCallStatsInterval(usePerformancePreset());
   const owner = useRef<Lease | null>(null);
   const current = useRef({ scope, snapshot });
   const desired = useRef<Vote>(blank);
@@ -224,7 +226,7 @@ export function useRoomCall(snapshot: AppSnapshot | null, apply: (value: AppSnap
       void active.mesh.sampleStats().then(() => {
         if (owner.current === active && active.mesh) setPeers(active.mesh.peers());
       });
-    }, 4000);
+    }, statsIntervalMs);
     window.addEventListener(CALL_DEVICES_CHANGED_EVENT, settings);
     const devices = (navigator as { mediaDevices?: MediaDevices }).mediaDevices;
     devices?.addEventListener("devicechange", settings);
@@ -233,7 +235,7 @@ export function useRoomCall(snapshot: AppSnapshot | null, apply: (value: AppSnap
       devices?.removeEventListener("devicechange", settings);
       window.clearInterval(timer);
     };
-  }, [live]);
+  }, [live, statsIntervalMs]);
 
   function toggle(kind: Kind) {
     if (!scope || !snapshot || privacyEntry.current || pending.current.has(kind) || current.current.scope !== scope) return;

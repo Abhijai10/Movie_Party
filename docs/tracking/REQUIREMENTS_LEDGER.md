@@ -311,3 +311,14 @@ requirement earns a status" says.
 | R-257 | One call owner through Lobby, Ready, Cinema and playback/presentation changes | App shell owns one mesh and audio sink. Native, direct, YouTube and manual room authority fixtures; receiver mute/unmute/ended and rendered call tile tests. Physical voice/video not run. |
 | R-258 | Distinct visible Ghost/Privacy and explicit device re-enable | Room toolbar, app fullscreen, anchored shortcuts. Capture revision applies to the desktop and an already-paired phone has no capture controls; late dual-track result stopped. Installed UI pending. |
 | R-259 | Report real PiP capability, preserve the app controls | Native window state and Close affordance, display-only Mac window truthfully described. No call video/tile in native floating window; unsupported Windows and arbitrary integrated-web appropriately separate. |
+
+### M34A — production reachability and resource bounds
+
+| ID | Requirement | Evidence / limits |
+|---|---|---|
+| R-260 | Auditable production registrations and control reachability | Generated entry/callsite inventory with registration consistency test; [reviewed control families](PRODUCTION_CONTROL_REACHABILITY.md). Physical execution of every conditional control stays open. |
+| R-261 | Distinguish failed Discovery from empty, loading and stale results | Query- and attempt-keyed search state with Retry; real IPC seam with empty/rejected fixtures. No provider authorization tested. |
+| R-262 | Schedule and history cards report actual errors and acknowledged edits | Home retains a labelled stale read without enabling destructive edits; duplicates ignored in flight, subsequent refresh only after durable native acknowledgement. Existing schedule/remote authority retained. |
+| R-263 | Companion popup status and unlink reflect accepted worker replies | Real popup script in isolated DOM fixture; rejected initial/active/unlink read paths proven, no actual browser installation claim. |
+| R-264 | Cinematic, Balanced (default) and Low scope only decoration and optional local call stats | Pre-React persisted defaults verified in both palettes, source/native quality contract unchanged. [Timing and open measurements](M34A_PERFORMANCE_COMPARISON.md). |
+| R-265 | Supported Cinema keyboard and dock controls share readiness and authorization | Exact typed shortcut chords use the same handlers as controls, do not consume form/overlay text, retain #17 room/Privacy checks. Installed focus interaction remains open. |

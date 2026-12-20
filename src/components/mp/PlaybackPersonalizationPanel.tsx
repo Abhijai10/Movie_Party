@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { startPanelPoll } from "../../playback/panelPoll";
 
 import {
   cancelPlaybackTranscode,
@@ -43,6 +44,7 @@ export function PlaybackPersonalizationPanel() {
   const [measurement, setMeasurement] = useState<PlaybackMeasurementReport | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [refreshFailed, setRefreshFailed] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -58,35 +60,14 @@ export function PlaybackPersonalizationPanel() {
     };
   }, []);
 
-  // A running encode is visible while it runs: progress, or a cancel button.
+  const activeRead = Boolean(snapshot?.transcode || snapshot?.pip.active || (snapshot?.playing && snapshot.source));
   useEffect(() => {
-    if (!snapshot?.transcode) return;
-    const timer = window.setInterval(() => {
-      getPlaybackAdvancedSnapshot()
-        .then(setSnapshot)
-        .catch(() => undefined);
-    }, 1000);
-    return () => {
-      window.clearInterval(timer);
-    };
-  }, [snapshot?.transcode]);
-
-  const playing = snapshot?.playing === true;
-  const sourceLoaded = snapshot?.source != null;
-
-  // M20B follow-up: the runtime samples the live pipeline on its own, so these
-  // ticks only read the state; closing the panel no longer stops measurements.
-  useEffect(() => {
-    if (!playing || !sourceLoaded) return;
-    const timer = window.setInterval(() => {
-      getPlaybackAdvancedSnapshot()
-        .then(setSnapshot)
-        .catch(() => undefined);
-    }, 1000);
-    return () => {
-      window.clearInterval(timer);
-    };
-  }, [playing, sourceLoaded]);
+    if (!activeRead || busy) return;
+    return startPanelPoll(getPlaybackAdvancedSnapshot, (next) => {
+      setRefreshFailed(false);
+      setSnapshot(next);
+    }, () => { setRefreshFailed(true); });
+  }, [activeRead, busy]);
 
   const applyStyle = useCallback(
     async (next: SubtitleStyle) => {
@@ -478,6 +459,7 @@ export function PlaybackPersonalizationPanel() {
           {refusal.reason} ({refusal.code})
         </p>
       ) : null}
+      {refreshFailed && <p className="text-xs mp-text-muted" role="status">Readout unavailable; trying again.</p>}
       {error ? (
         <p className="text-xs mp-text-danger" role="alert">
           {error}

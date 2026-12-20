@@ -35,26 +35,45 @@ async function prepareSitePermission() {
   }
 }
 
+const noWorker = { ok: false, guidance: "The companion could not reach Movie Party. Try again." };
+
 async function ask(type, extra = {}) {
-  return api.runtime.sendMessage({ type, ...extra });
+  try {
+    return (await api.runtime.sendMessage({ type, ...extra })) ?? noWorker;
+  } catch {
+    return noWorker;
+  }
+}
+
+function action(id, run) {
+  const button = document.getElementById(id);
+  button.addEventListener("click", async () => {
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+      await run();
+    } catch {
+      show("ERROR", noWorker);
+    } finally {
+      button.disabled = false;
+    }
+  });
 }
 
 function start() {
-  document.getElementById("pair").addEventListener("click", async () => {
+  action("pair", async () => {
     const code = document.getElementById("code").value.trim().toUpperCase();
     const reply = await ask("PAIR", { code });
-    show(reply?.ok ? "READY" : "ERROR", reply ?? {});
+    show(reply.ok ? "READY" : "ERROR", reply);
   });
 
-  document.getElementById("use-tab").addEventListener("click", async () => {
+  action("use-tab", async () => {
     try {
       if (!selectedSite) {
         show("ERROR", { guidance: "Open the provider title tab before choosing it." });
         return;
       }
-      // On browsers that allow optional requests, grant only the selected origin.
-      // A browser that requires its site-access menu can be configured there.
-      // Request directly from the click before another asynchronous browser call.
+      // The site's own permission prompt still follows the user click.
       if (api.permissions?.request && !sitePermission
           && !(await api.permissions.request(selectedSite))) {
         show("ERROR", { guidance: "Site access was not granted. Enable it for this provider in your browser’s extension settings and try again." });
@@ -66,40 +85,32 @@ function start() {
     }
     sitePermission = true;
     const reply = await ask("USE_ACTIVE_TAB");
-    show(
-      reply?.ok ? "ACTIVE" : "ERROR",
-      reply?.ok ? { granted: reply.granted, host: reply.host } : reply,
-    );
+    show(reply.ok ? "ACTIVE" : "ERROR", reply);
   });
 
-  document.getElementById("again").addEventListener("click", async () => {
-    await ask("BACK");
-    refresh();
-  });
+  const stepBack = async () => {
+    const reply = await ask("BACK");
+    if (reply.ok) await refresh();
+    else show("ERROR", reply);
+  };
+  action("again", stepBack);
+  action("retry", stepBack);
 
-  // The worker has always been able to report content on request; nothing in the
-  // popup ever asked it to. This is that control: a deliberate click sends the
-  // current position and paused state for the tab the user selected, and says so.
-  document.getElementById("update").addEventListener("click", async () => {
+  action("update", async () => {
     const reply = await ask("REPORT_CONTENT");
     const note = document.getElementById("update-note");
     note.hidden = false;
-    note.textContent = reply?.ok
+    note.textContent = reply.ok
       ? "Movie Party has the latest position for this tab."
-      : (reply?.guidance ?? "Movie Party could not read this tab just now.");
+      : (reply.guidance ?? "Movie Party could not read this tab just now.");
   });
 
-  document.getElementById("retry").addEventListener("click", async () => {
-    await ask("BACK");
-    refresh();
+  action("disconnect", async () => {
+    const reply = await ask("DISCONNECT");
+    show(reply.ok ? "OFF" : "ERROR", reply);
   });
 
-  document.getElementById("disconnect").addEventListener("click", async () => {
-    await ask("DISCONNECT");
-    show("OFF");
-  });
-
-  refresh();
+  void refresh();
 }
 
 // Opened as a plain file instead of from the browser's extensions page there is
@@ -177,20 +188,26 @@ function show(phase, payload = {}) {
 async function refresh() {
   await prepareSitePermission();
   const status = await ask("STATUS");
-  if (!status?.ok) {
-    show("ERROR", { guidance: "The companion could not report its state. Reopen Movie Party." });
+  if (!status.ok) {
+    show("ERROR", status);
     return;
   }
   if (status.phase === "READY" || status.phase === "ACTIVE") {
     const begun = await ask("BEGIN");
+    if (!begun.ok) {
+      show("ERROR", begun);
+      return;
+    }
     const payload = { ...status, ...begun };
     if (payload.phase === "ACTIVE") {
-      // One read of the page, so the popup shows the film's real clock rather
-      // than whatever the last report happened to be.
       const live = await ask("SESSION_STATUS");
-      Object.assign(payload, live ?? {});
+      if (!live.ok) {
+        show("ERROR", live);
+        return;
+      }
+      Object.assign(payload, live);
     }
-    show(payload.phase ?? status.phase, payload);
+    show(payload.phase, payload);
     return;
   }
   show(status.phase, status);

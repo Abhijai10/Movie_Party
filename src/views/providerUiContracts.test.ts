@@ -18,8 +18,6 @@ function code(text: string): string {
 }
 
 const CONTROLS = [
-  "src/views/ProviderContentChooser.tsx",
-  "src/views/ProviderSessionReset.tsx",
   "src/youtube/YoutubePanel.tsx",
   "src/providers/ProviderRoomStatus.tsx",
   "src/providers/ProviderGestureControl.tsx",

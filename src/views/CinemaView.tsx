@@ -75,6 +75,19 @@ type CinemaViewProps = {
   onCallTileSessionChange: (next: CallTileSessionState) => void;
 };
 
+export function cinemaShortcut(key: string, playback: boolean, social: boolean) {
+  switch (key.toLowerCase()) {
+    case " ": return playback ? "playback" : null;
+    case "arrowleft": return playback ? "back" : null;
+    case "arrowright": return playback ? "forward" : null;
+    case "m": return social ? "mic" : null;
+    case "v": return social ? "camera" : null;
+    case "enter": return social ? "compose" : null;
+    case "c": return social ? "chat" : null;
+    default: return null;
+  }
+}
+
 const privacyNoticeMs = 2_600;
 /**
  * The floating call/chat tile must never cover the control dock's final
@@ -361,22 +374,48 @@ export function CinemaView({
     return () => { window.clearTimeout(timer); };
   }, [privacyNotice]);
 
+  const playbackDisabled = !(isHost || sharedControls) ||
+    snapshot.directVideo?.ready === false || !playbackControlsEnabled(snapshot.sync.roomState);
+  const seek = useCallback((deltaMs: number) => {
+    if (playbackDisabled) return;
+    void seekRelative(deltaMs).then(onSnapshot).catch(() => {
+      showControlNotice("Movie Party could not seek.");
+    });
+  }, [onSnapshot, playbackDisabled, showControlNotice]);
+  const togglePlayback = useCallback(() => {
+    if (playbackDisabled) return;
+    const action = playbackToggleAction(snapshot.sync.roomState);
+    if (action === "NONE") return;
+    const command = action === "PAUSE" ? pausePlayback : resumePlayback;
+    void command().then(onSnapshot).catch(() => {
+      showControlNotice("Movie Party could not change playback.");
+    });
+  }, [onSnapshot, playbackDisabled, showControlNotice, snapshot.sync.roomState]);
+
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
       const interactive = event.target instanceof Element &&
-        event.target.closest("input, textarea, select, button, summary, a, [contenteditable=true], [role=slider]");
-      if (!interactive) setControlsVisible(true);
-      const key = event.key.toLowerCase();
-      if (key === "escape") setChatVisibility(closedChatOverlay);
-      if (interactive || !canToggleChat(isSocialHiddenMode)) return;
-      if (key === "enter" || key === "c") {
-        event.preventDefault();
-        setChatVisibility(key === "enter" ? openChatManually() : toggleChatVisibility);
+        event.target.closest("input, textarea, select, button, summary, a, [contenteditable=true], [role=slider], [role=dialog]");
+      if (event.key === "Escape") setChatVisibility(closedChatOverlay);
+      if (interactive || event.repeat) return;
+      setControlsVisible(true);
+      const action = cinemaShortcut(event.key, !playbackDisabled, canToggleChat(isSocialHiddenMode));
+      if (!action) return;
+      event.preventDefault();
+      switch (action) {
+        case "back": seek(-10_000); break;
+        case "forward": seek(10_000); break;
+        case "playback": togglePlayback(); break;
+        case "mic": call.toggle("audio"); break;
+        case "camera": call.toggle("video"); break;
+        case "compose": setChatVisibility(openChatManually()); break;
+        case "chat": setChatVisibility(toggleChatVisibility); break;
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => { window.removeEventListener("keydown", handleKeyDown); };
-  }, [isSocialHiddenMode, toggleChatVisibility]);
+  }, [call, isSocialHiddenMode, playbackDisabled, seek, toggleChatVisibility, togglePlayback]);
 
   const sendMessage = (event: SyntheticEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -430,38 +469,11 @@ export function CinemaView({
     <CinemaControls
       visible={youtube || controlsVisible}
       isPlaying={snapshot.sync.roomState === "PLAYING"}
-      // AUD-16: an ended room disables play/pause/seek rather than offering
-      // an action it would refuse. The dock's own `disabled` attribute is
-      // what stops the handler firing; the `playbackToggleAction` guard
-      // above is the second line of defence.
-      playbackDisabled={snapshot.directVideo?.ready === false || !playbackControlsEnabled(snapshot.sync.roomState)}
+      playbackDisabled={playbackDisabled}
       currentMs={snapshot.player.positionMs}
       durationMs={snapshot.player.durationMs}
-      onSeekRelative={(deltaMs) => {
-        void seekRelative(deltaMs)
-          .then(onSnapshot)
-          .catch((error: unknown) => {
-            console.error("seek failed", error);
-            showControlNotice("Movie Party could not seek.");
-          });
-      }}
-      onTogglePlayback={() => {
-        // AUD-16: at ENDED there is no correct action. Returning here is
-        // what stops this control calling `resumePlayback` -> `host_play`
-        // on an ended room (the button is also `disabled`, so this is the
-        // second of two guards). No replay is invented.
-        const action = playbackToggleAction(snapshot.sync.roomState);
-        if (action === "NONE") {
-          return;
-        }
-        const command = action === "PAUSE" ? pausePlayback : resumePlayback;
-        void command()
-          .then(onSnapshot)
-          .catch((error: unknown) => {
-            console.error("playback toggle failed", error);
-            showControlNotice("Movie Party could not change playback.");
-          });
-      }}
+      onSeekRelative={seek}
+      onTogglePlayback={togglePlayback}
       microphoneEnabled={localMicrophoneEnabled}
       onToggleMicrophone={() => { call.toggle("audio"); }}
       cameraEnabled={localCameraEnabled}

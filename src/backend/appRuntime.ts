@@ -1488,7 +1488,7 @@ export async function listSchedules(): Promise<StoredSchedule[]> {
   } catch (error) {
     const commandError = toBackendCommandError("list_schedules", error);
     console.error(commandError.message, commandError);
-    return [];
+    throw commandError;
   }
 }
 

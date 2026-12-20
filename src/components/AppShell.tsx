@@ -453,8 +453,8 @@ function AppShellContent({
   // (§53)/(§57): upcoming schedules, their media titles and preload progress
   // moved into one hook (M3C) — they always move together.
   const isHomeVisible =
-    snapshot === null || (snapshot.screen === "HOME" && localScreen === null && devScreen === null);
-  const { upcoming, preloadProgress, mediaName, refreshUpcoming } = useUpcomingSchedules({
+    snapshot?.screen === "HOME" && localScreen === null && devScreen === null;
+  const { upcoming, upcomingState, preloadProgress, mediaName, refreshUpcoming } = useUpcomingSchedules({
     homeVisible: isHomeVisible,
     media: snapshot?.media ?? null,
     transfer: snapshot?.transfer ?? null,
@@ -821,30 +821,26 @@ function AppShellContent({
    * drops the cancelled row from Upcoming, so reopening the app cannot
    * resurrect it.
    */
-  const cancelSchedule = useCallback((scheduleId: string) => {
-    void cancelAndBroadcastSchedule(scheduleId).then((cancelled) => {
-      if (!cancelled) {
-        return;
+  const [scheduleNotice, setScheduleNotice] = useState("");
+  const [scheduleActionBusy, setScheduleActionBusy] = useState(false);
+  const scheduleAction = useRef(false);
+  const runScheduleAction = useCallback(async (scheduleId: string, kind: "delete" | "cancel") => {
+    if (scheduleAction.current) return;
+    scheduleAction.current = true;
+    setScheduleNotice("");
+    setScheduleActionBusy(true);
+    try {
+      const mutate = kind === "delete" ? deleteScheduleCommand : cancelAndBroadcastSchedule;
+      if (await mutate(scheduleId)) {
+        await refreshUpcoming();
+      } else {
+        setScheduleNotice(`Could not ${kind} that screening. Try again.`);
       }
-      void refreshUpcoming();
-    });
+    } finally {
+      scheduleAction.current = false;
+      setScheduleActionBusy(false);
+    }
   }, [refreshUpcoming]);
-
-  // MP-068: delete (tombstone + broadcast) — distinct from cancel so the
-  // record disappears everywhere and a stale sync replay cannot resurrect it.
-  const deleteSchedule = useCallback(
-    (scheduleId: string) => {
-      setCommandError(null);
-      void deleteScheduleCommand(scheduleId).then((deleted) => {
-        if (!deleted) {
-          setCommandError("Movie Party could not delete that screening. Try again.");
-          return;
-        }
-        void refreshUpcoming();
-      });
-    },
-    [refreshUpcoming],
-  );
 
   // MP-068: edit opens the schedule form in edit mode for that id.
   const editSchedule = useCallback((scheduleId: string) => {
@@ -1125,9 +1121,14 @@ function AppShellContent({
           onOpenFriends={goFriends}
           onOpenWatchlist={goWatchlist}
           onOpenDiscover={goDiscover}
-          onCancelSchedule={cancelSchedule}
+          onCancelSchedule={(id) => { void runScheduleAction(id, "cancel"); }}
+          upcomingState={upcomingState}
+          onRefreshUpcoming={() => { void refreshUpcoming(); }}
+          scheduleNotice={scheduleNotice}
+          commandError={commandError}
+          scheduleActionBusy={scheduleActionBusy}
           onEditSchedule={editSchedule}
-          onDeleteSchedule={deleteSchedule}
+          onDeleteSchedule={(id) => { void runScheduleAction(id, "delete"); }}
           resumeCandidates={resumeCandidates}
           resumingSessionId={resumingSessionId}
           onResume={resumeCandidate}
@@ -1485,9 +1486,14 @@ function AppShellContent({
         onOpenFriends={goFriends}
         onOpenWatchlist={goWatchlist}
         onOpenDiscover={goDiscover}
-        onCancelSchedule={cancelSchedule}
+        onCancelSchedule={(id) => { void runScheduleAction(id, "cancel"); }}
+        upcomingState={upcomingState}
+        onRefreshUpcoming={() => { void refreshUpcoming(); }}
+        scheduleNotice={scheduleNotice}
+        commandError={commandError}
+        scheduleActionBusy={scheduleActionBusy}
         onEditSchedule={editSchedule}
-        onDeleteSchedule={deleteSchedule}
+        onDeleteSchedule={(id) => { void runScheduleAction(id, "delete"); }}
         resumeCandidates={resumeCandidates}
         resumingSessionId={resumingSessionId}
         onResume={resumeCandidate}

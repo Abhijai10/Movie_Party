@@ -621,6 +621,18 @@ pub struct CallSignalSnapshot {
     pub created_host_time_us: u64,
 }
 
+/// Keep a moving UI delivery tail, not the full room call transcript.
+/// A conservative budget accommodates the bounded candidate queues for a
+/// normally seated group; the wire ledger and signal processing are unchanged.
+const CALL_SIGNAL_UI_LIMIT: usize = 256;
+
+fn remember_call_signal(history: &mut Vec<CallSignalSnapshot>, signal: CallSignalSnapshot) {
+    if history.len() == CALL_SIGNAL_UI_LIMIT {
+        history.remove(0);
+    }
+    history.push(signal);
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatSnapshot {
@@ -7111,13 +7123,17 @@ impl AppRuntime {
                                     };
                                     state.call.connected =
                                         state.call.status == CallRuntimeStatus::Connected;
-                                    state.call_signals.push(CallSignalSnapshot {
-                                        signal_type,
-                                        data,
-                                        from_device_id,
-                                        to_device_id,
-                                        created_host_time_us: crate::network::quic::monotonic_us(),
-                                    });
+                                    remember_call_signal(
+                                        &mut state.call_signals,
+                                        CallSignalSnapshot {
+                                            signal_type,
+                                            data,
+                                            from_device_id,
+                                            to_device_id,
+                                            created_host_time_us:
+                                                crate::network::quic::monotonic_us(),
+                                        },
+                                    );
                                 }
                                 Err(error) => {
                                     state.call.status = CallRuntimeStatus::Degraded;
@@ -11214,13 +11230,16 @@ impl AppRuntime {
         };
         state.call.connected = state.call.status == CallRuntimeStatus::Connected;
         let from_device_id = state.local_participant.id.clone();
-        state.call_signals.push(CallSignalSnapshot {
-            signal_type: signal_type_str.clone(),
-            data: data.clone(),
-            from_device_id,
-            to_device_id: pair_id.clone(),
-            created_host_time_us: self.host_time_us(),
-        });
+        remember_call_signal(
+            &mut state.call_signals,
+            CallSignalSnapshot {
+                signal_type: signal_type_str.clone(),
+                data: data.clone(),
+                from_device_id,
+                to_device_id: pair_id.clone(),
+                created_host_time_us: self.host_time_us(),
+            },
+        );
         // Connected/reconnecting changes whether a conversation is audible.
         apply_movie_ducking(&mut state);
 
@@ -21536,3 +21555,6 @@ mod m20b_room_rendition_tests {
         drop(guard);
     }
 }
+
+#[cfg(test)]
+mod m34a_metrics;

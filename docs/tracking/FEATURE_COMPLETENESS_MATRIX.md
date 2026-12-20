@@ -77,3 +77,11 @@ this machine. PRD phase references in brackets.
 Hardware encoding [22] · Automatic quality control [26] · vBrowser R&D [27] ·
 V2 possibilities [§112]. Tracked in `MASTER_ROADMAP.md` as M11; none may be
 started while M0–M10 acceptance criteria are open.
+
+### M34A current observations
+
+| Feature | Current verification | Known limit |
+|---|---|---|
+| Discovery, Home schedules and history error handling | Distinct states verified in ordinary local regression fixtures (R-261/262) | Physical label/pointer/accessibility walkthrough remains open. |
+| Companion worker status and toggle receipt | Isolated shipped popup verifies truthful rejected status/unlink (R-263) | Not an installed or connected-provider acceptance. |
+| App performance styles and Cinema keys | Three scoped preferences, persisted boot/theme, bounded polling/stats, shared command guards (R-264/265) | No compositor-speed claim, no change to quality or provider capability. |

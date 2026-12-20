@@ -1,5 +1,6 @@
 import { Moon, Sun } from "lucide-react";
 import { setTheme, useAppTheme } from "../app/theme";
+import { setPerformancePreset, usePerformancePreset } from "../app/performancePreset";
 import { Button } from "./Button";
 
 export function ThemeToggle() {
@@ -30,4 +31,17 @@ export function AppearanceChoice() {
       ))}
     </div>
   );
+}
+
+export function PerformanceChoice() {
+  const mode = usePerformancePreset();
+  return <select aria-label="Performance preset" className="mp-form-field"
+    value={mode} onChange={(event) => {
+      const value = event.target.value;
+      if (value === "cinematic" || value === "balanced" || value === "low") setPerformancePreset(value);
+    }}>
+    <option value="cinematic">Cinematic</option>
+    <option value="balanced">Balanced</option>
+    <option value="low">Low resource</option>
+  </select>;
 }

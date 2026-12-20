@@ -809,9 +809,12 @@ fn share_error_copy(error: &ShareError) -> &'static str {
 pub fn playback_advanced_snapshot(
     state: tauri::State<'_, PlaybackAdvancedState>,
     runtime: tauri::State<'_, crate::app_runtime::AppRuntime>,
+    app: tauri::AppHandle,
 ) -> PlaybackAdvancedSnapshot {
     drain_runtime_quality(&state, &runtime);
-    state.observe_source(&runtime.advanced_context())
+    let context = runtime.advanced_context();
+    state.observe_source(&context);
+    state.sync_pip_window(&context, crate::app_runtime::pip_window_is_open(&app))
 }
 
 /// M20B follow-up: fold the measurements the player loop took into the
@@ -833,9 +836,9 @@ fn drain_runtime_quality(state: &PlaybackAdvancedState, runtime: &crate::app_run
 pub fn note_playback_advanced_source(
     state: tauri::State<'_, PlaybackAdvancedState>,
     runtime: tauri::State<'_, crate::app_runtime::AppRuntime>,
+    app: tauri::AppHandle,
 ) -> PlaybackAdvancedSnapshot {
-    drain_runtime_quality(&state, &runtime);
-    state.observe_source(&runtime.advanced_context())
+    playback_advanced_snapshot(state, runtime, app)
 }
 
 /// M20B: one measured reading of the live pipeline. The player loop already

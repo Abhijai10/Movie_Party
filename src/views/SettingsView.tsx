@@ -1,6 +1,6 @@
 import { StreamingCredits } from "./StreamingPartySetup";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AppearanceChoice } from "../components/ThemeControl";
+import { AppearanceChoice, PerformanceChoice } from "../components/ThemeControl";
 import { DEFAULT_BROWSER, listBrowserAvailability,
   readBrowserPreferences, saveBrowserPreferences, type BrowserAvailability,
   type BrowserPreferences } from "../backend/browserPreferences";
@@ -424,6 +424,9 @@ export function SettingsView({ snapshot, onBack, onSnapshot, showPhone }: Settin
             <div data-testid="settings-general">
               <Row label="Appearance" hint="Choose how Movie Party looks on this device.">
                 <AppearanceChoice />
+              </Row>
+              <Row label="Performance" hint="Changes decorative effects and optional call readings, not movie quality">
+                <PerformanceChoice />
               </Row>
               <Row
                 label="Display name"
