@@ -88,11 +88,22 @@ defines what is still unimplemented or unverified.
   measured, documented reason. No paid server, cloud backend, hosted relay or
   added TURN infrastructure. Continue using the external SSD workspace.
 
-This is not a runtime cutover. In the #07 baseline, `store_launched_generic_link`
-still installs a managed browser-backed `GenericWeb` route; that route name
-does not make it an embedded renderer. Prior provider-browser paths and
-reported limitations remain until their separately authorized migrations
-pass acceptance.
+This is not a playback-route cutover. After A1, `store_launched_generic_link`
+still installs a managed browser-backed `GenericWeb` route; that name does
+not make it an embedded renderer. The existing host and guest browser
+launch edges are an open product gap, not acceptance of automatic fallback.
+
+## A1: runtime ownership and receipt boundaries
+
+See [ADR-0010](architecture/adr/ADR-0010-room-playback-ownership.md) and
+[the A1 implementation/acceptance report](A1_REPORT.md). Room creation,
+membership, communications, persistence and background work retain their
+domain owners. Canonical operations stay with the Rust synchronization
+coordinator; the current adapter alone receives a generation-stamped
+playback receipt. Browser lifecycle is transferred through an owned
+provider-session interface, not copied into the chooser or scheduled room
+worker. Playback capability derives from a real attached adapter; early
+snapshots are unattached/loading, never playable because of a room label.
 
 ## Group calls, rendition switching and the companion (M19C–M20B)
 

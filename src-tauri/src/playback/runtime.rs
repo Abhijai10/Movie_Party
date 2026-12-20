@@ -1,42 +1,11 @@
-//! Room playback runtime (M3B) — the one place production commands enter the
-//! contract.
-//!
-//! One [`RoomPlayback`] belongs to one room. It owns the live
-//! [`PlaybackSession`], the adapter currently installed for that room and a
-//! bounded record of the events those adapters produced. The app hands every
-//! canonical play/pause/seek to [`RoomPlayback::dispatch`]; nothing else in the
-//! runtime calls a player command directly, so an old and a new path can never
-//! both drive the same media.
-//!
-//! Route changes (local file → YouTube, YouTube → generic link, browser
-//! relaunch) call [`RoomPlayback::install`], which bumps the session
-//! generation. A late callback or provider answer from the previous adapter is
-//! therefore stale and cannot mutate the replacement session.
-//!
-//! Authority: this module holds no clock and no scheduling state. `sync` stays
-//! the only synchronization authority; the coordinator here only executes the
-//! commands that authority commits (M3A ADR-0006).
-//!
-//! # Transitional compatibility code (M3B) and when it goes
-//!
-//! * The snapshot still falls back to `PlaybackView::from_runtime` while a room
-//!   has no installed route. Remove the fallback once room creation installs the
-//!   route before the first snapshot (M3C), so a room without a route is an
-//!   error rather than a normal state.
-//! * `RemoteAdapter::record` (generation 0) exists only for adapter tests;
-//!   production observers use `record_at`. Delete it when the adapter tests
-//!   move to `record_at`, which needs no compatibility shim.
-//! * `RoomPlayback::set_route_without_adapter` covers the window between room
-//!   creation and browser attachment (the managed Chromium sink is installed on
-//!   the first commit). Remove it when the Chrome session is installed together
-//!   with the route (M3C).
-//! * The YouTube and provider transports still execute their existing command
-//!   machinery inside the adapter sink, and report the real answer through
-//!   `complete_provider_report`. Remove that indirection when those transports
-//!   implement `PlaybackAdapter` directly (native-sink milestone).
-
+//! One RoomPlayback owns the live adapter and command receipts for one room.
+//! It executes decisions, but LocalSyncCoordinator still owns the room clock
+//! and canonical operations. Room creation stages a route before its player is
+//! attached; a staged route advertises no playback capabilities. True remote
+//! success is an observed terminal outcome, not a transport enqueue.
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::adapter::{PlaybackAdapter, PlaybackBackend, RemoteAdapter, SharedPlayerHandle};
 use super::contract::{
@@ -51,6 +20,30 @@ use crate::media::player::LocalPlayer;
 /// Bounded event record kept for diagnostics, the snapshot projection and
 /// tests. The session already bounds its own pending queue (MP-050).
 pub const MAX_RECORDED_EVENTS: usize = 64;
+const MAX_PENDING_COMMANDS: usize = 32;
+const MAX_CANONICAL_OPERATIONS: usize = 64;
+const COMMAND_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Local receipt: a transport never infers its identity from queue order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AdapterReceipt {
+    pub id: CommandId,
+    pub generation: u64,
+}
+
+impl From<&CommandEnvelope> for AdapterReceipt {
+    fn from(command: &CommandEnvelope) -> Self {
+        Self {
+            id: command.id,
+            generation: command.generation,
+        }
+    }
+}
+
+struct AwaitingCommand {
+    envelope: CommandEnvelope,
+    accepted_at: Instant,
+}
 
 fn now_us() -> u64 {
     SystemTime::now()
@@ -100,7 +93,10 @@ pub struct RoomPlayback {
     route: Option<PlaybackRoute>,
     /// Commands handed to a transport that answers later. Matching is by
     /// command id *and* generation, so a post-replacement answer is dropped.
-    pending: Vec<CommandEnvelope>,
+    pending: Vec<AwaitingCommand>,
+    // A host operation is one intent even if a presenter is replaced. The
+    // exact current room/operation is checked before reaching this bounded ledger.
+    canonical_operations: VecDeque<String>,
     events: Vec<PlaybackEvent>,
     last_outcome: Option<CommandOutcome>,
     position_ms: u64,
@@ -122,6 +118,7 @@ impl RoomPlayback {
             backend: None,
             route: None,
             pending: Vec::new(),
+            canonical_operations: VecDeque::new(),
             events: Vec::new(),
             last_outcome: None,
             position_ms: 0,
@@ -140,7 +137,15 @@ impl RoomPlayback {
     }
 
     pub fn lifecycle(&self) -> PlaybackLifecycle {
-        self.session.lifecycle()
+        if self.route.is_some() && self.backend.is_none() {
+            PlaybackLifecycle::Loading
+        } else {
+            self.session.lifecycle()
+        }
+    }
+
+    pub(crate) fn has_active_adapter(&self) -> bool {
+        self.backend.is_some()
     }
 
     pub fn generation(&self) -> u64 {
@@ -228,14 +233,14 @@ impl RoomPlayback {
     /// Route changed without a new player to install yet (room created, mode
     /// swapped before the browser exists). Any later command answers
     /// `Unsupported` for that route instead of hitting a stale player.
-    pub fn set_route_without_adapter(&mut self, route: PlaybackRoute) {
-        if self.route == Some(route) {
+    pub fn stage_route(&mut self, route: PlaybackRoute) {
+        if self.route == Some(route) && self.backend.is_none() {
             return;
         }
+        self.retire_pending(CommandOutcome::Superseded);
         self.session.replace_player();
         self.backend = None;
         self.route = Some(route);
-        self.pending.clear();
         self.events.clear();
         self.last_failure = None;
         self.last_outcome = None;
@@ -246,10 +251,11 @@ impl RoomPlayback {
 
     /// Room ended / left: drop the player and every in-flight answer.
     pub fn detach(&mut self) {
+        self.retire_pending(CommandOutcome::Cancelled);
         self.session.replace_player();
         self.backend = None;
         self.route = None;
-        self.pending.clear();
+        self.canonical_operations.clear();
         self.events.clear();
         self.last_failure = None;
         self.last_outcome = None;
@@ -268,56 +274,129 @@ impl RoomPlayback {
         &mut self,
         command: PlaybackCommand,
     ) -> Result<CommandOutcome, PlaybackContractError> {
+        self.dispatch_with_receipt(command)
+            .map(|(outcome, _)| outcome)
+    }
+
+    pub(crate) fn dispatch_with_receipt(
+        &mut self,
+        command: PlaybackCommand,
+    ) -> Result<(CommandOutcome, Option<AdapterReceipt>), PlaybackContractError> {
+        self.expire_pending();
+        if self.pending.len() >= MAX_PENDING_COMMANDS {
+            return Err(PlaybackContractError::QueueFull);
+        }
         self.adopt_default_media();
         let Some(backend) = self.backend.as_mut() else {
             self.last_outcome = Some(CommandOutcome::Unsupported);
-            return Ok(CommandOutcome::Unsupported);
+            return Ok((CommandOutcome::Unsupported, None));
         };
         let (envelope, outcome) = self.session.dispatch_capturing(backend, command)?;
         self.last_outcome = Some(outcome);
-        if outcome.is_pending() {
-            self.pending.push(envelope);
-            if self.pending.len() > 32 {
-                self.pending.remove(0);
-            }
-        }
+        let receipt = outcome.is_pending().then(|| {
+            let receipt = AdapterReceipt::from(&envelope);
+            self.pending.push(AwaitingCommand {
+                envelope,
+                accepted_at: Instant::now(),
+            });
+            receipt
+        });
         self.ingest();
-        Ok(outcome)
+        Ok((outcome, receipt))
     }
 
-    /// Answer a command that a transport accepted earlier.
-    ///
-    /// Returns `false` when the command belongs to a replaced session; such an
-    /// answer is reported as `Superseded` and never reaches the live state.
-    pub fn finish(&mut self, command: CommandId, outcome: CommandOutcome) -> bool {
-        let Some(index) = self.pending.iter().position(|envelope| {
-            envelope.id == command && envelope.generation == self.session.generation()
-        }) else {
+    pub(crate) fn has_dispatched_operation(&self, operation: &str) -> bool {
+        self.canonical_operations.iter().any(|id| id == operation)
+    }
+
+    /// Claim one committed host intent before any remote side effect is launched.
+    pub(crate) fn claim_operation(&mut self, operation: &str) -> bool {
+        if self.has_dispatched_operation(operation) {
+            return false;
+        }
+        if self.canonical_operations.len() == MAX_CANONICAL_OPERATIONS {
+            self.canonical_operations.pop_front();
+        }
+        self.canonical_operations.push_back(operation.to_owned());
+        true
+    }
+
+    pub(crate) fn is_pending(&self, receipt: AdapterReceipt) -> bool {
+        receipt.generation == self.generation()
+            && self.pending.iter().any(|pending| {
+                AdapterReceipt::from(&pending.envelope) == receipt
+                    && pending.accepted_at.elapsed() < COMMAND_DEADLINE
+            })
+    }
+
+    /// One owned managed handle serializes ordinary effects. Multiple queued
+    /// tasks may wake in any order; only the oldest pending receipt may use it.
+    pub(crate) fn has_effect_turn(&self, receipt: AdapterReceipt) -> bool {
+        self.pending
+            .first()
+            .is_some_and(|pending| AdapterReceipt::from(&pending.envelope) == receipt)
+    }
+
+    pub(crate) fn finish_receipt(
+        &mut self,
+        receipt: AdapterReceipt,
+        outcome: CommandOutcome,
+    ) -> bool {
+        self.expire_pending();
+        if receipt.generation != self.generation() || outcome.is_pending() {
+            return false;
+        }
+        let Some(index) = self
+            .pending
+            .iter()
+            .position(|pending| AdapterReceipt::from(&pending.envelope) == receipt)
+        else {
             return false;
         };
-        let envelope = self.pending.remove(index);
+        let pending = self.pending.remove(index);
+        self.complete_envelope(pending.envelope, outcome);
+        true
+    }
+
+    /// Only the existing synchronous/companion callers that already own a
+    /// locally minted command id use this compatibility boundary.
+    pub fn finish(&mut self, command: CommandId, outcome: CommandOutcome) -> bool {
+        self.finish_receipt(
+            AdapterReceipt {
+                id: command,
+                generation: self.generation(),
+            },
+            outcome,
+        )
+    }
+
+    fn complete_envelope(&mut self, envelope: CommandEnvelope, outcome: CommandOutcome) {
         if let Some(PlaybackBackend::Remote(adapter)) = self.backend.as_mut() {
             adapter.finish(&envelope, outcome);
         }
         self.last_outcome = Some(outcome);
         self.ingest();
-        true
     }
 
-    /// Answer the oldest outstanding command for the live generation. Provider
-    /// and YouTube transports report one canonical commit at a time, so the
-    /// report that arrives belongs to the head of the queue.
-    pub fn finish_next(&mut self, outcome: CommandOutcome) -> bool {
-        let generation = self.session.generation();
-        let Some(index) = self
+    pub(crate) fn expire_pending(&mut self) {
+        while self
             .pending
-            .iter()
-            .position(|envelope| envelope.generation == generation)
-        else {
-            return false;
-        };
-        let envelope = self.pending.remove(index);
-        self.finish(envelope.id, outcome)
+            .first()
+            .is_some_and(|next| next.accepted_at.elapsed() >= COMMAND_DEADLINE)
+        {
+            let pending = self.pending.remove(0);
+            self.complete_envelope(pending.envelope, CommandOutcome::TimedOut);
+        }
+    }
+
+    pub(crate) fn cancel_pending(&mut self) {
+        self.retire_pending(CommandOutcome::Cancelled);
+    }
+
+    fn retire_pending(&mut self, outcome: CommandOutcome) {
+        for pending in std::mem::take(&mut self.pending) {
+            self.complete_envelope(pending.envelope, outcome);
+        }
     }
 
     /// Record an observation a watch/poll worker already produced (position,
@@ -352,7 +431,7 @@ impl RoomPlayback {
     }
 
     /// Project the live session into the snapshot view. `None` means no route
-    /// is installed for this room, so the caller keeps its derived view.
+    /// is installed or staged; the caller exposes an explicit unattached view.
     pub fn view(
         &self,
         playback_rate: f32,
@@ -361,31 +440,35 @@ impl RoomPlayback {
     ) -> Option<PlaybackView> {
         let route = self.route?;
         let adapter = route.adapter();
+        let installed = self.backend.is_some();
+        let capabilities = if installed {
+            registry::capabilities_for(adapter)
+        } else {
+            super::contract::CapabilitySet::default()
+        };
         Some(PlaybackView {
             adapter,
-            lifecycle: self.session.lifecycle(),
+            lifecycle: self.lifecycle(),
             media: self.media.clone(),
             position_ms,
             duration_ms,
             playback_rate,
-            capabilities: registry::capabilities_for(adapter),
+            capabilities: capabilities.clone(),
             error: self
                 .last_failure
                 .as_ref()
                 .map(|failure| failure.message.clone()),
-            limitation: crate::sync::policy::SyncCapabilities::from_capability_set(
-                &registry::capabilities_for(adapter),
-            )
-            .limitation_summary()
-            .map(str::to_string),
+            limitation: crate::sync::policy::SyncCapabilities::from_capability_set(&capabilities)
+                .limitation_summary()
+                .map(str::to_string),
         })
     }
 
     fn replace(&mut self, route: PlaybackRoute, backend: PlaybackBackend) {
+        self.retire_pending(CommandOutcome::Superseded);
         self.session.replace_player();
         self.backend = Some(backend);
         self.route = Some(route);
-        self.pending.clear();
         self.events.clear();
         self.last_failure = None;
         self.last_outcome = None;
@@ -673,9 +756,96 @@ mod tests {
     }
 
     #[test]
+    fn a1_provider_receipts_are_exact_out_of_order_one_shot_and_generation_bound() {
+        let mut playback = RoomPlayback::new();
+        playback.install_remote(PlaybackRoute::ManagedChromium, |_| CommandOutcome::Accepted);
+        let first = playback
+            .dispatch_with_receipt(PlaybackCommand::Play)
+            .unwrap()
+            .1
+            .unwrap();
+        let second = playback
+            .dispatch_with_receipt(PlaybackCommand::Seek { position_ms: 7_000 })
+            .unwrap()
+            .1
+            .unwrap();
+        assert!(playback.has_effect_turn(first));
+        assert!(!playback.has_effect_turn(second));
+        // A transport such as the browser companion may answer out of order;
+        // it retires exactly the reported command, not the pending head.
+        assert!(!playback.finish_receipt(second, CommandOutcome::Accepted));
+        assert!(playback.finish_receipt(second, CommandOutcome::Applied));
+        assert!(playback.is_pending(first));
+        assert!(!playback.finish_receipt(second, CommandOutcome::Rejected));
+        let foreign = AdapterReceipt {
+            generation: first.generation + 1,
+            ..first
+        };
+        assert!(!playback.finish_receipt(foreign, CommandOutcome::Rejected));
+        playback.stage_route(PlaybackRoute::YoutubeEmbed);
+        assert!(!playback.finish_receipt(first, CommandOutcome::Applied));
+        assert_eq!(playback.pending_len(), 0);
+        let staged = playback.view(1.0, 0, None).unwrap();
+        assert_eq!(staged.lifecycle, PlaybackLifecycle::Loading);
+        assert!(staged.capabilities.is_empty());
+    }
+
+    #[test]
+    fn a1_queue_backpressure_and_deadlines_are_explicit_and_bounded() {
+        let mut playback = RoomPlayback::new();
+        playback.install_remote(PlaybackRoute::GenericWeb, |_| CommandOutcome::Accepted);
+        let first = playback
+            .dispatch_with_receipt(PlaybackCommand::Pause)
+            .unwrap()
+            .1
+            .unwrap();
+        for _ in 1..MAX_PENDING_COMMANDS {
+            assert_eq!(
+                playback.dispatch(PlaybackCommand::Play),
+                Ok(CommandOutcome::Accepted)
+            );
+        }
+        assert!(matches!(
+            playback.dispatch(PlaybackCommand::Pause),
+            Err(PlaybackContractError::QueueFull)
+        ));
+        assert_eq!(playback.pending_len(), MAX_PENDING_COMMANDS);
+        let overdue = Instant::now().checked_sub(COMMAND_DEADLINE).unwrap();
+        playback.pending[0].accepted_at = overdue;
+        assert!(!playback.finish_receipt(first, CommandOutcome::Applied));
+        assert_eq!(playback.pending_len(), MAX_PENDING_COMMANDS - 1);
+        assert_eq!(playback.last_outcome(), Some(CommandOutcome::TimedOut));
+        assert_eq!(
+            playback.dispatch(PlaybackCommand::Pause),
+            Ok(CommandOutcome::Accepted)
+        );
+        playback.detach();
+        assert_eq!(playback.pending_len(), 0);
+    }
+
+    #[test]
+    fn a1_deduplication_is_room_scoped_and_bounded_across_adapter_swaps() {
+        let mut playback = RoomPlayback::new();
+        assert!(playback.claim_operation("accepted-host-intent"));
+        playback.stage_route(PlaybackRoute::ManagedChromium);
+        assert!(!playback.claim_operation("accepted-host-intent"));
+        for index in 1..MAX_CANONICAL_OPERATIONS {
+            assert!(playback.claim_operation(&format!("intent-{index}")));
+        }
+        assert!(!playback.claim_operation("accepted-host-intent"));
+        assert!(playback.claim_operation("next-intent"));
+        assert_eq!(
+            playback.canonical_operations.len(),
+            MAX_CANONICAL_OPERATIONS
+        );
+        playback.detach();
+        assert!(playback.claim_operation("next-intent"));
+    }
+
+    #[test]
     fn missing_adapter_reports_unsupported_instead_of_pretending() {
         let mut playback = RoomPlayback::new();
-        playback.set_route_without_adapter(PlaybackRoute::ManagedChromium);
+        playback.stage_route(PlaybackRoute::ManagedChromium);
         assert_eq!(
             playback.dispatch(PlaybackCommand::Play),
             Ok(CommandOutcome::Unsupported)

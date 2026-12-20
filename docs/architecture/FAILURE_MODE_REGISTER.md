@@ -45,6 +45,27 @@ service/policy testing.
 | **A0-23 High · Confirmed staged failure handling, physical storage unavailable test unverified** — incomplete cache/transfer or fallback source | `GuestMediaClaim`, range-server shutdown/Drop, `reconcile_guest_canonical_media` and transfer/cache protect current source and permit explicit sparse-original retry. Host-only authority with exact prepared file/episode remains. | An allocation or partial prefix is not a ready full source; late short read doesn't replace live verified source. On T7 use only owned fixture and a bounded simulated unavailable range; physical SSD removal and long movie sessions remain external. |
 | **A0-24 Low · Confirmed documentation discrepancy** — optional discovery network dependency | The blanket React-no-network note in older architecture docs conflicts with `src/home/tmdbFeed.ts` using the fixed catalogue service allowed by `tauri.conf.json`. This does not grant main WebView player or peer authority. | Document discovery as an explicit narrow external dependency. On normal offline/empty catalogue fixtures preserve local and already-supported source access without promoting metadata to a verified offer. |
 
+## A1 disposition (prompt #10; does not rewrite the original A0 evidence)
+
+- **A0-01:** Removed FIFO guessing and pre-removal; iframe, selected managed
+  and generic results retire the exact generation-stamped receipt. The
+  separately tasked companion still uses its existing document/request fence.
+- **A0-02/19/20:** Fixed the changed selected-adapter mislabel and tightened
+  current room/source/operation check on the documented asynchronous paths.
+  The lifecycle tests are not evidence for every physical provider/runtime race.
+- **A0-04:** Removed the full schedule query from snapshot projection.
+  This is not a completion claim for all nested locks or disk operations.
+- **A0-03/05/22:** Native lock measurements, full integrated-source
+  migration and a room-wide, real-device resource soak still require evidence;
+  retain the existing ability to measure or review the remaining boundaries.
+- **Automatic external opening:** Existing managed host generic creation and
+  the selected guest provider worker may still start a browser. The P08
+  decision requires in-app playback on supported authorized routes and only
+  user-chosen external playback where available. A1 does not resolve that
+  product gap; no success is inferred from a route name or a browser launch.
+
+Detailed scope, checks and limits live in [the A1 report](../A1_REPORT.md).
+
 ## Defensive trust-boundary observations (source only)
 
 | Boundary | Existing defensive organization | Engineering rule to preserve / what A0 did not claim |

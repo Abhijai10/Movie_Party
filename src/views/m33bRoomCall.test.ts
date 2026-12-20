@@ -30,6 +30,10 @@ describe("M33B room-owned call and cinema modes", () => {
       snapshot.screen = screen;
       expect(roomCallScope(snapshot)).toBe(key);
     }
+    snapshot.provider.mode = "GENERIC_LINK";
+    snapshot.provider.providerId = null;
+    snapshot.provider.url = null;
+    expect(roomCallScope(snapshot)).toBe(key);
     snapshot.ghostMode = true;
     expect(roomCallScope(snapshot)).toBe(key);
     snapshot.privacyMode = true;

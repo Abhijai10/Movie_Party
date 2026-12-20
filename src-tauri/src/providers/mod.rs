@@ -13,3 +13,5 @@ pub mod youtube;
 
 pub mod playback;
 pub mod selection;
+
+pub(crate) mod session;

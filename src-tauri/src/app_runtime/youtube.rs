@@ -50,6 +50,8 @@ pub struct EmbedCommand {
     pub target_ms: u64,
     pub generation: u64,
     pub expires_at_ms: u64,
+    #[serde(skip)]
+    pub(super) receipt: Option<crate::playback::runtime::AdapterReceipt>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -125,6 +127,11 @@ impl AppRuntime {
                 .filter(|s| s.provider == "youtube")
                 .ok_or("Choose a YouTube video first")?;
             Self::invalidate_youtube_content(&mut state);
+            state.playback.stage_route(if enabled {
+                crate::playback::runtime::PlaybackRoute::YoutubeEmbed
+            } else {
+                crate::playback::runtime::PlaybackRoute::ManagedChromium
+            });
             state.youtube.enabled = enabled;
             state.youtube.handoff = true;
             state.youtube.chosen = true;
@@ -261,7 +268,6 @@ impl AppRuntime {
         }
         state.youtube.lease = None;
         state.youtube.last_seen = None;
-        state.youtube.command = None;
         Self::invalidate_youtube_content(&mut state);
         state.provider.readiness = crate::providers::sync::ProviderReadiness::Unavailable;
         if !Self::is_host_role(&state) {
@@ -278,8 +284,23 @@ impl AppRuntime {
         target_ms: u64,
         operation_id: Option<String>,
     ) -> bool {
+        self.queue_youtube_command_with_receipt(action, target_ms, operation_id, None)
+    }
+
+    pub(super) fn queue_youtube_command_with_receipt(
+        &self,
+        action: Action,
+        target_ms: u64,
+        operation_id: Option<String>,
+        receipt: Option<crate::playback::runtime::AdapterReceipt>,
+    ) -> bool {
         let mut state = self.lock();
-        if !state.youtube.enabled {
+        if !state.youtube.enabled
+            || receipt.is_some_and(|receipt| {
+                !state.playback.is_pending(receipt)
+                    || state.last_committed_operation_id.as_ref() != operation_id.as_ref()
+            })
+        {
             return false;
         }
         let Some(selection) = Self::selected_provider(&state) else {
@@ -294,6 +315,16 @@ impl AppRuntime {
         {
             return true;
         }
+        if let Some(old) = state
+            .youtube
+            .command
+            .as_ref()
+            .and_then(|command| command.receipt)
+        {
+            state
+                .playback
+                .finish_receipt(old, crate::playback::contract::CommandOutcome::Superseded);
+        }
         state.youtube.serial = state.youtube.serial.saturating_add(1);
         state.youtube.command = Some(EmbedCommand {
             serial: state.youtube.serial,
@@ -302,6 +333,7 @@ impl AppRuntime {
             action,
             target_ms,
             generation: state.session_generation,
+            receipt,
             expires_at_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -313,22 +345,43 @@ impl AppRuntime {
         true
     }
     pub(super) fn check_youtube_health(&self) {
-        let expired = {
-            let state = self.lock();
-            state.youtube.enabled
-                && state
+        let snapshot = {
+            let mut state = self.lock();
+            if !state.youtube.enabled
+                || state
                     .youtube
                     .last_seen
-                    .is_some_and(|t| t.elapsed() > Duration::from_secs(4))
-        };
-        if expired {
-            self.lock().youtube.last_seen = None;
-            self.provider_selection_error(
+                    .is_none_or(|t| t.elapsed() <= Duration::from_secs(4))
+            {
+                return;
+            }
+            state.youtube.last_seen = None;
+            state.playback.cancel_pending();
+            state.youtube.command = None;
+            Self::set_provider_selection_error(
+                &mut state,
                 "The in-app player stopped responding. Retry the player or use managed Chrome."
                     .into(),
             );
-        }
+            snapshot_from_state(&state)
+        };
+        self.inner.emit(snapshot);
     }
+
+    fn embed_event_is_current(
+        state: &AppRuntimeState,
+        lease: &str,
+        seq: u64,
+        context: &SelectionContext,
+    ) -> bool {
+        state.youtube.enabled
+            && !state.youtube.handoff
+            && state.youtube.lease.as_deref() == Some(lease)
+            && state.youtube.seq == seq
+            && Self::selected_provider(state)
+                .is_some_and(|selection| selection.context() == *context)
+    }
+
     pub fn youtube_event(
         &self,
         context: SelectionContext,
@@ -410,10 +463,16 @@ impl AppRuntime {
             evidence: Some(selection.evidence.clone()),
             issue: None,
         };
-        let healthy = self.observe_provider_health(std::slice::from_ref(&tab));
+        let current = |state: &AppRuntimeState| {
+            Self::embed_event_is_current(state, &event.lease, event.seq, &context)
+        };
+        let healthy = self.observe_provider_health_if(std::slice::from_ref(&tab), current);
         if healthy {
-            if Self::is_host_role(&self.lock()) {
-                let mut state = self.lock();
+            let mut state = self.lock();
+            if !current(&state) {
+                return Err("Stale YouTube player event".into());
+            }
+            if Self::is_host_role(&state) {
                 state.provider.readiness = if tab.playback_ready {
                     crate::providers::sync::ProviderReadiness::PlaybackReady
                 } else {
@@ -421,22 +480,36 @@ impl AppRuntime {
                 };
                 state.provider.state=if tab.playback_ready {"PLAYBACK_READY · YouTube video confirmed"}else{"CONTENT_CONFIRMED · Click play on YouTube once to prepare, then pause and mark Ready"}.into();
             } else {
-                self.apply_guest_provider_observation(vec![tab]);
+                drop(state);
+                self.apply_guest_provider_observation_if(vec![tab], current);
             }
         }
         if let (Some(result), Some(command)) = (event.result, command) {
-            if result.serial == command.serial
-                && command.context == selection.context()
-                && command.generation == self.lock().session_generation
-            {
-                self.lock().youtube.command = None;
-                if command.operation_id.is_none()
-                    && (result.outcome != Outcome::Applied || !event.player.paused)
-                {
-                    let mut state = self.lock();
-                    state.error=Some("Movie Party could not confirm a pause in YouTube. Pause the video manually before continuing.".into());
-                    state.provider.readiness = crate::providers::sync::ProviderReadiness::Error;
+            let matched = {
+                let mut state = self.lock();
+                let matched = current(&state)
+                    && result.serial == command.serial
+                    && command.context == selection.context()
+                    && command.generation == state.session_generation
+                    && state.youtube.lease.as_deref() == Some(&event.lease)
+                    && state
+                        .youtube
+                        .command
+                        .as_ref()
+                        .is_some_and(|active| active.serial == command.serial)
+                    && Self::selected_provider(&state).as_ref() == Some(&selection);
+                if matched {
+                    state.youtube.command = None;
+                    if command.operation_id.is_none()
+                        && (result.outcome != Outcome::Applied || !event.player.paused)
+                    {
+                        state.error=Some("Movie Party could not confirm a pause in YouTube. Pause the video manually before continuing.".into());
+                        state.provider.readiness = crate::providers::sync::ProviderReadiness::Error;
+                    }
                 }
+                matched
+            };
+            if matched {
                 if let Some(id) = command.operation_id {
                     let outcome = if result.outcome == Outcome::Applied
                         && !event.player.verifies(command.action, command.target_ms)
@@ -448,6 +521,12 @@ impl AppRuntime {
                     self.complete_provider_report(
                         &selection,
                         command.generation,
+                        command.receipt.map(|adapter| {
+                            super::provider_playback::SelectedPlaybackReceipt {
+                                adapter,
+                                browser_generation: None,
+                            }
+                        }),
                         Report {
                             context: selection.context(),
                             operation_id: id,
@@ -689,6 +768,128 @@ mod tests {
         }
     }
     #[test]
+    fn a1_iframe_observation_settles_only_the_current_committed_ticket() {
+        use crate::playback::{
+            contract::{CommandOutcome, PlaybackCommand},
+            runtime::PlaybackRoute,
+        };
+        let r = host();
+        let attachment = r.youtube_attach().unwrap();
+        r.youtube_event(context(&r), event(&attachment.lease, 1))
+            .unwrap();
+        let first = {
+            let mut state = r.lock();
+            state.last_committed_operation_id = Some("pause-one".into());
+            state
+                .playback
+                .install_remote(PlaybackRoute::YoutubeEmbed, |_| CommandOutcome::Accepted);
+            state
+                .playback
+                .dispatch_with_receipt(PlaybackCommand::Pause)
+                .unwrap()
+                .1
+                .unwrap()
+        };
+        assert!(r.queue_youtube_command_with_receipt(
+            Action::Pause,
+            1_000,
+            Some("pause-one".into()),
+            Some(first)
+        ));
+        let old_serial = r.lock().youtube.command.as_ref().unwrap().serial;
+        let second = {
+            let mut state = r.lock();
+            state.last_committed_operation_id = Some("pause-two".into());
+            state
+                .playback
+                .dispatch_with_receipt(PlaybackCommand::Pause)
+                .unwrap()
+                .1
+                .unwrap()
+        };
+        assert!(r.queue_youtube_command_with_receipt(
+            Action::Pause,
+            1_000,
+            Some("pause-two".into()),
+            Some(second)
+        ));
+        let current_serial = r.lock().youtube.command.as_ref().unwrap().serial;
+        let mut reply = event(&attachment.lease, 2);
+        reply.result = Some(EmbedResult {
+            serial: old_serial,
+            outcome: Outcome::Applied,
+        });
+        r.youtube_event(context(&r), reply).unwrap();
+        {
+            let state = r.lock();
+            assert!(!state.playback.is_pending(first));
+            assert!(state.playback.is_pending(second));
+            assert_eq!(
+                state.youtube.command.as_ref().unwrap().serial,
+                current_serial
+            );
+        }
+        let mut reply = event(&attachment.lease, 3);
+        reply.result = Some(EmbedResult {
+            serial: current_serial,
+            outcome: Outcome::Applied,
+        });
+        r.youtube_event(context(&r), reply).unwrap();
+        let state = r.lock();
+        assert_eq!(state.playback.pending_len(), 0);
+        assert_eq!(state.playback.last_outcome(), Some(CommandOutcome::Applied));
+        assert!(state.youtube.command.is_none());
+    }
+
+    #[test]
+    fn a1_embed_failure_with_a_live_receipt_preserves_selected_room_and_call() {
+        use crate::playback::{
+            contract::{CommandOutcome, PlaybackCommand},
+            runtime::PlaybackRoute,
+        };
+        let r = host();
+        let attached = r.youtube_attach().unwrap();
+        let (generation, ticket) = {
+            let mut state = r.lock();
+            state.call.connected = true;
+            state.call.status = CallRuntimeStatus::Connected;
+            state.last_committed_operation_id = Some("a1-fixture".into());
+            state
+                .playback
+                .install_remote(PlaybackRoute::YoutubeEmbed, |_| CommandOutcome::Accepted);
+            let ticket = state
+                .playback
+                .dispatch_with_receipt(PlaybackCommand::Pause)
+                .unwrap()
+                .1
+                .unwrap();
+            (state.session_generation, ticket)
+        };
+        assert!(r.queue_youtube_command_with_receipt(
+            Action::Pause,
+            1_000,
+            Some("a1-fixture".into()),
+            Some(ticket),
+        ));
+        let mut unavailable = event(&attached.lease, 1);
+        unavailable.error = Some(100);
+        let selected = context(&r);
+        r.youtube_event(selected.clone(), unavailable).unwrap();
+        let state = r.lock();
+        assert_eq!(state.session_generation, generation);
+        assert_eq!(
+            AppRuntime::selected_provider(&state).unwrap().context(),
+            selected
+        );
+        assert!(state.call.connected);
+        assert!(state.youtube.command.is_none());
+        assert_eq!(
+            state.playback.last_outcome(),
+            Some(CommandOutcome::Cancelled)
+        );
+    }
+
+    #[test]
     fn lost_player_heartbeat_invalidates_readiness() {
         let r = host();
         r.youtube_attach().unwrap();
@@ -787,7 +988,9 @@ mod tests {
                 .map_err(|e| e.to_string())?;
             let plan = chrome::build_launch_plan(executable, &profile, provider, url)
                 .map_err(|e| e.to_string())?;
-            chrome::launch_managed_chrome(plan).map_err(|e| e.to_string())
+            chrome::launch_managed_chrome(plan)
+                .map(crate::providers::session::managed)
+                .map_err(|e| e.to_string())
         }));
         // The selected public ID is a test fixture; this checks actual process
         // ownership and handoff, not provider-content playback readiness.

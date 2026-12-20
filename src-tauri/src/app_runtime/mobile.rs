@@ -1981,7 +1981,11 @@ mod tests {
             1_800_000_000_000,
         );
         runtime.lock().local_participant.role = "Guest".to_string();
-        runtime.lock().pending_guest_schedule = Some("sched-g".to_string());
+        runtime.lock().pending_guest_schedule = Some(PendingGuestScheduleSnapshot {
+            schedule_id: "sched-g".into(),
+            media_id: "Dune.mkv".into(),
+            scheduled_start_utc_ms: 1_800_000_000_000,
+        });
 
         let port = start_server(&runtime);
         let (token, _) = pair(port, &runtime, "Guest phone");

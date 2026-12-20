@@ -104,7 +104,9 @@ pub fn run() {
                     find_chrome(&default_chrome_candidates()).map_err(|e| e.to_string())?;
                 let plan = build_launch_plan(executable, &root, provider, url)
                     .map_err(|e| e.to_string())?;
-                launch_managed_chrome(plan).map_err(|e| e.to_string())
+                launch_managed_chrome(plan)
+                    .map(crate::providers::session::managed)
+                    .map_err(|e| e.to_string())
             }));
 
             runtime.check_overdue_schedules();

@@ -182,7 +182,7 @@ impl AppRuntime {
         &self,
         provider: &str,
         operation: impl FnOnce(
-            &mut crate::providers::chrome::ManagedChromeSession,
+            &mut dyn crate::providers::session::ProviderSession,
             u64,
         ) -> Result<T, String>,
     ) -> Result<T, String> {
@@ -205,7 +205,7 @@ impl AppRuntime {
             (session, generation)
         };
         let result = if session.is_alive() {
-            operation(&mut session, generation)
+            operation(session.as_mut(), generation)
         } else {
             Err("The managed browser closed. Reopen it and select your content again.".into())
         };
@@ -311,11 +311,7 @@ impl AppRuntime {
             confirmed.confirm(target, key)?;
             // Drop the runtime lock before activation; it is another CDP trip.
             drop(state);
-            session
-                .connect_target(target)
-                .map_err(|e| e.to_string())?
-                .bring_to_front()
-                .map_err(|e| e.to_string())?;
+            session.focus_content(target).map_err(|e| e.to_string())?;
             let mut state = self.lock();
             if state.chrome_generation != generation {
                 return Err("The browser changed. Refresh the chooser.".into());
@@ -370,26 +366,12 @@ impl AppRuntime {
             return Ok(state.provider_chooser.clone());
         }
         self.with_chooser_session(provider, |session, generation| {
-            let target = session.page_target().map_err(|e| e.to_string())?;
-            let mut page = session.connect_target(&target.id).map_err(|e| e.to_string())?;
-            page.navigate(&url).map_err(|e| e.to_string())?;
-            page.bring_to_front().map_err(|e| e.to_string())?;
-            // A Page.navigate acknowledgement alone is insufficient. Observe
-            // the loaded destination; do not confirm metadata from the old page.
-            let started = std::time::Instant::now();
-            loop {
-                let value = page.evaluate("location.href").map_err(|e| e.to_string())?;
-                let actual = value["result"]["value"].as_str().unwrap_or_default();
-                let matches = if direct {
-                    crate::providers::content::destination(provider, actual).ok().as_deref() == Some(url.as_str())
-                } else { actual == url || actual.strip_suffix('/') == Some(url.as_str()) };
-                if matches { break; }
-                if started.elapsed() >= std::time::Duration::from_secs(5) { return Err("The provider did not open that destination. Check Chrome for a sign-in or navigation error, then retry.".into()); }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
+            session.open_destination(provider, &url, direct)?;
             session.pin_content_target(None);
             let mut state = self.lock();
-            if state.chrome_generation != generation { return Err("The browser changed. Refresh the chooser.".into()); }
+            if state.chrome_generation != generation {
+                return Err("The browser changed. Refresh the chooser.".into());
+            }
             state.provider_chooser = ChooserSnapshot::default();
             state.provider.url = None;
             state.provider.readiness = crate::providers::sync::ProviderReadiness::Navigating;
@@ -500,9 +482,7 @@ impl AppRuntime {
                     .ok_or(failure)?;
                 let identity = tab.identity.as_ref().ok_or(failure)?;
                 let official = url::Url::parse(&identity.allowed_url).map_err(|_| failure)?;
-                let mut page = session
-                    .connect_target(&tab.target_id)
-                    .map_err(|_| failure)?;
+                let mut page = session.legacy_target(&tab.target_id).map_err(|_| failure)?;
                 let expression = super::provider_chooser::setup_action_expression(
                     tab, &official, action, position,
                 )

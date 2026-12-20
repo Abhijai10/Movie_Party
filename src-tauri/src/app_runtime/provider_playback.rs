@@ -4,6 +4,17 @@ use crate::providers::{
     selection::ProviderSelection,
 };
 
+use crate::playback::{
+    contract::{CommandOutcome, PlaybackCommand},
+    runtime::{AdapterReceipt, PlaybackRoute},
+};
+
+#[derive(Clone, Copy)]
+pub(super) struct SelectedPlaybackReceipt {
+    pub adapter: AdapterReceipt,
+    pub browser_generation: Option<u64>,
+}
+
 /// M3C: a provider position jump larger than this in one poll is an
 /// advertisement, a page restart or a different video — not drift. The policy
 /// is reset and no correction is commanded while it settles.
@@ -119,7 +130,7 @@ impl AppRuntime {
         };
         let result = tokio::task::spawn_blocking(move || {
             let paused = (|| {
-                let mut page = session.connect_page()?;
+                let mut page = session.legacy_page()?;
                 let command =
                     crate::providers::generic::GenericProviderAdapter.pause(page.next_command_id());
                 page.execute(&command)
@@ -141,7 +152,18 @@ impl AppRuntime {
         &self,
         tabs: &[crate::providers::content::ContentTab],
     ) -> bool {
+        self.observe_provider_health_if(tabs, |_| true)
+    }
+
+    pub(super) fn observe_provider_health_if(
+        &self,
+        tabs: &[crate::providers::content::ContentTab],
+        current: impl FnOnce(&AppRuntimeState) -> bool,
+    ) -> bool {
         let mut state = self.lock();
+        if !current(&state) {
+            return false;
+        }
         let Some(selection) = Self::selected_provider(&state) else {
             return true;
         };
@@ -459,17 +481,72 @@ impl AppRuntime {
         }
     }
 
-    pub(super) fn dispatch_selected_provider(&self, kind: &str, target: u64) {
+    pub(super) fn dispatch_selected_provider(&self, kind: &str, target: u64, operation_id: &str) {
         let Some(action) = Action::from_commit(kind) else {
             return;
         };
-        let (selection, id, generation, chrome_generation, deadline, companion) = {
-            let state = self.lock();
+        let (selection, id, generation, chrome_generation, deadline, companion, youtube, receipt) = {
+            let mut state = self.lock();
+            if state.provider.manual_sync {
+                return;
+            }
             let Some(selection) = Self::selected_provider(&state) else {
                 return;
             };
-            let Some(id) = state.last_committed_operation_id.clone() else {
+            if state.last_committed_operation_id.as_deref() != Some(operation_id)
+                || !state.playback.claim_operation(operation_id)
+            {
                 return;
+            }
+            let id = operation_id.to_owned();
+            let youtube = selection.provider == "youtube" && state.youtube.enabled;
+            let companion = (!youtube)
+                .then(|| state.provider_companion_route)
+                .flatten()
+                .map(|_| {
+                    state
+                        .provider_chooser
+                        .selected
+                        .as_ref()
+                        .map(|tab| tab.selection_key())
+                });
+            let receipt = if companion.is_some() {
+                None // That path already owns its adapter receipt and observed ack.
+            } else {
+                let route = if youtube {
+                    PlaybackRoute::YoutubeEmbed
+                } else {
+                    PlaybackRoute::ManagedChromium
+                };
+                let command = match action {
+                    Action::Play => PlaybackCommand::Play,
+                    Action::Pause => PlaybackCommand::Pause,
+                    Action::Seek => PlaybackCommand::Seek {
+                        position_ms: target,
+                    },
+                };
+                // Register one real outstanding command before touching the transport.
+                state
+                    .playback
+                    .install_remote(route, |_| CommandOutcome::Accepted);
+                match state.playback.dispatch_with_receipt(command) {
+                    Ok((CommandOutcome::Accepted, Some(adapter))) => {
+                        Some(SelectedPlaybackReceipt {
+                            adapter,
+                            browser_generation: (!youtube).then_some(state.chrome_generation),
+                        })
+                    }
+                    _ => {
+                        Self::set_player_error(
+                            &mut state,
+                            "Movie Party could not queue the provider command.".into(),
+                        );
+                        let snapshot = snapshot_from_state(&state);
+                        drop(state);
+                        self.inner.emit(snapshot);
+                        return;
+                    }
+                }
             };
             (
                 selection,
@@ -486,31 +563,40 @@ impl AppRuntime {
                         },
                     )
                 }),
-                state.provider_companion_route.map(|_| {
-                    state
-                        .provider_chooser
-                        .selected
-                        .as_ref()
-                        .map(|tab| tab.selection_key())
-                }),
+                companion,
+                youtube,
+                receipt,
             )
         };
-        if self.lock().youtube.enabled {
-            if action == Action::Play && !play_deadline_valid(deadline, Instant::now()) {
-                let _ = self.complete_provider_report(
-                    &selection,
-                    generation,
-                    Report {
-                        context: selection.context(),
-                        operation_id: id,
-                        action,
-                        outcome: Outcome::TimedOut,
-                        position_ms: target,
-                    },
-                );
-            } else {
-                self.queue_youtube_command(action, target, Some(id));
-            }
+        if youtube {
+            let Some(receipt) = receipt else {
+                return;
+            };
+            let outcome =
+                if action == Action::Play && !play_deadline_valid(deadline, Instant::now()) {
+                    Outcome::TimedOut
+                } else if self.queue_youtube_command_with_receipt(
+                    action,
+                    target,
+                    Some(id.clone()),
+                    Some(receipt.adapter),
+                ) {
+                    return;
+                } else {
+                    Outcome::Rejected
+                };
+            let _ = self.complete_provider_report(
+                &selection,
+                generation,
+                Some(receipt),
+                Report {
+                    context: selection.context(),
+                    operation_id: id,
+                    action,
+                    outcome,
+                    position_ms: target,
+                },
+            );
             return;
         }
         if let Some(document_key) = companion {
@@ -606,6 +692,7 @@ impl AppRuntime {
                 let _ = current.complete_provider_report(
                     &selection,
                     generation,
+                    None,
                     Report {
                         context: selection.context(),
                         operation_id: id,
@@ -617,6 +704,9 @@ impl AppRuntime {
             });
             return;
         }
+        let Some(receipt) = receipt else {
+            return;
+        };
         let runtime = self.clone();
         tauri::async_runtime::spawn_blocking(move || {
             // Other observers may temporarily own Chrome. Wait boundedly rather
@@ -624,9 +714,11 @@ impl AppRuntime {
             let start = Instant::now();
             let session = loop {
                 let mut state = runtime.lock();
-                if state.session_generation != generation
-                    || Self::selected_provider(&state).as_ref() != Some(&selection)
+                if !Self::selected_playback_is_current(&state, &selection, &id, generation, receipt)
                 {
+                    state
+                        .playback
+                        .finish_receipt(receipt.adapter, CommandOutcome::Superseded);
                     return;
                 }
                 if let Some(session) = state.chrome_session.take() {
@@ -640,16 +732,16 @@ impl AppRuntime {
             };
             let (outcome, position) = if let Some(session) = session {
                 let result = (|| {
-                    let mut page = session.connect_page().map_err(|_| Outcome::Rejected)?;
+                    let mut page = session.legacy_page().map_err(|_| Outcome::Rejected)?;
                     let before = observe_selected(&mut page, &selection)?;
                     if action == Action::Play && !play_deadline_valid(deadline, Instant::now()) {
                         return Err(Outcome::TimedOut);
                     }
                     {
                         let state = runtime.lock();
-                        if state.session_generation != generation
-                            || Self::selected_provider(&state).as_ref() != Some(&selection)
-                        {
+                        if !Self::selected_playback_is_current(
+                            &state, &selection, &id, generation, receipt,
+                        ) {
                             return Err(Outcome::Rejected);
                         }
                     }
@@ -700,14 +792,31 @@ impl AppRuntime {
                 outcome,
                 position_ms: position,
             };
-            let _ = runtime.complete_provider_report(&selection, generation, report);
+            let _ = runtime.complete_provider_report(&selection, generation, Some(receipt), report);
         });
+    }
+
+    fn selected_playback_is_current(
+        state: &AppRuntimeState,
+        selection: &ProviderSelection,
+        operation: &str,
+        room_generation: u64,
+        receipt: SelectedPlaybackReceipt,
+    ) -> bool {
+        state.session_generation == room_generation
+            && Self::selected_provider(state).as_ref() == Some(selection)
+            && state.last_committed_operation_id.as_deref() == Some(operation)
+            && receipt
+                .browser_generation
+                .is_none_or(|id| id == state.chrome_generation)
+            && state.playback.is_pending(receipt.adapter)
     }
 
     pub(super) fn complete_provider_report(
         &self,
         selection: &ProviderSelection,
         generation: u64,
+        receipt: Option<SelectedPlaybackReceipt>,
         report: Report,
     ) -> Result<AppSnapshot, String> {
         let mut state = self.lock();
@@ -715,19 +824,33 @@ impl AppRuntime {
             || state.session_generation != generation
             || Self::selected_provider(&state).as_ref() != Some(selection)
             || state.last_committed_operation_id.as_deref() != Some(&report.operation_id)
+            || receipt.is_some_and(|receipt| {
+                !Self::selected_playback_is_current(
+                    &state,
+                    selection,
+                    &report.operation_id,
+                    generation,
+                    receipt,
+                )
+            })
         {
+            if let Some(receipt) = receipt {
+                state
+                    .playback
+                    .finish_receipt(receipt.adapter, CommandOutcome::Superseded);
+            }
             return Err("Stale provider operation result".into());
         }
         let outcome = report.outcome;
-        // M3B: the provider/YouTube report is also the authoritative answer of
-        // the canonical command the playback session issued, so it settles that
-        // command in the same state model.
-        if state.provider_companion_route.is_none() {
-            state.playback.finish_next(match outcome {
-                Outcome::Applied => crate::playback::contract::CommandOutcome::Applied,
-                Outcome::TimedOut => crate::playback::contract::CommandOutcome::TimedOut,
-                _ => crate::playback::contract::CommandOutcome::Rejected,
-            });
+        if let Some(receipt) = receipt {
+            let outcome = match outcome {
+                Outcome::Applied => CommandOutcome::Applied,
+                Outcome::TimedOut => CommandOutcome::TimedOut,
+                _ => CommandOutcome::Rejected,
+            };
+            if !state.playback.finish_receipt(receipt.adapter, outcome) {
+                return Err("Provider command no longer awaits a result".into());
+            }
         }
         crate::providers::playback::diagnostic(report.action, outcome, selection.content_revision);
         if Self::is_host_role(&state) {
@@ -937,7 +1060,7 @@ impl AppRuntime {
         };
         let result: Result<(), &str> = (|| {
             let mut page = session
-                .connect_page()
+                .legacy_page()
                 .map_err(|_| "Open the selected provider title in Chrome.")?;
             let id = page.next_command_id();
             page.execute(&crate::providers::chrome::CdpCommand {
@@ -1006,70 +1129,88 @@ impl AppRuntime {
     /// player, or one decisively ahead of the rest). Two plausible players leave
     /// the room in `AMBIGUOUS` until the user picks — the adapter never guesses.
     pub fn discover_generic_media(&self) -> AppSnapshot {
-        {
+        self.discover_generic_media_from(None)
+    }
+
+    pub(super) fn discover_generic_media_from(
+        &self,
+        expected: Option<&ProviderActionOrigin>,
+    ) -> AppSnapshot {
+        let origin = {
             let mut state = self.lock();
-            if state.provider.mode != "GENERIC_LINK" {
+            if state.provider.mode != "GENERIC_LINK"
+                || expected.is_some_and(|origin| !origin.owns(&state))
+            {
                 return snapshot_from_state(&state);
             }
             state.generic_media.phase = GenericMediaPhase::Searching;
             state.generic_media.message = None;
-        }
-
-        let response = match self.with_generic_page(|page| {
+            ProviderActionOrigin::capture(&state)
+        };
+        let response = self.with_generic_page_from(Some(&origin), |page| {
             let command = crate::providers::sync::generic_discovery_command(page.next_command_id());
             page.execute(&command)
-        }) {
-            Ok(response) => response,
-            Err(error) => {
-                let mut state = self.lock();
-                state.generic_media.phase = GenericMediaPhase::Unavailable;
-                state.generic_media.message = Some(format!("Could not inspect the page: {error}"));
-                state.generic_media.candidates.clear();
-                state.generic_media.selected = None;
-                state.generic_media.capabilities = None;
+        });
+        let (outcome, next_origin, previous_token) = {
+            let mut state = self.lock();
+            if !origin.owns(&state) {
                 return snapshot_from_state(&state);
             }
-        };
-
-        let Some(discovery) =
-            crate::providers::generic::parse_discovery(&response["result"]["value"])
-        else {
-            let mut state = self.lock();
-            state.generic_media.phase = GenericMediaPhase::Unavailable;
-            state.generic_media.message =
-                Some("The page did not answer the media check.".to_string());
-            return snapshot_from_state(&state);
-        };
-
-        let previous_token = self.lock().generic_media.selected.clone();
-        let outcome = {
-            let mut state = self.lock();
-            state.generic_media.apply_discovery(discovery)
+            let response = match response {
+                Ok(response) => response,
+                Err(error) => {
+                    state.generic_media.phase = GenericMediaPhase::Unavailable;
+                    state.generic_media.message =
+                        Some(format!("Could not inspect the page: {error}"));
+                    state.generic_media.candidates.clear();
+                    state.generic_media.selected = None;
+                    state.generic_media.capabilities = None;
+                    return snapshot_from_state(&state);
+                }
+            };
+            let Some(discovery) =
+                crate::providers::generic::parse_discovery(&response["result"]["value"])
+            else {
+                state.generic_media.phase = GenericMediaPhase::Unavailable;
+                state.generic_media.message =
+                    Some("The page did not answer the media check.".to_string());
+                return snapshot_from_state(&state);
+            };
+            let previous_token = state.generic_media.selected.clone();
+            let outcome = state.generic_media.apply_discovery(discovery);
+            (
+                outcome,
+                ProviderActionOrigin::capture(&state),
+                previous_token,
+            )
         };
 
         if let DiscoveryOutcome::Selected { candidate } = outcome {
-            match self.probe_generic_capabilities(&candidate.token) {
-                Some(capabilities) => {
-                    let mut state = self.lock();
-                    Self::apply_generic_selection(&mut state, candidate, capabilities);
-                }
-                None => {
-                    let mut state = self.lock();
-                    state.generic_media.phase = GenericMediaPhase::Unavailable;
-                    state.generic_media.message = Some(
-                        "The selected player did not answer the capability check.".to_string(),
-                    );
-                    state.generic_media.candidates = vec![candidate];
-                    state.generic_media.selected = None;
-                    state.generic_media.capabilities = None;
-                    state.provider.readiness = crate::providers::sync::ProviderReadiness::Ready;
-                }
+            let capabilities =
+                self.probe_generic_capabilities_from(&candidate.token, Some(&next_origin));
+            let mut state = self.lock();
+            if !next_origin.owns(&state) {
+                return snapshot_from_state(&state);
+            }
+            if let Some(capabilities) = capabilities {
+                Self::apply_generic_selection(&mut state, candidate, capabilities);
+            } else {
+                state.generic_media.phase = GenericMediaPhase::Unavailable;
+                state.generic_media.message =
+                    Some("The selected player did not answer the capability check.".to_string());
+                state.generic_media.candidates = vec![candidate];
+                state.generic_media.selected = None;
+                state.generic_media.capabilities = None;
+                state.provider.readiness = crate::providers::sync::ProviderReadiness::Ready;
             }
         }
 
-        let replaced = previous_token.is_some()
-            && previous_token != self.lock().generic_media.selected
-            && !Self::is_host_role(&self.lock());
+        let replaced = {
+            let state = self.lock();
+            previous_token.is_some()
+                && previous_token != state.generic_media.selected
+                && !Self::is_host_role(&state)
+        };
         if replaced {
             self.guest_source_changed();
         }
@@ -1416,8 +1557,16 @@ impl AppRuntime {
     }
 
     fn probe_generic_capabilities(&self, token: &str) -> Option<MediaCapabilities> {
+        self.probe_generic_capabilities_from(token, None)
+    }
+
+    fn probe_generic_capabilities_from(
+        &self,
+        token: &str,
+        expected: Option<&ProviderActionOrigin>,
+    ) -> Option<MediaCapabilities> {
         let response = self
-            .with_generic_page(|page| {
+            .with_generic_page_from(expected, |page| {
                 let command = crate::providers::sync::generic_capability_command(
                     page.next_command_id(),
                     token,
@@ -1437,31 +1586,52 @@ impl AppRuntime {
             &mut crate::providers::chrome::CdpPageSession,
         ) -> Result<T, crate::providers::chrome::ManagedChromeError>,
     ) -> Result<T, String> {
-        let (session, generation) = {
-            let mut state = self.lock();
-            (state.chrome_session.take(), state.chrome_generation)
-        };
-        let Some(mut session) = session else {
-            return Err("the managed browser is not open".to_string());
-        };
+        self.with_generic_page_from(None, work)
+    }
 
+    fn with_generic_page_from<T>(
+        &self,
+        expected: Option<&ProviderActionOrigin>,
+        work: impl FnOnce(
+            &mut crate::providers::chrome::CdpPageSession,
+        ) -> Result<T, crate::providers::chrome::ManagedChromeError>,
+    ) -> Result<T, String> {
+        let (mut session, origin) = {
+            let mut state = self.lock();
+            if expected.is_some_and(|origin| !origin.owns(&state)) {
+                return Err("The browser source changed.".into());
+            }
+            let origin = ProviderActionOrigin::capture(&state);
+            (
+                state
+                    .chrome_session
+                    .take()
+                    .ok_or("the managed browser is not open")?,
+                origin,
+            )
+        };
         let result = if session.is_alive() {
             session
-                .connect_page()
+                .legacy_page()
                 .map_err(|error| error.to_string())
                 .and_then(|mut page| work(&mut page).map_err(|error| error.to_string()))
         } else {
             Err("the managed browser is not running".to_string())
         };
-
-        {
+        let mut stale = Some(session);
+        let current = {
             let mut state = self.lock();
-            if state.chrome_generation == generation && state.chrome_session.is_none() {
-                state.chrome_session = Some(session);
+            if chrome_session_may_be_reinserted(&state, origin.browser_generation) {
+                state.chrome_session = stale.take();
             }
+            origin.owns(&state)
+        };
+        drop(stale);
+        if current {
+            result
+        } else {
+            Err("The browser source changed.".into())
         }
-
-        result
     }
 }
 
@@ -2015,11 +2185,24 @@ mod tests {
         let runtime = host();
         begin(&runtime, Action::Play);
         runtime.lock().pending_operation_id = Some("pending".into());
-        let generation = runtime.lock().session_generation;
+        let (room_generation, playback_epoch) = {
+            let state = runtime.lock();
+            (state.session_generation, state.playback_intent_epoch)
+        };
         assert!(!runtime.observe_provider_health(&[tab(&runtime, false, false)]));
         assert_eq!(runtime.snapshot().room.state, "BUFFERING");
         assert!(runtime.lock().pending_operation_id.is_none());
-        assert_ne!(runtime.lock().session_generation, generation);
+        {
+            let state = runtime.lock();
+            assert_eq!(
+                state.session_generation, room_generation,
+                "the room and call keep ownership"
+            );
+            assert_ne!(
+                state.playback_intent_epoch, playback_epoch,
+                "stale playback loses ownership"
+            );
+        }
         assert!(!runtime.observe_provider_health(&[tab(&runtime, true, true)]));
         assert_eq!(runtime.snapshot().room.state, "ENDED");
         assert!(!runtime.snapshot().sync.strict_sync_paused);

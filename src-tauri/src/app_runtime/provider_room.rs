@@ -4,7 +4,7 @@ use crate::providers::{
     selection::{ContentLoadingState, ProviderRoomDescriptor, ProviderSelection},
 };
 
-pub type RoomBrowserLauncher = dyn Fn(&str, &str) -> Result<crate::providers::chrome::ManagedChromeSession, String>
+pub(crate) type RoomBrowserLauncher = dyn Fn(&str, &str) -> Result<crate::providers::session::OwnedProviderSession, String>
     + Send
     + Sync;
 
@@ -33,7 +33,7 @@ impl AppRuntime {
                 .guest_is_abandoned()
     }
 
-    pub fn set_room_browser_launcher(&self, launcher: Arc<RoomBrowserLauncher>) {
+    pub(crate) fn set_room_browser_launcher(&self, launcher: Arc<RoomBrowserLauncher>) {
         *self
             .inner
             .room_browser_launcher
@@ -162,6 +162,14 @@ impl AppRuntime {
                 state.provider_open_attempt = None;
                 state.provider_open_started = Some(Instant::now());
                 Self::invalidate_provider_content(&mut state);
+                let route = if state.provider.provider_id.as_deref() == Some("youtube")
+                    && state.youtube.enabled
+                {
+                    crate::playback::runtime::PlaybackRoute::YoutubeEmbed
+                } else {
+                    crate::playback::runtime::PlaybackRoute::ManagedChromium
+                };
+                state.playback.stage_route(route);
                 if let Some(task) = state.player_event_task.take() {
                     task.abort();
                 }
@@ -195,6 +203,7 @@ impl AppRuntime {
 
     pub(super) fn invalidate_provider_content(state: &mut AppRuntimeState) {
         state.provider_verifying = None;
+        state.playback.cancel_pending();
         state.youtube.command = None;
         state.provider_prepare_started = None;
         if let Some(op) = state
@@ -209,8 +218,10 @@ impl AppRuntime {
                 op.phase = crate::providers::playback::Phase::Failed;
             }
         }
-        // Cancel scheduled operations without invalidating this live browser.
-        state.session_generation = state.session_generation.wrapping_add(1);
+        // A player failure or title change invalidates playback, not the
+        // room, chat, call, or still-owned browser process.
+        state.playback_intent_epoch = state.playback_intent_epoch.wrapping_add(1);
+        state.last_committed_operation_id = None;
         state.pending_operation_id = None;
         state.pending_operation_kind = None;
         state.commit_scheduled_for = None;
@@ -288,6 +299,14 @@ impl AppRuntime {
             }
             state.provider_gesture_required = false;
             Self::invalidate_provider_content(&mut state);
+            let route = if selection.provider == "youtube" && state.youtube.enabled {
+                crate::playback::runtime::PlaybackRoute::YoutubeEmbed
+            } else if let Some(choice) = state.provider_companion_route {
+                choice.companion_playback_route()
+            } else {
+                crate::playback::runtime::PlaybackRoute::ManagedChromium
+            };
+            state.playback.stage_route(route);
             state
                 .sync_coordinator
                 .lock()
@@ -488,7 +507,11 @@ impl AppRuntime {
 
     pub(super) fn provider_selection_error(&self, error: String) {
         let mut state = self.lock();
-        if Self::is_host_role(&state) {
+        Self::set_provider_selection_error(&mut state, error);
+    }
+
+    pub(super) fn set_provider_selection_error(state: &mut AppRuntimeState, error: String) {
+        if Self::is_host_role(state) {
             if state
                 .provider_room
                 .lock()
@@ -502,7 +525,7 @@ impl AppRuntime {
             let first_failure =
                 state.provider.readiness != crate::providers::sync::ProviderReadiness::Error;
             if first_failure {
-                Self::invalidate_provider_content(&mut state);
+                Self::invalidate_provider_content(state);
             }
             state.provider.readiness = crate::providers::sync::ProviderReadiness::Error;
             state.provider.state =
@@ -521,7 +544,7 @@ impl AppRuntime {
             if first_failure {
                 let position_ms = state.sync.position_ms;
                 Self::send_host_event(
-                    &mut state,
+                    state,
                     QuicServerEvent::BufferLow {
                         position_ms,
                         buffer_ahead_ms: 0,
@@ -534,7 +557,7 @@ impl AppRuntime {
             return;
         }
         if state.guest_provider.state != ContentLoadingState::Error {
-            Self::invalidate_provider_content(&mut state);
+            Self::invalidate_provider_content(state);
         }
         let _ = state
             .guest_provider
@@ -574,7 +597,7 @@ impl AppRuntime {
                 state.provider_open_started = None;
                 state
                     .playback
-                    .set_route_without_adapter(choice.companion_playback_route());
+                    .stage_route(choice.companion_playback_route());
                 return;
             }
             state.provider_companion_route = None;
@@ -876,7 +899,7 @@ impl AppRuntime {
                 let paused = tokio::task::spawn_blocking(move || {
                     let mut failure = None;
                     for target in pause_targets {
-                        let result = browser.connect_target(&target).and_then(|mut page| {
+                        let result = browser.legacy_target(&target).and_then(|mut page| {
                             let command = crate::providers::sync::command_for_action(
                                 provider,
                                 page.next_command_id(),
@@ -914,7 +937,7 @@ impl AppRuntime {
 
     pub(super) fn restore_room_browser(
         &self,
-        session: Option<crate::providers::chrome::ManagedChromeSession>,
+        session: Option<crate::providers::session::OwnedProviderSession>,
         generation: u64,
     ) {
         let mut stale = session;
@@ -931,7 +954,18 @@ impl AppRuntime {
         &self,
         tabs: Vec<ContentTab>,
     ) -> Option<ContentTab> {
+        self.apply_guest_provider_observation_if(tabs, |_| true)
+    }
+
+    pub(super) fn apply_guest_provider_observation_if(
+        &self,
+        tabs: Vec<ContentTab>,
+        current: impl FnOnce(&AppRuntimeState) -> bool,
+    ) -> Option<ContentTab> {
         let mut state = self.lock();
+        if !current(&state) {
+            return None;
+        }
         let selection = state.guest_provider.selection()?.clone();
         let was_ready = state.guest_provider.state == ContentLoadingState::PlaybackReady;
         let matching: Vec<_> = tabs
@@ -1213,7 +1247,10 @@ mod tests {
         assert!(!AppRuntime::local_media_genuinely_ready(&runtime.lock()));
         runtime.apply_guest_provider_observation(vec![x.clone()]);
         assert!(AppRuntime::local_media_genuinely_ready(&runtime.lock()));
-        let generation = runtime.lock().session_generation;
+        let (room_generation, playback_epoch) = {
+            let state = runtime.lock();
+            (state.session_generation, state.playback_intent_epoch)
+        };
         runtime.lock().pending_operation_id = Some("scheduled-provider-play".into());
         let mut buffered = x;
         buffered.playback_ready = false;
@@ -1221,13 +1258,36 @@ mod tests {
         assert!(!AppRuntime::local_media_genuinely_ready(&runtime.lock()));
         assert!(!runtime.snapshot().participants[0].media_ready);
         assert!(runtime.lock().pending_operation_id.is_none());
-        assert_ne!(runtime.lock().session_generation, generation);
+        {
+            let state = runtime.lock();
+            assert_eq!(
+                state.session_generation, room_generation,
+                "the room and call keep ownership"
+            );
+            assert_ne!(
+                state.playback_intent_epoch, playback_epoch,
+                "stale playback loses ownership"
+            );
+        }
         runtime.apply_guest_provider_observation(vec![tab("abcdefghijk")]);
-        let generation = runtime.lock().session_generation;
+        let (room_generation, playback_epoch) = {
+            let state = runtime.lock();
+            (state.session_generation, state.playback_intent_epoch)
+        };
         runtime.lock().pending_operation_id = Some("scheduled-before-timeout".into());
         runtime.provider_selection_error("Host selection request timed out".into());
         assert!(runtime.lock().pending_operation_id.is_none());
-        assert_ne!(runtime.lock().session_generation, generation);
+        {
+            let state = runtime.lock();
+            assert_eq!(
+                state.session_generation, room_generation,
+                "the room and call keep ownership"
+            );
+            assert_ne!(
+                state.playback_intent_epoch, playback_epoch,
+                "stale playback loses ownership"
+            );
+        }
     }
     #[test]
     fn stale_selection_preserves_newer_verified_runtime_state() {

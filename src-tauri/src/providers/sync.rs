@@ -270,6 +270,7 @@ pub enum ProviderRuntimeError {
     MediaNotDetected,
     PlayerCommandRejected,
     ProviderPageClosed,
+    CommandTimedOut,
     /// M5B: the provider page is playing content the room never agreed on —
     /// an auto-play "next episode", a participant browsing elsewhere, or a
     /// redirect away from the confirmed title. Never silently resynced.
@@ -813,6 +814,10 @@ pub fn provider_runtime_error_response(error: ProviderRuntimeError) -> (&'static
         ProviderRuntimeError::ProviderPageClosed => (
             "MP-PROVIDER-003 the provider browser is closed",
             "Provider browser closed".to_string(),
+        ),
+        ProviderRuntimeError::CommandTimedOut => (
+            "MP-PROVIDER-003 the provider command timed out",
+            "The player did not answer in time. Check playback and retry.".into(),
         ),
         ProviderRuntimeError::ContentReplaced => (
             "MP-PROVIDER-008 the provider is now playing different content",
