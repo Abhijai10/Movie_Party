@@ -183,3 +183,11 @@ provider routes; earlier measurements remain historical.
 | Explicit default-browser/website opening | Manual only. No automatic browser, transfer or synchronized video acknowledgment, and room chat/call retained. | Physical owner-operated device and site only if permitted. |
 | Existing Chrome/Edge companion | Protocol, tab selection and real local coordinator path validated in fixtures; no verified P3 YouTube player ID in current reports. | Do not advertise synchronized P3 browser playback from this evidence. |
 | Safari companion | Not built; SDK source/dry-run and synthetic Safari route verified separately; no physical verification. | Full Xcode converter/signing, actual Safari pairing and separately authorized player check. |
+
+### M32B amendment — catalogue and Continue Watching
+
+| Component | Local scope verified | Outside this checkpoint |
+|---|---|---|
+| TMDB metadata | Movie/series identities, exact episode response, regional movie/series/season offers, attribution and no generated deep links. Synthetic public catalogue data only. | Live authorized TMDB account, current regional availability per service and per-episode entitlement. |
+| Local/Direct/Public YouTube continuation | Manifest-rechecked local history, fresh authorized direct URL, exact public video recheck without synthetic seek. | Installed and cross-device playback acceptance. |
+| Website/legacy provider continuation | Manual room or explicit saved official title, never guessed playback or a verified connected account. | Browser/device/provider acceptance, actual authorization or watch-position restore. |

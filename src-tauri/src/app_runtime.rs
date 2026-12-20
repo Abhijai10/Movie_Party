@@ -4125,6 +4125,14 @@ impl AppRuntime {
             .as_ref()
             .map(|path| build_manifest(path).map_err(|error| error.to_string()))
             .transpose()?;
+        if let SupplementalRoomSource::LocalResume(expected) = &supplemental {
+            if manifest
+                .as_ref()
+                .is_none_or(|current| &current.media_id != expected)
+            {
+                return Err("This file no longer matches the saved movie. Choose it as a new source to start over.".into());
+            }
+        }
         // Lifecycle hygiene: a duplicate create call (double-tap, stale UI)
         // must never leave the previous host server running. Abort any
         // existing server and guest client before starting a fresh session.

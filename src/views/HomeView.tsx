@@ -84,13 +84,26 @@ export function resumeBlockedCopy(blocked: ResumeView["blocked"]): string {
     case "mediaMissing":
       return "The file for this movie is no longer on this device.";
     case "privateLink":
-      return "This link needed a sign-in, so it can't be reopened automatically.";
+      return "This website address wasn't kept. Open it yourself in your browser.";
     case "unknownSource":
       return "Movie Party can no longer tell where this movie came from.";
     case "finished":
       return "This movie was watched to the end.";
     default:
       return "This movie can't be reopened here.";
+  }
+}
+
+export function resumeActionCopy(kind: ResumeView["sourceKind"]): { detail: string; action: string } {
+  switch (kind) {
+    case "localFile": return { detail: "Local file · Continue at the saved position", action: "Continue" };
+    case "directVideo": return { detail: "Direct video · Check a fresh link for the same video", action: "Check link" };
+    case "youtube": return { detail: "Public YouTube · Recheck the saved video in Cinema", action: "Check saved video" };
+    case "website":
+    case "link": return { detail: "Website · Use your own player controls", action: "Open website room" };
+    case "provider":
+    case "companion": return { detail: "Streaming service · Open the saved title separately", action: "Review saved title" };
+    default: return { detail: "Source unavailable", action: "Review" };
   }
 }
 
@@ -365,7 +378,7 @@ export function HomeView({
                     <div className="mt-1.5 flex items-end justify-between gap-4">
                       <p className="text-xs mp-text-muted">
                         {candidate.canResume
-                          ? `Resume where the party stopped${
+                          ? `${resumeActionCopy(candidate.sourceKind).detail}${
                               candidate.participants.length > 0
                                 ? ` · ${candidate.participants.join(", ")}`
                                 : ""
@@ -395,7 +408,7 @@ export function HomeView({
                             className="rounded-lg border mp-border-border mp-bg-wash hover:mp-bg-hover px-4 py-1.5 text-xs tracking-wider uppercase mp-text-fg transition disabled:opacity-50 disabled:cursor-wait"
                             data-testid={`resume-continue-${candidate.sessionId}`}
                           >
-                            {resumingSessionId === candidate.sessionId ? "Opening…" : "Continue"}
+                            {resumingSessionId === candidate.sessionId ? "Opening…" : resumeActionCopy(candidate.sourceKind).action}
                           </button>
                         ) : null}
                       </div>

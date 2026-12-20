@@ -17,7 +17,7 @@ describe("P1 direct video UI wiring", () => {
   it("uses a new locally typed link for a saved video rather than retaining or automatically opening a URL", () => {
     const shell = view("../components/AppShell.tsx");
     const create = view("./CreatePartyView.tsx");
-    expect(shell).toContain('setDirectResumeId(candidate.sourceKind === "directVideo" ? candidate.sessionId : null)');
+    expect(shell).toContain('setDirectResumeId(candidate.sessionId)');
     expect(shell).toContain('setCreateSourceDefault("link")');
     expect(create).toContain("Paste a fresh link for the same video.");
   });

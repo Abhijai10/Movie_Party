@@ -38,6 +38,9 @@ pub(crate) enum PartyCreationRequest {
         media_path: String,
         start_position_ms: Option<u64>,
     },
+    LocalResume {
+        session_id: String,
+    },
     Provider {
         provider_id: String,
         url: String,
@@ -100,6 +103,27 @@ impl AppRuntime {
             Some(attempt),
             None,
             SupplementalRoomSource::None,
+        )
+        .await
+    }
+
+    pub(crate) async fn create_owned_local_resume(
+        &self,
+        attempt: &OwnedPartyCreation,
+        session_id: &str,
+    ) -> Result<AppSnapshot, String> {
+        let (path, expected, position) = self.local_resume_candidate(session_id)?;
+        self.create_local_party_checked(
+            Some(path),
+            false,
+            Some(position),
+            None,
+            Some(attempt),
+            None,
+            expected.map_or(
+                SupplementalRoomSource::None,
+                SupplementalRoomSource::LocalResume,
+            ),
         )
         .await
     }

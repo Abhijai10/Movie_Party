@@ -58,6 +58,7 @@ pub struct ProviderCapability {
     pub display_name: String,
     pub support_level: String,
     pub title_resolution: String,
+    pub connection_state: &'static str,
     pub playback_method: &'static str,
     pub sync_available: bool,
     pub shared_available: bool,
@@ -383,6 +384,9 @@ pub fn provider_capabilities() -> Vec<ProviderCapability> {
         display_name: display_name.to_string(),
         support_level: if provider == ProviderId::YouTube { "PARTIAL" } else { "UNAVAILABLE" }.into(),
         title_resolution: title_resolution.to_string(),
+        // Browser pairing or ordinary public YouTube does not link any
+        // streaming account. Do not promote either to a known connection.
+        connection_state: "UNKNOWN",
         playback_method: if provider == ProviderId::YouTube { "YOUTUBE_EMBED" } else { "EXTERNAL_ONLY" },
         sync_available: provider == ProviderId::YouTube,
         shared_available: false,

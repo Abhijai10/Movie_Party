@@ -183,6 +183,7 @@ pub fn run() {
             cancel_owned_party,
             get_provider_capabilities,
             open_official_provider_site,
+            open_saved_provider_site,
             join_party,
             mark_ready,
             retry_guest_canonical_media,
@@ -578,6 +579,11 @@ async fn create_owned_party(
                 .create_owned_local(&attempt, media_path, start_position_ms)
                 .await
         }
+        PartyCreationRequest::LocalResume { session_id } => {
+            runtime
+                .create_owned_local_resume(&attempt, &session_id)
+                .await
+        }
         PartyCreationRequest::Provider {
             provider_id,
             url,
@@ -666,6 +672,22 @@ fn open_official_provider_site(
     let url =
         crate::providers::sync::official_provider_destination(&provider_id, video_url.as_deref())?;
     open_external_url(&url).map_err(|_| "Could not open the provider in your browser.".into())
+}
+
+#[tauri::command]
+fn open_saved_provider_site(
+    session_id: String,
+    window: tauri::WebviewWindow,
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> Result<(), String> {
+    if window.label() != "main" || runtime.snapshot().privacy_mode {
+        return Err("The saved provider site cannot be opened here.".into());
+    }
+    // Resolve only the previously validated, exact public title or episode
+    // from this device's history. Never open a renderer-supplied provider URL.
+    let saved = runtime.provider_resume_candidate(&session_id)?;
+    open_external_url(&saved.url)
+        .map_err(|_| "Could not open the saved title in your browser.".into())
 }
 
 #[tauri::command]

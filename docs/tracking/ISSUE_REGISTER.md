@@ -408,3 +408,10 @@ See [M31B report](../M31B_REPORT.md).
 |---|---|---|---|
 | MP-197 | High | A selected video could expose the generic guest browser button without clearly distinguishing system browsing from managed start. | Local fix: dedicated explicit current-selection/failure command; in-app-only reattach; invalidation on title change; separate manual notice. Real browser acceptance open. |
 | MP-198 | High | A window launch is not proof of playback or a paired browser's current video. | Verified adapter path for managed selection and observed recovery pause. Existing Chrome/Edge companion cannot supply exact active YouTube player ID on the current evidence, and Safari build/device remains blocked. Do not promote these paths on the strength of setup or source checks. |
+
+### M32B amendment — verified catalogue and typed history
+
+| ID | Priority | Finding | Status / evidence |
+|---|---|---|---|
+| MP-199 | High | Native history used a content ID as a file path; generic site history opened the MP4 form; exact YouTube history was not offered. | Local fix: explicit distinct actions and backend-owned native resolver with manifest check, no generic/streaming autoplay. Local and legacy rows are honestly classified. |
+| MP-200 | Medium | Same-provider offer categories shared selection state, and a list URL/series offer did not bind exact catalogue identity. | Local fix: distinct offer keys, exact catalogue listing validation, separate episode/season lookup and label. Real provider entitlement remains external. |

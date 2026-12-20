@@ -54,7 +54,7 @@ pub struct ContinueCandidate {
     pub session_id: String,
     pub media_id: Option<String>,
     pub media_title: String,
-    /// `localFile`, `provider`, `link` or `companion`.
+    /// Local file, direct progressive video, public YouTube, website, or provider.
     pub source_kind: String,
     /// Human label with any query string stripped; `None` when the source had
     /// credentials and must not be reopened automatically.
@@ -178,10 +178,51 @@ pub fn provider_source(raw: &str) -> Option<crate::providers::content::ContentId
         .find_map(|provider| crate::providers::content::parse_content(provider, raw).ok())
 }
 
+/// A filesystem path is never a content ID. Legacy history may have kept
+/// only a path in the media-id slot; new records keep their separate identity.
+pub fn local_resume_path(candidate: &ContinueCandidate) -> Option<&str> {
+    if candidate.source_kind != "localFile" {
+        return None;
+    }
+    candidate
+        .source_label
+        .as_deref()
+        .and_then(local_path)
+        .or_else(|| candidate.media_id.as_deref().and_then(local_path))
+}
+
+fn local_path(path: &str) -> Option<&str> {
+    (!path.is_empty()
+        && !path.chars().any(char::is_control)
+        && std::path::Path::new(path).is_absolute())
+    .then_some(path)
+}
+
+/// No automatic playback is inferred from a stored website. At most keep
+/// its previously sanitized, shareable public address as local history.
+pub fn website_source(raw: &str) -> Option<String> {
+    let safe = crate::providers::generic_source::SafeDestination::parse(raw.trim()).ok()?;
+    safe.shareable_address()
+        .filter(|address| address.starts_with("https://"))
+        .map(str::to_owned)
+}
+
+pub fn saved_provider_identity(
+    candidate: &ContinueCandidate,
+) -> Option<crate::providers::content::ContentIdentity> {
+    let identity = provider_source(candidate.source_label.as_deref()?)?;
+    if (candidate.source_kind == "youtube" && identity.provider_id != "youtube")
+        || candidate.session_id != format!("provider:{}", identity.allowed_url)
+    {
+        return None;
+    }
+    Some(identity)
+}
+
 fn is_valid_source_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "localFile" | "provider" | "link" | "companion" | "directVideo"
+        "localFile" | "provider" | "link" | "website" | "companion" | "directVideo" | "youtube"
     )
 }
 
@@ -210,30 +251,45 @@ pub fn new_candidate(
             return Err(ContinueWatchingError::InvalidPosition);
         }
     }
-    let source_label = if input.source_kind == "directVideo" {
-        // Resume always requires a fresh local selection and verification.
-        None
-    } else if matches!(input.source_kind.as_str(), "provider" | "companion") {
-        input
-            .source_label
-            .as_deref()
-            .and_then(provider_source)
-            .map(|identity| identity.allowed_url)
-    } else {
-        match input.source_label.as_deref() {
-            Some(raw) if !raw.trim().is_empty() => {
-                let sanitized = sanitize_source_url(raw);
-                if sanitized.had_credentials {
-                    None
-                } else {
-                    Some(sanitized.display)
-                }
+    let (source_kind, source_label) = match input.source_kind.as_str() {
+        "directVideo" => ("directVideo", None),
+        "localFile" => (
+            "localFile",
+            input
+                .source_label
+                .as_deref()
+                .and_then(local_path)
+                .map(str::to_owned),
+        ),
+        "provider" | "companion" | "youtube" => {
+            let identity = input.source_label.as_deref().and_then(provider_source);
+            if input.source_kind == "youtube"
+                && identity
+                    .as_ref()
+                    .is_some_and(|value| value.provider_id != "youtube")
+            {
+                return Err(ContinueWatchingError::InvalidSourceKind);
             }
-            _ => input.source_label,
+            let kind = if identity
+                .as_ref()
+                .is_some_and(|value| value.provider_id == "youtube")
+            {
+                "youtube"
+            } else {
+                input.source_kind.as_str()
+            };
+            (kind, identity.map(|value| value.allowed_url))
         }
+        "link" | "website" => (
+            "website",
+            input.source_label.as_deref().and_then(website_source),
+        ),
+        _ => return Err(ContinueWatchingError::InvalidSourceKind),
     };
+    let source_kind = source_kind.to_owned();
     Ok(ContinueCandidate {
         media_title: input.media_title.trim().to_string(),
+        source_kind,
         source_label,
         participants: input
             .participants
@@ -261,7 +317,8 @@ pub fn resume_decision(
 ) -> ResumeDecision {
     let position_ms = candidate.position_ms;
     if let Some(duration) = candidate.duration_ms {
-        if duration > 0 && position_ms.saturating_add(2 * 60 * 1_000) >= duration {
+        let margin = (duration / 20).clamp(1_000, 2 * 60 * 1_000);
+        if duration > 0 && position_ms.saturating_add(margin) >= duration {
             return ResumeDecision {
                 can_resume: false,
                 blocked: Some(BlockReason::Finished),
@@ -269,7 +326,13 @@ pub fn resume_decision(
             };
         }
     }
-    if position_ms < MIN_RESUME_POSITION_MS {
+    let resume_floor = candidate
+        .duration_ms
+        .filter(|duration| *duration > 0)
+        .map_or(MIN_RESUME_POSITION_MS, |duration| {
+            (duration / 10).clamp(1_000, MIN_RESUME_POSITION_MS)
+        });
+    if position_ms < resume_floor {
         return ResumeDecision {
             can_resume: false,
             blocked: Some(BlockReason::Finished),
@@ -292,11 +355,7 @@ pub fn resume_decision(
             }
         }
         "localFile" => {
-            let exists = candidate
-                .media_id
-                .as_deref()
-                .map(media_exists)
-                .unwrap_or(false);
+            let exists = local_resume_path(candidate).is_some_and(media_exists);
             ResumeDecision {
                 can_resume: exists,
                 blocked: if exists {
@@ -307,16 +366,10 @@ pub fn resume_decision(
                 position_ms,
             }
         }
-        "provider" | "companion" => {
-            // Legacy title-only rows lost public episode parameters. Do not
-            // guess that a surviving series path points to the same video.
-            let known = candidate
-                .source_label
-                .as_deref()
-                .and_then(provider_source)
-                .is_some_and(|identity| {
-                    candidate.session_id == format!("provider:{}", identity.allowed_url)
-                });
+        "provider" | "companion" | "youtube" => {
+            // Legacy title-only rows lost public episode parameters. A known
+            // public destination is only an offer to recheck/reopen by choice.
+            let known = saved_provider_identity(candidate).is_some();
             ResumeDecision {
                 can_resume: known,
                 blocked: if known {
@@ -327,29 +380,28 @@ pub fn resume_decision(
                 position_ms,
             }
         }
-        _ => match candidate.source_label.as_deref() {
-            Some(label) if !label.trim().is_empty() && is_http_url(label) => ResumeDecision {
-                can_resume: true,
-                blocked: None,
+        "website" | "link" => {
+            let known = candidate
+                .source_label
+                .as_deref()
+                .and_then(website_source)
+                .is_some();
+            ResumeDecision {
+                can_resume: known,
+                blocked: (!known).then_some(if candidate.source_label.is_none() {
+                    BlockReason::PrivateLink
+                } else {
+                    BlockReason::UnknownSource
+                }),
                 position_ms,
-            },
-            // The source had credentials, so the label was dropped on purpose.
-            None => ResumeDecision {
-                can_resume: false,
-                blocked: Some(BlockReason::PrivateLink),
-                position_ms,
-            },
-            Some(_) => ResumeDecision {
-                can_resume: false,
-                blocked: Some(BlockReason::UnknownSource),
-                position_ms,
-            },
+            }
+        }
+        _ => ResumeDecision {
+            can_resume: false,
+            blocked: Some(BlockReason::UnknownSource),
+            position_ms,
         },
     }
-}
-
-fn is_http_url(value: &str) -> bool {
-    value.starts_with("https://") || value.starts_with("http://")
 }
 
 /// What the UI sends when a party is interrupted.
@@ -389,9 +441,13 @@ mod tests {
     use super::*;
 
     fn candidate(kind: &str, label: Option<&str>) -> ContinueCandidate {
+        #[cfg(windows)]
+        let path = r"C:\Movies\dune.mkv";
+        #[cfg(not(windows))]
+        let path = "/Movies/dune.mkv";
         ContinueCandidate {
             session_id: "session-1".to_string(),
-            media_id: Some("/Movies/dune.mkv".to_string()),
+            media_id: Some(path.to_string()),
             media_title: "Dune".to_string(),
             source_kind: kind.to_string(),
             source_label: label.map(|value| value.to_string()),
@@ -454,9 +510,9 @@ mod tests {
     }
 
     #[test]
-    fn a_clean_link_can_resume() {
+    fn a_clean_website_can_offer_a_manual_room_without_guessing_a_query_episode() {
         let recorded = new_candidate(
-            candidate("link", Some("https://example.com/player/42?ep=3")),
+            candidate("link", Some("https://example.com/player/42")),
             5_000,
         )
         .expect("valid");
@@ -467,6 +523,8 @@ mod tests {
         let decision = resume_decision(&recorded, |_| false);
         assert!(decision.can_resume);
         assert_eq!(decision.blocked, None);
+        assert_eq!(recorded.source_kind, "website");
+        assert!(website_source("https://example.com/player/42?ep=3").is_none());
     }
 
     #[test]

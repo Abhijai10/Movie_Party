@@ -74,3 +74,60 @@ describe("Movie Party discovery metadata", () => {
     vi.unstubAllEnvs();
   });
 });
+
+describe("M32B precise catalogue resolution", () => {
+  it("checks the exact episode identity before asking for the selected season's regional offers", async () => {
+    const tmdb = await import("./tmdbDiscovery");
+    const request = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(response({ id: 33, name: "Wrong installment", season_number: 3, episode_number: 12, show_id: 333 }))
+      .mockResolvedValueOnce(response({ id: 34, name: "Exact episode", season_number: 3, episode_number: 2, show_id: 2091 }))
+      .mockResolvedValueOnce(response({
+        results: { IN: { link: "https://www.themoviedb.org/tv/2091-fixture/season/3/watch?locale=GB",
+          rent: [{ provider_id: 192, provider_name: "YouTube" }] } },
+      }));
+    const series = { kind: "tv", id: 2091 } as const;
+    const options = { storage, fetchImpl: request };
+    expect(await tmdb.discoveryEpisode(series, 3, 2, options)).toEqual({ status: "unavailable" });
+    const result = await tmdb.discoveryEpisode(series, 3, 2, options);
+    expect(result).toEqual({ status: "ok", data: { kind: "episode", id: 34, seriesId: 2091, season: 3, episode: 2, title: "Exact episode" } });
+    if (!("data" in result)) throw new Error("expected normalized episode");
+    expect(await tmdb.discoveryAvailability(result.data, "IN", options)).toMatchObject({
+      status: "ok", data: { scope: "season", region: "IN", listing: "https://www.themoviedb.org/tv/2091-fixture/season/3/watch?locale=IN",
+        offers: [{ adapter: "youtube", kind: "rent" }] },
+    });
+    expect(request.mock.calls.map(([url]) => url)).toMatchObject([
+      expect.stringContaining("/tv/2091/season/3/episode/2"),
+      expect.stringContaining("/tv/2091/season/3/episode/2"),
+      expect.stringContaining("/tv/2091/season/3/watch/providers"),
+    ]);
+  });
+
+  it("rejects a listing for a different title, media type or season", () => {
+    for (const link of [
+      "https://www.themoviedb.org/tv/991/watch",
+      "https://www.themoviedb.org/movie/992/watch",
+      "https://www.themoviedb.org/movie/991/season/3/watch",
+      "https://provider.example/movie/991/watch",
+    ]) {
+      expect(mapAvailability({ results: { IN: { link } } }, "IN", { kind: "movie", id: 991 })?.listing).toBeNull();
+    }
+    expect(mapAvailability({ results: { IN: { link: "https://www.themoviedb.org/tv/991/season/8/watch" } } }, "IN",
+      { kind: "episode", id: 44, seriesId: 991, season: 3, episode: 1, title: "Exact" })?.listing).toBeNull();
+  });
+
+  it("only promotes a known service connection and retains each distinct offer category", async () => {
+    const { rankConnectedOffers, offerKey, episodeNumber } = await import("./tmdbDiscovery");
+    const offers = [
+      { id: 8, name: "Netflix", kind: "flatrate", adapter: "netflix" },
+      { id: 119, name: "Prime", kind: "rent", adapter: "prime" },
+      { id: 119, name: "Prime", kind: "buy", adapter: "prime" },
+    ] satisfies import("./tmdbDiscovery").Offer[];
+    expect(rankConnectedOffers(offers, [{ id: "prime", connectionState: "UNKNOWN" }])).toEqual(offers);
+    expect(rankConnectedOffers(offers, [{ id: "prime", connectionState: "CONNECTED" }]).map(offerKey))
+      .toEqual(["rent:119", "buy:119", "flatrate:8"]);
+    expect(episodeNumber("0", true)).toBe(0);
+    expect(episodeNumber("0")).toBeNull();
+    expect(episodeNumber("3.5")).toBeNull();
+    expect(episodeNumber("99999")).toBeNull();
+  });
+});

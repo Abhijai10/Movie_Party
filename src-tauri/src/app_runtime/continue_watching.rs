@@ -5,7 +5,6 @@
 //! local SQLite database and never leaves the device unless the UI records a
 //! session the user explicitly chose to keep.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::*;
@@ -17,13 +16,25 @@ use crate::storage::sqlite::MoviePartyDb;
 /// A stable key per movie, so watching the same film twice updates one row
 /// instead of piling up entries. Media ids are per-device; titles are not.
 fn continue_session_id(input: &RecordInput) -> String {
-    if matches!(input.source_kind.as_str(), "provider" | "companion") {
+    if matches!(
+        input.source_kind.as_str(),
+        "provider" | "companion" | "youtube"
+    ) {
         if let Some(identity) = input
             .source_url
             .as_deref()
             .and_then(continue_watching::provider_source)
         {
             return format!("provider:{}", identity.allowed_url);
+        }
+    }
+    if matches!(input.source_kind.as_str(), "website" | "link") {
+        if let Some(source) = input
+            .source_url
+            .as_deref()
+            .and_then(continue_watching::website_source)
+        {
+            return format!("website:{source}");
         }
     }
     match input.media_id.as_deref().map(str::trim) {
@@ -68,7 +79,7 @@ fn interrupted_candidate(state: &AppRuntimeState, now_ms: i64) -> Option<Continu
             Some(manifest.media_id.clone()),
             manifest.filename.clone(),
             "localFile".to_string(),
-            None,
+            state.local_media_path.clone(),
         ),
         None if state.direct_video.is_some() => {
             let media = state.direct_video.as_ref()?.view(false);
@@ -84,36 +95,22 @@ fn interrupted_candidate(state: &AppRuntimeState, now_ms: i64) -> Option<Continu
             (
                 None,
                 selection.title,
-                "provider".to_string(),
+                if selection.provider == "youtube" {
+                    "youtube"
+                } else {
+                    "provider"
+                }
+                .to_string(),
                 Some(selection.canonical_url),
             )
         }
         None => {
             let url = state.provider.url.clone()?;
-            let title = state
-                .youtube
-                .metadata
-                .as_ref()
-                .map(|metadata| metadata.title.clone())
-                .or_else(|| {
-                    state
-                        .provider
-                        .url
-                        .as_deref()
-                        .and_then(|url| url::Url::parse(url).ok())
-                        .map(|url| {
-                            let host = url.host_str().unwrap_or("online");
-                            let tail = url
-                                .path_segments()
-                                .and_then(|mut segments| segments.next_back())
-                                .filter(|segment| !segment.is_empty());
-                            match tail {
-                                Some(segment) => format!("{host} · {segment}"),
-                                None => host.to_string(),
-                            }
-                        })
-                })?;
-            (None, title, "link".to_string(), Some(url))
+            let title = continue_watching::website_source(&url)
+                .and_then(|safe| url::Url::parse(&safe).ok())
+                .and_then(|safe| safe.host_str().map(|host| format!("Website · {host}")))
+                .unwrap_or_else(|| "Website playback".into());
+            (None, title, "website".to_string(), Some(url))
         }
     };
     let input = RecordInput {
@@ -178,6 +175,29 @@ impl AppRuntime {
             .ok_or_else(|| "The saved video has no matching timeline.".into())
     }
 
+    pub(super) fn local_resume_candidate(
+        &self,
+        id: &str,
+    ) -> Result<(String, Option<String>, u64), String> {
+        let entry = self
+            .continue_watching_db()?
+            .list_continue_watching()
+            .map_err(|_| "Could not read the saved local video.")?
+            .into_iter()
+            .find(|entry| entry.session_id == id && entry.source_kind == "localFile")
+            .ok_or("This local video is no longer saved.")?;
+        if !continue_watching::resume_decision(&entry, media_file_present).can_resume {
+            return Err("The saved movie file is no longer available on this device.".into());
+        }
+        let path = continue_watching::local_resume_path(&entry)
+            .ok_or("Choose the original video file again.")?
+            .to_owned();
+        let identity = entry
+            .media_id
+            .filter(|id| !std::path::Path::new(id).is_absolute());
+        Ok((path, identity, entry.position_ms))
+    }
+
     pub fn provider_resume_candidate(&self, session_id: &str) -> Result<ProviderResume, String> {
         let db = self.continue_watching_db()?;
         let entries = db
@@ -187,16 +207,16 @@ impl AppRuntime {
             .into_iter()
             .find(|entry| {
                 entry.session_id == session_id
-                    && matches!(entry.source_kind.as_str(), "provider" | "companion")
+                    && matches!(
+                        entry.source_kind.as_str(),
+                        "provider" | "companion" | "youtube"
+                    )
             })
             .ok_or("This streaming session is no longer saved.")?;
         if !continue_watching::resume_decision(&candidate, |_| false).can_resume {
             return Err("The saved streaming title or episode could not be verified.".into());
         }
-        let identity = candidate
-            .source_label
-            .as_deref()
-            .and_then(continue_watching::provider_source)
+        let identity = continue_watching::saved_provider_identity(&candidate)
             .ok_or("This session has no recognized provider title.")?;
         Ok(ProviderResume {
             session_id: candidate.session_id,
@@ -289,18 +309,29 @@ impl AppRuntime {
         let entries = db
             .list_continue_watching()
             .map_err(|error| format!("continue watching could not be read: {error}"))?;
-        let cached: HashSet<String> = db
-            .list_cache_entries()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|entry| entry.media_id)
-            .collect();
         let views: Vec<ResumeView> = entries
             .into_iter()
-            .map(|candidate| {
-                let decision = continue_watching::resume_decision(&candidate, |media_id| {
-                    media_file_present(media_id) || cached.contains(media_id)
-                });
+            .map(|mut candidate| {
+                let decision = continue_watching::resume_decision(&candidate, media_file_present);
+                if candidate.source_kind == "localFile" {
+                    // Native resume resolves this private path through its
+                    // record id. No filesystem path is needed in the shelf.
+                    candidate.source_label = None;
+                    if candidate
+                        .media_id
+                        .as_ref()
+                        .is_some_and(|id| std::path::Path::new(id).is_absolute())
+                    {
+                        candidate.media_id = None;
+                    }
+                } else if matches!(candidate.source_kind.as_str(), "provider" | "companion")
+                    && continue_watching::saved_provider_identity(&candidate)
+                        .is_some_and(|value| value.provider_id == "youtube")
+                {
+                    candidate.source_kind = "youtube".into();
+                } else if candidate.source_kind == "link" {
+                    candidate.source_kind = "website".into();
+                }
                 ResumeView {
                     candidate,
                     can_resume: decision.can_resume,
@@ -373,7 +404,10 @@ mod tests {
             source_url: if media_id.is_some() {
                 None
             } else {
-                Some("https://example.com/watch/movie".to_string())
+                Some(format!(
+                    "https://example.com/watch/{}",
+                    title.to_lowercase().replace(' ', "-")
+                ))
             },
             position_ms,
             duration_ms: Some(7_200_000),
@@ -479,7 +513,7 @@ mod tests {
         let db = runtime.lock().db.clone().expect("db");
 
         let after = runtime
-            .dismiss_continue_watching("title:first film")
+            .dismiss_continue_watching("website:https://example.com/watch/first-film")
             .expect("dismiss");
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].candidate.media_title, "Second Film");
@@ -521,6 +555,121 @@ mod tests {
         assert_eq!(stored[0].media_title, "the-film.mkv");
         assert_eq!(stored[0].position_ms, 900_000);
         assert_eq!(stored[0].source_kind, "localFile");
+    }
+
+    #[tokio::test]
+    async fn m32b_local_resume_reopens_only_its_exact_file_identity() {
+        let runtime = runtime_with_db();
+        let dir = std::env::temp_dir().join(format!("mp-m32b-resume-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("owned-media.mp4");
+        std::fs::write(&path, b"short synthetic file for stable local identity").unwrap();
+        let manifest = build_manifest(&path).unwrap();
+        {
+            let mut state = runtime.lock();
+            state.sync.room_state = "PLAYING".into();
+            state.player_snapshot.position_ms = 40_000;
+            state.player_snapshot.duration_ms = Some(90_000);
+            state.local_media_path = Some(path.to_string_lossy().into());
+            state.media = Some(manifest.clone());
+            runtime.capture_interrupted_session(&mut state);
+        }
+        let views = runtime.refresh_continue_watching().unwrap();
+        let row = views.first().unwrap();
+        assert!(row.can_resume);
+        assert!(
+            row.candidate.source_label.is_none(),
+            "not sent to the frontend"
+        );
+        assert_ne!(row.candidate.session_id, path.to_string_lossy());
+        assert_eq!(
+            runtime
+                .local_resume_candidate(&row.candidate.session_id)
+                .unwrap(),
+            (
+                path.to_string_lossy().to_string(),
+                Some(manifest.media_id),
+                40_000
+            )
+        );
+
+        std::fs::write(&path, b"replacement with its own content identity").unwrap();
+        let attempt = runtime
+            .begin_owned_creation("ab123456ab123456ab123456ab123456")
+            .unwrap();
+        let error = runtime
+            .create_owned_local_resume(&attempt, &row.candidate.session_id)
+            .await
+            .unwrap_err();
+        assert!(error.contains("no longer matches"), "{error}");
+        assert!(
+            runtime.snapshot().room.room_id.is_none(),
+            "must not start another film or publish an invite"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!runtime.refresh_continue_watching().unwrap()[0].can_resume);
+    }
+
+    #[test]
+    fn m32b_preserves_exact_youtube_provider_episode_and_website_identities() {
+        let runtime = runtime_with_db();
+        let mut input = record(None, "Same display title", 42_000);
+        input.duration_ms = Some(90_000);
+        input.source_kind = "provider".into();
+        input.source_url = Some("https://youtu.be/abcdefghijk".into());
+        let youtube = runtime
+            .record_continue_watching(input.clone())
+            .unwrap()
+            .remove(0);
+        assert_eq!(youtube.candidate.source_kind, "youtube");
+        assert!(
+            youtube.can_resume,
+            "short videos can still have useful history"
+        );
+        assert_eq!(
+            runtime
+                .provider_resume_candidate(&youtube.candidate.session_id)
+                .unwrap()
+                .url,
+            "https://www.youtube.com/watch?v=abcdefghijk"
+        );
+
+        for id in ["89012345", "89012346"] {
+            input.source_url = Some(format!("https://www.netflix.com/title/12345678?v={id}"));
+            let views = runtime.record_continue_watching(input.clone()).unwrap();
+            let entry = views
+                .iter()
+                .find(|view| view.candidate.session_id.ends_with(id))
+                .unwrap();
+            assert_eq!(entry.candidate.source_kind, "provider");
+            assert_eq!(
+                runtime
+                    .provider_resume_candidate(&entry.candidate.session_id)
+                    .unwrap()
+                    .url,
+                format!("https://www.netflix.com/watch/12345678?ep={id}")
+            );
+        }
+
+        input.source_kind = "website".into();
+        input.source_url = Some("https://cinema.example.com/films/open-film".into());
+        let rows = runtime.record_continue_watching(input).unwrap();
+        let website = rows
+            .iter()
+            .find(|row| row.candidate.source_kind == "website")
+            .unwrap();
+        assert_eq!(
+            rows.len(),
+            4,
+            "same display title must not deduplicate a different source"
+        );
+        assert!(website.can_resume);
+        assert!(runtime
+            .provider_resume_candidate(&website.candidate.session_id)
+            .is_err());
+        assert!(runtime
+            .direct_resume_candidate(&website.candidate.session_id)
+            .is_err());
     }
 
     #[test]

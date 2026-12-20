@@ -203,6 +203,8 @@ export type ProviderCapability = {
   supportLevel: ProviderSupportLevel;
   titleResolution: ProviderTitleResolution;
   playbackMethod: "YOUTUBE_EMBED" | "EXTERNAL_ONLY";
+  /** Only a verified service connection is considered for discovery ordering. */
+  connectionState?: "CONNECTED" | "UNLINKED" | "UNKNOWN";
   syncAvailable: boolean;
   sharedAvailable: boolean;
   sharedReason: string;
@@ -812,6 +814,7 @@ export async function createLocalParty(
 
 export type PartyCreationSource =
   | { source: "local"; mediaPath: string; startPositionMs?: number }
+  | { source: "localResume"; sessionId: string }
   | { source: "provider"; providerId: string; url: string; selectionKey: string; resumeId?: string }
   | { source: "link"; url: string; resumeId?: string }
   | { source: "youtube"; url: string }
@@ -856,6 +859,10 @@ export async function launchProvider(
 
 export type ProviderDestination = { title?: string; directUrl?: string };
 export type ProviderResume = { sessionId: string; providerId: string; url: string; title: string; positionMs: number; durationMs: number | null };
+export function openSavedProviderSite(sessionId: string): Promise<void> {
+  return invoke("open_saved_provider_site", { sessionId });
+}
+
 export function getProviderResume(sessionId: string): Promise<ProviderResume> {
   return invoke<ProviderResume>("provider_resume_candidate", { sessionId });
 }

@@ -295,3 +295,11 @@ requirement earns a status" says.
 | R-251 | In-app first; optional managed window only for an explicitly selected, locally verified current public video after compatible failure | Separate main-window IPC with authoritative context/readiness gating, stale/Privacy/refusal tests, guest selection replacement test and rendered UI/IPC fixtures. Real browser pending. |
 | R-252 | External window is not readiness; retain room/social state and settle only an observed current-player command | Existing `RoomPlayback` managed adapter and exact target checks; fixture-owned open/close and chat, existing call and transport suite. No physical call or account acceptance claim. |
 | R-253 | Manual/paired/built/verified are distinct, including Safari | P3 providers remain separate manual browsing. Current companion cannot prove the P3 player's public YouTube ID; Chrome/Edge protocol and Safari source/fixture wiring preserved but no new released playback claim. [M32A evidence](../M32A_OPTIONAL_BROWSER_FALLBACK_REPORT.md). |
+
+### M32B amendment — verified catalogue and typed history
+
+| ID | Requirement | Evidence / limits |
+|---|---|---|
+| R-254 | Exact normalized title/episode, scope-correct regional offers and attribution | TMDB movie/series/season contracts, synthetic episode mismatch/region/offer and rendered attribution tests. Season offers are explicitly not per-episode playback. |
+| R-255 | Explicit supported source handoff, no automatic or fictional service claims | Actual saved provider IDs resolved server-side; user choices for existing official web, manual room and public YouTube. Only a genuine connected status affects ordering. No account or browser acceptance. |
+| R-256 | Distinct native, direct, YouTube, site and provider continuation | SQLite fixture mapping and real file changed-at-path refusal, native path/content validation, source-type UI. YouTube and external positions are not automatically restored. |

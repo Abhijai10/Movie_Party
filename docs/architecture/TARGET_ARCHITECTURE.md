@@ -166,3 +166,15 @@ host selection, imply Ready, or take over call/chat. The verified recovery
 pause belongs to the same adapter. Default-browser opening and unsupported
 subscription/site playback remain visibly manual. Source scaffolds, paired protocol clients, and physically verified integrations
 are separate support states; see [the M32A report](../M32A_OPTIONAL_BROWSER_FALLBACK_REPORT.md).
+
+### M32B: catalogues and watching-history identity
+
+Catalogue identity is movie, series, or explicitly verified episode metadata;
+its regional availability remains metadata at the documented movie, series
+or season scope. It does not create a provider URL or playback authority.
+History is local and maps separately to exact native-file, direct-video,
+public YouTube, manual website or canonical provider-title routes. The backend
+resolves native resume from the saved record and verifies its content identity
+before creating a room. Browser-only history opens only by explicit local
+choice and supplies no synthetic position/Ready acknowledgment. See
+[the M32B report](../M32B_AMENDED_DISCOVERY_REPORT.md).

@@ -484,17 +484,17 @@ function AppShellContent({
   const resumeCandidate = useCallback(
     (candidate: ResumeView) => {
       if (!candidate.canResume || resumingSessionId) return;
-      if (candidate.sourceKind === "directVideo" || candidate.sourceKind === "link") {
+      if (candidate.sourceKind === "directVideo") {
         setCreateError(null);
         setDevScreen(null);
         setProviderResume(null);
-        setDirectResumeId(candidate.sourceKind === "directVideo" ? candidate.sessionId : null);
+        setDirectResumeId(candidate.sessionId);
         setCreateSourceDefault("link");
         setLocalScreen("CREATE_PARTY");
         return;
       }
       setResumingSessionId(candidate.sessionId);
-      if (candidate.sourceKind === "provider" || candidate.sourceKind === "companion") {
+      if (["provider", "companion", "youtube"].includes(candidate.sourceKind)) {
         const intent = createFlow.current.begin();
         void getProviderResume(candidate.sessionId).then((saved) => {
           if (!createFlow.current.isCurrent(intent)) return;
@@ -502,23 +502,29 @@ function AppShellContent({
           setCreateError(null);
           setDevScreen(null);
           setCreateSourceDefault("stream");
+          setDirectResumeId(null);
           setProviderResume(saved);
           setLocalScreen("CREATE_PARTY");
         }).catch((cause: unknown) => {
           if (!createFlow.current.isCurrent(intent)) return;
           const outcome = evaluateSnapshotOutcome(null, cause, "Saved title unavailable.");
           if (!outcome.ok) setCommandError(outcome.message);
-        }).finally(() => { setResumingSessionId(null); });
+        }).finally(() => {
+          setResumingSessionId((current) => current === candidate.sessionId ? null : current);
+        });
         return;
       }
-      const source: PartyCreationSource | null = candidate.sourceKind === "localFile" && candidate.mediaId
-        ? { source: "local", mediaPath: candidate.mediaId, startPositionMs: candidate.positionMs }
-        : null;
+      const source: PartyCreationSource | null = candidate.sourceKind === "localFile"
+        ? { source: "localResume", sessionId: candidate.sessionId }
+        : candidate.sourceKind === "website" || candidate.sourceKind === "link"
+          ? { source: "manualWebsite" } : null;
       if (!source) {
         setCommandError("No saved source.");
         setResumingSessionId(null);
         return;
       }
+      setProviderResume(null);
+      setDirectResumeId(null);
       setCreateSourceDefault("local");
       setLocalScreen("CREATE_PARTY");
       void runOwnedCreate(source).finally(() => {
