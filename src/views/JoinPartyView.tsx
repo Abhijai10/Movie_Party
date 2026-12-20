@@ -86,12 +86,12 @@ export function JoinPartyView({
         <button
           type="button"
           onClick={onBack}
-          className="flex items-center gap-2 text-white/60 hover:text-white transition text-sm tracking-wider"
+          className="flex items-center gap-2 mp-text-secondary hover:mp-text-fg transition text-sm tracking-wider"
           data-testid="join-back-btn"
         >
           <ArrowLeft className="w-4 h-4" strokeWidth={1.6} /> Back
         </button>
-        <span className="text-[11px] tracking-[0.28em] uppercase text-white/50">
+        <span className="text-[11px] tracking-[0.28em] uppercase mp-text-muted">
           Guest entrance
         </span>
       </header>
@@ -112,25 +112,25 @@ export function JoinPartyView({
           transition={{ duration: 1, ease: [0.22, 1, 0.36, 1], delay: 0.1 }}
           className="col-span-12 lg:col-span-6"
         >
-          <span className="text-[11px] tracking-[0.32em] uppercase text-white/50">
+          <span className="text-[11px] tracking-[0.32em] uppercase mp-text-muted">
             ● You've been invited
           </span>
-          <h1 className="font-serif-display text-white text-[42px] md:text-[64px] leading-[0.94] tracking-tight mt-5">
+          <h1 className="font-serif-display mp-text-fg text-[42px] md:text-[64px] leading-[0.94] tracking-tight mt-5">
             Your friend
             <br />
             <span className="italic">invited you.</span>
           </h1>
-          <p className="mt-6 text-white/55 text-base leading-relaxed max-w-md">
+          <p className="mt-6 mp-text-secondary text-base leading-relaxed max-w-md">
             Review the room below, then enter the private cinema. Two seats, one screen,
             perfectly synchronized.
           </p>
 
           <div className="mt-10 max-w-md">
-            <label className="text-[11px] tracking-[0.24em] uppercase text-white/45">
+            <label className="text-[11px] tracking-[0.24em] uppercase mp-text-muted">
               Movie Party invite link
             </label>
 
-            <div className="mt-3 relative flex items-center rounded-xl border border-white/10 bg-white/[0.03] focus-within:border-[#9F7AEA]/50 transition">
+            <div className="mt-3 relative flex items-center rounded-xl border mp-border-rule mp-bg-wash focus-within:mp-border-accent transition">
               <input
                 type="text"
                 value={code}
@@ -139,13 +139,13 @@ export function JoinPartyView({
                 }}
                 placeholder="movieparty://join/..."
                 maxLength={4096}
-                className="min-w-0 flex-1 bg-transparent px-4 py-3.5 text-white text-sm tracking-[0.04em] font-mono-mp placeholder:text-white/25 focus:outline-none"
+                className="min-w-0 flex-1 bg-transparent px-4 py-3.5 mp-text-fg text-sm tracking-[0.04em] font-mono-mp placeholder:mp-text-muted focus:outline-none"
                 data-testid="join-code-input"
               />
               <button
                 type="button"
                 onClick={() => void paste()}
-                className="px-3 py-2 text-white/70 hover:text-white text-xs tracking-widest uppercase flex items-center gap-1.5 border-l border-white/10"
+                className="px-3 py-2 mp-text-secondary hover:mp-text-fg text-xs tracking-widest uppercase flex items-center gap-1.5 border-l mp-border-rule"
                 data-testid="join-paste-btn"
               >
                 <ClipboardPaste className="w-3.5 h-3.5" /> Paste
@@ -154,11 +154,11 @@ export function JoinPartyView({
                 type="button"
                 onClick={() => void copy()}
                 disabled={!code}
-                className="px-3 py-2 text-white/70 hover:text-white text-xs tracking-widest uppercase flex items-center gap-1.5 border-l border-white/10 disabled:opacity-30"
+                className="px-3 py-2 mp-text-secondary hover:mp-text-fg text-xs tracking-widest uppercase flex items-center gap-1.5 border-l mp-border-rule disabled:opacity-30"
                 data-testid="join-copy-btn"
               >
                 {copied ? (
-                  <Check className="w-3.5 h-3.5 text-[#34D399]" />
+                  <Check className="w-3.5 h-3.5 mp-text-success" />
                 ) : (
                   <Copy className="w-3.5 h-3.5" />
                 )}
@@ -166,39 +166,39 @@ export function JoinPartyView({
               </button>
             </div>
 
-            <p className="mt-2 text-[11px] text-white/35" data-testid="join-paste-hint">
+            <p className="mt-2 text-[11px] mp-text-muted" data-testid="join-paste-hint">
               If the link didn't open Movie Party by itself, paste it here. Chat apps don't always
               make custom links clickable.
             </p>
 
             {preview?.ok ? (
               <div
-                className="mt-4 rounded-xl border border-white/10 bg-white/[0.03] px-4 py-3.5"
+                className="mt-4 rounded-xl border mp-border-rule mp-bg-wash px-4 py-3.5"
                 data-testid="join-preview"
               >
                 <div className="flex items-center justify-between">
-                  <span className="text-[11px] tracking-[0.24em] uppercase text-white/50">
+                  <span className="text-[11px] tracking-[0.24em] uppercase mp-text-muted">
                     Room preview
                   </span>
-                  <span className="font-mono-mp text-sm text-white/80" data-testid="join-preview-room">
+                  <span className="font-mono-mp text-sm mp-text-fg" data-testid="join-preview-room">
                     {preview.roomCode}
                   </span>
                 </div>
-                <dl className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-[11px] text-white/45">
+                <dl className="mt-2 grid grid-cols-2 gap-x-4 gap-y-1 text-[11px] mp-text-muted">
                   <dt>Invitation</dt>
-                  <dd className="text-white/70" data-testid="join-preview-expiry">
+                  <dd className="mp-text-secondary" data-testid="join-preview-expiry">
                     {inviteExpiryCopy(preview.expiresInMs)}
                   </dd>
                   <dt>Room version</dt>
-                  <dd className="font-mono-mp text-white/70">
+                  <dd className="font-mono-mp mp-text-secondary">
                     {String(preview.protocolMajor)}.{String(preview.protocolMinor)}
                   </dd>
                   <dt>Host</dt>
-                  <dd className="font-mono-mp text-white/70" data-testid="join-preview-host">
+                  <dd className="font-mono-mp mp-text-secondary" data-testid="join-preview-host">
                     {preview.hostAddress ?? "Hidden until you join"}
                   </dd>
                 </dl>
-                <p className="mt-2 text-[11px] leading-relaxed text-white/35">
+                <p className="mt-2 text-[11px] leading-relaxed mp-text-muted">
                   Joining opens a private connection to the host. Movie Party verifies the room
                   again before you enter; this preview is not a shortcut past that check.
                 </p>
@@ -207,7 +207,7 @@ export function JoinPartyView({
 
             {preview != null && !preview.ok ? (
               <div
-                className="mt-4 rounded-xl border border-amber-300/25 bg-amber-400/[0.06] px-4 py-3 text-[12px] text-amber-100/90"
+                className="mt-4 rounded-xl border mp-border-warning mp-bg-warning-wash px-4 py-3 text-[12px] mp-text-warning"
                 role="alert"
                 data-testid="join-preview-error"
               >
@@ -230,7 +230,7 @@ export function JoinPartyView({
 
             {error ? (
               <div
-                className="mt-4 flex items-center gap-2 text-[#F87171] text-xs tracking-wider"
+                className="mt-4 flex items-center gap-2 mp-text-danger text-xs tracking-wider"
                 role="alert"
                 data-testid="join-error"
               >

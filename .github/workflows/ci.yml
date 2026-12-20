@@ -63,6 +63,17 @@ jobs:
             if (over.length) { for (const o of over) console.error(`::error::over budget: ${o}`); process.exit(1); }
           '
 
+      - name: M31B themed desktop UI matrix (isolated Chromium)
+        timeout-minutes: 12
+        run: node scripts/test-m31b-visual.mjs target/m31b-visual
+      - name: Attach M31B screenshots and test matrix
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m31b-visual
+          path: target/m31b-visual
+          if-no-files-found: warn
+
   rust:
     name: Rust (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

@@ -508,16 +508,6 @@ export function FriendsView({
             <span className="qi-brand">Friends</span>
           </div>
           <div className="qi-inline">
-            {onOpenOnboarding ? (
-              <button
-                type="button"
-                onClick={onOpenOnboarding}
-                className="qi-btn"
-                data-testid="friends-onboarding-btn"
-              >
-                Guided setup
-              </button>
-            ) : null}
             <span className="qi-net" data-tone={network.tone}>
               <span className="qi-net__dot" aria-hidden="true" />
               {network.label}
@@ -534,8 +524,8 @@ export function FriendsView({
                   One link, then the lights go down.
                 </h1>
                 <p className="qi-lead">
-                  Your invite carries your device&apos;s signature and expires on its own. Nothing
-                  to install for them, nothing to host for you.
+                  The friend link expires on its own. Both devices need Movie Party and a working
+                  Tailscale connection. No rented server is needed.
                 </p>
                 <ul className="qi-promises">
                   <li>
@@ -1240,9 +1230,7 @@ export function FriendsView({
                                   in the Tailscale app — using the Tailscale invite your network
                                   sends them (email or invite link), not this app. Movie Party
                                   cannot and will never join for them.
-                                  {onOpenOnboarding
-                                    ? " Guided setup (top right) walks both steps in one place."
-                                    : ""}
+
                                 </p>
                                 <div className="mt-3 flex flex-wrap items-center gap-2.5">
                                   <button
@@ -1255,8 +1243,14 @@ export function FriendsView({
                                   >
                                     Open Tailscale
                                   </button>
+                                  {onOpenOnboarding && (
+                                    <button type="button" className="qi-linkbtn" onClick={onOpenOnboarding}
+                                      data-testid={'friend-connection-help-' + friend.peerKey}>
+                                      Connection help
+                                    </button>
+                                  )}
                                   <span className="qi-fine qi-flush">
-                                    Then hit Verify to test the real connection.
+                                    Then choose Verify to test the connection.
                                   </span>
                                 </div>
                               </div>
@@ -1271,6 +1265,14 @@ export function FriendsView({
             </aside>
           </section>
         </main>
+        {onOpenOnboarding && (
+          <details className="friends-connection-help">
+            <summary>Help with Tailscale and reachability</summary>
+            <p className="qi-fine">A friend link connects you in Movie Party. If the devices still cannot reach each other, check Tailscale setup separately.</p>
+            <button type="button" className="qi-linkbtn" onClick={onOpenOnboarding}
+              data-testid="friends-onboarding-btn">Open connection help</button>
+          </details>
+        )}
       </div>
     </div>
   );

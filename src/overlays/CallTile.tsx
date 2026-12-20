@@ -34,6 +34,8 @@ type CallTileProps = {
    * the final action button). 0 = nothing reserved.
    */
   reservedBottomPx?: number;
+  /** Lobby placement is in flow and cannot cover readiness actions. */
+  placement?: "floating" | "inline";
 };
 
 export function CallTile({
@@ -47,6 +49,7 @@ export function CallTile({
   onSessionChange,
   callMode = "VIDEO_VOICE",
   reservedBottomPx = 0,
+  placement = "floating",
 }: CallTileProps) {
   const tileRef = useRef<HTMLElement>(null);
   // Voice ↔ video switches resize a card that is still at a default height,
@@ -158,6 +161,7 @@ export function CallTile({
   );
 
   useEffect(() => {
+    if (placement === "inline") return;
     const handleResize = () => {
       updateSession({ position: clampPosition(session.position.x, session.position.y) });
     };
@@ -166,7 +170,7 @@ export function CallTile({
     return () => {
       window.removeEventListener("resize", handleResize);
     };
-  }, [clampPosition, session, updateSession]);
+  }, [clampPosition, placement, session, updateSession]);
 
   useEffect(() => {
     document.body.classList.toggle("call-tile-dragging", isDragging);
@@ -226,10 +230,10 @@ export function CallTile({
   return (
     <article
       ref={tileRef}
-      className={`camera-card ${session.isMinimized ? "is-minimized" : ""} ${isDragging ? "is-dragging" : ""}`}
+      className={`camera-card ${placement === "inline" ? "camera-card--inline" : ""} ${session.isMinimized ? "is-minimized" : ""} ${isDragging ? "is-dragging" : ""}`}
       aria-label={`${peerName} call`}
       style={
-        session.isMinimized
+        placement === "inline" ? undefined : session.isMinimized
           ? { left: session.position.x, top: session.position.y }
           : {
               left: session.position.x,
@@ -246,12 +250,12 @@ export function CallTile({
             }
           : undefined
       }
-      onPointerDown={startDrag}
+      onPointerDown={placement === "inline" ? undefined : startDrag}
       onPointerMove={moveDrag}
       onPointerUp={stopDrag}
       onPointerCancel={stopDrag}
     >
-      {session.isMinimized ? null : (
+      {session.isMinimized || placement === "inline" ? null : (
         <button
           type="button"
           className="camera-card-resize"

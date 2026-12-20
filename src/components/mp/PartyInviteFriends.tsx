@@ -75,14 +75,14 @@ export function PartyInviteFriends({
   if (friends.length === 0) {
     return (
       <div
-        className="rounded-2xl border border-white/10 bg-white/[0.02] p-5"
+        className="rounded-2xl border mp-border-rule mp-bg-wash p-5"
         data-testid="lobby-invite-friends-empty"
       >
         <div className="flex items-center gap-2">
-          <Users className="w-3.5 h-3.5 text-white/50" />
-          <span className="text-[11px] tracking-[0.24em] uppercase text-white/50">Invite a friend</span>
+          <Users className="w-3.5 h-3.5 mp-text-muted" />
+          <span className="text-[11px] tracking-[0.24em] uppercase mp-text-muted">Invite a friend</span>
         </div>
-        <p className="mt-2 text-sm text-white/45">
+        <p className="mt-2 text-sm mp-text-muted">
           No saved friends yet. Copy the room link above and send it in any chat — or add a friend
           from the Friends screen first.
         </p>
@@ -92,15 +92,15 @@ export function PartyInviteFriends({
 
   return (
     <div
-      className="rounded-2xl border border-white/10 bg-white/[0.02] p-5"
+      className="rounded-2xl border mp-border-rule mp-bg-wash p-5"
       data-testid="lobby-invite-friends"
     >
       <div className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-2">
-          <Users className="w-3.5 h-3.5 text-white/50" />
-          <span className="text-[11px] tracking-[0.24em] uppercase text-white/50">Invite a friend</span>
+          <Users className="w-3.5 h-3.5 mp-text-muted" />
+          <span className="text-[11px] tracking-[0.24em] uppercase mp-text-muted">Invite a friend</span>
         </div>
-        <span className="text-[10px] tracking-widest uppercase text-white/35">
+        <span className="text-[10px] tracking-widest uppercase mp-text-muted">
           {preview.ok ? inviteExpiryCopy(preview.expiresInMs) : "Link unavailable"}
         </span>
       </div>
@@ -110,19 +110,19 @@ export function PartyInviteFriends({
           const presence = presenceFor(friend, peers);
           return (
             <div key={friend.peerKey} className="flex items-center justify-between gap-3">
-              <span className="flex min-w-0 items-center gap-2 text-sm text-white/75">
+              <span className="flex min-w-0 items-center gap-2 text-sm mp-text-secondary">
                 <span
                   aria-hidden="true"
                   className={`h-1.5 w-1.5 rounded-full ${
                     presence === "online"
-                      ? "bg-emerald-300"
+                      ? "mp-bg-success-wash"
                       : presence === "offline"
-                        ? "bg-white/25"
-                        : "bg-amber-200/60"
+                        ? "mp-bg-rule"
+                        : "mp-bg-warning-wash"
                   }`}
                 />
                 <span className="truncate">{friend.displayName}</span>
-                <span className="text-[10px] uppercase tracking-widest text-white/35">
+                <span className="text-[10px] uppercase tracking-widest mp-text-muted">
                   {presence === "online" ? "online" : presence === "offline" ? "offline" : "unknown"}
                 </span>
               </span>
@@ -132,11 +132,11 @@ export function PartyInviteFriends({
                   void copyFor(friend);
                 }}
                 disabled={!preview.ok}
-                className="flex items-center gap-1.5 rounded-full border border-white/10 bg-white/5 px-3 py-1.5 text-[10px] tracking-widest uppercase text-white/70 transition hover:bg-white/10 disabled:opacity-30"
+                className="flex items-center gap-1.5 rounded-full border mp-border-rule mp-bg-wash px-3 py-1.5 text-[10px] tracking-widest uppercase mp-text-secondary transition hover:mp-bg-hover disabled:opacity-30"
                 data-testid={`lobby-invite-${friend.peerKey}`}
               >
                 {copiedFor === friend.peerKey ? (
-                  <Copy className="w-3 h-3 text-emerald-300" />
+                  <Copy className="w-3 h-3 mp-text-success" />
                 ) : (
                   <Copy className="w-3 h-3" />
                 )}
@@ -147,7 +147,7 @@ export function PartyInviteFriends({
         })}
       </div>
 
-      <p className="mt-3 text-[11px] leading-relaxed text-white/35" data-testid="lobby-invite-hint">
+      <p className="mt-3 text-[11px] leading-relaxed mp-text-muted" data-testid="lobby-invite-hint">
         {copiedFor != null
           ? "Room link copied with a ready-to-send message. Send it yourself — Movie Party can't deliver it, and your friend still chooses to join."
           : preview.ok
@@ -155,7 +155,7 @@ export function PartyInviteFriends({
             : "The room link is not readable yet. Wait for the room to finish opening."}
       </p>
       {copyError ? (
-        <p className="mt-2 text-[11px] text-amber-100/90" role="alert" data-testid="lobby-invite-error">
+        <p className="mt-2 text-[11px] mp-text-warning" role="alert" data-testid="lobby-invite-error">
           {copyError}
         </p>
       ) : null}

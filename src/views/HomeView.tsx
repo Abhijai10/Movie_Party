@@ -3,6 +3,7 @@ import { ArrowRight, Bookmark, CalendarDays, Film, Play, Settings, Sparkles, Tic
 import type { LucideIcon } from "lucide-react";
 import type { ResumeView, StoredSchedule } from "../backend/appRuntime";
 import { MovieCarouselHero } from "../components/mp/MovieCarouselHero";
+import { ThemeToggle } from "../components/ThemeControl";
 import { SilkBackground } from "../components/mp/SilkBackground";
 import { StatusIndicator } from "../components/mp/StatusIndicator";
 import logoMark from "../assets/logo_mark.png";
@@ -118,7 +119,7 @@ function NavChip({
       aria-label={label}
       title={label}
       data-testid={testId}
-      className="flex items-center gap-2 px-3.5 py-2 rounded-full border border-white/12 bg-white/[0.06] hover:bg-white/[0.12] hover:border-white/25 transition text-white/75 hover:text-white"
+      className="flex items-center gap-2 px-3.5 py-2 rounded-full border mp-border-rule mp-bg-wash hover:mp-bg-hover hover:mp-border-border transition mp-text-secondary hover:mp-text-fg"
     >
       <Icon className="w-4 h-4" strokeWidth={1.7} />
       {iconOnly ? null : <span className="text-[11px] tracking-[0.18em] uppercase">{label}</span>}
@@ -163,18 +164,18 @@ export function HomeView({
             src={logoMark}
             alt="Movie Party logo"
             className="w-9 h-9 rounded-full object-cover"
-            style={{ boxShadow: "0 0 24px rgba(159,122,234,0.4)" }}
+            style={{ boxShadow: "0 0 24px var(--mp-glow)" }}
           />
-          <span className="font-serif-display text-xl tracking-tight text-white">Movie Party</span>
+          <span className="font-serif-display text-xl tracking-tight mp-text-fg">Movie Party</span>
         </div>
         <div
-          className="hidden lg:flex items-center gap-6 text-[11px] tracking-[0.32em] uppercase text-white/30 select-none"
+          className="hidden lg:flex items-center gap-6 text-[11px] tracking-[0.32em] uppercase mp-text-muted select-none"
           aria-hidden="true"
         >
           <span>Cinema</span>
-          <span className="w-px h-3 bg-white/10" />
+          <span className="w-px h-3 mp-bg-wash" />
           <span>Sync</span>
-          <span className="w-px h-3 bg-white/10" />
+          <span className="w-px h-3 mp-bg-wash" />
           <span>Together</span>
         </div>
         <div className="home-header-actions flex items-center gap-2.5">
@@ -204,6 +205,7 @@ export function HomeView({
             testId="home-settings-btn"
             iconOnly
           />
+          <ThemeToggle />
           <StatusIndicator state="sync" label="Strict Sync" className="home-header-status" />
         </div>
       </header>
@@ -215,14 +217,14 @@ export function HomeView({
           transition={{ duration: 0.9, ease: [0.22, 1, 0.36, 1] }}
           className="col-span-12 lg:col-span-6 flex flex-col pt-4"
         >
-          <span className="text-[11px] tracking-[0.32em] uppercase text-white/50 mb-6">
+          <span className="text-[11px] tracking-[0.32em] uppercase mp-text-muted mb-6">
             ● Welcome back
           </span>
 
-          <h1 className="home-hero-title font-serif-display text-white text-[68px] xl:text-[84px] leading-[0.94] tracking-[-0.02em]">
+          <h1 className="home-hero-title font-serif-display mp-text-fg text-[68px] xl:text-[84px] leading-[0.94] tracking-[-0.02em]">
             What are we
             <br />
-            <span className="italic text-white/90">watching</span>{" "}
+            <span className="italic mp-text-fg">watching</span>{" "}
             <span className="inline-block relative">
               tonight?
               <m.span
@@ -230,12 +232,12 @@ export function HomeView({
                 animate={{ scaleX: 1 }}
                 transition={{ delay: 0.7, duration: 1 }}
                 className="absolute -bottom-1 left-0 right-0 h-[2px] origin-left"
-                style={{ background: "linear-gradient(90deg, #9F7AEA, transparent)" }}
+                style={{ background: "linear-gradient(90deg, var(--mp-accent), transparent)" }}
               />
             </span>
           </h1>
 
-          <p className="mt-8 text-white/60 text-base leading-relaxed max-w-md">
+          <p className="mt-8 mp-text-secondary text-base leading-relaxed max-w-md">
             A private movie night where playback stays perfectly in sync. Two seats, one cinema —
             dim the room and press play together.
           </p>
@@ -313,11 +315,11 @@ export function HomeView({
             </ul>
           </section>
 
-          <div className="home-trust mt-12 flex flex-wrap items-center gap-6 text-[11px] tracking-[0.24em] uppercase text-white/40">
+          <div className="home-trust mt-12 flex flex-wrap items-center gap-6 text-[11px] tracking-[0.24em] uppercase mp-text-muted">
             <StatusIndicator state="ready" label="Strict sync on" />
-            <span className="w-px h-3 bg-white/15" />
+            <span className="w-px h-3 mp-bg-rule" />
             <span>End-to-end private</span>
-            <span className="w-px h-3 bg-white/15" />
+            <span className="w-px h-3 mp-bg-rule" />
             <span>2 seats only</span>
           </div>
 
@@ -328,14 +330,14 @@ export function HomeView({
           {resumeCandidates.length > 0 ? (
             <section className="mt-10" data-testid="home-resume" aria-label="Continue watching">
               <div className="flex items-baseline justify-between gap-4 mb-3">
-                <p className="text-[11px] tracking-[0.28em] uppercase text-white/45">
+                <p className="text-[11px] tracking-[0.28em] uppercase mp-text-muted">
                   Continue watching
                 </p>
                 {onClearResume ? (
                   <button
                     type="button"
                     onClick={onClearResume}
-                    className="text-xs tracking-wider uppercase text-white/50 hover:text-white transition"
+                    className="text-xs tracking-wider uppercase mp-text-muted hover:mp-text-fg transition"
                     data-testid="home-resume-clear"
                   >
                     Clear all
@@ -346,17 +348,17 @@ export function HomeView({
                 {resumeCandidates.map((candidate) => (
                   <li
                     key={candidate.sessionId}
-                    className="rounded-xl border border-white/10 bg-white/[0.03] px-5 py-4"
+                    className="rounded-xl border mp-border-rule mp-bg-wash px-5 py-4"
                     data-testid={`resume-card-${candidate.sessionId}`}
                   >
                     <div className="flex items-baseline justify-between gap-4">
-                      <p className="text-sm text-white/85 truncate">{candidate.mediaTitle}</p>
-                      <p className="text-xs text-white/50 shrink-0">
+                      <p className="text-sm mp-text-fg truncate">{candidate.mediaTitle}</p>
+                      <p className="text-xs mp-text-muted shrink-0">
                         {formatResumeClock(candidate.positionMs)} in
                       </p>
                     </div>
                     <div className="mt-1.5 flex items-end justify-between gap-4">
-                      <p className="text-xs text-white/45">
+                      <p className="text-xs mp-text-muted">
                         {candidate.canResume
                           ? `Resume where the party stopped${
                               candidate.participants.length > 0
@@ -372,7 +374,7 @@ export function HomeView({
                             onClick={() => {
                               onDismissResume(candidate.sessionId);
                             }}
-                            className="text-xs tracking-wider uppercase text-white/50 hover:text-white transition"
+                            className="text-xs tracking-wider uppercase mp-text-muted hover:mp-text-fg transition"
                             data-testid={`resume-dismiss-${candidate.sessionId}`}
                           >
                             Not now
@@ -385,7 +387,7 @@ export function HomeView({
                               onResume(candidate);
                             }}
                             disabled={resumingSessionId === candidate.sessionId}
-                            className="rounded-lg border border-white/20 bg-white/[0.08] hover:bg-white/[0.16] px-4 py-1.5 text-xs tracking-wider uppercase text-white transition disabled:opacity-50 disabled:cursor-wait"
+                            className="rounded-lg border mp-border-border mp-bg-wash hover:mp-bg-hover px-4 py-1.5 text-xs tracking-wider uppercase mp-text-fg transition disabled:opacity-50 disabled:cursor-wait"
                             data-testid={`resume-continue-${candidate.sessionId}`}
                           >
                             {resumingSessionId === candidate.sessionId ? "Opening…" : "Continue"}
@@ -405,19 +407,19 @@ export function HomeView({
               guest is offline (§19). Nothing is faked. */}
           {upcoming.length > 0 ? (
             <section className="mt-10" data-testid="home-upcoming" aria-label="Upcoming parties">
-              <p className="text-[11px] tracking-[0.28em] uppercase text-white/45 mb-3">Upcoming</p>
+              <p className="text-[11px] tracking-[0.28em] uppercase mp-text-muted mb-3">Upcoming</p>
               <ul className="space-y-3">
                 {upcoming.map((schedule) => (
                   <li
                     key={schedule.scheduleId}
-                    className="rounded-xl border border-white/10 bg-white/[0.03] px-5 py-4"
+                    className="rounded-xl border mp-border-rule mp-bg-wash px-5 py-4"
                     data-testid={`upcoming-card-${schedule.scheduleId}`}
                   >
                     <div className="flex items-baseline justify-between gap-4">
-                      <p className="text-sm text-white/85 truncate">
+                      <p className="text-sm mp-text-fg truncate">
                         {mediaNameFor(schedule.mediaId)}
                       </p>
-                      <p className="text-xs text-white/50 shrink-0">
+                      <p className="text-xs mp-text-muted shrink-0">
                         {new Date(schedule.scheduledStartUtcMs).toLocaleString(undefined, {
                           weekday: "short",
                           hour: "numeric",
@@ -426,7 +428,7 @@ export function HomeView({
                       </p>
                     </div>
                     <div className="mt-1.5 flex items-end justify-between gap-4">
-                      <p className="text-xs text-white/45">
+                      <p className="text-xs mp-text-muted">
                         {schedule.status === "WaitingForPeer" ||
                         schedule.status === "WaitingForGuest"
                           ? "Waiting for your partner to come online"
@@ -451,7 +453,7 @@ export function HomeView({
                               onClick={() => {
                                 onEditSchedule(schedule.scheduleId);
                               }}
-                              className="text-xs tracking-wider uppercase text-white/50 hover:text-white transition"
+                              className="text-xs tracking-wider uppercase mp-text-muted hover:mp-text-fg transition"
                               data-testid={`edit-schedule-${schedule.scheduleId}`}
                             >
                               Edit
@@ -463,7 +465,7 @@ export function HomeView({
                               onClick={() => {
                                 onDeleteSchedule(schedule.scheduleId);
                               }}
-                              className="text-xs tracking-wider uppercase text-white/50 hover:text-white transition"
+                              className="text-xs tracking-wider uppercase mp-text-muted hover:mp-text-fg transition"
                               data-testid={`delete-schedule-${schedule.scheduleId}`}
                             >
                               Delete
@@ -474,7 +476,7 @@ export function HomeView({
                             onClick={() => {
                               onCancelSchedule(schedule.scheduleId);
                             }}
-                            className="text-xs tracking-wider uppercase text-white/50 hover:text-white transition"
+                            className="text-xs tracking-wider uppercase mp-text-muted hover:mp-text-fg transition"
                             data-testid={`cancel-schedule-${schedule.scheduleId}`}
                           >
                             Cancel

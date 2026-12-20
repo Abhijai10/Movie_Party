@@ -122,12 +122,12 @@ export function ReadyCheckView({
             // readiness votes so neither side is stuck on this screen.
             onBack();
           }}
-          className="flex items-center gap-2 text-white/60 hover:text-white transition text-sm tracking-wider disabled:opacity-30 disabled:hover:text-white/60"
+          className="flex items-center gap-2 mp-text-secondary hover:mp-text-fg transition text-sm tracking-wider disabled:opacity-30 disabled:hover:mp-text-fg"
           data-testid="ready-back-btn"
         >
           <ArrowLeft className="w-4 h-4" strokeWidth={1.6} /> Back to lobby
         </button>
-        <span className="text-[11px] tracking-[0.28em] uppercase text-white/50">Final check</span>
+        <span className="text-[11px] tracking-[0.28em] uppercase mp-text-muted">Final check</span>
       </header>
 
       <main
@@ -135,7 +135,7 @@ export function ReadyCheckView({
       >
         {snapshot.youtube?.enabled && <YoutubeSlot />}
         {error ? (
-          <p role="alert" className="mb-4 text-sm text-[#FCA5A5]">
+          <p role="alert" className="mb-4 text-sm mp-text-danger">
             {error}
           </p>
         ) : null}
@@ -143,7 +143,7 @@ export function ReadyCheckView({
           initial={{ opacity: 0, y: 8 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.6 }}
-          className="text-[11px] tracking-[0.4em] uppercase text-white/50"
+          className="text-[11px] tracking-[0.4em] uppercase mp-text-muted"
         >
           ● The room is dimmed
         </m.span>
@@ -152,7 +152,7 @@ export function ReadyCheckView({
           initial={{ opacity: 0, y: 20 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.9, delay: 0.1, ease: [0.22, 1, 0.36, 1] }}
-          className="font-serif-display text-white text-[60px] xl:text-[76px] leading-[0.96] tracking-tight mt-6 max-w-3xl"
+          className="font-serif-display mp-text-fg text-[60px] xl:text-[76px] leading-[0.96] tracking-tight mt-6 max-w-3xl"
         >
           Getting ready
           <br />
@@ -163,7 +163,7 @@ export function ReadyCheckView({
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           transition={{ duration: 0.6, delay: 0.5 }}
-          className="mt-10 flex items-center gap-4 text-white/70"
+          className="mt-10 flex items-center gap-4 mp-text-secondary"
         >
           <Film className="w-4 h-4" strokeWidth={1.5} />
           <span className="font-serif-display text-xl italic max-w-2xl truncate">
@@ -220,7 +220,7 @@ export function ReadyCheckView({
             </CinemaButton>
           ) : (
             <div
-              className="font-serif-display text-white text-6xl tracking-tight"
+              className="font-serif-display mp-text-fg text-6xl tracking-tight"
               data-testid="cinema-countdown"
             >
               {countdown > 0 ? countdown : "•"}

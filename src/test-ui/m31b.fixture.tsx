@@ -1,0 +1,121 @@
+// Isolated hosted-UI fixture. Uses production views and synthetic IPC, not the desktop runtime.
+import { createRoot } from "react-dom/client";
+import { useState } from "react";
+import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+import { useRoomChat } from "../chat/useRoomChat";
+import { createCallTileSessionState } from "../overlays/callTileState";
+import { MotionProvider } from "../components/mp/MotionProvider";
+import { LoadingState } from "../components/LoadingState";
+import { ErrorScreenView } from "../views/ErrorScreenView";
+import { SettingsView } from "../views/SettingsView";
+import { TailscaleSetupView } from "../views/TailscaleSetupView";
+import { FirstRunView } from "../views/FirstRunView";
+import { LobbyView } from "../views/LobbyView";
+import { ReadyCheckView } from "../views/ReadyCheckView";
+import { ScheduleView } from "../views/ScheduleView";
+import { EndPartyConfirmView } from "../views/EndPartyConfirmView";
+import { IncomingInvitation } from "../invites/IncomingInvitation";
+import { ReconnectOverlay } from "../overlays/ReconnectOverlay";
+import { providerRoomSnapshot } from "./room-fixture-state";
+import type { AppSnapshot, ProviderCapability, TailscaleReadiness } from "../backend/appRuntime";
+import "../styles.css";
+
+const offline: TailscaleReadiness = {
+  state: "STOPPED", code: "MP-NET-TS-003", ip: null, deviceName: null,
+  message: "The service responded but did not report an active connection.",
+};
+const snapshot: AppSnapshot = {
+  ...providerRoomSnapshot,
+  provider: { ...providerRoomSnapshot.provider, providerId: null, url: null },
+  providerContent: null,
+  participants: providerRoomSnapshot.participants.map((member, index) => ({
+    ...member,
+    displayName: index === 0 ? "Isolated Host" : "A long participant display name that must wrap instead of hiding the action",
+  })),
+};
+const provider: ProviderCapability = {
+  id: "netflix", displayName: "Netflix", supportLevel: "PARTIAL",
+  titleResolution: "DIRECT_URL", syncAvailable: true, sharedAvailable: false,
+  sharedReason: "Synthetic evidence only; no account opened.", verification: "EXTERNAL_VERIFICATION_PENDING",
+  actions: [],
+};
+mockWindows("main");
+mockIPC((name) => {
+  switch (name) {
+    case "get_tailscale_readiness": return offline;
+    case "get_prerequisite_statuses": return [
+      { id: "player", label: "Movie playback", state: "OK", detail: "Synthetic fixture" },
+      { id: "microphone", label: "Microphone", state: "NOT_REQUESTED", detail: "Not requested here" },
+    ];
+    case "get_provider_capabilities": return [provider];
+    case "list_provider_diagnostics": return [];
+    case "mobile_status": return { enabled: false, address: null, port: 0, url: null,
+      pairingCode: null, pairingSecondsLeft: null, devices: [], protocolVersion: 1, maxDevices: 2, error: null };
+    case "companion_status": return { listening: false, port: 0, pairingCode: null,
+      paired: false, browser: null, protocol: 1, granted: [], refused: [], error: null, guidance: null };
+    case "app_metadata": return { version: "0.9.10", platform: "fixture", arch: "fixture" };
+    default: return null;
+  }
+}, { shouldMockEvents: true });
+
+function Fixture() {
+  const params = new URLSearchParams(window.location.search);
+  const view = params.get("view");
+  const [state, setState] = useState(snapshot);
+  const [note, setNote] = useState("");
+  const [call, setCall] = useState({ ...createCallTileSessionState(), isHidden: true });
+  const chat = useRoomChat(state, setState);
+  const [error, setError] = useState(params.has("error") ? "Movie Party could not start Tailscale. Open it from your apps, then try again." : null);
+  const onBack = () => { setNote("back"); };
+  const onAction = () => { setNote("accepted"); };
+  let page;
+  switch (view) {
+    case "tailscale":
+      page = <TailscaleSetupView readiness={offline} isRefreshing={false} openError={error}
+        onRefresh={() => {setError(null); setNote("readiness-checked");}}
+        onOpenSetup={(action) => { setNote(action); }} />;
+      break;
+    case "first":
+      page = <FirstRunView onContinue={onAction} inviteNotice="An invitation is waiting." />;
+      break;
+    case "settings":
+      page = <SettingsView snapshot={state} onBack={onBack} onSnapshot={setState} />;
+      break;
+    case "lobby":
+      page = <LobbyView snapshot={state} chat={chat} onBack={onBack} onReady={onAction}
+        onCinema={onAction} onToggleSharedControls={onAction} onSnapshot={setState}
+        callTileSession={call} onCallTileSessionChange={setCall} />;
+      break;
+    case "ready":
+      page = <ReadyCheckView snapshot={state} onRequestCountdown={onAction} onStarted={onAction}
+        onBack={onBack} callTileSession={call} onCallTileSessionChange={setCall} />;
+      break;
+    case "schedule":
+      page = <ScheduleView snapshot={state} friends={[]} onBack={onBack} onScheduled={onAction} />;
+      break;
+    case "end":
+      page = <EndPartyConfirmView isHost error={null} onCancel={onBack} onConfirm={onAction} />;
+      break;
+    case "invite":
+      page = <IncomingInvitation title="Friend invitation"
+        description="This is a synthetic incoming invitation. Review it before deciding."
+        openLabel="Review invitation"
+        onOpen={async () => { await Promise.resolve(); onAction(); }}
+        onDismiss={async () => { await Promise.resolve(); onBack(); }} />;
+      break;
+    case "cinema":
+      // Chrome + the production overlay on a black matte, not libmpv footage.
+      page = <main className="cinema-shell"><div className="movie-surface"><div className="movie-frame" />
+        <ReconnectOverlay peerName="Isolated friend" isReconnecting isHost={false} onKeepWaiting={onBack} onContinueWithoutGuest={onAction} /></div></main>;
+      break;
+    case "error":
+      page = <ErrorScreenView code="MP-NET-003" message="The connection was interrupted. Check your network and try again."
+        technicalDetails="Synthetic data only" actions={[{ label: "Try again", onClick: onAction }]} />;
+      break;
+    default:
+      page = <LoadingState title="Preparing your cinema" message="Movie Party is getting the room ready." />;
+  }
+  return <>{page}<output className="sr-only" data-testid="m31b-fixture-note">{note}</output></>;
+}
+const root = document.getElementById("root");
+if (root) createRoot(root).render(<MotionProvider><Fixture /></MotionProvider>);

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AppearanceChoice } from "../components/ThemeControl";
 import { ProviderSessionReset } from "./ProviderSessionReset";
 import { m } from "framer-motion";
 import { ArrowLeft, Download, RotateCcw } from "lucide-react";
@@ -79,6 +80,8 @@ type SettingsSection =
   | "call"
   | "storage"
   | "providers"
+  | "browser"
+  | "phone"
   | "privacy"
   | "diagnostics";
 
@@ -89,19 +92,21 @@ const SECTIONS: Array<{ id: SettingsSection; label: string }> = [
   { id: "call", label: "Call" },
   { id: "storage", label: "Storage" },
   { id: "providers", label: "Providers" },
+  { id: "browser", label: "Browser setup" },
+  { id: "phone", label: "Phone remote" },
   { id: "privacy", label: "Privacy" },
   { id: "diagnostics", label: "Diagnostics" },
 ];
 
 function Row({ label, children, hint }: { label: string; children?: React.ReactNode; hint?: string }) {
   return (
-    <div className="flex items-center justify-between gap-8 py-3 border-b border-white/[0.06] last:border-b-0">
+    <div className="mp-settings-row border-b mp-border-rule last:border-b-0">
       <div className="min-w-0">
-        <p className="text-sm text-white/85">{label}</p>
-        {hint ? <p className="text-xs text-white/40 mt-0.5">{hint}</p> : null}
+        <p className="text-sm mp-text-fg">{label}</p>
+        {hint ? <p className="text-xs mp-text-muted mt-0.5">{hint}</p> : null}
       </div>
       {children ? (
-        <div className="shrink-0 text-sm text-white/60 text-right">{children}</div>
+        <div className="mp-settings-row-control text-sm mp-text-secondary">{children}</div>
       ) : null}
     </div>
   );
@@ -399,7 +404,7 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
         <button
           type="button"
           onClick={onBack}
-          className="flex items-center gap-2 text-white/60 hover:text-white transition text-sm tracking-wider"
+          className="flex items-center gap-2 mp-text-secondary hover:mp-text-fg transition text-sm tracking-wider"
           data-testid="settings-back-btn"
         >
           <ArrowLeft className="w-4 h-4" strokeWidth={1.6} /> Back
@@ -407,10 +412,10 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
         <StatusIndicator state="sync" label="Strict Sync" />
       </header>
 
-      <main className="relative z-10 max-w-[1300px] w-full mx-auto px-12 mt-6 pb-20 flex-1 settings-layout">
+      <main className="relative z-10 max-w-[1300px] w-full mx-auto mt-6 pb-20 flex-1 settings-layout">
         <nav aria-label="Settings sections" className="settings-nav">
-          <h1 className="font-serif-display text-white text-4xl tracking-[-0.02em]">Settings</h1>
-          <div className="mt-8 rounded-2xl border border-white/10 bg-white/[0.03] p-2.5">
+          <h1 className="font-serif-display mp-text-fg text-4xl tracking-[-0.02em]">Settings</h1>
+          <div className="mt-8 rounded-2xl border mp-border-rule mp-bg-wash p-2.5">
             <ul className="space-y-1">
             {SECTIONS.map((item) => (
               <li key={item.id}>
@@ -419,11 +424,11 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
                   onClick={() => {
                     setSection(item.id);
                   }}
-                  aria-current={section === item.id}
+                  aria-current={section === item.id ? "page" : undefined}
                   className={`w-full text-left px-4 py-2.5 rounded-lg text-sm transition ${
                     section === item.id
-                      ? "bg-white/[0.09] text-white shadow-[inset_2px_0_0_0_#9F7AEA]"
-                      : "text-white/55 hover:text-white hover:bg-white/[0.04]"
+                      ? "mp-bg-wash mp-text-fg settings-section-selected"
+                      : "mp-text-secondary hover:mp-text-fg hover:mp-bg-hover"
                   }`}
                 >
                   {item.label}
@@ -445,14 +450,17 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
           className="settings-content max-w-2xl"
         >
           <h2
-            className="font-serif-display text-2xl text-white/90 tracking-tight"
+            className="font-serif-display text-2xl mp-text-fg tracking-tight"
             data-testid={`settings-section-title-${section}`}
           >
             {SECTIONS.find((item) => item.id === section)?.label ?? "Settings"}
           </h2>
-          <div className="mt-5 rounded-2xl border border-white/10 bg-white/[0.03] px-6 py-5">
+          <div className="mt-5 rounded-2xl border mp-border-rule mp-bg-wash px-6 py-5">
           {section === "general" ? (
             <div data-testid="settings-general">
+              <Row label="Appearance" hint="Choose how Movie Party looks on this device.">
+                <AppearanceChoice />
+              </Row>
               <Row
                 label="Display name"
                 hint={
@@ -507,7 +515,7 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
               <Row label="Notification preferences" hint="Reminders for scheduled preloads">
                 System-managed
               </Row>
-              <div className="pt-4 border-t border-white/[0.06]" data-testid="settings-tmdb">
+              <div className="pt-4 border-t mp-border-rule" data-testid="settings-tmdb">
                 <Row
                   label="Trending posters (TMDB)"
                   hint={
@@ -527,7 +535,7 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
                     onClick={() => {
                       setTmdbDialogOpen(true);
                     }}
-                    className="px-4 py-2 rounded-full text-[11px] tracking-[0.12em] uppercase border border-white/15 text-white/55 hover:text-white hover:border-white/30 transition"
+                    className="px-4 py-2 rounded-full text-[11px] tracking-[0.12em] uppercase border mp-border-border mp-text-secondary hover:mp-text-fg hover:mp-border-border transition"
                     data-testid="settings-tmdb-edit-btn"
                   >
                     {tmdbTokenSaved ? "Change key" : "Add key"}
@@ -540,12 +548,12 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
                       onClick={() => {
                         clearTmdbToken();
                       }}
-                      className="px-4 py-2 rounded-full text-[11px] tracking-[0.12em] uppercase border border-white/15 text-white/55 hover:text-white transition"
+                      className="px-4 py-2 rounded-full text-[11px] tracking-[0.12em] uppercase border mp-border-border mp-text-secondary hover:mp-text-fg transition"
                       data-testid="settings-tmdb-clear-btn"
                     >
                       Remove key
                     </button>
-                    <span className="text-xs text-white/40">
+                    <span className="text-xs mp-text-muted">
                       Falls back to the built-in wall — the app never requires TMDB.
                     </span>
                   </div>
@@ -567,9 +575,9 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
                 label="Strict Sync"
                 hint="Playback pauses for BOTH seats when either can't continue — this is the product (§56)"
               >
-                <span className="text-sky-200/80">Always on</span>
+                <span className="mp-text-info">Always on</span>
               </Row>
-              <div className="mt-6 border-t border-white/[0.06] pt-6">
+              <div className="mt-6 border-t mp-border-rule pt-6">
                 <PlaybackPersonalizationPanel />
               </div>
             </div>
@@ -582,7 +590,7 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
               </Row>
               <Row label="Transport">{snapshot.network.transport}</Row>
               <Row label="Path" hint="Advanced — shown in Diagnostics too">
-                <span className="text-white/50 text-xs">{snapshot.network.path}</span>
+                <span className="mp-text-muted text-xs">{snapshot.network.path}</span>
               </Row>
               <Row label="Connection diagnostics" hint="Host measures RTT on the live session">
                 {snapshot.network.rttMs != null
@@ -600,7 +608,7 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
               >
                 <select
                   aria-label="Camera device"
-                  className="bg-white/[0.06] border border-white/10 rounded-lg px-2 py-1 text-sm text-white/80"
+                  className="mp-bg-wash border mp-border-rule rounded-lg px-2 py-1 text-sm mp-text-fg"
                   value={devicePreferences.cameraId ?? ""}
                   onChange={(event) => {
                     chooseDevice("camera", event.target.value);
@@ -620,7 +628,7 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
               >
                 <select
                   aria-label="Microphone device"
-                  className="bg-white/[0.06] border border-white/10 rounded-lg px-2 py-1 text-sm text-white/80"
+                  className="mp-bg-wash border mp-border-rule rounded-lg px-2 py-1 text-sm mp-text-fg"
                   value={devicePreferences.microphoneId ?? ""}
                   onChange={(event) => {
                     chooseDevice("microphone", event.target.value);
@@ -651,7 +659,7 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
                   type="button"
                   aria-label="Duck movie while talking"
                   aria-pressed={snapshot.call.ducking?.enabled ?? true}
-                  className="bg-white/[0.06] border border-white/10 rounded-lg px-3 py-1 text-sm text-white/80"
+                  className="mp-bg-wash border mp-border-rule rounded-lg px-3 py-1 text-sm mp-text-fg"
                   onClick={() => {
                     const wanted = !(snapshot.call.ducking?.enabled ?? true);
                     void setCallDucking(wanted)
@@ -706,16 +714,16 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
                 return (
                   <article
                     key={capability.id}
-                    className="rounded-xl border border-white/10 bg-white/[0.03] p-5"
+                    className="settings-provider-card rounded-xl border mp-border-rule mp-bg-wash"
                     data-testid={`provider-card-${capability.id}`}
                   >
                     <header className="flex items-center justify-between">
-                      <h3 className="text-base text-white/90">{capability.displayName}</h3>
+                      <h3 className="text-base mp-text-fg">{capability.displayName}</h3>
                       <span
                         className={`text-[11px] tracking-[0.14em] uppercase px-2.5 py-1 rounded-full border ${
                           capability.supportLevel === "SUPPORTED"
-                            ? "border-emerald-400/30 text-emerald-200/90"
-                            : "border-amber-400/30 text-amber-200/90"
+                            ? "mp-border-success mp-text-success"
+                            : "mp-border-warning mp-text-warning"
                         }`}
                       >
                         {capability.supportLevel === "SUPPORTED"
@@ -725,9 +733,9 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
                             : "Unavailable"}
                       </span>
                     </header>
-                    <dl className="mt-3 text-sm text-white/60 space-y-1.5">
+                    <dl className="mt-3 text-sm mp-text-secondary space-y-1.5">
                       <div className="flex gap-3">
-                        <dt className="w-24 shrink-0 text-white/40">Session</dt>
+                        <dt className="w-24 shrink-0 mp-text-muted">Session</dt>
                         <dd>
                           {providerSnapshot
                             ? providerSnapshot.readiness === "PLAYBACK_READY"
@@ -739,7 +747,7 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
                         </dd>
                       </div>
                       <div className="flex gap-3">
-                        <dt className="w-24 shrink-0 text-white/40">Shared Mode</dt>
+                        <dt className="w-24 shrink-0 mp-text-muted">Shared Mode</dt>
                         <dd data-testid={`shared-status-${capability.id}`}>
                           {(() => {
                             const record = diagnostics[capability.id];
@@ -756,22 +764,23 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
                     </dl>
                     {diagnosticMessage != null && (diagnosticRunning == null) ? (
                       <div
-                        className="mt-3 rounded-lg border border-white/10 bg-white/[0.03] px-3.5 py-2.5 text-xs text-white/70"
+                        className="mt-3 rounded-lg border mp-border-rule mp-bg-wash px-3.5 py-2.5 text-xs mp-text-secondary"
                         role="status"
                         data-testid="shared-diagnostic-message"
                       >
                         {diagnosticMessage}
                         {diagnosticMessage.includes("Sync Mode") ? (
-                          <span className="block mt-1.5 text-white/45">
+                          <span className="block mt-1.5 mp-text-muted">
                             Provider Sync Mode is the supported path for this provider —
                             both of you sign in on your own devices.
                           </span>
                         ) : null}
                       </div>
                     ) : null}
-                    <div className="mt-4 flex flex-wrap gap-3">
+                    <div className="mt-4 mp-equal-actions settings-provider-actions">
                       <CinemaButton
                         variant="neutral"
+                        size="settings"
                         disabled={providerBusy != null}
                         onClick={() => {
                           void providerAction(capability.id, () => openProviderBrowser(capability.id));
@@ -781,6 +790,7 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
                       </CinemaButton>
                       <CinemaButton
                         variant="neutral"
+                        size="settings"
                         disabled={diagnosticRunning != null || providerBusy != null}
                         onClick={() => {
                           runDiagnostic(capability.id);
@@ -792,6 +802,7 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
                       </CinemaButton>
                       <CinemaButton
                         variant="neutral"
+                        size="settings"
                         icon={RotateCcw}
                         iconPos="left"
                         disabled={diagnosticRunning != null || providerBusy != null}
@@ -804,7 +815,7 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
                       </CinemaButton>
                     </div>
                     {providerMessages[capability.id] && (
-                      <p role="status" className="mt-3 text-sm text-white/80">
+                      <p role="status" className="mt-3 text-sm mp-text-fg">
                         {providerMessages[capability.id]}
                       </p>
                     )}
@@ -816,10 +827,11 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
                   </article>
                 );
               })}
-              <CompanionSettings />
-              <MobileCompanionSettings />
             </div>
           ) : null}
+
+          {section === "browser" ? <div data-testid="settings-browser"><CompanionSettings /></div> : null}
+          {section === "phone" ? <div data-testid="settings-phone"><MobileCompanionSettings /></div> : null}
 
           {section === "privacy" ? (
             <div data-testid="settings-privacy">
@@ -866,7 +878,7 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
                 {metadata.protocol}
               </Row>
               <Row label="Tailscale path">
-                <span className="text-white/50 text-xs">{snapshot.network.path}</span>
+                <span className="mp-text-muted text-xs">{snapshot.network.path}</span>
               </Row>
               <Row label="Peer RTT">
                 {snapshot.network.rttMs != null
@@ -879,7 +891,7 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
               <Row label="Export diagnostic bundle" hint="Saved locally as JSON">
                 <span className="flex items-center gap-3">
                   {exportedBundle ? (
-                    <span className="text-xs text-emerald-300/80">{exportedBundle}</span>
+                    <span className="text-xs mp-text-success">{exportedBundle}</span>
                   ) : null}
                   <CinemaButton
                     variant="neutral"
@@ -901,14 +913,14 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
 
       {tmdbDialogOpen ? (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-6 bg-black/45 backdrop-blur-[2px]"
+          className="fixed inset-0 z-50 flex items-center justify-center p-6 mp-overlay-bg backdrop-blur-[2px]"
           role="dialog"
           aria-label="TMDB key"
           data-testid="settings-tmdb-dialog"
         >
-          <div className="relative w-[min(560px,92vw)] rounded-2xl bg-[#0D0B14]/95 border border-white/10 shadow-2xl p-6">
-            <h3 className="font-serif-display text-xl text-white">Trending posters (TMDB)</h3>
-            <p className="mt-3 text-sm text-white/55 leading-relaxed">
+          <div className="relative w-[min(560px,92vw)] rounded-2xl mp-bg-surface border mp-border-rule shadow-2xl p-6">
+            <h3 className="font-serif-display text-xl mp-text-fg">Trending posters (TMDB)</h3>
+            <p className="mt-3 text-sm mp-text-secondary leading-relaxed">
               {bundledTmdbToken().length > 0
                 ? "This build already ships a shared key, so posters work out of the box. Paste a key ONLY to override the shared one on this device — e.g. if it stops working. Create a free one at themoviedb.org → Settings → API. Stored on this device only; never included in invites or sync data."
                 : "Paste your own TMDB API key (v3) or read access token. Create a free one at themoviedb.org → Settings → API. It is stored on this device only and never included in invites or sync data."}
@@ -920,11 +932,11 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
                 setTmdbDraft(event.target.value);
               }}
               placeholder="Your TMDB key or read access token"
-              className="mt-4 w-full bg-[#05050B] border border-white/15 rounded-lg px-3.5 py-2.5 text-sm text-white/95 placeholder:text-white/40 focus:outline-none focus:border-sky-400/50 font-mono-mp"
+              className="mt-4 w-full mp-bg-canvas border mp-border-border rounded-lg px-3.5 py-2.5 text-sm mp-text-fg placeholder:mp-text-muted focus:outline-none focus:mp-border-info font-mono-mp"
               data-testid="settings-tmdb-input"
               aria-label="TMDB key"
             />
-            <p className="mt-3 text-xs text-white/40 leading-relaxed">
+            <p className="mt-3 text-xs mp-text-muted leading-relaxed">
               The Home hero shows trending titles with the required TMDB attribution. If TMDB is
               unreachable, the built-in poster wall shows instead — the app never depends on it.
             </p>
@@ -935,7 +947,7 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
                   setTmdbDialogOpen(false);
                   setTmdbDraft("");
                 }}
-                className="px-4 py-2.5 rounded-full text-xs tracking-[0.12em] uppercase text-white/55 hover:text-white transition"
+                className="px-4 py-2.5 rounded-full text-xs tracking-[0.12em] uppercase mp-text-secondary hover:mp-text-fg transition"
                 data-testid="settings-tmdb-cancel-btn"
               >
                 Cancel
@@ -946,7 +958,7 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
                 onClick={() => {
                   saveTmdbToken();
                 }}
-                className="px-5 py-2.5 rounded-full text-xs tracking-[0.12em] uppercase border border-[#9F7AEA]/50 bg-[#6B46C1]/30 text-white disabled:opacity-40 disabled:cursor-not-allowed transition"
+                className="px-5 py-2.5 rounded-full text-xs tracking-[0.12em] uppercase border mp-border-accent mp-bg-accent-wash mp-text-fg disabled:opacity-40 disabled:cursor-not-allowed transition"
                 data-testid="settings-tmdb-save-btn"
               >
                 Save key

@@ -176,13 +176,13 @@ export function InviteCard({
       data-testid="invite-card"
     >
       <div className="flex items-center justify-between">
-        <span className="text-[11px] tracking-[0.28em] uppercase text-white/50">{label}</span>
+        <span className="text-[11px] tracking-[0.28em] uppercase mp-text-muted">{label}</span>
         <button
           type="button"
           onClick={() => {
             setMode(mode === "qr" ? "code" : "qr");
           }}
-          className="flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/5 hover:bg-white/10 border border-white/10 transition text-[10px] tracking-widest uppercase text-white/70"
+          className="flex items-center gap-1.5 px-3 py-1.5 rounded-full mp-bg-wash hover:mp-bg-hover border mp-border-rule transition text-[10px] tracking-widest uppercase mp-text-secondary"
           data-testid="invite-qr-toggle"
         >
           {mode === "qr" ? <X className="w-3 h-3" /> : <QrCode className="w-3 h-3" />}
@@ -193,7 +193,7 @@ export function InviteCard({
       {mode === "code" ? (
         <div className="mt-3 flex items-center justify-between gap-3 min-w-0">
           <span
-            className="min-w-0 flex-1 break-all font-mono-mp text-white text-sm tracking-[0.12em]"
+            className="min-w-0 flex-1 break-all font-mono-mp mp-text-fg text-sm tracking-[0.12em]"
             data-testid="invite-value"
             title={inviteCode}
           >
@@ -202,11 +202,11 @@ export function InviteCard({
           <button
             type="button"
             onClick={() => void copy("code")}
-            className="flex items-center gap-2 px-4 py-2 rounded-full bg-white/5 hover:bg-white/10 border border-white/10 transition text-xs tracking-widest uppercase text-white/80"
+            className="flex items-center gap-2 px-4 py-2 rounded-full mp-bg-wash hover:mp-bg-hover border mp-border-rule transition text-xs tracking-widest uppercase mp-text-fg"
             data-testid="invite-copy-btn"
           >
             {done ? (
-              <Check className="w-3.5 h-3.5 text-[#34D399]" />
+              <Check className="w-3.5 h-3.5 mp-text-success" />
             ) : (
               <Copy className="w-3.5 h-3.5" />
             )}
@@ -237,7 +237,7 @@ export function InviteCard({
               />
             )}
           </div>
-          <p className="text-[10px] text-white/40 text-center leading-relaxed max-w-[260px]">
+          <p className="text-[10px] mp-text-muted text-center leading-relaxed max-w-[260px]">
             Scan with the other device's camera — it opens Movie Party straight to the join screen
             with the invite filled in.
           </p>
@@ -245,11 +245,11 @@ export function InviteCard({
             <button
               type="button"
               onClick={() => void copy("link")}
-              className="flex items-center gap-2 px-4 py-2 rounded-full bg-white/5 hover:bg-white/10 border border-white/10 transition text-xs tracking-widest uppercase text-white/80"
+              className="flex items-center gap-2 px-4 py-2 rounded-full mp-bg-wash hover:mp-bg-hover border mp-border-rule transition text-xs tracking-widest uppercase mp-text-fg"
               data-testid="invite-copy-link-btn"
             >
               {copied === "link" ? (
-                <Check className="w-3.5 h-3.5 text-[#34D399]" />
+                <Check className="w-3.5 h-3.5 mp-text-success" />
               ) : (
                 <Copy className="w-3.5 h-3.5" />
               )}

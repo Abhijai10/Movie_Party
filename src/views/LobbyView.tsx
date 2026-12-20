@@ -77,7 +77,7 @@ export function LobbyView({
   const hideChat = snapshot.ghostMode || snapshot.privacyMode;
 
   // A direct link has no title of its own: the headline shows the site, not a
-  // 44px wall of unbroken URL (the full address stays in the status row).
+  // 44px wall of unbroken URL (address details are opt-in below).
   const title =
     snapshot.media?.filename ??
     snapshot.providerContent?.selection?.title ??
@@ -87,16 +87,8 @@ export function LobbyView({
       ? "Local file"
       : snapshot.provider.providerId != null
         ? "Streaming provider"
-        : "Direct link";
-  const mediaState = snapshot.media
-    ? `${snapshot.media.filename} · ${formatBytes(snapshot.media.fileSize)}`
-    : snapshot.provider.url
-      ? snapshot.provider.url
-      : "Waiting for movie source";
+        : snapshot.provider.url ? "Direct link" : "No source selected";
   const bufferSeconds = Math.round(snapshot.buffer.guestBufferAheadMs / 1_000);
-  const network = snapshot.network.connected
-    ? `${snapshot.network.transport} - ${snapshot.network.path}`
-    : snapshot.network.path;
   const isHost = snapshot.room.role === "HOST";
   const sharedControls = snapshot.room.sharedControls;
   const host = snapshot.participants.find((participant) => participant.role === "HOST");
@@ -150,7 +142,7 @@ export function LobbyView({
 
   return (
     <div
-      className={`relative w-screen h-screen overflow-hidden ${
+      className={`lobby-screen mp-screen-scroll ${
         snapshot.ghostMode || snapshot.privacyMode ? "social-hidden" : ""
       }`}
     >
@@ -160,59 +152,59 @@ export function LobbyView({
         <p
           role="alert"
           data-testid="lobby-command-error"
-          className="relative z-10 px-12 pt-4 text-sm text-[#FCA5A5]"
+          className="lobby-command-error relative z-10 pt-4 text-sm mp-text-danger"
         >
           {error}
         </p>
       ) : null}
 
-      <header className="relative z-10 flex items-center justify-between px-12 pt-8">
+      <header className="lobby-header relative z-10 flex flex-wrap items-center justify-between pt-8">
         <button
           type="button"
           onClick={onBack}
-          className="flex items-center gap-2 text-white/60 hover:text-white transition text-sm tracking-wider"
+          className="flex items-center gap-2 mp-text-secondary hover:mp-text-fg transition text-sm tracking-wider"
           data-testid="lobby-back-btn"
         >
           <ArrowLeft className="w-4 h-4" strokeWidth={1.6} /> Leave lobby
         </button>
         <div className="flex items-center gap-6">
           <StatusIndicator state="sync" label="Strict sync" />
-          <span className="w-px h-4 bg-white/15" />
-          <span className="text-[11px] tracking-[0.28em] uppercase text-white/50">
+          <span className="w-px h-4 mp-bg-rule" />
+          <span className="text-[11px] tracking-[0.28em] uppercase mp-text-muted">
             Cinema lobby
           </span>
         </div>
       </header>
 
       <main
-        className={`lobby-board relative z-10 max-w-[1300px] mx-auto px-12 mt-6 h-[calc(100vh-120px)] grid grid-cols-12 gap-10 ${snapshot.providerContent ? "provider-room-lobby" : ""}`}
+        className="lobby-board relative z-10"
       >
         <m.section
           initial={{ opacity: 0, y: 20 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.7 }}
-          className="col-span-12 lg:col-span-7 flex flex-col justify-center"
+          className="lobby-feature flex min-w-0 flex-col"
         >
-          <span className="text-[11px] tracking-[0.32em] uppercase text-white/50">
+          <span className="text-[11px] tracking-[0.32em] uppercase mp-text-muted">
             Tonight's feature
           </span>
-          <h1 className="font-serif-display text-white text-[44px] xl:text-[56px] leading-[0.98] tracking-tight mt-4 max-w-3xl break-words">
+          <h1 className="font-serif-display mp-text-fg text-[44px] xl:text-[56px] leading-[0.98] tracking-tight mt-4 max-w-3xl break-words">
             {title}
           </h1>
 
-          <div className="mt-6 flex flex-wrap items-center gap-x-4 gap-y-2 text-white/50 text-sm">
+          <div className="mt-6 flex flex-wrap items-center gap-x-4 gap-y-2 mp-text-muted text-sm">
             <div className="flex items-center gap-2">
               <Film className="w-4 h-4" strokeWidth={1.5} />
               <span className="uppercase tracking-[0.2em] text-xs">{source}</span>
             </div>
-            <span className="w-1 h-1 rounded-full bg-white/25" />
+            <span className="w-1 h-1 rounded-full mp-bg-rule" />
             {/* UI_UX_SPEC §44: provider mode badge — lobby only, honest
                 about the experimental Shared mode (never implies support). */}
             <span
               className={`text-xs px-3 py-1 rounded-full border tracking-[0.16em] uppercase ${
                 snapshot.provider.mode === "PROVIDER_SHARED"
-                  ? "border-amber-400/40 text-amber-200/90 bg-amber-400/10"
-                  : "border-sky-400/30 text-sky-200/80 bg-sky-400/10"
+                  ? "mp-border-warning mp-text-warning mp-bg-warning-wash"
+                  : "mp-border-info mp-text-info mp-bg-info-wash"
               }`}
               data-testid="provider-mode-badge"
             >
@@ -220,7 +212,7 @@ export function LobbyView({
                 ? "Shared Mode · Experimental"
                 : "Sync Mode"}
             </span>
-            <span className="w-1 h-1 rounded-full bg-white/25" />
+            <span className="w-1 h-1 rounded-full mp-bg-rule" />
             <div className="flex items-center gap-2">
               <Users className="w-4 h-4" strokeWidth={1.5} />
               <span className="uppercase tracking-[0.2em] text-xs">
@@ -233,7 +225,7 @@ export function LobbyView({
             <YoutubeSlot />
           ) : (
             <div
-              className="mt-10 relative rounded-2xl overflow-hidden h-[220px] w-full max-w-xl"
+              className="lobby-still mp-film-art relative rounded-2xl overflow-hidden w-full max-w-xl"
               style={{
                 background: "linear-gradient(135deg, #1A0F2E 0%, #0A0616 100%)",
                 border: "1px solid rgba(159,122,234,0.15)",
@@ -248,33 +240,39 @@ export function LobbyView({
               />
               <div className="relative h-full flex items-end p-6">
                 <div>
-                  <p className="text-[10px] tracking-[0.32em] uppercase text-white/40 mb-2">
+                  <p className="text-[10px] tracking-[0.32em] uppercase mp-text-muted mb-2">
                     Ready to roll
                   </p>
-                  <p className="font-serif-display text-white text-3xl leading-tight">
+                  <p className="font-serif-display mp-text-fg text-3xl leading-tight">
                     Dim the lights.
                   </p>
                 </div>
               </div>
             </div>
           )}
-          <div className="mt-6 flex flex-wrap items-center gap-x-4 gap-y-2 text-[11px] tracking-[0.2em] uppercase text-white/40">
-            <span className="min-w-0 break-all">{mediaState}</span>
-            <span className="w-px h-3 bg-white/15" />
-            <span className="whitespace-nowrap">{bufferSeconds}s prepared</span>
-            <span className="w-px h-3 bg-white/15" />
-            <span className="whitespace-nowrap">{network}</span>
+          <div className="lobby-media-meta">
+            {snapshot.media && <span>{formatBytes(snapshot.media.fileSize)}</span>}
+            <span>{bufferSeconds}s prepared</span>
+            <span>{snapshot.network.connected ? "Private connection ready" : "Connection not ready"}</span>
           </div>
+          <details className="lobby-connection-details">
+            <summary>Connection details</summary>
+            <dl>
+              <div><dt>Transport</dt><dd>{snapshot.network.transport}</dd></div>
+              <div><dt>Route</dt><dd>{snapshot.network.path}</dd></div>
+              {snapshot.provider.url && <div><dt>Source address</dt><dd>{snapshot.provider.url}</dd></div>}
+            </dl>
+          </details>
         </m.section>
 
         <m.section
           initial={{ opacity: 0, y: 20 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.7, delay: 0.15 }}
-          className="col-span-12 lg:col-span-5 flex flex-col justify-center gap-6"
+          className="lobby-controls flex min-w-0 flex-col gap-6"
         >
           <div>
-            <span className="text-[11px] tracking-[0.28em] uppercase text-white/50">
+            <span className="text-[11px] tracking-[0.28em] uppercase mp-text-muted">
               People in room
             </span>
             <div className="mt-4">
@@ -291,7 +289,7 @@ export function LobbyView({
               {partyCommandError ? (
                 <p
                   role="alert"
-                  className="mt-3 text-xs text-[#FCA5A5]"
+                  className="mt-3 text-xs mp-text-danger"
                   data-testid="lobby-party-error"
                 >
                   {partyCommandError}
@@ -322,8 +320,8 @@ export function LobbyView({
           ) : null}
 
           {isHost ? (
-            <div className="flex items-center justify-between rounded-2xl p-4 bg-white/[0.02] border border-white/10">
-              <span className="text-[11px] tracking-[0.22em] uppercase text-white/60">
+            <div className="flex items-center justify-between rounded-2xl p-4 mp-bg-wash border mp-border-rule">
+              <span className="text-[11px] tracking-[0.22em] uppercase mp-text-secondary">
                 Controls
               </span>
               <div className="flex items-center gap-2">
@@ -335,8 +333,8 @@ export function LobbyView({
                   }}
                   className={`px-4 py-2 rounded-full text-[11px] tracking-widest uppercase border transition ${
                     !sharedControls
-                      ? "bg-[#6B46C1] text-white border-[#9F7AEA]/60"
-                      : "bg-white/5 text-white/70 border-white/10 hover:bg-white/10"
+                      ? "mp-bg-action mp-text-on-accent mp-border-accent"
+                      : "mp-bg-wash mp-text-secondary mp-border-rule hover:mp-bg-hover"
                   }`}
                   data-testid="lobby-host-only-btn"
                 >
@@ -350,8 +348,8 @@ export function LobbyView({
                   }}
                   className={`px-4 py-2 rounded-full text-[11px] tracking-widest uppercase border transition ${
                     sharedControls
-                      ? "bg-[#6B46C1] text-white border-[#9F7AEA]/60"
-                      : "bg-white/5 text-white/70 border-white/10 hover:bg-white/10"
+                      ? "mp-bg-action mp-text-on-accent mp-border-accent"
+                      : "mp-bg-wash mp-text-secondary mp-border-rule hover:mp-bg-hover"
                   }`}
                   data-testid="lobby-shared-controls-btn"
                 >
@@ -385,72 +383,73 @@ export function LobbyView({
               </CinemaButton>
             </div>
           </div>
+          <section className="lobby-social" aria-label="Lobby chat and call" hidden={hideChat}>
+            <div className="lobby-social-dock" aria-label="Lobby social controls" hidden={hideChat}>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!isChatOpen) chat.markRead();
+                  setIsChatOpen((current) => !current);
+                }}
+                className={isChatOpen ? "is-active" : ""}
+                data-testid="lobby-chat-btn"
+                aria-label="Toggle lobby chat"
+              >
+                <MessageCircle className="w-4 h-4" strokeWidth={1.7} />
+                {chat.unread && !isChatOpen ? "Chat •" : "Chat"}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onCallTileSessionChange({ ...callTileSession, isHidden: false });
+                }}
+                data-testid="lobby-call-btn"
+                aria-label="Show lobby call"
+              >
+                <Video className="w-4 h-4" strokeWidth={1.7} />
+                Call
+              </button>
+            </div>
+
+            {isChatOpen && !hideChat ? (
+              <ChatCompose
+                draft={draft}
+                delivery={chat.delivery}
+                onRetry={chat.retry}
+                isDraftTooLong={isDraftTooLong}
+                onDraftChange={setDraft}
+                onSubmit={sendLobbyMessage}
+                onClose={() => {
+                  setIsChatOpen(false);
+                }}
+              />
+            ) : null}
+
+            {/* §35 (lobby): ephemeral lower-third bubbles — sent and received
+                messages both surface here; the movie stays dominant. */}
+            {!hideChat ? (
+              <ChatBubbles
+                queue={chat.queue}
+                movieHeightPx={0}
+                subtitlesActive={false}
+                onPrune={chat.prune}
+              />
+            ) : null}
+
+            {!hideChat && <CallTile
+              peerName={peerName}
+              remoteCameraEnabled={peer?.cameraEnabled ?? false}
+              remoteMicrophoneEnabled={peer?.microphoneEnabled ?? false}
+              remoteConnected={peer?.connected ?? false}
+              remoteStream={null}
+              localStream={null}
+              session={callTileSession}
+              onSessionChange={onCallTileSessionChange}
+              placement="inline"
+            />}
+          </section>
         </m.section>
       </main>
-
-      <div className="lobby-social-dock" aria-label="Lobby social controls" hidden={hideChat}>
-        <button
-          type="button"
-          onClick={() => {
-            if (!isChatOpen) chat.markRead();
-            setIsChatOpen((current) => !current);
-          }}
-          className={isChatOpen ? "is-active" : ""}
-          data-testid="lobby-chat-btn"
-          aria-label="Toggle lobby chat"
-        >
-          <MessageCircle className="w-4 h-4" strokeWidth={1.7} />
-          {chat.unread && !isChatOpen ? "Chat •" : "Chat"}
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            onCallTileSessionChange({ ...callTileSession, isHidden: false });
-          }}
-          data-testid="lobby-call-btn"
-          aria-label="Show lobby call"
-        >
-          <Video className="w-4 h-4" strokeWidth={1.7} />
-          Call
-        </button>
-      </div>
-
-      {isChatOpen && !hideChat ? (
-        <ChatCompose
-          draft={draft}
-          delivery={chat.delivery}
-          onRetry={chat.retry}
-          isDraftTooLong={isDraftTooLong}
-          onDraftChange={setDraft}
-          onSubmit={sendLobbyMessage}
-          onClose={() => {
-            setIsChatOpen(false);
-          }}
-        />
-      ) : null}
-
-      {/* §35 (lobby): ephemeral lower-third bubbles — sent and received
-          messages both surface here; the movie stays dominant. */}
-      {!hideChat ? (
-        <ChatBubbles
-          queue={chat.queue}
-          movieHeightPx={0}
-          subtitlesActive={false}
-          onPrune={chat.prune}
-        />
-      ) : null}
-
-      <CallTile
-        peerName={peerName}
-        remoteCameraEnabled={peer?.cameraEnabled ?? false}
-        remoteMicrophoneEnabled={peer?.microphoneEnabled ?? false}
-        remoteConnected={peer?.connected ?? false}
-        remoteStream={null}
-        localStream={null}
-        session={callTileSession}
-        onSessionChange={onCallTileSessionChange}
-        reservedBottomPx={90}
-      />
     </div>
   );
 }

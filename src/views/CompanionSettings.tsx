@@ -69,7 +69,7 @@ export function CompanionSettings() {
 
       <div className="companion-actions">
         {status?.listening ? (
-          <CinemaButton
+          <CinemaButton size="settings"
             variant="neutral"
             disabled={busy}
             onClick={() => void run(() => stopCompanion())}
@@ -77,12 +77,12 @@ export function CompanionSettings() {
             Turn companion off
           </CinemaButton>
         ) : (
-          <CinemaButton disabled={busy || !status} onClick={() => void run(() => startCompanion())}>
+          <CinemaButton size="settings" disabled={busy || !status} onClick={() => void run(() => startCompanion())}>
             Use my existing browser
           </CinemaButton>
         )}
         {status?.listening && (
-          <CinemaButton
+          <CinemaButton size="settings"
             variant="neutral"
             disabled={busy}
             onClick={() => void run(() => newCompanionCode())}
@@ -91,7 +91,7 @@ export function CompanionSettings() {
           </CinemaButton>
         )}
         {status?.paired && (
-          <CinemaButton
+          <CinemaButton size="settings"
             variant="neutral"
             disabled={busy}
             onClick={() => void run(() => unlinkCompanion())}
@@ -122,14 +122,14 @@ export function CompanionSettings() {
             disabled={busy}
           />
           <div className="companion-actions">
-            <CinemaButton
+            <CinemaButton size="settings"
               variant="neutral"
               disabled={busy || extensionId.trim().length !== 32}
               onClick={() => void run(() => installCompanionHost(extensionId.trim()))}
             >
               Install browser host
             </CinemaButton>
-            <CinemaButton
+            <CinemaButton size="settings"
               variant="neutral"
               disabled={busy}
               onClick={() =>

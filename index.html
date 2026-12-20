@@ -1,9 +1,10 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Movie Party</title>
+    <script src="/mp-theme.js"></script>
     <style>
       /* ── Boot splash ─────────────────────────────────────────────
          Paints before the JS bundle arrives, so the window opens
@@ -11,11 +12,28 @@
          transparent frame. React removes the node on mount
          (see src/main.tsx). Zero dependencies, system fonts only —
          webfonts arrive with the bundle. */
+      /* First-paint fallbacks; the application tokens own the mounted UI. */
+      html {
+        --boot-bg: #05050b;
+        --boot-fg: #ede9f7;
+        --boot-muted: #bdb2d4;
+        --boot-accent: #b8a5f0;
+        --boot-wash: #2a1c43;
+        color-scheme: dark;
+      }
+      html[data-theme="light"] {
+        --boot-bg: #faf8f4;
+        --boot-fg: #191713;
+        --boot-muted: #524c42;
+        --boot-accent: #8f3616;
+        --boot-wash: #f7ece3;
+        color-scheme: light;
+      }
       html,
       body {
         margin: 0;
         height: 100%;
-        background: #05050b;
+        background: var(--boot-bg);
       }
       #boot-splash {
         position: fixed;
@@ -26,9 +44,9 @@
         justify-content: center;
         gap: 22px;
         background:
-          radial-gradient(ellipse 70% 50% at 50% 20%, rgba(107, 70, 193, 0.18), transparent 60%),
-          #05050b;
-        color: #ede9f7;
+          radial-gradient(ellipse 70% 50% at 50% 20%, var(--boot-wash), transparent 60%),
+          var(--boot-bg);
+        color: var(--boot-fg);
         font-family: Georgia, "Times New Roman", serif;
         -webkit-font-smoothing: antialiased;
       }
@@ -39,19 +57,19 @@
       }
       #boot-splash .wordmark .amp {
         font-style: italic;
-        color: #b8a5f0;
+        color: var(--boot-accent);
       }
       #boot-splash .status {
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
         font-size: 12.5px;
         letter-spacing: 0.04em;
-        color: rgba(237, 233, 247, 0.52);
+        color: var(--boot-muted);
       }
       #boot-splash .bar {
         width: 148px;
         height: 2px;
         border-radius: 2px;
-        background: rgba(159, 122, 234, 0.18);
+        background: var(--boot-wash);
         overflow: hidden;
       }
       #boot-splash .bar::after {
@@ -60,7 +78,7 @@
         height: 100%;
         width: 40%;
         border-radius: 2px;
-        background: #9f7aea;
+        background: var(--boot-accent);
         animation: mp-boot-slide 1.15s cubic-bezier(0.65, 0, 0.35, 1) infinite;
       }
       @keyframes mp-boot-slide {
@@ -76,7 +94,7 @@
           animation: none;
           transform: none;
           width: 100%;
-          background: rgba(159, 122, 234, 0.5);
+          background: var(--boot-accent);
         }
       }
     </style>

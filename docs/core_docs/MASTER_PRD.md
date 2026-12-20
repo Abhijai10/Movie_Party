@@ -4772,3 +4772,9 @@ Implementation proceeds **phase by phase in the exact dependency order defined a
 A send is “Sent” only after the room accepts that message ID. “Sent” is not a peer read receipt. Retry reuses the original ID. Recent message IDs and displayed history are bounded by the room; live Lobby and Cinema share the same intake, and privacy modes can preserve unread state without showing message text.
 
 An operating-system invitation opens a review, never an automatic friendship or join. Boot/setup gates preserve queued invitations; reviewing a different party's link cannot silently replace an active party. Hosts see when the explicit choice will end their party for everyone. Manual paste remains supported. Actual installed Mac/Windows behavior remains the owner's acceptance test.
+
+## M31B amendment — Unified desktop appearance
+
+Start in cinematic Dark unless the user has selected Light. Light retains the warm ivory and terracotta identity. A local appearance preference changes the root palette without restarting an active party, changing original-quality playback, tinting video, or changing a native player command. A black movie matte and the QR contrast field are intentional exceptions to the surrounding palette.
+
+First Run and Tailscale remain scrollable and expose recovery actions. Friend links are the primary invite flow with Tailscale reachability handled contextually. The Lobby places chat and call after readiness rather than on top of it. Browser setup and phone pairing are distinct Settings sections without any change to their existing permissions or backend commands. The phone remains a remote controller. Hosted Chromium and owner-operated installed acceptance are separate.

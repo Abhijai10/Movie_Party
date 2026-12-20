@@ -89,7 +89,7 @@ export function ChatCompose({
           data-testid="chat-send-btn"
           aria-label="Send message"
         >
-          <Send className="w-4 h-4 text-white" strokeWidth={1.8} />
+          <Send className="w-4 h-4 mp-text-fg" strokeWidth={1.8} />
         </button>
         <small className="sr-only">
           {isDraftTooLong ? "Message is over 2000 bytes." : "Enter sends. Esc closes."}

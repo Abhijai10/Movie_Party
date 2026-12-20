@@ -6,11 +6,11 @@ type StatusIndicatorProps = {
 };
 
 const map: Record<string, { color: string; pulse: boolean; label: string }> = {
-  ready: { color: "#34D399", pulse: false, label: "Ready" },
-  waiting: { color: "#9F7AEA", pulse: true, label: "Waiting" },
-  live: { color: "#EF4444", pulse: true, label: "Live" },
-  sync: { color: "#34D399", pulse: false, label: "In sync" },
-  idle: { color: "#686475", pulse: false, label: "Idle" },
+  ready: { color: "var(--mp-success)", pulse: false, label: "Ready" },
+  waiting: { color: "var(--mp-accent)", pulse: true, label: "Waiting" },
+  live: { color: "var(--mp-danger)", pulse: true, label: "Live" },
+  sync: { color: "var(--mp-success)", pulse: false, label: "In sync" },
+  idle: { color: "var(--mp-text-3)", pulse: false, label: "Idle" },
 };
 
 export function StatusIndicator({
@@ -19,7 +19,7 @@ export function StatusIndicator({
   className = "",
   showLabel = true,
 }: StatusIndicatorProps) {
-  const idleCfg = { color: "#686475", pulse: false, label: "Idle" };
+  const idleCfg = { color: "var(--mp-text-3)", pulse: false, label: "Idle" };
   const cfg = map[state] ?? idleCfg;
   return (
     <div
@@ -32,7 +32,7 @@ export function StatusIndicator({
         aria-hidden="true"
       />
       {showLabel ? (
-        <span className="text-[11px] tracking-[0.22em] uppercase text-white/70">
+        <span className="text-[11px] tracking-[0.22em] uppercase mp-text-secondary">
           {label ?? cfg.label}
         </span>
       ) : (

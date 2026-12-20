@@ -47,8 +47,8 @@ export function GenericMediaChooser({
   const websiteCopy = websiteSupportLabel(media?.website);
 
   return (
-    <section aria-label="Website playback" className="space-y-3 text-sm text-white/80">
-      <p className="text-[11px] tracking-[0.28em] uppercase text-white/50">Website playback</p>
+    <section aria-label="Website playback" className="space-y-3 text-sm mp-text-fg">
+      <p className="text-[11px] tracking-[0.28em] uppercase mp-text-muted">Website playback</p>
 
       {phase === "READY" && media?.selected ? (
         <p role="status">Using this page&apos;s player.</p>
@@ -65,25 +65,25 @@ export function GenericMediaChooser({
       )}
 
       {websiteCopy && (
-        <p className="text-white/60" data-testid="website-support-label">
+        <p className="mp-text-secondary" data-testid="website-support-label">
           {websiteCopy}
         </p>
       )}
 
       {phase === "EMPTY" && (
-        <p className="text-white/60">
+        <p className="mp-text-secondary">
           Start the movie on the page, then check again. Some sites only create the player after a
           click.
         </p>
       )}
 
       {phase === "UNAVAILABLE" && (
-        <p className="text-white/60">
+        <p className="mp-text-secondary">
           The managed browser is not open on this link. Reopen it from the room, then check again.
         </p>
       )}
 
-      {phase === "READY" && message && <p className="text-white/60">{message}</p>}
+      {phase === "READY" && message && <p className="mp-text-secondary">{message}</p>}
 
       {/* Every discovered player stays reachable: in a generic room the page can
           swap elements at any time, and re-committing the current one is a
@@ -119,7 +119,7 @@ export function GenericMediaChooser({
       </CinemaButton>
 
       {error && (
-        <p role="alert" className="text-amber-200/90">
+        <p role="alert" className="mp-text-warning">
           {error}
         </p>
       )}

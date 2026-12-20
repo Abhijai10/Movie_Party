@@ -13,7 +13,11 @@ mockWindows("main");
 // Only the native file picker answers; everything else resolves to null, which
 // is the real "no result" shape the screen already handles.
 mockIPC((command) =>
-  command === "pick_media_file" ? "/Users/you/Movies/Inception.mkv" : null,
+  command === "pick_media_file"
+    ? new URLSearchParams(window.location.search).has("long")
+      ? "/fixture/movies/" + "A-very-long-synthetic-movie-title-".repeat(7) + "final.mkv"
+      : "/Users/you/Movies/Inception.mkv"
+    : null,
 );
 
 const provider = {
@@ -32,7 +36,7 @@ function Fixture() {
       <CreatePartyView
         isCreating={false}
         error={null}
-        initialSource="local"
+        initialSource={new URLSearchParams(window.location.search).has("direct") ? "link" : "local"}
         providerCapabilities={[]}
         provider={provider}
         onBack={() => {

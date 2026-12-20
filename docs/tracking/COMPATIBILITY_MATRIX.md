@@ -87,3 +87,11 @@ rows describe the current tree. Carried evidence stands exactly as written.
 | macOS / Windows native invitation queue | Implementation and isolated queue checks; **installed behavior unverified** | Both platforms: friend and room IDs through cold launch, warm launch, minimized window, and second-instance activation. Include malformed/expired/revoked/own links, setup interruption, retained second link, and explicit stay/switch with an active party. |
 | Chat delivery and retry | Loopback/model evidence only | Two installed builds: send twice deliberately, disconnect, retry the same failed message, confirm one visible entry and stable unread state through Ghost/Privacy. |
 | Safari, paid-provider login, production playback | Unchanged; no new acceptance claim | Existing owner-run rows and physical acceptance remain open. |
+
+## M31B — Appearance acceptance
+
+| Target | Status | Evidence or next step |
+| --- | --- | --- |
+| Dark and Light semantic contrast and accessible controls | Local numerical/component checks passed | 22 contrast pairs, preference and accessible control tests; not a screenshot. |
+| Desktop widths 900×600 to 1920×1080 and emulated 1.25×/1.5× | Hosted fixture matrix pending | Manual standard CI on exact M31B SHA produces `m31b-visual`. |
+| Native Mac/Windows window, fullscreen/OS DPI, Safari and movie surface | Owner-operated, not run here | Verify actual installed theme startup and ongoing video with no account/Keychain access by the agent. |

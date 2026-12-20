@@ -137,7 +137,7 @@ export function MobileCompanionSettings() {
 
       <div className="mobile-remote__actions">
         {status.enabled ? (
-          <CinemaButton
+          <CinemaButton size="settings"
             variant="neutral"
             disabled={busy}
             onClick={() => {
@@ -148,12 +148,12 @@ export function MobileCompanionSettings() {
             Turn the phone remote off
           </CinemaButton>
         ) : (
-          <CinemaButton disabled={busy} onClick={() => void run(() => startMobileRemote())}>
+          <CinemaButton size="settings" disabled={busy} onClick={() => void run(() => startMobileRemote())}>
             Pair a phone
           </CinemaButton>
         )}
         {status.enabled && (
-          <CinemaButton
+          <CinemaButton size="settings"
             variant="neutral"
             disabled={busy || !canAddDevice(status)}
             onClick={() => void run(() => newMobileCode())}
@@ -229,7 +229,7 @@ export function MobileCompanionSettings() {
                   );
                 })}
               </div>
-              <CinemaButton
+              <CinemaButton size="settings"
                 variant="neutral"
                 disabled={busy}
                 onClick={() => void run(() => revokeMobileDevice(device.deviceId))}

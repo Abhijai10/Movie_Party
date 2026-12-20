@@ -48,8 +48,8 @@ export type TailscaleAccessPanelProps = {
   onRemoveFriend: () => void;
 };
 
-const CARD = "rounded-xl border border-white/10 bg-white/[0.03] p-4";
-const EYEBROW = "text-[10px] uppercase tracking-[0.24em] text-white/45";
+const CARD = "rounded-xl border mp-border-rule mp-bg-wash p-4";
+const EYEBROW = "text-[10px] uppercase tracking-[0.24em] mp-text-muted";
 
 const ACTION_ICON: Record<DestructiveActionId, LucideIcon> = {
   REMOVE_MOVIE_PARTY_FRIEND: UserMinus,
@@ -84,25 +84,25 @@ export function TailscaleAccessPanel({
   return (
     <section className={CARD} data-testid="onboarding-access-panel">
       <span className={EYEBROW}>Tailscale access</span>
-      <p className="mt-2 text-sm leading-relaxed text-white/60" data-testid="onboarding-access-summary">
+      <p className="mt-2 text-sm leading-relaxed mp-text-secondary" data-testid="onboarding-access-summary">
         {matrix ? matrixSummary(matrix) : "Reading what Movie Party may automate…"}
       </p>
 
       {error != null ? (
-        <p role="alert" className="mt-3 text-sm text-[#FCA5A5]" data-testid="onboarding-access-error">
+        <p role="alert" className="mt-3 text-sm mp-text-danger" data-testid="onboarding-access-error">
           {error}
         </p>
       ) : null}
 
       {/* Share plan: a plan, never a write. */}
-      <div className="mt-4 rounded-lg border border-white/10 p-3" data-testid="onboarding-share-plan">
+      <div className="mt-4 rounded-lg border mp-border-rule p-3" data-testid="onboarding-share-plan">
         <span className={EYEBROW}>Share this machine</span>
-        <p className="mt-2 text-xs leading-relaxed text-white/55">
+        <p className="mt-2 text-xs leading-relaxed mp-text-secondary">
           One machine, one person, a bounded lifetime. Movie Party prepares the plan and opens
           Tailscale&apos;s page — it never creates the share itself.
         </p>
         <form className="mt-3 flex flex-wrap items-end gap-3" onSubmit={submit}>
-          <label className="flex flex-col gap-1 text-xs text-white/60">
+          <label className="flex flex-col gap-1 text-xs mp-text-secondary">
             Their Tailscale account
             <input
               className="mp-input font-mono-mp"
@@ -117,7 +117,7 @@ export function TailscaleAccessPanel({
               placeholder="them@example.com"
             />
           </label>
-          <label className="flex flex-col gap-1 text-xs text-white/60">
+          <label className="flex flex-col gap-1 text-xs mp-text-secondary">
             Days (max 30)
             <input
               className="mp-input font-mono-mp w-24"
@@ -145,12 +145,12 @@ export function TailscaleAccessPanel({
         {plan ? (
           <div className="mt-3 space-y-1.5" data-testid="onboarding-share-plan-result">
             {sharePlanLines(plan).map((line) => (
-              <p key={line} className="text-xs leading-relaxed text-white/60">
+              <p key={line} className="text-xs leading-relaxed mp-text-secondary">
                 {line}
               </p>
             ))}
             {blocker != null ? (
-              <p className="text-xs text-amber-200" data-testid="onboarding-share-plan-blocker">
+              <p className="text-xs mp-text-warning" data-testid="onboarding-share-plan-blocker">
                 {blocker}
               </p>
             ) : null}
@@ -169,11 +169,11 @@ export function TailscaleAccessPanel({
       </div>
 
       {/* Revocation state: observed, never asserted as an action taken. */}
-      <div className="mt-4 rounded-lg border border-white/10 p-3" data-testid="onboarding-revocation">
+      <div className="mt-4 rounded-lg border mp-border-rule p-3" data-testid="onboarding-revocation">
         <span className={EYEBROW}>Is the share still live?</span>
         <p
           className={`mt-2 text-xs leading-relaxed ${
-            revocation ? revocationTone(revocation) === "ok" ? "text-emerald-200" : "text-white/60" : "text-white/45"
+            revocation ? revocationTone(revocation) === "ok" ? "mp-text-success" : "mp-text-secondary" : "mp-text-muted"
           }`}
           data-testid="onboarding-revocation-state"
         >
@@ -209,18 +209,18 @@ export function TailscaleAccessPanel({
           return (
             <div
               key={card.id}
-              className="rounded-lg border border-white/10 p-3 flex flex-col gap-2"
+              className="rounded-lg border mp-border-rule p-3 flex flex-col gap-2"
               data-testid={`onboarding-action-${card.id}`}
             >
-              <span className="flex items-center gap-2 text-xs text-white/80">
+              <span className="flex items-center gap-2 text-xs mp-text-fg">
                 <Icon className="w-3.5 h-3.5 shrink-0" strokeWidth={1.6} />
                 {card.title}
               </span>
-              <p className="text-[11px] leading-relaxed text-white/55">{card.effect}</p>
-              <p className="text-[11px] leading-relaxed text-white/40">{card.notThis}</p>
+              <p className="text-[11px] leading-relaxed mp-text-secondary">{card.effect}</p>
+              <p className="text-[11px] leading-relaxed mp-text-muted">{card.notThis}</p>
               {isConfirming ? (
                 <div className="mt-1 space-y-2" data-testid={`onboarding-action-confirm-${card.id}`}>
-                  <p className="text-[11px] leading-relaxed text-amber-100/90">{card.confirmBody}</p>
+                  <p className="text-[11px] leading-relaxed mp-text-warning">{card.confirmBody}</p>
                   <div className="flex flex-wrap gap-2">
                     <CinemaButton
                       variant="primary"
@@ -261,7 +261,7 @@ export function TailscaleAccessPanel({
                   {card.confirmTitle}
                 </CinemaButton>
               )}
-              <p className="text-[10px] uppercase tracking-[0.18em] text-white/35">
+              <p className="text-[10px] uppercase tracking-[0.18em] mp-text-muted">
                 {card.performedBy}
               </p>
             </div>
@@ -271,15 +271,15 @@ export function TailscaleAccessPanel({
 
       {matrix ? (
         <details className="mt-4" data-testid="onboarding-access-matrix">
-          <summary className="cursor-pointer text-[11px] uppercase tracking-[0.2em] text-white/45">
+          <summary className="cursor-pointer text-[11px] uppercase tracking-[0.2em] mp-text-muted">
             What is documented, and what is not
           </summary>
           <ul className="mt-3 space-y-2">
             {matrix.rows.map((row) => (
-              <li key={row.operation} className="text-[11px] leading-relaxed text-white/55">
-                <span className="text-white/80">{row.operation}</span> — {capabilityLine(row)}
+              <li key={row.operation} className="text-[11px] leading-relaxed mp-text-secondary">
+                <span className="mp-text-fg">{row.operation}</span> — {capabilityLine(row)}
                 <a
-                  className="ml-1 underline decoration-white/20 underline-offset-2 hover:text-white/80"
+                  className="ml-1 underline decoration-white/20 underline-offset-2 hover:mp-text-fg"
                   href={row.evidenceUrl}
                   target="_blank"
                   rel="noreferrer noopener"
@@ -289,11 +289,11 @@ export function TailscaleAccessPanel({
               </li>
             ))}
           </ul>
-          <p className="mt-3 flex items-start gap-2 text-[11px] leading-relaxed text-white/45">
+          <p className="mt-3 flex items-start gap-2 text-[11px] leading-relaxed mp-text-muted">
             <ShieldCheck className="w-3.5 h-3.5 shrink-0 mt-0.5" strokeWidth={1.6} />
             {matrix.sharedWithExternalUserNote}
           </p>
-          <p className="mt-2 text-[11px] leading-relaxed text-white/45">
+          <p className="mt-2 text-[11px] leading-relaxed mp-text-muted">
             {actionCard("REVOKE_TAILSCALE_DEVICE_SHARE").notThis}
           </p>
         </details>

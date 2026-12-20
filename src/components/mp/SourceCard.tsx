@@ -27,8 +27,8 @@ export function SourceCard({
       data-testid={testId}
       className={`group relative text-left rounded-2xl p-6 h-[210px] flex flex-col justify-between overflow-hidden transition-colors ${
         active
-          ? "border border-[#9F7AEA]/60 bg-[#150F24]"
-          : "border border-transparent bg-[#0D0B14]/70"
+          ? "border mp-border-accent mp-bg-accent-wash"
+          : "border border-transparent mp-bg-surface"
       }`}
       style={{
         backdropFilter: "blur(14px)",
@@ -54,16 +54,16 @@ export function SourceCard({
           border: "1px solid rgba(159,122,234,0.25)",
         }}
       >
-        <Icon className="w-5 h-5 text-white" strokeWidth={1.6} />
+        <Icon className="w-5 h-5 mp-text-fg" strokeWidth={1.6} />
       </div>
 
       <div>
-        <h3 className="font-serif-display text-2xl text-white leading-tight">{title}</h3>
-        <p className="mt-2 text-white/55 text-sm leading-relaxed">{description}</p>
+        <h3 className="font-serif-display text-2xl mp-text-fg leading-tight">{title}</h3>
+        <p className="mt-2 mp-text-secondary text-sm leading-relaxed">{description}</p>
       </div>
 
       {active && (
-        <div className="absolute top-4 right-4 w-2 h-2 rounded-full bg-[#34D399] status-dot" />
+        <div className="absolute top-4 right-4 w-2 h-2 rounded-full mp-bg-success status-dot" />
       )}
     </m.button>
   );

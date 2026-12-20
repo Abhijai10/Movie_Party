@@ -30,15 +30,15 @@ type FirstRunViewProps = {
 
 function stateIcon(state: PrerequisiteStatus["state"]) {
   if (state === "OK") {
-    return <Check className="w-4 h-4 text-emerald-300" strokeWidth={2.2} />;
+    return <Check className="w-4 h-4 mp-text-success" strokeWidth={2.2} />;
   }
   if (state === "MISSING") {
-    return <X className="w-4 h-4 text-rose-300" strokeWidth={2.2} />;
+    return <X className="w-4 h-4 mp-text-danger" strokeWidth={2.2} />;
   }
   if (state === "NOT_REQUESTED") {
-    return <CircleDashed className="w-4 h-4 text-white/35" strokeWidth={1.6} />;
+    return <CircleDashed className="w-4 h-4 mp-text-muted" strokeWidth={1.6} />;
   }
-  return <CircleDashed className="w-4 h-4 text-sky-300/80" strokeWidth={1.6} />;
+  return <CircleDashed className="w-4 h-4 mp-text-info" strokeWidth={1.6} />;
 }
 
 export function stateLabelFor(state: PrerequisiteStatus["state"]): string {
@@ -70,30 +70,30 @@ export function FirstRunView({ onContinue, inviteNotice }: FirstRunViewProps) {
   }, []);
 
   return (
-    <div className="relative w-screen h-screen overflow-hidden" data-testid="first-run">
+    <div className="mp-screen-scroll" data-testid="first-run">
       <SilkBackground />
-      <main className="relative z-10 h-full flex items-center justify-center px-12">
+      <main className="tailscale-layout">
         <m.section
           initial={{ opacity: 0, y: 18 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.7, ease: [0.22, 1, 0.36, 1] }}
-          className="max-w-lg w-full"
+          className="first-run-main"
         >
-          <span className="text-[11px] tracking-[0.32em] uppercase text-white/50">
+          <span className="text-[11px] tracking-[0.32em] uppercase mp-text-muted">
             Welcome to Movie Party
           </span>
-          <h1 className="font-serif-display text-white text-[52px] leading-[0.98] tracking-[-0.02em] mt-4">
+          <h1 className="font-serif-display mp-text-fg text-[52px] leading-[0.98] tracking-[-0.02em] mt-4">
             Watch together.
             <br />
-            <span className="italic text-white/90">Stay synchronized.</span>
+            <span className="italic mp-text-fg">Stay synchronized.</span>
           </h1>
 
           <div className="mt-12">
-            <h2 className="text-[11px] tracking-[0.28em] uppercase text-white/50 mb-4">
+            <h2 className="text-[11px] tracking-[0.28em] uppercase mp-text-muted mb-4">
               Setup
             </h2>
             {checks === null ? (
-              <p className="text-sm text-white/50" data-testid="first-run-checks-loading">
+              <p className="text-sm mp-text-muted" data-testid="first-run-checks-loading">
                 Checking this Mac…
               </p>
             ) : (
@@ -105,19 +105,19 @@ export function FirstRunView({ onContinue, inviteNotice }: FirstRunViewProps) {
                     data-testid={`prereq-${check.id}`}
                   >
                     <span className="flex items-baseline gap-3 min-w-0">
-                      <span className="flex items-center gap-2.5 text-sm text-white/85">
+                      <span className="flex items-center gap-2.5 text-sm mp-text-fg">
                         {stateIcon(check.state)}
                         {check.label}
                       </span>
-                      <span className="text-xs text-white/45 truncate">{check.detail}</span>
+                      <span className="text-xs mp-text-muted truncate">{check.detail}</span>
                     </span>
                     <span
                       className={`shrink-0 text-[11px] tracking-[0.14em] uppercase ${
                         check.state === "MISSING"
-                          ? "text-rose-300/90"
+                          ? "mp-text-danger"
                           : check.state === "OK"
-                            ? "text-emerald-300/80"
-                            : "text-white/40"
+                            ? "mp-text-success"
+                            : "mp-text-muted"
                       }`}
                     >
                       {stateLabelFor(check.state)}
@@ -128,7 +128,7 @@ export function FirstRunView({ onContinue, inviteNotice }: FirstRunViewProps) {
             )}
           </div>
 
-          {inviteNotice && <p role="status" className="mt-6 text-sm text-white/80">{inviteNotice}</p>}
+          {inviteNotice && <p role="status" className="mt-6 text-sm mp-text-fg">{inviteNotice}</p>}
           <div className="mt-12">
             <CinemaButton onClick={onContinue} data-testid="first-run-continue">
               Get Started

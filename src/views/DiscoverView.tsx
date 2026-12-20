@@ -130,16 +130,16 @@ export function DiscoverView({ onBack }: DiscoverViewProps) {
 
   if (state.kind === "loading") {
     return (
-      <section className="qi-screen qi-shell" aria-busy="true">
-        <p className="qi-lead">Loading your shared lists…</p>
+      <section className="qi-screen" aria-busy="true">
+        <div className="qi-shell ds-shell"><p className="qi-lead">Loading your shared lists…</p></div>
       </section>
     );
   }
 
   if (state.kind === "error") {
     return (
-      <section className="qi-screen qi-shell">
-        <h1 className="qi-title">Discover</h1>
+      <section className="qi-screen">
+        <div className="qi-shell ds-shell"><h1 className="qi-title">Discover</h1>
         <p className="qi-note" role="alert">
           {state.message}
         </p>
@@ -148,7 +148,7 @@ export function DiscoverView({ onBack }: DiscoverViewProps) {
         </button>
         <button type="button" className="qi-btn" onClick={onBack}>
           Back to Home
-        </button>
+        </button></div>
       </section>
     );
   }
@@ -157,7 +157,8 @@ export function DiscoverView({ onBack }: DiscoverViewProps) {
   const deviceId = view.localStats?.deviceId ?? "";
 
   return (
-    <section className="qi-screen qi-shell ds-screen">
+    <section className="qi-screen ds-screen">
+      <div className="qi-shell ds-shell">
       <header className="qi-topbar">
         <div className="qi-topbar__left">
           <button type="button" className="qi-back" onClick={onBack} aria-label="Back to Home">
@@ -303,6 +304,7 @@ export function DiscoverView({ onBack }: DiscoverViewProps) {
           />
         ) : null}
       </div>
+      </div>
     </section>
   );
 }
@@ -342,7 +344,7 @@ function RecommendationsTab({
   const yearValue = useMemo(() => parseReleaseYear(year), [year]);
 
   return (
-    <div className="ds-panel">
+    <div className="ds-panel ds-panel--recommendations">
       <form
         className="ds-form"
         onSubmit={(event) => {

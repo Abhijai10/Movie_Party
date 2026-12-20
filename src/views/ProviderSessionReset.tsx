@@ -35,7 +35,7 @@ export function ProviderSessionReset({
     }
   };
   return (
-    <div className="mt-4 text-sm text-white/80">
+    <div className="mt-4 text-sm mp-text-fg">
       {confirming ? (
         <div role="group" aria-label={`Confirm reset for ${name}`} className="space-y-3">
           <p>

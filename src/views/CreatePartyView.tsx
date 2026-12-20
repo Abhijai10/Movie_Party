@@ -211,12 +211,12 @@ export function CreatePartyView({
         <button
           type="button"
           onClick={onBack}
-          className="flex items-center gap-2 text-white/60 hover:text-white transition text-sm tracking-wider"
+          className="flex items-center gap-2 mp-text-secondary hover:mp-text-fg transition text-sm tracking-wider"
           data-testid="create-back-btn"
         >
           <ArrowLeft className="w-4 h-4" strokeWidth={1.6} /> Back
         </button>
-        <span className="text-[11px] tracking-[0.28em] uppercase text-white/50">
+        <span className="text-[11px] tracking-[0.28em] uppercase mp-text-muted">
           Step 01 · Prepare the room
         </span>
       </header>
@@ -230,10 +230,10 @@ export function CreatePartyView({
           transition={{ duration: 0.7, ease: "easeOut" }}
           className={`col-span-12 ${selected === "stream" ? "provider-create-sources" : "lg:col-span-7"} flex flex-col`}
         >
-          <h1 className="create-title font-serif-display text-white text-[56px] leading-[0.98] tracking-tight">
+          <h1 className="create-title font-serif-display mp-text-fg text-[56px] leading-[0.98] tracking-tight">
             What are we <span className="italic">watching</span> tonight?
           </h1>
-          <p className="mt-5 text-white/55 text-base max-w-lg leading-relaxed">
+          <p className="mt-5 mp-text-secondary text-base max-w-lg leading-relaxed">
             {sourcePinned
               ? "Pick the movie, prepare the room, and send the invitation when everything is ready."
               : "Choose a source, prepare the room, and send the invitation when everything is ready."}
@@ -255,19 +255,19 @@ export function CreatePartyView({
                 {(() => {
                   const active = sources.find((s) => s.key === selected);
                   const Icon = active?.icon ?? Film;
-                  return <Icon className="w-4 h-4 text-white/85" strokeWidth={1.6} />;
+                  return <Icon className="w-4 h-4 mp-text-fg" strokeWidth={1.6} />;
                 })()}
               </span>
-              <p className="text-white/70 text-sm">
+              <p className="mp-text-secondary text-sm">
                 {sources.find((s) => s.key === selected)?.title ?? "Local movie"}
-                <span className="text-white/40"> — already chosen</span>
+                <span className="mp-text-muted"> — already chosen</span>
               </p>
               <button
                 type="button"
                 onClick={() => {
                   setSourcePinned(false);
                 }}
-                className="ml-auto inline-flex items-center gap-1.5 text-white/55 hover:text-white text-xs tracking-wider transition"
+                className="ml-auto inline-flex items-center gap-1.5 mp-text-secondary hover:mp-text-fg text-xs tracking-wider transition"
                 data-testid="create-change-source-btn"
               >
                 Change source
@@ -305,7 +305,7 @@ export function CreatePartyView({
             <div
               role="alert"
               aria-live="assertive"
-              className="mt-6 flex items-start gap-2.5 rounded-xl border border-[#F87171]/30 bg-[#F87171]/[0.06] px-4 py-3 text-[#FCA5A5] text-sm leading-relaxed"
+              className="mt-6 flex items-start gap-2.5 rounded-xl border mp-border-danger mp-bg-danger-wash px-4 py-3 mp-text-danger text-sm leading-relaxed"
               data-testid="create-error"
             >
               <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
@@ -326,12 +326,12 @@ export function CreatePartyView({
           transition={{ duration: 0.7, ease: "easeOut", delay: 0.15 }}
           className={`col-span-12 ${selected === "stream" ? "provider-create-panel" : "lg:col-span-5"} flex flex-col min-h-0`}
         >
-          <span className="text-[11px] tracking-[0.28em] uppercase text-white/50 mb-4">
+          <span className="text-[11px] tracking-[0.28em] uppercase mp-text-muted mb-4">
             Selection
           </span>
 
           <AnimatePresence mode="wait">
-            {selected === "local" && (
+            {selected === "local" && !preparing && (
               <m.div
                 key="local"
                 initial={{ opacity: 0, y: 10 }}
@@ -360,8 +360,8 @@ export function CreatePartyView({
                   }}
                   className={`relative flex-1 rounded-2xl flex flex-col items-center justify-center gap-3 transition ${
                     dragOver
-                      ? "border border-[#9F7AEA] bg-[#150F24]"
-                      : "border border-dashed border-white/15 bg-white/[0.02] hover:border-[#9F7AEA]/40"
+                      ? "border mp-border-accent mp-bg-accent-wash"
+                      : "border border-dashed mp-border-border mp-bg-wash hover:mp-border-accent"
                   }`}
                   data-testid="upload-dropzone"
                 >
@@ -381,7 +381,7 @@ export function CreatePartyView({
                           }
                         });
                       }}
-                      className="flex flex-col items-center justify-center gap-3 w-full h-full rounded-2xl cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#9F7AEA]"
+                      className="flex flex-col items-center justify-center gap-3 w-full h-full rounded-2xl cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:mp-outline-focus"
                       data-testid="upload-pick-btn"
                     >
                       <div
@@ -392,25 +392,22 @@ export function CreatePartyView({
                         }}
                         aria-hidden="true"
                       >
-                        <Upload className="w-5 h-5 text-white/85" strokeWidth={1.5} />
+                        <Upload className="w-5 h-5 mp-text-fg" strokeWidth={1.5} />
                       </div>
                       <div className="text-center">
-                        <p className="font-serif-display text-2xl text-white">Select movie</p>
-                        <p className="text-white/45 text-xs tracking-[0.2em] uppercase mt-2">
+                        <p className="font-serif-display text-2xl mp-text-fg">Select movie</p>
+                        <p className="mp-text-muted text-xs tracking-[0.2em] uppercase mt-2">
                           Click to browse · MP4 · MKV · MOV
                         </p>
                       </div>
                     </button>
                   ) : (
                     <div className="w-full px-8 text-center">
-                      <div className="flex items-center justify-center gap-2 text-[#34D399] text-[11px] tracking-[0.24em] uppercase mb-3">
+                      <div className="flex items-center justify-center gap-2 mp-text-success text-[11px] tracking-[0.24em] uppercase mb-3">
                         <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" /> Selected
                       </div>
-                      <p className="font-serif-display text-2xl text-white truncate">
+                      <p className="font-serif-display text-2xl mp-text-fg create-file-name" title={selectedMovieName}>
                         {selectedMovieName}
-                      </p>
-                      <p className="text-white/45 text-xs mt-2">
-                        Local playback is ready to prepare.
                       </p>
                       <div className="mt-4 flex items-center justify-center gap-4">
                         <button
@@ -424,7 +421,7 @@ export function CreatePartyView({
                               }
                             });
                           }}
-                          className="inline-flex items-center gap-1.5 text-white/60 hover:text-white text-xs focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9F7AEA]"
+                          className="inline-flex items-center gap-1.5 mp-text-secondary hover:mp-text-fg text-xs focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:mp-outline-focus"
                           data-testid="upload-change-btn"
                         >
                           <Upload className="w-3 h-3" aria-hidden="true" /> Change movie
@@ -436,7 +433,7 @@ export function CreatePartyView({
                             setSourceError(null);
                             setStatus("idle");
                           }}
-                          className="inline-flex items-center gap-1.5 text-white/60 hover:text-white text-xs focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#9F7AEA]"
+                          className="inline-flex items-center gap-1.5 mp-text-secondary hover:mp-text-fg text-xs focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:mp-outline-focus"
                           data-testid="upload-clear-btn"
                         >
                           <X className="w-3 h-3" aria-hidden="true" /> Clear
@@ -446,10 +443,9 @@ export function CreatePartyView({
                   )}
                 </div>
 
-                <div className="mt-5">
-                  <label className="text-[11px] tracking-[0.24em] uppercase text-white/45">
-                    Or paste a local path
-                  </label>
+                <details className="mt-5 create-advanced">
+                  <summary>Advanced: enter a file path</summary>
+                  <label className="sr-only" htmlFor="local-path">Local file path</label>
                   <input
                     type="text"
                     value={path}
@@ -459,10 +455,11 @@ export function CreatePartyView({
                       setStatus("idle");
                     }}
                     placeholder="/Users/you/Movies/Inception.mkv"
-                    className="mt-2 w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-sm text-white placeholder:text-white/30 focus:outline-none focus:border-[#9F7AEA]/50 transition font-mono-mp"
+                    className="mt-2 w-full mp-input font-mono-mp"
+                    id="local-path"
                     data-testid="local-path-input"
                   />
-                </div>
+                </details>
               </m.div>
             )}
 
@@ -487,8 +484,8 @@ export function CreatePartyView({
                 transition={{ duration: 0.3 }}
                 className="flex-1 flex flex-col"
               >
-                <div className="rounded-2xl border border-white/10 bg-white/[0.02] p-6 flex-1 flex flex-col justify-center">
-                  <label className="text-[11px] tracking-[0.24em] uppercase text-white/45">
+                <div className="rounded-2xl border mp-border-rule mp-bg-wash p-6 flex-1 flex flex-col justify-center">
+                  <label className="text-[11px] tracking-[0.24em] uppercase mp-text-muted">
                     Direct URL
                   </label>
                   <input
@@ -499,10 +496,10 @@ export function CreatePartyView({
                       setStatus("idle");
                     }}
                     placeholder="https://example.com/movie.mp4"
-                    className="mt-3 w-full bg-transparent border-b border-white/15 pb-3 text-white text-lg focus:outline-none focus:border-[#9F7AEA]/60 transition font-mono-mp"
+                    className="mt-3 w-full bg-transparent border-b mp-border-border pb-3 mp-text-fg text-lg focus:outline-none focus:mp-border-accent transition font-mono-mp"
                     data-testid="link-url-input"
                   />
-                  <p className="mt-5 text-white/40 text-xs leading-relaxed">
+                  <p className="mt-5 mp-text-muted text-xs leading-relaxed">
                     Direct MP4 and WebM play in Chromium. HLS (.m3u8) plays only where this browser
                     supports it natively (for example Safari), or when the page supplies its own
                     player; Chromium HLS without a page player stays manual.
@@ -533,26 +530,26 @@ export function CreatePartyView({
                         border: "1px solid rgba(159,122,234,0.25)",
                       }}
                     >
-                      <Film className="w-5 h-5 text-white" strokeWidth={1.6} />
+                      <Film className="w-5 h-5 mp-text-fg" strokeWidth={1.6} />
                     </div>
                     <div className="min-w-0">
-                      <span className="text-[10px] tracking-[0.24em] uppercase text-white/45">
+                      <span className="text-[10px] tracking-[0.24em] uppercase mp-text-muted">
                         Selected source
                       </span>
-                      <p className="font-serif-display text-xl text-white truncate">
+                      <p className="font-serif-display text-xl mp-text-fg create-file-name" title={selectedMovieName || activeSource}>
                         {selectedMovieName || "Streaming session"}
                       </p>
                     </div>
                   </div>
                   <div className="mt-4 grid gap-4 min-w-0">
-                    <span className="text-[11px] tracking-[0.24em] uppercase text-white/40 truncate">
+                    <span className="text-[11px] tracking-[0.24em] uppercase mp-text-muted truncate">
                       Your screening is ready to open
                     </span>
                     {/* Same size language as the rest of the app: the two
                         actions sit on one row, each at its natural single
                         -line width — never stretched by a narrow grid
                         column into a tall wrapped pill. */}
-                    <div className="flex flex-wrap items-center justify-center gap-3 min-w-0">
+                    <div className="mp-equal-actions create-confirm-actions">
                       <CinemaButton
                         variant="ghost"
                         disabled={isCreating}
@@ -579,8 +576,8 @@ export function CreatePartyView({
                   </div>
                 </m.div>
               ) : (
-                <div className="mt-6 flex items-center justify-between">
-                  <span className="text-[11px] tracking-[0.24em] uppercase text-white/40">
+                <div className="create-prepare-actions mt-6 flex flex-wrap items-center justify-between">
+                  <span className="text-[11px] tracking-[0.24em] uppercase mp-text-muted">
                     A room code will be generated when ready
                   </span>
                   <CinemaButton

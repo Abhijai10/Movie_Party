@@ -43,8 +43,8 @@ export function GenericSourcePanel({
 
   if (!source) {
     return isHost ? (
-      <section aria-label="Shared page" className="space-y-2 text-sm text-white/70">
-        <p className="text-[11px] tracking-[0.28em] uppercase text-white/50">Shared page</p>
+      <section aria-label="Shared page" className="space-y-2 text-sm mp-text-secondary">
+        <p className="text-[11px] tracking-[0.28em] uppercase mp-text-muted">Shared page</p>
         <p>
           Nothing is shared yet. Choose this page&apos;s player below and Movie Party will describe
           it for the other participant — the origin, the title and a fingerprint of what is playing.
@@ -71,18 +71,18 @@ export function GenericSourcePanel({
 
   if (isHost) {
     return (
-      <section aria-label="Shared page" className="space-y-2 text-sm text-white/70">
-        <p className="text-[11px] tracking-[0.28em] uppercase text-white/50">Shared page</p>
+      <section aria-label="Shared page" className="space-y-2 text-sm mp-text-secondary">
+        <p className="text-[11px] tracking-[0.28em] uppercase mp-text-muted">Shared page</p>
         <p role="status">
           {source.destination.host} is described for this room — {evidenceLine(source)}. Editing
           generation {source.generation}.
         </p>
         {source.manualSync && (
-          <p className="text-white/60">
+          <p className="mp-text-secondary">
             This player cannot be fully driven, so the room runs in limited synchronization.
           </p>
         )}
-        {websiteCopy && <p className="text-white/60">{websiteCopy}</p>}
+        {websiteCopy && <p className="mp-text-secondary">{websiteCopy}</p>}
         <CinemaButton
           variant="ghost"
           className="px-6 py-2 text-xs"
@@ -92,7 +92,7 @@ export function GenericSourcePanel({
           {busy ? "Refreshing…" : "Refresh the shared page"}
         </CinemaButton>
         {error && (
-          <p role="alert" className="text-amber-200/90">
+          <p role="alert" className="mp-text-warning">
             {error}
           </p>
         )}
@@ -101,31 +101,31 @@ export function GenericSourcePanel({
   }
 
   return (
-    <section aria-label="Shared source" className="space-y-3 text-sm text-white/80">
-      <p className="text-[11px] tracking-[0.28em] uppercase text-white/50">Shared source</p>
-      <p className="text-white/60">
-        The other participant is watching <span className="text-white/90">{source.destination.host}</span>
+    <section aria-label="Shared source" className="space-y-3 text-sm mp-text-fg">
+      <p className="text-[11px] tracking-[0.28em] uppercase mp-text-muted">Shared source</p>
+      <p className="mp-text-secondary">
+        The other participant is watching <span className="mp-text-fg">{source.destination.host}</span>
         {source.title ? ` · ${source.title}` : ""}
       </p>
 
-      {websiteCopy && <p className="text-white/60">{websiteCopy}</p>}
+      {websiteCopy && <p className="mp-text-secondary">{websiteCopy}</p>}
 
       <Verdict negotiation={negotiation} source={source} />
 
       {negotiation?.needsReinspection && negotiation.phase !== "offered" && (
-        <p className="text-white/60">The page changed. Checking it again before anything is driven.</p>
+        <p className="mp-text-secondary">The page changed. Checking it again before anything is driven.</p>
       )}
 
       {negotiation?.phase === "offered" && (
         <>
           {shareable ? (
             <>
-              <p className="text-white/60">
+              <p className="mp-text-secondary">
                 The other participant shared this page&apos;s address. Movie Party opens it in your
                 browser only when you press the button below, and a shared address never carries a
                 sign-in, a token or a query.
               </p>
-              <p className="break-all text-xs text-white/50">{shareable}</p>
+              <p className="break-all text-xs mp-text-muted">{shareable}</p>
               <CinemaButton
                 variant="primary"
                 className="px-6 py-2 text-xs"
@@ -138,13 +138,13 @@ export function GenericSourcePanel({
               </CinemaButton>
             </>
           ) : (
-            <p className="text-white/60">
+            <p className="mp-text-secondary">
               The other participant&apos;s link cannot be shared safely — it is signed, private to
               their session, or on their own network. Open the same movie yourself and use the page
               you have; Movie Party never receives your sign-in or a link containing one.
             </p>
           )}
-          <p className="text-white/60">
+          <p className="mp-text-secondary">
             {shareable
               ? "Or use a page you already have open."
               : "Use the address you have on this device, or the page already open in your browser."}
@@ -157,11 +157,11 @@ export function GenericSourcePanel({
               void run(() => openGenericSourceLocally(local.trim()));
             }}
           >
-            <label className="flex-1 text-xs text-white/60" htmlFor="generic-local-address">
+            <label className="flex-1 text-xs mp-text-secondary" htmlFor="generic-local-address">
               Address on this device
               <input
                 id="generic-local-address"
-                className="mt-1 w-full rounded border border-white/15 bg-black/40 px-3 py-2 text-sm text-white/90"
+                className="mt-1 w-full rounded border mp-border-border mp-bg-surface px-3 py-2 text-sm mp-text-fg"
                 value={local}
                 onChange={(event) => {
                   setLocal(event.target.value);
@@ -192,7 +192,7 @@ export function GenericSourcePanel({
           >
             {busy ? "Checking the page…" : "Use the page I have open"}
           </CinemaButton>
-          <p className="text-xs text-white/40">
+          <p className="text-xs mp-text-muted">
             An address you type stays on this device: it is never stored, sent to the other
             participant or included in the shared description.
           </p>
@@ -224,14 +224,14 @@ export function GenericSourcePanel({
       )}
 
       {negotiation?.missingOperations && negotiation.missingOperations.length > 0 && (
-        <p className="text-white/60">
+        <p className="mp-text-secondary">
           Not available on this page: {negotiation.missingOperations.join(", ")}. Play and pause stay
           manual for those.
         </p>
       )}
 
       {error && (
-        <p role="alert" className="text-amber-200/90">
+        <p role="alert" className="mp-text-warning">
           {error}
         </p>
       )}
@@ -263,7 +263,7 @@ function Verdict({
   switch (negotiation.compatibility) {
     case "verified":
       return negotiation.automatic === "full" ? (
-        <p role="status" className="text-emerald-200/90">
+        <p role="status" className="mp-text-success">
           Verified — this page is the same source, so play, pause and seeking stay together.
         </p>
       ) : (
@@ -282,7 +282,7 @@ function Verdict({
       );
     case "mismatch":
       return (
-        <p role="alert" className="text-amber-200/90">
+        <p role="alert" className="mp-text-warning">
           Different content. These two pages are not showing the same movie, and Movie Party will not
           pretend otherwise — no confirmation can turn this into a match.
         </p>

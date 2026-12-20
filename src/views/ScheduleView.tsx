@@ -349,7 +349,7 @@ export function ScheduleView({
         <button
           type="button"
           onClick={onBack}
-          className="flex items-center gap-2 text-white/60 hover:text-white transition text-sm tracking-wider"
+          className="flex items-center gap-2 mp-text-secondary hover:mp-text-fg transition text-sm tracking-wider"
           data-testid="schedule-back-btn"
         >
           <ArrowLeft className="w-4 h-4" strokeWidth={1.6} /> Back
@@ -363,20 +363,20 @@ export function ScheduleView({
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.5 }}
         >
-          <h1 className="font-serif-display text-white text-4xl tracking-[-0.02em]">
+          <h1 className="font-serif-display mp-text-fg text-4xl tracking-[-0.02em]">
             {editing ? "Edit the screening" : "Schedule the movie"}
           </h1>
-          <p className="mt-3 text-sm text-white/50">
+          <p className="mt-3 text-sm mp-text-muted">
             {editing
               ? "Change the movie or the time — every accepted guest is updated."
               : "Pick a time — Movie Party preloads the movie so the night starts perfectly in sync."}
           </p>
 
           <div className="mt-10 schedule-form-grid" data-testid="schedule-form">
-            <div className="rounded-2xl border border-white/10 bg-white/[0.03] p-5">
+            <div className="rounded-2xl border mp-border-rule mp-bg-wash p-5">
               <div className="grid grid-cols-2 gap-5">
                 <label className="block">
-                  <span className="text-xs tracking-[0.18em] uppercase text-white/50">Date</span>
+                  <span className="text-xs tracking-[0.18em] uppercase mp-text-muted">Date</span>
                   <input
                     type="date"
                     value={dateValue}
@@ -384,12 +384,12 @@ export function ScheduleView({
                       setDateValue(event.target.value);
                     }}
                     style={{ colorScheme: "dark" }}
-                    className="mt-2 w-full bg-[#0D0B14] border border-white/15 rounded-lg pl-3.5 pr-8 py-2.5 text-sm text-white/95 focus:outline-none focus:border-sky-400/50"
+                    className="mt-2 w-full mp-bg-surface border mp-border-border rounded-lg pl-3.5 pr-8 py-2.5 text-sm mp-text-fg focus:outline-none focus:mp-border-info"
                     data-testid="schedule-date-input"
                   />
                 </label>
                 <label className="block">
-                  <span className="text-xs tracking-[0.18em] uppercase text-white/50">Time</span>
+                  <span className="text-xs tracking-[0.18em] uppercase mp-text-muted">Time</span>
                   <input
                     type="time"
                     value={timeValue}
@@ -397,7 +397,7 @@ export function ScheduleView({
                       setTimeValue(event.target.value);
                     }}
                     style={{ colorScheme: "dark" }}
-                    className="mt-2 w-full bg-[#0D0B14] border border-white/15 rounded-lg pl-3.5 pr-8 py-2.5 text-sm text-white/95 focus:outline-none focus:border-sky-400/50"
+                    className="mt-2 w-full mp-bg-surface border mp-border-border rounded-lg pl-3.5 pr-8 py-2.5 text-sm mp-text-fg focus:outline-none focus:mp-border-info"
                     data-testid="schedule-time-input"
                   />
                 </label>
@@ -406,22 +406,22 @@ export function ScheduleView({
 
             {/* SELF-CONTAINED MOVIE PICKER — date, time, movie and friend
                 are all chosen on this screen. */}
-            <div className="rounded-2xl border border-white/10 bg-white/[0.03] p-5 space-y-4">
+            <div className="rounded-2xl border mp-border-rule mp-bg-wash p-5 space-y-4">
               <div>
-                <span className="text-xs tracking-[0.18em] uppercase text-white/50">Movie</span>
+                <span className="text-xs tracking-[0.18em] uppercase mp-text-muted">Movie</span>
                 {movieSource ? (
                   <div className="mt-2.5 flex items-center justify-between gap-3 flex-wrap">
-                    <p className="text-sm text-white/80" data-testid="schedule-movie-name">
+                    <p className="text-sm mp-text-fg" data-testid="schedule-movie-name">
                       {movieLabel}
                       {movieSource.fromActiveParty ? (
-                        <span className="text-white/40"> · already prepared for tonight</span>
+                        <span className="mp-text-muted"> · already prepared for tonight</span>
                       ) : null}
                     </p>
                     <button
                       type="button"
                       onClick={chooseFile}
                       disabled={picking}
-                      className="px-4 py-2 rounded-full text-[11px] tracking-[0.12em] uppercase border border-white/15 text-white/55 hover:text-white transition disabled:opacity-40"
+                      className="px-4 py-2 rounded-full text-[11px] tracking-[0.12em] uppercase border mp-border-border mp-text-secondary hover:mp-text-fg transition disabled:opacity-40"
                       data-testid="schedule-movie-change-btn"
                     >
                       {picking ? "Choosing…" : "Change movie"}
@@ -453,8 +453,8 @@ export function ScheduleView({
                             title={entry.path}
                             className={`max-w-full truncate px-4 py-2 rounded-full text-xs tracking-[0.12em] uppercase border transition ${
                               pickedPath === entry.path
-                                ? "border-sky-400/50 bg-sky-400/10 text-sky-100"
-                                : "border-white/15 text-white/55 hover:text-white"
+                                ? "mp-border-info mp-bg-info-wash mp-text-info"
+                                : "mp-border-border mp-text-secondary hover:mp-text-fg"
                             }`}
                             data-testid={`schedule-recent-${entry.name}`}
                           >
@@ -463,7 +463,7 @@ export function ScheduleView({
                         ))}
                       </div>
                     ) : null}
-                    <p className="text-xs text-white/40 leading-relaxed">
+                    <p className="text-xs mp-text-muted leading-relaxed">
                       Or create the party first in Create Party — its chosen movie appears here
                       automatically. Picking a movie here never starts a party.
                     </p>
@@ -471,16 +471,16 @@ export function ScheduleView({
                 )}
               </div>
               {movieSource && !movieSource.fromActiveParty ? (
-                <p className="text-xs text-white/40 leading-relaxed" data-testid="schedule-movie-note">
+                <p className="text-xs mp-text-muted leading-relaxed" data-testid="schedule-movie-note">
                   Saved as a plan for this time — Movie Party asks for the file again if it moves.
                   Preload starts when both devices are online at the scheduled time.
                 </p>
               ) : null}
             </div>
 
-            <div className="rounded-2xl border border-white/10 bg-white/[0.03] p-5 space-y-6">
+            <div className="rounded-2xl border mp-border-rule mp-bg-wash p-5 space-y-6">
               <div>
-                <span className="text-xs tracking-[0.18em] uppercase text-white/50">Guest</span>
+                <span className="text-xs tracking-[0.18em] uppercase mp-text-muted">Guest</span>
               {friends.length > 0 ? (
                 <div className="mt-2.5 flex flex-wrap gap-2.5" data-testid="schedule-guest-picker">
                   {friends.map((friend) => {
@@ -505,8 +505,8 @@ export function ScheduleView({
                         }
                         className={`px-4 py-2 rounded-full text-xs tracking-[0.12em] uppercase border transition ${
                           chosen
-                            ? "border-sky-400/50 bg-sky-400/10 text-sky-100"
-                            : "border-white/15 text-white/55 hover:text-white"
+                            ? "mp-border-info mp-bg-info-wash mp-text-info"
+                            : "mp-border-border mp-text-secondary hover:mp-text-fg"
                         }`}
                         data-testid={`schedule-guest-${friend.displayName}`}
                       >
@@ -524,8 +524,8 @@ export function ScheduleView({
                       aria-pressed={guestChoice === "connected"}
                       className={`px-4 py-2 rounded-full text-xs tracking-[0.12em] uppercase border transition ${
                         guestChoice === "connected"
-                          ? "border-sky-400/50 bg-sky-400/10 text-sky-100"
-                          : "border-white/15 text-white/55 hover:text-white"
+                          ? "mp-border-info mp-bg-info-wash mp-text-info"
+                          : "mp-border-border mp-text-secondary hover:mp-text-fg"
                       }`}
                       data-testid="schedule-guest-connected"
                     >
@@ -540,8 +540,8 @@ export function ScheduleView({
                     aria-pressed={guestChoice === "manual"}
                     className={`px-4 py-2 rounded-full text-xs tracking-[0.12em] uppercase border transition ${
                       guestChoice === "manual"
-                        ? "border-sky-400/50 bg-sky-400/10 text-sky-100"
-                        : "border-white/15 text-white/55 hover:text-white"
+                        ? "mp-border-info mp-bg-info-wash mp-text-info"
+                        : "mp-border-border mp-text-secondary hover:mp-text-fg"
                     }`}
                     data-testid="schedule-guest-manual"
                   >
@@ -549,7 +549,7 @@ export function ScheduleView({
                   </button>
                 </div>
               ) : (
-                <p className="mt-2 text-sm text-white/80" data-testid="schedule-guest-name">
+                <p className="mt-2 text-sm mp-text-fg" data-testid="schedule-guest-name">
                   {guestName}
                   {guest ? "" : " — add a friend on the Friends page to schedule directly"}
                 </p>
@@ -562,12 +562,12 @@ export function ScheduleView({
                   }}
                   placeholder="Guest device id"
                   style={{ colorScheme: "dark" }}
-                  className="mt-2.5 w-full bg-[#0D0B14] border border-white/15 rounded-lg px-3.5 py-2.5 text-sm text-white/95 placeholder:text-white/40 focus:outline-none focus:border-sky-400/50 font-mono-mp"
+                  className="mt-2.5 w-full mp-bg-surface border mp-border-border rounded-lg px-3.5 py-2.5 text-sm mp-text-fg placeholder:mp-text-muted focus:outline-none focus:mp-border-info font-mono-mp"
                   data-testid="schedule-guest-manual-input"
                 />
               ) : null}
               {guestChoice !== "manual" && guestChoice !== "connected" && selectedFriend ? (
-                <p className="mt-2 text-xs text-white/45">
+                <p className="mt-2 text-xs mp-text-muted">
                   {selectedFriend.lastVerifiedAtMs != null
                     ? `Connection verified ${summarizeFriendWhen(selectedFriend)}`
                     : "Not verified yet — use Connect on the Friends panel to test the tunnel first."}
@@ -576,8 +576,8 @@ export function ScheduleView({
               </div>
             </div>
 
-            <fieldset className="rounded-2xl border border-white/10 bg-white/[0.03] p-5">
-              <legend className="text-xs tracking-[0.18em] uppercase text-white/50">
+            <fieldset className="rounded-2xl border mp-border-rule mp-bg-wash p-5">
+              <legend className="text-xs tracking-[0.18em] uppercase mp-text-muted">
                 Call mode
               </legend>
               <div className="mt-3 flex flex-wrap gap-2.5">
@@ -591,8 +591,8 @@ export function ScheduleView({
                     aria-pressed={callMode === mode.id}
                     className={`px-4 py-2 rounded-full text-xs tracking-[0.12em] uppercase border transition ${
                       callMode === mode.id
-                        ? "border-sky-400/50 bg-sky-400/10 text-sky-100"
-                        : "border-white/15 text-white/55 hover:text-white"
+                        ? "mp-border-info mp-bg-info-wash mp-text-info"
+                        : "mp-border-border mp-text-secondary hover:mp-text-fg"
                     }`}
                   >
                     {mode.label}
@@ -603,27 +603,27 @@ export function ScheduleView({
 
             {activeMedia && transferEstimate ? (
               <div
-                className="rounded-xl border border-white/10 bg-white/[0.03] p-4 space-y-2"
+                className="rounded-xl border mp-border-rule mp-bg-wash p-4 space-y-2"
                 data-testid="schedule-estimate"
               >
-                <p className="text-sm text-white/80">
+                <p className="text-sm mp-text-fg">
                   {transferEstimate.minutes != null && transferEstimate.goodputKnown ? (
                     <>
                       Estimated transfer:{" "}
-                      <span className="text-white">{formatMinutes(transferEstimate.minutes)}</span>
+                      <span className="mp-text-fg">{formatMinutes(transferEstimate.minutes)}</span>
                     </>
                   ) : (
                     "Transfer estimate: will be measured when both devices are online"
                   )}
                 </p>
                 {recommendedPreloadUtcMs != null ? (
-                  <p className="text-sm text-white/60 flex items-center gap-2">
-                    <CalendarClock className="w-4 h-4 text-white/40" strokeWidth={1.6} />
+                  <p className="text-sm mp-text-secondary flex items-center gap-2">
+                    <CalendarClock className="w-4 h-4 mp-text-muted" strokeWidth={1.6} />
                     Recommended preload start: {formatTimeLabel(recommendedPreloadUtcMs)}
                   </p>
                 ) : null}
                 <label className="block pt-1">
-                  <span className="text-xs text-white/50">
+                  <span className="text-xs mp-text-muted">
                     Move preload earlier (safety buffer): {preloadMinutesEarly} min
                   </span>
                   <input
@@ -638,28 +638,28 @@ export function ScheduleView({
                     className="mt-2 w-full accent-sky-400"
                   />
                 </label>
-                <p className="text-xs text-white/40">
+                <p className="text-xs mp-text-muted">
                   §18: preload can only move earlier than the recommended safe point — never later.
                 </p>
               </div>
             ) : (
               <div
-                className="rounded-xl border border-white/10 bg-white/[0.03] p-4 space-y-2"
+                className="rounded-xl border mp-border-rule mp-bg-wash p-4 space-y-2"
                 data-testid="schedule-estimate"
               >
-                <p className="text-sm text-white/80">
+                <p className="text-sm mp-text-fg">
                   Transfer estimate: measured when both devices are online.
                 </p>
                 {recommendedPreloadUtcMs != null ? (
-                  <p className="text-sm text-white/60 flex items-center gap-2">
-                    <CalendarClock className="w-4 h-4 text-white/40" strokeWidth={1.6} />
+                  <p className="text-sm mp-text-secondary flex items-center gap-2">
+                    <CalendarClock className="w-4 h-4 mp-text-muted" strokeWidth={1.6} />
                     Preload begins 15 minutes before show time at the latest.
                   </p>
                 ) : null}
               </div>
             )}
 
-            <div className="rounded-2xl border border-white/10 bg-white/[0.03] p-5 flex flex-wrap items-center gap-4 schedule-span-2">
+            <div className="rounded-2xl border mp-border-rule mp-bg-wash p-5 flex flex-wrap items-center gap-4 schedule-span-2">
               <CinemaButton
                 onClick={scheduleNow}
                 disabled={submitting || scheduledUtcMs == null}
@@ -679,26 +679,26 @@ export function ScheduleView({
                   Delete schedule
                 </CinemaButton>
               ) : null}
-              <p className="text-xs text-white/40">
+              <p className="text-xs mp-text-muted">
                 Your friend gets a reminder — even if they're offline right now.
               </p>
             </div>
 
             {scheduledUtcMs != null ? (
-              <p className="text-sm text-white/60 schedule-span-2">
+              <p className="text-sm mp-text-secondary schedule-span-2">
                 Scheduled movie:{" "}
-                <span className="text-white/90">{formatTimeLabel(scheduledUtcMs)}</span>
+                <span className="mp-text-fg">{formatTimeLabel(scheduledUtcMs)}</span>
               </p>
             ) : null}
 
             {confirmingDelete && editing ? (
               <div
-                className="rounded-xl border border-rose-400/25 bg-rose-400/[0.06] p-4 schedule-span-2"
+                className="rounded-xl border mp-border-danger mp-bg-danger-wash p-4 schedule-span-2"
                 data-testid="schedule-delete-confirm"
                 role="alertdialog"
                 aria-label="Delete this schedule?"
               >
-                <p className="text-sm text-rose-100/90">
+                <p className="text-sm mp-text-danger">
                   Delete this screening? Your friend's copy is removed too, and a late update
                   cannot bring it back.
                 </p>
@@ -738,13 +738,13 @@ export function ScheduleView({
 
             {!guestOnline ? (
               <div
-                className="rounded-xl border border-amber-400/25 bg-amber-400/[0.06] p-4 schedule-span-2"
+                className="rounded-xl border mp-border-warning mp-bg-warning-wash p-4 schedule-span-2"
                 data-testid="schedule-offline-warning"
                 role="status"
               >
-                <p className="text-sm text-amber-100/90 flex items-start gap-2">
+                <p className="text-sm mp-text-warning flex items-start gap-2">
                   <TriangleAlert
-                    className="w-4 h-4 shrink-0 mt-0.5 text-amber-300/90"
+                    className="w-4 h-4 shrink-0 mt-0.5 mp-text-warning"
                     strokeWidth={1.7}
                   />
                   <span>
@@ -757,7 +757,7 @@ export function ScheduleView({
             ) : null}
 
             {error ? (
-              <p className="text-sm text-rose-300/90 schedule-span-2" data-testid="schedule-error" role="alert">
+              <p className="text-sm mp-text-danger schedule-span-2" data-testid="schedule-error" role="alert">
                 {error}
               </p>
             ) : null}

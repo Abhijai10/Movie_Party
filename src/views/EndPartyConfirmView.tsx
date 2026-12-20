@@ -62,7 +62,7 @@ export function EndPartyConfirmView({
         <div className="modal-body">
           <p>{copy.body}</p>
           {error ? (
-            <p role="alert" className="mt-4 text-sm text-[#FCA5A5]">
+            <p role="alert" className="mt-4 text-sm mp-text-danger">
               {error}
             </p>
           ) : null}

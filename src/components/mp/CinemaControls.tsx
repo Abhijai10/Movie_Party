@@ -147,7 +147,7 @@ export function CinemaControls({
             }
           }}
         >
-          <div className="h-[3px] rounded-full bg-white/12">
+          <div className="h-[3px] rounded-full mp-bg-wash">
             <div
               className="h-full rounded-full transition-[width] duration-100"
               style={{
@@ -214,7 +214,7 @@ export function CinemaControls({
                   {microphoneEnabled ? (
                     <Mic className="w-4 h-4" strokeWidth={1.6} />
                   ) : (
-                    <MicOff className="w-4 h-4 text-white/60" strokeWidth={1.6} />
+                    <MicOff className="w-4 h-4 mp-text-secondary" strokeWidth={1.6} />
                   )}
                 </IconBtn>
                 <IconBtn
@@ -225,15 +225,15 @@ export function CinemaControls({
                   {cameraEnabled ? (
                     <Video className="w-4 h-4" strokeWidth={1.6} />
                   ) : (
-                    <VideoOff className="w-4 h-4 text-white/60" strokeWidth={1.6} />
+                    <VideoOff className="w-4 h-4 mp-text-secondary" strokeWidth={1.6} />
                   )}
                 </IconBtn>
               </>
             ) : null}
 
-            <div className="font-mono-mp text-xs text-white/70 tracking-widest ml-2">
+            <div className="font-mono-mp text-xs mp-text-secondary tracking-widest ml-2">
               {formatMs(currentMs)}
-              <span className="text-white/30"> / </span>
+              <span className="mp-text-muted"> / </span>
               {durationMs == null ? "--:--" : formatMs(durationMs)}
             </div>
           </div>
@@ -309,7 +309,7 @@ function IconBtn({
       aria-label={label}
       data-testid={testId}
       className={`relative w-11 h-11 rounded-full flex items-center justify-center transition ${
-        active ? "bg-[#6B46C1] text-white" : "text-white/85 hover:bg-white/10"
+        active ? "mp-bg-action mp-text-on-accent" : "mp-text-fg hover:mp-bg-hover"
       }`}
     >
       {children}

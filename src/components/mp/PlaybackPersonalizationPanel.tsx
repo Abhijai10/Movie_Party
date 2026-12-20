@@ -213,10 +213,10 @@ export function PlaybackPersonalizationPanel() {
   return (
     <div data-testid="settings-playback-advanced" className="min-h-[30rem] space-y-4">
       <section aria-labelledby="quality-heading">
-        <h3 id="quality-heading" className="text-sm text-white/85">
+        <h3 id="quality-heading" className="text-sm mp-text-fg">
           Local media quality
         </h3>
-        <p className="mt-1 text-xs text-white/50">
+        <p className="mt-1 text-xs mp-text-muted">
           Original quality plays the file exactly as it is. Adaptive only drops a step while
           measurements show a sustained shortfall, and never above the source.
         </p>
@@ -226,7 +226,7 @@ export function PlaybackPersonalizationPanel() {
             onClick={() => void chooseQuality("original")}
             aria-pressed={(snapshot?.qualityMode ?? "original") === "original"}
             disabled={busy}
-            className="rounded-lg border border-white/15 px-3 py-1.5 text-xs text-white/85 disabled:opacity-50"
+            className="rounded-lg border mp-border-border px-3 py-1.5 text-xs mp-text-fg disabled:opacity-50"
             data-testid="quality-original"
           >
             Original quality (default)
@@ -241,31 +241,31 @@ export function PlaybackPersonalizationPanel() {
                 ? "Adaptive quality has measured evidence inside its budget"
                 : "Needs a measurement inside the budget and real playback samples"
             }
-            className="rounded-lg border border-white/15 px-3 py-1.5 text-xs text-white/85 disabled:opacity-40"
+            className="rounded-lg border mp-border-border px-3 py-1.5 text-xs mp-text-fg disabled:opacity-40"
             data-testid="quality-adaptive"
           >
             Adaptive{adaptiveOpen ? "" : " (off until measured)"}
           </button>
         </div>
-        <p className="mt-2 text-[11px] text-white/40" data-testid="quality-samples">
+        <p className="mt-2 text-[11px] mp-text-muted" data-testid="quality-samples">
           Real playback samples: {snapshot?.liveSamples ?? 0} of {ADAPTIVE_SAMPLES_REQUIRED}
           {snapshot?.liveSamples !== undefined && snapshot.liveSamples < ADAPTIVE_SAMPLES_REQUIRED
             ? " — adaptive is refused until enough arrive"
             : ""}
         </p>
         {snapshot?.transcode ? (
-          <div className="mt-3 rounded-lg border border-white/10 bg-black/30 px-3 py-2" data-testid="transcode-progress">
-            <p className="text-xs text-white/70">
+          <div className="mt-3 rounded-lg border mp-border-rule mp-bg-surface px-3 py-2" data-testid="transcode-progress">
+            <p className="text-xs mp-text-secondary">
               Encoding {tierLabel(snapshot.transcode.tier)} ({snapshot.transcode.height}p):{" "}
               {snapshot.transcode.percent}%
             </p>
-            <p className="mt-1 text-[11px] text-white/40">
+            <p className="mt-1 text-[11px] mp-text-muted">
               The room keeps the original until the encoded file is verified.
             </p>
             <button
               type="button"
               onClick={() => void stopEncoding()}
-              className="mt-2 rounded-md border border-white/15 px-2 py-1 text-xs text-white/80"
+              className="mt-2 rounded-md border mp-border-border px-2 py-1 text-xs mp-text-fg"
               data-testid="transcode-cancel"
             >
               Stop encoding
@@ -273,20 +273,20 @@ export function PlaybackPersonalizationPanel() {
           </div>
         ) : null}
         {snapshot?.rendition ? (
-          <p className="mt-3 text-xs text-white/60" data-testid="rendition-active">
+          <p className="mt-3 text-xs mp-text-secondary" data-testid="rendition-active">
             Playing {tierLabel(snapshot.rendition.tier)} ({snapshot.rendition.height}p), encoded by{" "}
             {snapshot.rendition.encoder}.
           </p>
         ) : null}
         {snapshot && snapshot.ladder.length > 0 ? (
-          <label className="mt-3 flex items-center gap-2 text-xs text-white/60">
+          <label className="mt-3 flex items-center gap-2 text-xs mp-text-secondary">
             Hold a tier
             <select
               aria-label="Hold a quality tier"
               value={snapshot.qualityTier}
               onChange={(event) => void chooseTier(event.target.value)}
               disabled={busy || Boolean(snapshot.transcode)}
-              className="rounded-md border border-white/15 bg-black/40 px-2 py-1 text-xs text-white/85 disabled:opacity-40"
+              className="rounded-md border mp-border-border mp-bg-surface px-2 py-1 text-xs mp-text-fg disabled:opacity-40"
               data-testid="quality-tier"
             >
               <option value="original">{tierLabel("original")}</option>
@@ -300,16 +300,16 @@ export function PlaybackPersonalizationPanel() {
         ) : null}
       </section>
 
-      <section aria-labelledby="subtitles-heading" className="border-t border-white/[0.06] pt-4">
-        <h3 id="subtitles-heading" className="text-sm text-white/85">
+      <section aria-labelledby="subtitles-heading" className="border-t mp-border-rule pt-4">
+        <h3 id="subtitles-heading" className="text-sm mp-text-fg">
           Subtitle presentation
         </h3>
-        <p className="mt-1 text-xs text-white/50">
+        <p className="mt-1 text-xs mp-text-muted">
           Applies to the native player. Authored ASS subtitles keep their own colour, outline and
           weight; plain subtitles take the full style.
         </p>
         {snapshot && snapshot.effectiveSubtitle.length > 0 ? (
-          <p className="mt-1 text-[11px] text-white/40" data-testid="subtitle-readback">
+          <p className="mt-1 text-[11px] mp-text-muted" data-testid="subtitle-readback">
             The player reports:{" "}
             {snapshot.effectiveSubtitle
               .map(([name, value]) => `${name}=${value || "not applied"}`)
@@ -317,7 +317,7 @@ export function PlaybackPersonalizationPanel() {
           </p>
         ) : null}
         <div className="mt-3 space-y-3">
-          <label className="block text-xs text-white/60">
+          <label className="block text-xs mp-text-secondary">
             Size {style.fontScale.toFixed(2)}×
             <input
               type="range"
@@ -332,7 +332,7 @@ export function PlaybackPersonalizationPanel() {
               data-testid="subtitle-scale"
             />
           </label>
-          <label className="block text-xs text-white/60">
+          <label className="block text-xs mp-text-secondary">
             Distance from top {Math.round(style.positionPercent)}%
             <input
               type="range"
@@ -347,7 +347,7 @@ export function PlaybackPersonalizationPanel() {
               data-testid="subtitle-position"
             />
           </label>
-          <label className="block text-xs text-white/60">
+          <label className="block text-xs mp-text-secondary">
             Backing box {Math.round(style.backgroundOpacity * 100)}%
             <input
               type="range"
@@ -362,7 +362,7 @@ export function PlaybackPersonalizationPanel() {
               data-testid="subtitle-background"
             />
           </label>
-          <label className="flex items-center gap-2 text-xs text-white/60">
+          <label className="flex items-center gap-2 text-xs mp-text-secondary">
             <input
               type="checkbox"
               checked={style.bold}
@@ -371,18 +371,18 @@ export function PlaybackPersonalizationPanel() {
             />
             Bold text
           </label>
-          <p className="text-xs text-white/40" data-testid="subtitle-zone">
+          <p className="text-xs mp-text-muted" data-testid="subtitle-zone">
             Chat clears the bottom {Math.round(zone * 100)}% of the picture
             {snapshot?.subtitles.active ? "" : " (no subtitle track showing)"}.
           </p>
         </div>
       </section>
 
-      <section aria-labelledby="pip-heading" className="border-t border-white/[0.06] pt-4">
-        <h3 id="pip-heading" className="text-sm text-white/85">
+      <section aria-labelledby="pip-heading" className="border-t mp-border-rule pt-4">
+        <h3 id="pip-heading" className="text-sm mp-text-fg">
           Picture-in-picture
         </h3>
-        <p className="mt-1 text-xs text-white/50">
+        <p className="mt-1 text-xs mp-text-muted">
           The native surface floats its own window; a web player uses the page&apos;s own
           picture-in-picture. The YouTube iframe and a companion&apos;s browser window are not ours
           to move.
@@ -392,24 +392,24 @@ export function PlaybackPersonalizationPanel() {
           onClick={() => void togglePip()}
           disabled={busy}
           aria-pressed={snapshot?.pip.active ?? false}
-          className="mt-3 rounded-lg border border-white/15 px-3 py-1.5 text-xs text-white/85 disabled:opacity-50"
+          className="mt-3 rounded-lg border mp-border-border px-3 py-1.5 text-xs mp-text-fg disabled:opacity-50"
           data-testid="pip-toggle"
         >
           {snapshot?.pip.active ? "Leave picture-in-picture" : "Enter picture-in-picture"}
         </button>
       </section>
 
-      <section aria-labelledby="sharing-heading" className="border-t border-white/[0.06] pt-4">
-        <h3 id="sharing-heading" className="text-sm text-white/85">
+      <section aria-labelledby="sharing-heading" className="border-t mp-border-rule pt-4">
+        <h3 id="sharing-heading" className="text-sm mp-text-fg">
           Share a local film
         </h3>
-        <p className="mt-1 text-xs text-white/50">
+        <p className="mt-1 text-xs mp-text-muted">
           Only a file on this computer that is not protected can be shared, and only while you keep
           it on. Stopping is immediate.
         </p>
         {snapshot?.sharing.sharing ? (
-          <div className="mt-3 rounded-lg border border-amber-300/30 bg-amber-300/10 px-3 py-2">
-            <p className="text-xs text-amber-100/90" data-testid="sharing-indicator">
+          <div className="mt-3 rounded-lg border mp-border-warning mp-bg-warning-wash px-3 py-2">
+            <p className="text-xs mp-text-warning" data-testid="sharing-indicator">
               {snapshot.transferActive
                 ? `Serving ${snapshot.sharing.active?.displayName ?? "a film"} to the room now`
                 : `Shared ${snapshot.sharing.active?.displayName ?? "a film"} — waiting for a guest to pull`}
@@ -418,7 +418,7 @@ export function PlaybackPersonalizationPanel() {
               type="button"
               onClick={() => void stopSharing()}
               disabled={busy}
-              className="mt-2 rounded-md border border-amber-200/40 px-2 py-1 text-xs text-amber-50 disabled:opacity-50"
+              className="mt-2 rounded-md border mp-border-warning px-2 py-1 text-xs mp-text-warning disabled:opacity-50"
               data-testid="sharing-stop"
             >
               Stop sharing
@@ -426,7 +426,7 @@ export function PlaybackPersonalizationPanel() {
           </div>
         ) : (
           <div className="mt-3 space-y-2">
-            <p className="text-xs text-white/60" data-testid="sharing-source">
+            <p className="text-xs mp-text-secondary" data-testid="sharing-source">
               {snapshot?.source
                 ? `Loaded: ${snapshot.source.displayName}`
                 : "No film is loaded yet."}
@@ -435,7 +435,7 @@ export function PlaybackPersonalizationPanel() {
               type="button"
               onClick={() => void share()}
               disabled={busy || !snapshot?.source || snapshot.source.providerBacked}
-              className="rounded-lg border border-white/15 px-3 py-1.5 text-xs text-white/85 disabled:opacity-40"
+              className="rounded-lg border mp-border-border px-3 py-1.5 text-xs mp-text-fg disabled:opacity-40"
               data-testid="sharing-start"
             >
               Share this film with the room
@@ -444,11 +444,11 @@ export function PlaybackPersonalizationPanel() {
         )}
       </section>
 
-      <section aria-labelledby="measurement-heading" className="border-t border-white/[0.06] pt-4">
-        <h3 id="measurement-heading" className="text-sm text-white/85">
+      <section aria-labelledby="measurement-heading" className="border-t mp-border-rule pt-4">
+        <h3 id="measurement-heading" className="text-sm mp-text-fg">
           Measurement
         </h3>
-        <p className="mt-1 text-xs text-white/50">
+        <p className="mt-1 text-xs mp-text-muted">
           A mode is only enabled by default once measured evidence fits its budget. Encode and
           stream cost need a real player and encoder, so those modes stay opt-in.
         </p>
@@ -456,13 +456,13 @@ export function PlaybackPersonalizationPanel() {
           type="button"
           onClick={() => void measure()}
           disabled={busy}
-          className="mt-3 rounded-lg border border-white/15 px-3 py-1.5 text-xs text-white/85 disabled:opacity-50"
+          className="mt-3 rounded-lg border mp-border-border px-3 py-1.5 text-xs mp-text-fg disabled:opacity-50"
           data-testid="run-measurement"
         >
           Run measurement
         </button>
         {measurement ? (
-          <ul className="mt-3 space-y-1 text-xs text-white/60" data-testid="measurement-results">
+          <ul className="mt-3 space-y-1 text-xs mp-text-secondary" data-testid="measurement-results">
             <li>Quality decision p95 {measurement.quality.p95Us} µs</li>
             <li>Subtitle mapping p95 {measurement.subtitles.p95Us} µs</li>
             <li>Picture-in-picture check p95 {measurement.pictureInPicture.p95Us} µs</li>
@@ -474,18 +474,18 @@ export function PlaybackPersonalizationPanel() {
       </section>
 
       {refusal ? (
-        <p className="text-xs text-amber-200/90" role="status" data-testid="playback-refusal">
+        <p className="text-xs mp-text-warning" role="status" data-testid="playback-refusal">
           {refusal.reason} ({refusal.code})
         </p>
       ) : null}
       {error ? (
-        <p className="text-xs text-rose-200/90" role="alert">
+        <p className="text-xs mp-text-danger" role="alert">
           {error}
         </p>
       ) : null}
-      {!snapshot && !error ? <p className="text-xs text-white/40">Reading playback state…</p> : null}
+      {!snapshot && !error ? <p className="text-xs mp-text-muted">Reading playback state…</p> : null}
       {snapshot && snapshot.subtitles.active && snapshot.subtitles.language ? (
-        <p className="text-xs text-white/40">
+        <p className="text-xs mp-text-muted">
           Showing {snapshot.subtitles.language} subtitles
         </p>
       ) : null}

@@ -131,7 +131,7 @@ export function removalPress(
 
 function StateDot({ tone }: { tone: "ready" | "waiting" | "offline" }) {
   const color =
-    tone === "ready" ? "bg-[#34D399]" : tone === "waiting" ? "bg-amber-300" : "bg-white/25";
+    tone === "ready" ? "mp-bg-success" : tone === "waiting" ? "mp-bg-warning-wash" : "mp-bg-rule";
   return <span aria-hidden="true" className={`h-2 w-2 shrink-0 rounded-full ${color}`} />;
 }
 
@@ -173,7 +173,7 @@ export function ParticipantRoster({
               data-device-id={row.id}
             >
               <div
-                className="relative flex h-20 w-20 items-center justify-center rounded-full font-serif-display text-2xl text-white"
+                className="relative flex h-20 w-20 items-center justify-center rounded-full font-serif-display text-2xl mp-text-fg"
                 style={{
                   background: "linear-gradient(135deg, #4A2B85, #201142)",
                   border: "1px solid rgba(159,122,234,0.4)",
@@ -185,7 +185,7 @@ export function ParticipantRoster({
               >
                 {initialsOf(row.name)}
                 <span
-                  className="absolute -bottom-1 -right-1 flex h-4 w-4 items-center justify-center rounded-full border-2 border-[#05050B]"
+                  className="absolute -bottom-1 -right-1 flex h-4 w-4 items-center justify-center rounded-full border-2 mp-border-canvas"
                   style={{
                     background:
                       row.tone === "ready"
@@ -198,20 +198,20 @@ export function ParticipantRoster({
                 />
               </div>
               <div className="text-center">
-                <p className="text-sm text-white">
+                <p className="text-sm mp-text-fg">
                   {row.name}
-                  {you ? <span className="ml-1 text-white/45">· You</span> : null}
+                  {you ? <span className="ml-1 mp-text-muted">· You</span> : null}
                 </p>
-                <p className="mt-1 text-[10px] uppercase tracking-[0.28em] text-white/45">
+                <p className="mt-1 text-[10px] uppercase tracking-[0.28em] mp-text-muted">
                   {row.role === "HOST" ? "Host" : "Guest"}
                 </p>
                 <p
                   className={`mt-1 text-[10px] tracking-[0.14em] ${
                     row.tone === "offline"
-                      ? "text-white/35"
+                      ? "mp-text-muted"
                       : row.tone === "waiting"
-                        ? "text-amber-200/90"
-                        : "text-emerald-200/90"
+                        ? "mp-text-warning"
+                        : "mp-text-success"
                   }`}
                   data-testid={you ? "roster-self-state" : `roster-state-${row.id}`}
                 >
@@ -225,11 +225,11 @@ export function ParticipantRoster({
         return (
           <div
             key={row.id}
-            className="flex items-center gap-4 rounded-2xl border border-white/10 bg-white/[0.03] p-4"
+            className="mp-participant-row flex items-center gap-4 rounded-2xl border mp-border-rule mp-bg-wash p-4"
             data-testid={row.testId}
             data-device-id={row.id}
           >
-            <div className="relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[#2A1750] font-serif-display text-base text-white">
+            <div className="relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full mp-bg-accent-wash font-serif-display text-base mp-text-fg">
               {initialsOf(row.name)}
               <span className="absolute -right-0.5 -bottom-0.5">
                 <StateDot tone={row.tone} />
@@ -238,27 +238,27 @@ export function ParticipantRoster({
 
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                <p className="truncate text-sm text-white">{row.name}</p>
+                <p className="mp-participant-name text-sm mp-text-fg" title={row.name}>{row.name}</p>
                 {you ? (
-                  <span className="rounded-full border border-white/15 px-2 py-0.5 text-[10px] uppercase tracking-[0.16em] text-white/60">
+                  <span className="rounded-full border mp-border-border px-2 py-0.5 text-[10px] uppercase tracking-[0.16em] mp-text-secondary">
                     You
                   </span>
                 ) : null}
                 {row.role === "HOST" ? (
                   <Crown
-                    className="h-3.5 w-3.5 text-[#C4A7FF]"
+                    className="h-3.5 w-3.5 mp-text-accent"
                     strokeWidth={1.8}
                     aria-label="Host"
                   />
                 ) : null}
               </div>
               <p
-                className={`mt-1 flex items-center gap-1.5 text-[11px] tracking-[0.14em] ${
+                className={`mt-1 flex flex-wrap items-center gap-1.5 text-[11px] tracking-[0.14em] ${
                   row.tone === "offline"
-                    ? "text-white/35"
+                    ? "mp-text-muted"
                     : row.tone === "waiting"
-                      ? "text-amber-200/90"
-                      : "text-emerald-200/90"
+                      ? "mp-text-warning"
+                      : "mp-text-success"
                 }`}
                 data-testid={`roster-state-${row.id}`}
               >
@@ -270,13 +270,13 @@ export function ParticipantRoster({
                 {row.label}
                 {row.canControl ? (
                   <>
-                    <span className="mx-1 text-white/20">·</span>
+                    <span className="mx-1 mp-text-muted">·</span>
                     <ShieldCheck
-                      className="h-3 w-3 text-white/40"
+                      className="h-3 w-3 mp-text-muted"
                       strokeWidth={1.8}
                       aria-hidden="true"
                     />
-                    <span className="text-white/45">Can control playback</span>
+                    <span className="mp-text-muted">Can control playback</span>
                   </>
                 ) : null}
               </p>
@@ -295,10 +295,10 @@ export function ParticipantRoster({
                   onRemove(press.remove);
                 }}
                 disabled={removingDeviceId === row.id}
-                className={`min-h-[44px] shrink-0 rounded-full border px-3 text-[10px] uppercase tracking-[0.18em] transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C4A7FF] ${
+                className={`min-h-[44px] shrink-0 rounded-full border px-3 text-[10px] uppercase tracking-[0.18em] transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:mp-outline-focus ${
                   confirming
-                    ? "border-[#FCA5A5]/60 bg-[#FCA5A5]/15 text-[#FCA5A5] hover:bg-[#FCA5A5]/25"
-                    : "border-white/15 text-white/55 hover:border-white/30 hover:text-white"
+                    ? "mp-border-danger mp-bg-danger-wash mp-text-danger hover:mp-bg-danger-wash"
+                    : "mp-border-border mp-text-secondary hover:mp-border-border hover:mp-text-fg"
                 } disabled:cursor-wait disabled:opacity-50`}
                 aria-label={
                   confirming

@@ -329,3 +329,14 @@ rows remain owner-operated; no browser or packaged app was launched.
 | MP-166 | High | Snapshot freshness | FIXED LOCALLY (M31A) | Monotonic process revision and delayed-initial/old-command tests; room lifecycle changes do not reset the order. |
 
 See the [M31A report](../M31A_REPORT.md) and [targeted follow-up evidence](../M31A_FOLLOWUP_REPORT.md), including late chat after a room switch, restart ordering, invitation states and remaining packaged acceptance.
+
+## M31B — Global appearance and window layout
+
+| ID | Severity | Area | Status | Evidence and remaining acceptance |
+| --- | --- | --- | --- | --- |
+| MP-167 | High | Split desktop palettes and boot flash | FIXED LOCALLY (R-220, R-221) | Shared semantic roots, blocking boot preference, live controls and numerical contrast. Actual installed restart and simultaneous playback remain owner-operated. |
+| MP-168 | Medium | Setup, Friends and Create layout | FIXED LOCALLY (R-222, R-223, R-224) | Short setup scroll, contextual friend help, long file title and equal actions. Hosted narrow-window fixture screenshots pending. |
+| MP-169 | High | Lobby overlap and fullscreen Discover | FIXED LOCALLY (R-224) | Lobby chat/call use normal flow after readiness, participant text wraps, and Discover outer canvas fills the viewport. Hosted geometry and actual fullscreen pending. |
+| MP-170 | Medium | Provider card density and cross-theme verification | IMPLEMENTED; HOSTED VISUAL GATE PENDING (R-225) | Provider actions condensed; existing Browser setup/Phone remote split. Run one manual CI on the exact M31B SHA. |
+
+See [M31B report](../M31B_REPORT.md).

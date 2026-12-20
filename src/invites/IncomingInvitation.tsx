@@ -39,7 +39,7 @@ export function IncomingInvitation({ title, description, openLabel, onOpen, onDi
 
   return (
     <div
-      className="fixed inset-0 z-[71] flex items-center justify-center bg-black/65 p-6"
+      className="fixed inset-0 z-[71] flex items-center justify-center mp-overlay-bg p-6"
       onKeyDown={(event) => { event.stopPropagation(); }}
     >
       <section

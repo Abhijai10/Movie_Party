@@ -144,6 +144,7 @@ function Fixture() {
         </button>
       </aside>
       <CreatePartyView
+        initialSource={new URLSearchParams(window.location.search).has("theme-fixture") ? "stream" : undefined}
         isCreating={creating}
         error={null}
         providerCapabilities={capabilities}

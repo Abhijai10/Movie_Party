@@ -44,7 +44,7 @@ export function ParticipantCard({
       )}
 
       <div
-        className="relative w-14 h-14 rounded-full flex items-center justify-center font-serif-display text-xl text-white shrink-0"
+        className="relative w-14 h-14 rounded-full flex items-center justify-center font-serif-display text-xl mp-text-fg shrink-0"
         style={{
           background: "linear-gradient(135deg, #4A2B85, #201142)",
           border: "1px solid rgba(159,122,234,0.4)",
@@ -56,16 +56,16 @@ export function ParticipantCard({
 
       <div className="flex-1 min-w-0">
         <div className="flex items-center gap-2">
-          <span className="text-white text-[15px] font-medium truncate">
+          <span className="mp-text-fg text-[15px] font-medium truncate">
             {name || "Waiting..."}
           </span>
           {isYou && (
-            <span className="text-[9px] tracking-[0.22em] uppercase text-white/50 px-1.5 py-0.5 rounded-full bg-white/5">
+            <span className="text-[9px] tracking-[0.22em] uppercase mp-text-muted px-1.5 py-0.5 rounded-full mp-bg-wash">
               You
             </span>
           )}
         </div>
-        <div className="text-[11px] tracking-[0.22em] uppercase text-white/45 mt-1">{role}</div>
+        <div className="text-[11px] tracking-[0.22em] uppercase mp-text-muted mt-1">{role}</div>
       </div>
 
       <StatusIndicator state={ready ? "ready" : "waiting"} />

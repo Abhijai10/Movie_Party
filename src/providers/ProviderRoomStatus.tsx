@@ -42,8 +42,8 @@ export function ProviderRoomStatus({
   if (!content?.selection) return null;
   const needsAttention = content.localState === "ERROR" || content.localState === "AUTH_REQUIRED";
   return (
-    <section aria-label="Provider content loading" className="space-y-3 text-sm text-white/80">
-      <p className="text-[11px] tracking-[0.28em] uppercase text-white/50">
+    <section aria-label="Provider content loading" className="space-y-3 text-sm mp-text-fg">
+      <p className="text-[11px] tracking-[0.28em] uppercase mp-text-muted">
         Provider content loading
       </p>
       <p role="status">

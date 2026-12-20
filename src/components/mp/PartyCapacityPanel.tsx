@@ -84,19 +84,19 @@ export function PartyCapacityPanel({
 
   return (
     <section
-      className="rounded-2xl border border-white/10 bg-white/[0.02] p-4"
+      className="rounded-2xl border mp-border-rule mp-bg-wash p-4"
       data-testid={testId}
       aria-label="Party capacity"
     >
       <div className="flex items-start justify-between gap-4">
         <div className="flex items-start gap-3">
-          <Gauge className="mt-0.5 h-4 w-4 shrink-0 text-[#C4A7FF]" strokeWidth={1.6} />
+          <Gauge className="mt-0.5 h-4 w-4 shrink-0 mp-text-accent" strokeWidth={1.6} />
           <div>
-            <p className="text-[11px] uppercase tracking-[0.26em] text-white/50">
+            <p className="text-[11px] uppercase tracking-[0.26em] mp-text-muted">
               {isHost ? "This room can carry" : "Room capacity"}
             </p>
             <p
-              className="mt-1 font-serif-display text-2xl text-white"
+              className="mt-1 font-serif-display text-2xl mp-text-fg"
               data-testid="capacity-guests"
             >
               {capacity.guests} guest{capacity.guests === 1 ? "" : "s"}
@@ -110,7 +110,7 @@ export function PartyCapacityPanel({
               setEditing((current) => !current);
               setLocalError(null);
             }}
-            className="min-h-[44px] rounded-full border border-white/15 px-3 text-[10px] uppercase tracking-[0.18em] text-white/60 transition hover:border-white/30 hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#C4A7FF]"
+            className="min-h-[44px] rounded-full border mp-border-border px-3 text-[10px] uppercase tracking-[0.18em] mp-text-secondary transition hover:mp-border-border hover:mp-text-fg focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:mp-outline-focus"
             aria-expanded={editing}
             data-testid="capacity-edit-btn"
           >
@@ -119,17 +119,17 @@ export function PartyCapacityPanel({
         ) : null}
       </div>
 
-      <p className="mt-3 text-xs leading-relaxed text-white/65" data-testid="capacity-source">
+      <p className="mt-3 text-xs leading-relaxed mp-text-secondary" data-testid="capacity-source">
         {provenanceLine(capacity)}
       </p>
-      <p className="mt-1 text-[11px] leading-relaxed text-white/40" data-testid="capacity-limiting">
+      <p className="mt-1 text-[11px] leading-relaxed mp-text-muted" data-testid="capacity-limiting">
         {limitingLine(capacity)}
       </p>
 
       {isHost && editing ? (
         <form onSubmit={submit} className="mt-4 flex flex-wrap items-end gap-2">
           <label className="flex-1">
-            <span className="block text-[10px] uppercase tracking-[0.2em] text-white/45">
+            <span className="block text-[10px] uppercase tracking-[0.2em] mp-text-muted">
               Your upload speed (Mbps)
             </span>
             <input
@@ -143,7 +143,7 @@ export function PartyCapacityPanel({
                 setDraft(event.target.value);
               }}
               placeholder={capacity.source === "hostConfigured" ? undefined : "e.g. 25"}
-              className="mt-1 w-full min-h-[44px] rounded-xl border border-white/15 bg-black/30 px-3 text-sm text-white placeholder:text-white/30 focus:border-[#C4A7FF]/60 focus:outline-none"
+              className="mt-1 w-full min-h-[44px] rounded-xl border mp-border-border mp-bg-surface px-3 text-sm mp-text-fg placeholder:mp-text-muted focus:mp-border-accent focus:outline-none"
               aria-invalid={localError != null}
               aria-describedby={localError ? `${testId}-error` : undefined}
               data-testid="capacity-uplink-input"
@@ -152,7 +152,7 @@ export function PartyCapacityPanel({
           <button
             type="submit"
             disabled={saving || draft.trim().length === 0}
-            className="min-h-[44px] rounded-full bg-[#6B46C1] px-4 text-[10px] uppercase tracking-[0.18em] text-white transition hover:bg-[#7C57D6] disabled:cursor-not-allowed disabled:opacity-50"
+            className="min-h-[44px] rounded-full mp-bg-action px-4 text-[10px] uppercase tracking-[0.18em] mp-text-on-accent transition hover:mp-bg-action-hover disabled:cursor-not-allowed disabled:opacity-50"
             data-testid="capacity-save-btn"
           >
             {saving ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : "Save"}
@@ -171,7 +171,7 @@ export function PartyCapacityPanel({
                   setSaving(false);
                 });
             }}
-            className="min-h-[44px] rounded-full border border-white/15 px-4 text-[10px] uppercase tracking-[0.18em] text-white/60 transition hover:border-white/30 hover:text-white"
+            className="min-h-[44px] rounded-full border mp-border-border px-4 text-[10px] uppercase tracking-[0.18em] mp-text-secondary transition hover:mp-border-border hover:mp-text-fg"
             data-testid="capacity-default-btn"
           >
             Use default
@@ -183,7 +183,7 @@ export function PartyCapacityPanel({
         <p
           role="alert"
           id={`${testId}-error`}
-          className="mt-2 text-xs text-[#FCA5A5]"
+          className="mt-2 text-xs mp-text-danger"
           data-testid="capacity-error"
         >
           {localError ?? error}

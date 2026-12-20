@@ -250,6 +250,19 @@ beforeEach(() => {
   vi.mocked(invoke).mockReset();
 });
 
+describe("lobby composition", () => {
+  it("places actual host readiness before social controls and renders a non-floating call tile", () => {
+    const html = renderLobby(snapshot([HOST_MEMBER, GUEST_B_MEMBER]));
+    const ready = html.indexOf('data-testid="lobby-continue-btn"');
+    const social = html.indexOf('aria-label="Lobby chat and call"');
+    expect(ready).toBeGreaterThan(-1);
+    expect(social).toBeGreaterThan(ready);
+    expect(html).toContain("camera-card--inline");
+    expect(html).not.toContain('aria-label="Resize camera card"');
+    expect(html).toContain("Connection details");
+  });
+});
+
 describe("group roster: state as the snapshot changes", () => {
   it("shows each guest joining under its own device id", () => {
     const hostAlone = rowsById(

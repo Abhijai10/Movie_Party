@@ -17,7 +17,7 @@ export default tseslint.config(
   ...tseslint.configs.strictTypeChecked,
   {
     ...tseslint.configs.disableTypeChecked,
-    files: ["src/youtube/bridge.js", "src-tauri/mobile-web/app.js", "extension/**/*.js", "scripts/**/*.mjs"],
+    files: ["src/youtube/bridge.js", "src-tauri/mobile-web/app.js", "extension/**/*.js", "scripts/**/*.mjs", "public/mp-theme.js"],
     languageOptions: {
       globals: {
         chrome: "readonly",

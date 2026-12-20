@@ -87,7 +87,7 @@ export function ReconnectOverlay({
           <button
             type="button"
             onClick={onKeepWaiting}
-            className="px-5 py-2.5 rounded-full border border-white/20 text-sm text-white/85 hover:bg-white/10 transition"
+            className="px-5 py-2.5 rounded-full border mp-border-border text-sm mp-text-fg hover:mp-bg-hover transition"
             data-testid="reconnect-keep-waiting"
           >
             Keep Waiting
@@ -96,7 +96,7 @@ export function ReconnectOverlay({
             <button
               type="button"
               onClick={onContinueWithoutGuest}
-              className="px-5 py-2.5 rounded-full bg-[#6B46C1] hover:bg-[#553592] text-sm text-white transition"
+              className="px-5 py-2.5 rounded-full mp-bg-action hover:mp-bg-action-hover text-sm mp-text-on-accent transition"
               data-testid="reconnect-continue-without-guest"
             >
               Continue Without {peerName}

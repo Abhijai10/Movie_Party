@@ -79,11 +79,11 @@ export function GuestScheduleAccept({
       >
         <div className="flex items-center gap-4">
           <div className="min-w-0 flex-1">
-            <span className="text-[10px] tracking-[0.26em] uppercase text-white/45">
+            <span className="text-[10px] tracking-[0.26em] uppercase mp-text-muted">
               Your friend scheduled a movie
             </span>
-            <p className="mt-1 text-sm text-white/85 truncate">
-              Movie night · <span className="text-white/60">{whenLabel}</span>
+            <p className="mt-1 text-sm mp-text-fg truncate">
+              Movie night · <span className="mp-text-secondary">{whenLabel}</span>
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -93,7 +93,7 @@ export function GuestScheduleAccept({
               onClick={() => {
                 answer(false);
               }}
-              className="flex items-center gap-1.5 px-3.5 py-2 rounded-full border border-white/10 bg-white/[0.03] hover:bg-white/[0.07] transition text-xs tracking-wider uppercase text-white/70 disabled:opacity-50"
+              className="flex items-center gap-1.5 px-3.5 py-2 rounded-full border mp-border-rule mp-bg-wash hover:mp-bg-hover transition text-xs tracking-wider uppercase mp-text-secondary disabled:opacity-50"
               data-testid="guest-schedule-decline"
             >
               <X className="w-3.5 h-3.5" />
@@ -106,7 +106,7 @@ export function GuestScheduleAccept({
               onClick={() => {
                 answer(true);
               }}
-              className="flex items-center gap-1.5 px-4 py-2 rounded-full bg-[#9F7AEA]/25 hover:bg-[#9F7AEA]/40 border border-[#9F7AEA]/40 transition text-xs tracking-wider uppercase text-white disabled:opacity-50"
+              className="flex items-center gap-1.5 px-4 py-2 rounded-full mp-bg-accent-wash hover:mp-bg-accent-wash border mp-border-accent transition text-xs tracking-wider uppercase mp-text-fg disabled:opacity-50"
               data-testid="guest-schedule-accept"
             >
               <Check className="w-3.5 h-3.5" />
@@ -118,7 +118,7 @@ export function GuestScheduleAccept({
             recorded, instead of dismissing and losing the choice. */}
         {error ? (
           <p
-            className="mt-2 text-xs text-[#F87171]"
+            className="mt-2 text-xs mp-text-danger"
             role="status"
             data-testid="guest-schedule-error"
           >

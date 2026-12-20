@@ -123,12 +123,12 @@ export function MovieCarouselHero() {
             />
           ))}
         </span>
-        <span className="text-[11px] tracking-[0.34em] uppercase text-white/55">Now Showing</span>
+        <span className="text-[11px] tracking-[0.34em] uppercase mp-text-secondary">Now Showing</span>
       </div>
 
       <div className="relative w-[300px] h-[420px]" style={{ perspective: 1200 }}>
         <div
-          className="absolute inset-0 rounded-2xl border border-white/10 overflow-hidden"
+          className="mp-film-art absolute inset-0 rounded-2xl border mp-border-rule overflow-hidden"
           style={{
             transform: "rotate(7deg) scale(0.9) translateY(26px)",
             opacity: 0.3,
@@ -149,7 +149,7 @@ export function MovieCarouselHero() {
           ) : null}
         </div>
         <div
-          className="absolute inset-0 rounded-2xl border border-white/10 overflow-hidden"
+          className="mp-film-art absolute inset-0 rounded-2xl border mp-border-rule overflow-hidden"
           style={{
             transform: "rotate(-5deg) scale(0.95) translateY(12px)",
             opacity: 0.5,
@@ -177,7 +177,7 @@ export function MovieCarouselHero() {
             animate={{ opacity: 1, x: 0, rotate: 0 }}
             exit={{ opacity: 0, x: -48, rotate: -2 }}
             transition={{ duration: 0.55, ease: [0.22, 1, 0.36, 1] }}
-            className="absolute inset-0 rounded-2xl border border-white/15 overflow-hidden flex flex-col"
+            className="mp-film-art absolute inset-0 rounded-2xl border mp-border-border overflow-hidden flex flex-col"
             style={{ background: `linear-gradient(160deg, ${feature.from} 0%, ${feature.to} 100%)` }}
             data-testid={`hero-feature-${feature.title}`}
           >
@@ -213,7 +213,7 @@ export function MovieCarouselHero() {
             <div className="flex-1 flex flex-col items-center justify-end pb-10 px-6 text-center relative">
               <span
                 aria-hidden="true"
-                className="absolute -bottom-8 -right-3 font-serif-display text-[190px] leading-none text-white/[0.06] select-none"
+                className="absolute -bottom-8 -right-3 font-serif-display text-[190px] leading-none mp-text-muted select-none"
               >
                 {feature.title.charAt(0)}
               </span>
@@ -224,14 +224,14 @@ export function MovieCarouselHero() {
                 {feature.year !== "—" ? `Now Trending · ${feature.year}` : "Now Trending"}
               </p>
               <h2
-                className="mt-3 font-serif-display text-white text-[34px] leading-[1.05] tracking-tight"
+                className="mt-3 font-serif-display mp-text-fg text-[34px] leading-[1.05] tracking-tight"
                 style={{ textShadow: "0 2px 18px rgba(0,0,0,0.55)" }}
               >
                 {feature.title}
               </h2>
               {feature.tagline ? (
                 <p
-                  className="mt-3 text-sm italic text-white/70 line-clamp-2 max-w-[240px]"
+                  className="mt-3 text-sm italic mp-text-secondary line-clamp-2 max-w-[240px]"
                   style={{ textShadow: "0 1px 8px rgba(0,0,0,0.5)" }}
                 >
                   {feature.tagline}
@@ -248,7 +248,7 @@ export function MovieCarouselHero() {
         </AnimatePresence>
       </div>
 
-      <p className="mt-6 text-sm italic text-white/40 font-light" aria-hidden="true">
+      <p className="mt-6 text-sm italic mp-text-muted font-light" aria-hidden="true">
         a double feature, every night
       </p>
 
@@ -262,7 +262,7 @@ export function MovieCarouselHero() {
           {[...wall, ...wall].map((item, chipIndex) => (
             <div
               key={`${item.title}-${String(chipIndex)}`}
-              className="w-28 h-16 rounded-lg border border-white/10 flex flex-col items-center justify-center shrink-0 mr-3 overflow-hidden relative"
+              className="w-28 h-16 rounded-lg border mp-border-rule flex flex-col items-center justify-center shrink-0 mr-3 overflow-hidden relative"
               style={{ background: `linear-gradient(140deg, ${item.from} 0%, ${item.to} 100%)` }}
             >
               {item.posterUrl ? (
@@ -277,7 +277,7 @@ export function MovieCarouselHero() {
                 />
               ) : null}
               <span
-                className="relative font-serif-display text-[11px] text-white/90 truncate max-w-[100px] px-1"
+                className="relative font-serif-display text-[11px] mp-text-fg truncate max-w-[100px] px-1"
                 style={{ textShadow: "0 1px 6px rgba(0,0,0,0.5)" }}
               >
                 {item.title}

@@ -96,15 +96,15 @@ export function ErrorScreenView({
 
   return (
     <div
-      className="relative w-screen h-screen overflow-hidden"
+      className="mp-screen-scroll"
       data-testid="error-screen"
       role="alert"
     >
       <SilkBackground variant="calm" />
-      <main className="relative z-10 h-full flex items-center justify-center px-12">
-        <section className="max-w-xl w-full" aria-labelledby="error-heading">
-          <div className="flex items-center gap-3 text-white/50">
-            <AlertTriangle className="w-5 h-5 text-amber-300/90" strokeWidth={1.6} />
+      <main className="tailscale-layout">
+        <section className="first-run-main" aria-labelledby="error-heading">
+          <div className="flex items-center gap-3 mp-text-muted">
+            <AlertTriangle className="w-5 h-5 mp-text-warning" strokeWidth={1.6} />
             <span className="text-[11px] tracking-[0.28em] uppercase">
               Session interrupted
             </span>
@@ -112,14 +112,14 @@ export function ErrorScreenView({
 
           <h1
             id="error-heading"
-            className="font-serif-display text-white text-[38px] leading-[1.05] tracking-[-0.02em] mt-5"
+            className="font-serif-display mp-text-fg text-[38px] leading-[1.05] tracking-[-0.02em] mt-5"
           >
             {message}
           </h1>
 
           {code ? (
             <p
-              className="mt-4 text-sm text-white/70 font-mono-mp"
+              className="mt-4 text-sm mp-text-secondary font-mono-mp"
               data-testid="error-code"
             >
               {code}
@@ -146,7 +146,7 @@ export function ErrorScreenView({
       setDetailsOpen((open) => !open);
     }}
                 aria-expanded={detailsOpen}
-                className="flex items-center gap-2 text-[11px] tracking-[0.22em] uppercase text-white/40 hover:text-white/70 transition"
+                className="flex items-center gap-2 text-[11px] tracking-[0.22em] uppercase mp-text-muted hover:mp-text-fg transition"
               >
                 <ChevronDown
                   className={`w-3.5 h-3.5 transition-transform ${
@@ -157,7 +157,7 @@ export function ErrorScreenView({
                 Technical details
               </button>
               {detailsOpen ? (
-                <pre className="mt-3 p-4 rounded-xl bg-white/[0.04] border border-white/10 text-xs text-white/60 font-mono-mp whitespace-pre-wrap break-words max-h-48 overflow-y-auto">
+                <pre className="mt-3 p-4 rounded-xl mp-bg-wash border mp-border-rule text-xs mp-text-secondary font-mono-mp whitespace-pre-wrap break-words max-h-48 overflow-y-auto">
                   {technicalDetails}
                 </pre>
               ) : null}
@@ -168,7 +168,7 @@ export function ErrorScreenView({
             <button
               type="button"
               onClick={onDismiss}
-              className="mt-10 inline-flex items-center gap-2 text-sm text-white/50 hover:text-white transition"
+              className="mt-10 inline-flex items-center gap-2 text-sm mp-text-muted hover:mp-text-fg transition"
             >
               <RotateCcw className="w-4 h-4" strokeWidth={1.6} />
               Back to lobby
