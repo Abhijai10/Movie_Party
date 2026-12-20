@@ -227,3 +227,72 @@ Windows surface test binary still executed zero cases on macOS. Existing
 ignored browser/soak/measurement cases remain unexecuted locally.
 No hosted rerun or push was performed by this follow-up. The owner has the
 next push; the exact new commit and staged tree are in the transcript.
+
+## Hosted visual follow-up — run #60
+
+The owner pushed the first CI repair, `c39547420ec0749f13d6f4c777687caa12e7f1ff`.
+GitHub [CI #60](https://github.com/Abhijai10/Movie_Party/actions/runs/50686626418)
+showed **Windows Rust and macOS Rust passing**, including **10/10** in the
+separate original macOS Chromium media matrix. Version and both advisory jobs
+reported success. Ubuntu Frontend passed **888 unit tests** and all bundle
+caps, then failed in its separate **M31B themed visual** job. The only
+retained original exception was `ENOTEMPTY` removing Chrome's owned
+temporary `Default` directory. No visual artifact was uploaded. The
+old `finally` waited on the browser leader or used a signal but did not
+guarantee the entire session was quiet, and a recursive removal failure
+could replace the underlying visual error. The exact primary Linux failure
+was not able to be recovered from that overwritten log.
+
+### Narrow harness repairs
+
+- Retain the first error in the terminal and `failure.json`, with phase,
+  partial case evidence and bounded stderr from only the controlled test
+  process. Cleanup errors are secondary, separately preserved, and still
+  fail the job. A profile is removed only when its tracked process and
+  isolated session are quiet. Stop attempts target only the spawned child
+  by its handle; no unrelated process or browser-profile sweep. Residual
+  writers or uncertain session identity fail closed with the owned profile
+  retained. Only a short `ENOTEMPTY`/`EBUSY` filesystem race on the exact
+  original directory is retried, at most twice, and no assertion is retried.
+- Locally reproduced primary fixture errors now remain visible: returning
+  the React-mounted Home node through CDP by-value failed with
+  `Object reference chain is too long`; only a primitive is now returned
+  while the real DOM identity assertion remains. The public-embed wording
+  expectation now matches the actual required public compatibility text.
+  The exact phone theme value is checked after the replacement document
+  mounts, so a transient null root cannot abort validation.
+- On real managed headless Chromium, the raw WebSocket CDP path reached
+  the first screenshot and timed out. The same pinned engine returned a
+  substantial PNG using Playwright's inherited pipe. The visual harness
+  now uses that dedicated Chromium control pipe (no debugging TCP port),
+  processes split screenshot-sized payloads, and retains the same
+  viewport/screenshot checks and failure exits. An independent loopback
+  listener serves only the owned fixture; page navigation and request
+  interception do not access user/provider sites. No installed browsers
+  or personal profiles were opened, and no product UI/runtime, lock,
+  browser permissions, workflow or ten-case media-test change was made.
+
+### Verified before handing off
+
+- Authorized T7-only official Playwright **1.66.0** managed Chrome Headless
+  Shell **160.0.8195.19**, revision **1259**, on macOS. Fresh disposable
+  profile; no accessibility/account/system-browser data. Exact final
+  fixture run: **304/304** distinct visual cases (19 scenes × 8
+  viewport/scale settings × 2 themes), full discovery and phone/cinema
+  journeys, and **76 valid PNG artifacts** verified at the intended
+  dimensions (38 each at 900×600 and 1440×900). No `mp-m31b-*`
+  profile remains following exit. Four pre-fix local run records kept
+  their original diagnostic without a masking cleanup exception.
+- **12/12** focused lifecycle and pipe tests. Full pnpm 11.10.0 and
+  Node 26.7.0 gate: strict lint, TypeScript/Vite build, **900/900** Vitest
+  in 84 files, source inventory and syntax/diff. Budgets remain
+  **759.0/153.9/39.5 KiB**. No Rust inputs changed; the just-verified
+  hosted macOS/Windows results belong to the owner-pushed base.
+- Independent owned managed WebKit 27.2: **76** palette/layout cases and
+  **6** focused journeys also passed. Not installed Safari signoff.
+
+The pinned Mac Chromium run verifies the actual fixture contracts and
+screenshot transport but is not the exact Ubuntu job; the owner-pushed
+follow-up must still finish the hosted Ubuntu 304-case visual matrix and
+upload its evidence. No subsequent push, CI dispatch, package or #20
+occurred in this follow-up. Physical and public-release signoff remain open.

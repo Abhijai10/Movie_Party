@@ -1,11 +1,17 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { once } from "node:events";
+import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { createServer as createHttpServer } from "node:http";
 import path from "node:path";
 import os from "node:os";
+import { pathToFileURL } from "node:url";
 import { createServer } from "vite";
+import {
+  allocateVisualProfile, cleanupVisualSteps, retireVisualBrowser,
+  visualWorkWithCleanup, watchBrowser,
+} from "./lib/m31b-visual-lifecycle.mjs";
+import { connectVisualPipe } from "./lib/m31b-cdp-pipe.mjs";
 
 const windows = [
   [900, 600, 1], [960, 600, 1], [1024, 768, 1], [1280, 800, 1],
@@ -43,67 +49,63 @@ const wait = async (work, label) => {
   throw new Error("Timed out: " + label);
 };
 
-async function connect(url) {
-  const socket = new WebSocket(url);
-  await Promise.race([once(socket, "open"), sleep(10_000).then(() => { throw new Error("DevTools socket did not open"); })]);
-  let next = 0;
-  const pending = new Map();
-  socket.addEventListener("message", ({ data }) => {
-    const msg = JSON.parse(data);
-    const callback = pending.get(msg.id);
-    if (callback) callback(msg);
-  });
-  const send = (method, params = {}) => new Promise((resolve, reject) => {
-    const id = ++next;
-    const timer = setTimeout(() => {
-      pending.delete(id);
-      reject(new Error(method + " timed out"));
-    }, 15_000);
-    pending.set(id, (message) => {
-      clearTimeout(timer);
-      pending.delete(id);
-      if (message.error) reject(new Error(method + ": " + message.error.message)); else resolve(message.result);
-    });
-    socket.send(JSON.stringify({ id, method, params }));
-  });
-  return { send, close: () => socket.close() };
-}
-
 async function matrix(chromePath, destination) {
-  const profile = await mkdtemp(path.join(os.tmpdir(), "mp-m31b-"));
-  let server, chrome, browser;
-  try {
-    // Virtual test root only. No application accounts, auth state or launchers.
-    server = await createServer({ configFile: false, envFile: false, server: { host: "127.0.0.1", port: 0, hmr: false }, clearScreen: false });
-    await server.listen();
-    const address = server.httpServer.address();
+  const profile = await allocateVisualProfile();
+  let server, http, watched, control;
+  let stage = "start isolated Vite listener";
+  let chromiumStderr = "";
+  const records = [];
+  await visualWorkWithCleanup(async () => {
+    server = await createServer({
+      configFile: false, envFile: false, clearScreen: false,
+      server: { middlewareMode: true, hmr: false, watch: null },
+    });
+    http = createHttpServer((request, response) => server.middlewares(request, response, () => {
+      response.writeHead(404);
+      response.end("Owned visual fixtures only.");
+    }));
+    await new Promise((done, fail) => {
+      http.once("error", fail);
+      http.listen(0, "127.0.0.1", done);
+    });
+    const address = http.address();
     assert(address && typeof address !== "string");
     const base = "http://127.0.0.1:" + address.port;
-    chrome = spawn(chromePath, [
-      "--headless=new", "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1",
-      "--user-data-dir=" + profile, "--no-first-run", "--no-default-browser-check",
+    stage = "start owned Chromium via inherited CDP pipes";
+    const chrome = spawn(chromePath, [
+      "--headless=new", "--remote-debugging-pipe",
+      "--user-data-dir=" + profile.path, "--no-first-run", "--no-default-browser-check",
       "--disable-background-networking", "--disable-sync", "--use-mock-keychain", "about:blank",
-    ], { stdio: "ignore" });
-    let launchError;
-    chrome.once("error", (error) => { launchError = error; });
-    const portFile = path.join(profile, "DevToolsActivePort");
-    const port = await wait(async () => {
-      if (launchError) throw launchError;
-      if (chrome.exitCode !== null) throw new Error("Hosted Chrome exited: " + chrome.exitCode);
-      return readFile(portFile, "utf8").then((body) => Number(body.split("\n")[0]), () => null);
-    }, "ephemeral Chromium port");
-    const page = await wait(async () => {
-      const targets = await fetch("http://127.0.0.1:" + port + "/json/list").then((response) => response.json());
-      return targets.find((target) => target.type === "page" && target.webSocketDebuggerUrl);
-    }, "Chromium page");
-    browser = await connect(page.webSocketDebuggerUrl);
+    ], { detached: true, stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"] });
+    watched = watchBrowser(chrome);
+    chrome.stderr.setEncoding("utf8").on("data", (chunk) => {
+      chromiumStderr = (chromiumStderr + chunk).slice(-8_000);
+    });
+    stage = "connect owned Chromium control and page targets";
+    control = connectVisualPipe(chrome.stdio[3], chrome.stdio[4]);
+    const { product } = await control.send("Browser.getVersion").catch((error) => {
+      throw watched.launchError ?? error;
+    });
+    console.log("M31B isolated fixture browser: " + product);
+    const { targetInfos } = await control.send("Target.getTargets");
+    const page = targetInfos.find((target) => target.type === "page" && target.url === "about:blank");
+    assert(page, "Chromium did not expose the owned blank fixture page.");
+    const { sessionId } = await control.send("Target.attachToTarget", { targetId: page.targetId, flatten: true });
+    const browser = control.session(sessionId);
     const { send } = browser;
     await send("Page.enable");
     await send("Runtime.enable");
-    await send("Network.enable");
-    // A fixture never goes off loopback. In particular, poster/official media
-    // addresses are not fetched even if an existing fixture offers them.
-    await send("Network.setBlockedURLs", { urls: ["https://*"] });
+    // This fixture may fetch only its owned loopback server or document-local
+    // bytes. Disallow ordinary external page subrequests in addition to HTTPS.
+    let interceptionError;
+    browser.on("Fetch.requestPaused", ({ requestId, request }) => {
+      const url = new URL(request.url);
+      const allowed = url.origin === base || ["data:", "blob:", "about:"].includes(url.protocol);
+      void (allowed ? send("Fetch.continueRequest", { requestId })
+        : send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" }))
+        .catch((error) => { interceptionError ??= error; });
+    });
+    await send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
     await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
     const js = async (expression) => {
       const answer = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
@@ -111,10 +113,20 @@ async function matrix(chromePath, destination) {
       return answer.result.value;
     };
     const navigate = async (name, route, selector) => {
+      stage = "mount " + name;
+      if (interceptionError) throw interceptionError;
       await send("Page.navigate", { url: base + "/src/test-ui/" + route });
-      await wait(async () => js("location.href === " + JSON.stringify(base + "/src/test-ui/" + route) +
-        " && !!document.querySelector(" + JSON.stringify(selector) + ")").catch(() => false), name + " fixture mount");
+      await wait(async () => {
+        try {
+          return await js("location.href === " + JSON.stringify(base + "/src/test-ui/" + route) +
+            " && !!document.querySelector(" + JSON.stringify(selector) + ")");
+        } catch (error) {
+          if (/Execution context was destroyed|Cannot find context|Inspected target navigated/.test(error.message)) return false;
+          throw error;
+        }
+      }, name + " fixture mount");
       await js("document.fonts.ready.then(() => true)");
+      stage = "assert " + name;
     };
     const click = (selector) => js("document.querySelector(" + JSON.stringify(selector) + ").click()");
     const keyboard = async (key, code, virtual) => {
@@ -128,7 +140,9 @@ async function matrix(chromePath, destination) {
     await navigate("default", "m31b.html", "[aria-labelledby=loading-title]");
     assert.equal(await js("document.documentElement.dataset.theme"), "dark");
     await navigate("theme toggle", "home.html", "[data-testid=home-theme-toggle]");
-    await js("window.__homeBefore = document.querySelector('[data-testid=home-screen]')");
+    // Retain DOM identity in-page; returning the assigned element would
+    // make CDP try to serialize a mounted React DOM object by value.
+    await js("(() => { window.__homeBefore = document.querySelector('[data-testid=home-screen]'); return true; })()");
     await click("[data-testid=home-theme-toggle]");
     assert.equal(await js("document.documentElement.dataset.theme"), "light");
     assert(await js("window.__homeBefore === document.querySelector('[data-testid=home-screen]')"), "home element remounted");
@@ -177,7 +191,7 @@ async function matrix(chromePath, destination) {
     await clickText("Finish creation");
     await wait(() => textIn("aside", "Created manualWebsite"), "manual room completed");
     await pickOffer("YouTube");
-    assert(await textIn("[aria-label='Public YouTube video']", "Only eligible embeds play"));
+    assert(await textIn("[aria-label='Public YouTube video']", "Only eligible public embeds play"));
     assert.equal(await js("Array.from(document.querySelectorAll('.streaming-setup button')).find(b => b.textContent.trim() === 'Check in room')?.disabled"), true);
     await js(`(() => {
       const input = document.querySelector('[aria-label="Public YouTube video"] input');
@@ -208,7 +222,8 @@ async function matrix(chromePath, destination) {
     await wait(() => js("document.getElementById('toggle').getAttribute('data-action') === 'play'"), "phone pause acknowledgement");
     assert.equal(await js("document.getElementById('command-notice').textContent"), "Pause request accepted.");
     await send("Page.reload");
-    await wait(() => js("document.documentElement.dataset.theme === 'light'"), "phone theme restored");
+    await wait(() => js("document.documentElement?.dataset.theme === 'light' && !!document.getElementById('toggle')"),
+      "phone theme restored after its replacement document mounts");
 
     await send("Emulation.setDeviceMetricsOverride", {
       width: 1280, height: 800, deviceScaleFactor: 1, mobile: false,
@@ -231,7 +246,6 @@ async function matrix(chromePath, destination) {
     await wait(() => js("document.querySelector('[data-testid=cinema-mic-btn]')?.getAttribute('aria-label') === 'Unmute microphone'"), "Privacy did not restore the microphone");
     console.log("M33B browser fixture: phone authority/theme and cinema mode controls verified");
 
-    const records = [];
     for (const [width, height, ratio] of windows) {
       await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: ratio, mobile: false });
       for (const theme of ["dark", "light"]) {
@@ -242,6 +256,7 @@ async function matrix(chromePath, destination) {
           // Drive exactly the same root attribute that the settings controls change.
           await js("document.documentElement.dataset.theme = " + JSON.stringify(theme));
           const label = [name, theme, width + "x" + height, ratio].join("-");
+          stage = "assert " + label;
           const result = await js(`(() => {
             const root = document.querySelector('#root');
             const panel = document.querySelector(${JSON.stringify(selector)});
@@ -292,24 +307,71 @@ async function matrix(chromePath, destination) {
         }
       }
     }
+    if (interceptionError) throw interceptionError;
     await writeFile(path.join(destination, "matrix.json"), JSON.stringify(records, null, 2) + "\n");
     console.log("M31B visual fixture matrix: " + records.length + " cases passed");
-  } finally {
-    browser?.close();
-    if (chrome?.pid && chrome.exitCode === null) {
-      chrome.kill("SIGTERM");
-      await Promise.race([once(chrome, "exit"), sleep(2500)]);
-      if (chrome.exitCode === null && chrome.signalCode === null) chrome.kill("SIGKILL");
-    }
-    await server?.close();
-    await rm(profile, { recursive: true, force: true });
-  }
+  }, async () => cleanupVisualSteps([
+    async () => {
+      try {
+        await retireVisualBrowser(watched, { graceful: control ? () => control.send("Browser.close") : undefined });
+        await profile.remove();
+      } finally {
+        control?.close();
+      }
+    },
+    async () => {
+      http?.closeAllConnections();
+      http?.close();
+      await server?.close();
+    },
+  ]), async (error) => {
+    // Preserve the original error before teardown can encounter its own issue.
+    const diagnostic = error instanceof Error ? error.stack ?? error.message : String(error);
+    console.error("M31B visual failed at " + stage + ": " + diagnostic);
+    await writeFile(path.join(destination, "failure.json"), JSON.stringify({
+      stage, diagnostic, completedCases: records, chromiumStderr,
+    }, null, 2) + "\n");
+  });
 }
 
-if (process.env.GITHUB_ACTIONS !== "true" || process.env.RUNNER_ENVIRONMENT !== "github-hosted") {
-  throw new Error("Movie Party visual fixtures only run on a GitHub-hosted disposable runner.");
+async function managedLocalExecutable() {
+  const scratch = await realpath(path.resolve("target/tmp"));
+  assert(process.platform === "darwin" && scratch.startsWith("/Volumes/T7 Shield/"),
+    "Local visual evidence requires managed Mac Chromium and T7 scratch.");
+  const cache = await realpath(process.env.PLAYWRIGHT_BROWSERS_PATH ?? "");
+  const temp = await realpath(os.tmpdir());
+  const module = await realpath(process.env.MP_MANAGED_PLAYWRIGHT_ENTRY ?? "");
+  assert(cache.startsWith(scratch + path.sep) && temp.startsWith(scratch + path.sep) &&
+    module.startsWith("/Volumes/T7 Shield/") && module.endsWith("/playwright/index.mjs"),
+    "Worker profile, package and managed Chromium must be owned test assets on T7.");
+  const { chromium } = await import(pathToFileURL(module).href);
+  try {
+    const executable = await realpath(chromium.executablePath());
+    assert(executable.startsWith(cache + path.sep + "chromium-"),
+      "Refusing an executable outside the dedicated managed Chromium cache.");
+    return executable;
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  // Playwright's official --only-shell archive uses the same pinned Chromium
+  // revision but is smaller. Resolve the known compiled Mac ARM64 location;
+  // never look on PATH or fall back to an installed/user Chrome.
+  assert(process.arch === "arm64", "No owned managed Chromium executable.");
+  const browserIndex = JSON.parse(await readFile(path.join(path.dirname(module), "../playwright-core/browsers.json"), "utf8"));
+  const shell = browserIndex.browsers.find(({ name }) => name === "chromium-headless-shell");
+  assert(/^\d+$/.test(shell?.revision ?? ""), "Missing pinned Chromium shell revision.");
+  const ownedShell = path.join(cache, "chromium_headless_shell-" + shell.revision);
+  const executable = await realpath(path.join(ownedShell, "chrome-headless-shell-mac-arm64/chrome-headless-shell"));
+  assert(executable.startsWith(ownedShell + path.sep), "Refusing a shell outside the dedicated managed Chromium cache.");
+  return executable;
 }
-const browserPath = process.env.MP_THEME_CHROME ?? "google-chrome";
+
+const hosted = process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_ENVIRONMENT === "github-hosted";
+const localManaged = process.argv[3] === "--managed-local";
+if ((!hosted && !localManaged) || (hosted && localManaged)) {
+  throw new Error("Movie Party visual fixtures require GitHub-hosted Chrome or explicit T7-managed Mac tooling.");
+}
+const browserPath = localManaged ? await managedLocalExecutable() : process.env.MP_THEME_CHROME ?? "google-chrome";
 const destination = path.resolve(process.argv[2] ?? "target/m31b-visual");
 await mkdir(destination, { recursive: true });
 await matrix(browserPath, destination);

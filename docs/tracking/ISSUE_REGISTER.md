@@ -450,3 +450,10 @@ See [M31B report](../M31B_REPORT.md).
 |---|---|---|---|
 | MP-213 | CI gate | Success diagnostics test expected two real clock reads to be equal; GitHub Ubuntu observed a one-millisecond difference. | Locally fixed using a stable existing test clock; exact timestamp and cache-clearing assertions retained. No production timing change. |
 | MP-214 | CI gate | Windows-only browser discovery iterator used a redundant closure under strict Windows Clippy. | Locally fixed without changing lookup order or permissions. Exact extracted function showed the old lint and passed strict Clippy targeting MSVC; full hosted Windows retry pending. |
+
+### M35A second hosted CI follow-up
+
+| ID | Priority | Finding | Status / evidence |
+|---|---|---|---|
+| MP-215 | CI gate | Visual-runner profile removal could race owned Chromium writers and hide a genuine primary test exception. | Exit plus isolated-session drain required before deletion, tightly scoped retry and original failure artifact. Deterministic regression checks and local managed Chromium used; exact Ubuntu rerun pending. |
+| MP-216 | CI gate | Headless fixture could serialize a React DOM node through CDP, read a missing root during reload, assert obsolete copy and stall a large screenshot over raw WebSocket. | Preserve the actual identity/theme/public-compatibility assertions and capture full screenshots through the owned Chromium pipe. Verified with pinned managed Chromium without personal browser/profile access. |
