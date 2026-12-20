@@ -6,7 +6,6 @@ import { answerRecorded } from "../components/mp/GuestScheduleAccept";
 import { reconnectLatchAfter } from "../overlays/ReconnectOverlay";
 import { endPartyConfirmCopy } from "./EndPartyConfirmView";
 import { canCancelSchedule, formatResumeClock, resumeBlockedCopy } from "./HomeView";
-import { PROVIDER_RECHECK_LABEL } from "./SettingsView";
 import { rosterRows } from "../components/mp/ParticipantRoster";
 import { limitingLine, provenanceLine } from "../components/mp/PartyCapacityPanel";
 import type { ParticipantSnapshot, PartyCapacity } from "../backend/appRuntime";
@@ -99,15 +98,13 @@ describe("F39 — a schedule is cancellable only while something remains to canc
   });
 });
 
-describe("F10 — the provider control does not promise a logout", () => {
-  it("describes the operation it actually performs", () => {
-    const label = PROVIDER_RECHECK_LABEL.toLowerCase();
-    // The action is a status re-check; no command clears a signed-in provider
-    // profile, so the copy must not claim one.
-    expect(label).not.toContain("log out");
-    expect(label).not.toContain("logout");
-    expect(label).not.toContain("reset");
-    expect(label).toContain("re-check");
+describe("F10 — provider settings do not promise sign-in or logout", () => {
+  it("describes and performs only the explicit website handoff", () => {
+    const settings = readFileSync(resolve(__dirname, "SettingsView.tsx"), "utf8");
+    expect(settings).toContain("No accounts are linked.");
+    expect(settings).toContain("Open official site");
+    expect(settings).toContain("await openOfficialProviderSite(id)");
+    expect(settings).not.toMatch(/checkProviderStatus|resetProviderSession|I signed in on this browser/);
   });
 });
 

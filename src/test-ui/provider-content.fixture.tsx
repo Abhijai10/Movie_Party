@@ -5,16 +5,14 @@ import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { useState } from "react";
 import { CreatePartyView } from "../views/CreatePartyView";
 import { type ProviderCapability } from "../backend/appRuntime";
-import { DEFAULT_BROWSER } from "../backend/browserPreferences";
 import { TMDB_TOKEN_STORAGE_KEY } from "../home/tmdbFeed";
-import type { ContentChooserSnapshot, ContentTab } from "../providers/contentChooser";
 import "../styles.css";
 
 const capability: ProviderCapability = {
   id: "youtube",
   displayName: "YouTube",
   supportLevel: "SUPPORTED",
-  titleResolution: "DIRECT_URL",
+  titleResolution: "DIRECT_URL", playbackMethod: "YOUTUBE_EMBED",
   syncAvailable: true,
   sharedAvailable: false,
   sharedReason: "Off",
@@ -37,24 +35,6 @@ const capability: ProviderCapability = {
     },
   ],
 };
-const tabs: ContentTab[] = ["first", "second"].map((targetId, index) => ({
-  targetId,
-  title: `Fixture video ${String(index + 1)}`,
-  identity: {
-    providerId: "youtube",
-    contentId: index ? "abcdefghijk" : "dQw4w9WgXcQ",
-    allowedUrl: `https://www.youtube.com/watch?v=${index ? "abcdefghijk" : "dQw4w9WgXcQ"}`,
-    playlistId: null,
-  },
-  thumbnailUrl: null,
-  documentId: "fixture-document",
-  focused: index === 1,
-  visible: index === 1,
-  playbackReady: true,
-  player: { paused: false, positionMs: 1000, seeking: false, ended: false },
-  issue: null,
-  selectionKey: targetId,
-}));
 const query = new URLSearchParams(window.location.search);
 if (query.has("discovery")) {
   localStorage.setItem(TMDB_TOKEN_STORAGE_KEY, "movie-party-test-catalogue");
@@ -88,54 +68,20 @@ if (query.has("discovery")) {
   };
 }
 mockWindows("main");
-let state: ContentChooserSnapshot = {
-  browserReady: false,
-  tabs: [],
-  suggestedTargetId: null,
-  selected: null,
-  confirmedKey: null,
-  contentReady: false,
-  issue: null,
-};
-let fail = false;
-let calls = 0;
 let releaseCreation: (() => void) | null = null;
 mockIPC((command, payload) => {
-  if (command === "get_provider_capabilities") return [capability];
-  if (command === "browser_preferences") return DEFAULT_BROWSER;
-  if (command === "get_provider_content") {
-    calls++;
-    if (fail) throw new Error("Fixture: managed browser closed. Reopen it.");
-    return state;
+  if (command === "open_official_provider_site" && payload && "providerId" in payload) {
+    document.body.dataset.explicitProvider = String(payload.providerId);
   }
-  if (command === "browse_provider_content") {
-    if (payload && "input" in payload && String(payload.input).startsWith("javascript:"))
-      throw new Error("Only provider HTTPS title or video URLs are supported.");
-    return state;
+  if (command === "get_provider_content" || command === "open_provider_browser") {
+    document.body.dataset.legacyProviderCalled = "true";
   }
-  if (command === "confirm_provider_content" || command === "prepare_provider_content") {
-    if (!payload || !("targetId" in payload) || !("selectionKey" in payload))
-      throw new Error("Missing confirmation");
-    const tab = state.tabs.find(
-      (t) => t.targetId === payload.targetId && t.selectionKey === payload.selectionKey,
-    );
-    if (!tab) throw new Error("Fixture: changed tab");
-    const selected = { ...tab, player: { paused: true, positionMs: 1000, seeking: false, ended: false } };
-    state = {
-      ...state,
-      tabs: state.tabs.map((entry) => entry === tab ? selected : entry),
-      selected,
-      confirmedKey: selected.selectionKey,
-      contentReady: selected.playbackReady,
-    };
-    return state;
-  }
-  throw new Error(`Unexpected fixture IPC: ${command}`);
+  return null;
 });
 function Fixture() {
   const [creating, setCreating] = useState(false);
   const [result, setResult] = useState("No party created");
-  const capabilities = [capability];
+  const capabilities: ProviderCapability[] = [capability, { ...capability, id: "prime", displayName: "Prime Video", playbackMethod: "EXTERNAL_ONLY", syncAvailable: false, actions: [] }];
   return (
     <>
       <aside
@@ -154,27 +100,6 @@ function Fixture() {
         <p>{result}</p>
         <button
           onClick={() => {
-            fail = true;
-          }}
-        >
-          Simulate browser crash
-        </button>{" "}
-        <button
-          onClick={() => {
-            state = {
-              ...state,
-              tabs: [],
-              selected: null,
-              confirmedKey: null,
-              contentReady: false,
-              issue: "Selected tab closed. Select again.",
-            };
-          }}
-        >
-          Close selected tab
-        </button>{" "}
-        <button
-          onClick={() => {
             releaseCreation?.();
           }}
         >
@@ -189,29 +114,19 @@ function Fixture() {
         onBack={() => {
           setResult("Back requested");
         }}
-        onOpenProvider={(provider, destination) => {
-          setResult("Opened " + provider + (destination?.title ? " search for " + destination.title : ""));
-          fail = false;
-          state = {
-            ...state, browserReady: true, tabs, suggestedTargetId: "second",
-            selected: null, confirmedKey: null, contentReady: false, issue: null,
-          };
-          return Promise.resolve(true);
-        }}
         onCreateParty={(request) => {
-          if (query.has("discovery") && (request.source !== "provider" ||
-            request.providerId !== "youtube" || request.url !== "https://www.youtube.com/watch?v=abcdefghijk" ||
-            request.selectionKey !== "second")) {
-            setResult("Incorrect canonical creation source");
+          if (query.has("discovery") &&
+            request.source !== "manualWebsite" && (request.source !== "youtube" ||
+              request.url !== "https://www.youtube.com/watch?v=abcdefghijk")) {
+            setResult("Incorrect creation source");
             return Promise.resolve(false);
           }
           setCreating(true);
-          const before = calls;
-          setResult(`Creating ${request.source}; no overlapping checks expected`);
+          setResult(`Creating ${request.source}`);
           return new Promise((resolve) => {
             releaseCreation = () => {
               setResult(
-                `Created ${request.source}; checks while creating: ${String(calls - before)}`,
+                `Created ${request.source}`,
               );
               setCreating(false);
               resolve(true);

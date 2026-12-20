@@ -33,6 +33,14 @@ export function shouldAutoStart(
   return hasSelection && chosen === false && allowAutomatic;
 }
 
+function playerKey(snapshot: AppSnapshot | null): string | null {
+  const selected = snapshot?.providerContent?.selection;
+  const preview = snapshot?.youtube?.previewVideoId;
+  if (!snapshot?.room.roomId) return null;
+  return preview ? `${snapshot.room.roomId}:preview:${preview}`
+    : selected?.provider === "youtube" ? `${snapshot.room.roomId}:${contextKey(selected)}` : null;
+}
+
 export function YoutubeRuntime({
   snapshot,
   onSnapshot,
@@ -56,11 +64,7 @@ export function YoutubeRuntime({
     height: number;
     visible: boolean;
   } | null>(null);
-  const selected = snapshot?.providerContent?.selection;
-  const key =
-    selected?.provider === "youtube"
-      ? `${snapshot?.room.roomId ?? ""}:${contextKey(selected)}`
-      : null;
+  const key = playerKey(snapshot);
   const enabled = Boolean(key && snapshot?.youtube?.enabled);
   const auto = shouldAutoStart(Boolean(key), snapshot?.youtube?.chosen, allowAutomatic);
   useEffect(() => {
@@ -118,7 +122,7 @@ export function YoutubeRuntime({
         setAttachment({ ...value, url: url.href });
       })
       .catch(() => {
-        if (!disposed) setError("Could not load the in-app player. Retry or use managed Chrome.");
+        if (!disposed) setError("Could not load the in-app player. Retry or open YouTube separately.");
       });
     const receive = (event: MessageEvent) => {
       if (
@@ -135,25 +139,26 @@ export function YoutubeRuntime({
         return;
       lastSeq = event.data.seq;
       const data: PlayerEvent = event.data;
-      const selection = current.current?.providerContent?.selection;
-      if (!selection || `${current.current?.room.roomId ?? ""}:${contextKey(selection)}` !== key)
-        return;
       const payload: Record<string, unknown> = { ...data };
       delete payload.type;
-      tail = tail
-        .catch(() => undefined)
-        .then(async () => {
+      tail = tail.catch(() => undefined).then(async () => {
           if (disposed) return;
+          const now = current.current;
+          const selection = now?.providerContent?.selection;
+          const pending = now?.youtube?.previewVideoId;
+          if (playerKey(now) !== key) return;
           try {
-            const next = await invoke<AppSnapshot>("youtube_event", {
-              context: {
-                state_epoch: selection.state_epoch,
-                host_sequence: selection.host_sequence,
-                content_revision: selection.content_revision,
-              },
-              event: payload,
-            });
-            if (!isDisposed()) output.current(next);
+            const next = pending
+              ? await invoke<AppSnapshot>("youtube_preflight_event", { event: payload })
+              : selection && await invoke<AppSnapshot>("youtube_event", {
+                context: {
+                  state_epoch: selection.state_epoch,
+                  host_sequence: selection.host_sequence,
+                  content_revision: selection.content_revision,
+                },
+                event: payload,
+              });
+            if (next && !isDisposed()) output.current(next);
           } catch {
             /* Unconfirmed metadata and superseded frames cannot advance readiness. */
           }

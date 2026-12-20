@@ -182,6 +182,7 @@ pub fn run() {
             complete_owned_party,
             cancel_owned_party,
             get_provider_capabilities,
+            open_official_provider_site,
             join_party,
             mark_ready,
             retry_guest_canonical_media,
@@ -240,6 +241,7 @@ pub fn run() {
             youtube_attach,
             youtube_detach,
             youtube_event,
+            youtube_preflight_event,
             browser_preferences,
             save_browser_preferences,
             browser_availability,
@@ -582,6 +584,12 @@ async fn create_owned_party(
             selection_key,
             resume_id,
         } => {
+            let authorized =
+                crate::providers::sync::require_authorized_provider_session(&provider_id);
+            if authorized.is_err() {
+                runtime.cancel_owned_creation(&request_id);
+            }
+            authorized?;
             runtime
                 .create_provider_party_checked(
                     &provider_id,
@@ -595,6 +603,7 @@ async fn create_owned_party(
         PartyCreationRequest::Link { url, resume_id } => {
             runtime.create_owned_direct(&attempt, url, resume_id).await
         }
+        PartyCreationRequest::Youtube { url } => runtime.create_owned_youtube(&attempt, &url).await,
         PartyCreationRequest::ManualWebsite => runtime.create_manual_website_party(&attempt).await,
     };
     if result.is_err() {
@@ -643,6 +652,20 @@ fn complete_owned_party(
 #[tauri::command]
 fn cancel_owned_party(request_id: String, runtime: tauri::State<'_, app_runtime::AppRuntime>) {
     runtime.cancel_owned_creation(&request_id);
+}
+
+#[tauri::command]
+fn open_official_provider_site(
+    provider_id: String,
+    video_url: Option<String>,
+    window: tauri::WebviewWindow,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("Only the main window can open a provider website.".into());
+    }
+    let url =
+        crate::providers::sync::official_provider_destination(&provider_id, video_url.as_deref())?;
+    open_external_url(&url).map_err(|_| "Could not open the provider in your browser.".into())
 }
 
 #[tauri::command]
@@ -995,6 +1018,7 @@ fn launch_provider(
     mode: String,
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
 ) -> Result<app_runtime::AppSnapshot, String> {
+    crate::providers::sync::require_authorized_provider_session(&provider_id)?;
     let _operation = operations.0.lock().unwrap_or_else(|e| e.into_inner());
     use crate::providers::sync::{provider_id_from_str, provider_mode_gate, ProviderModeGate};
 
@@ -1155,6 +1179,7 @@ async fn create_prepared_provider_party(
     resume_id: Option<String>,
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
 ) -> Result<app_runtime::AppSnapshot, String> {
+    crate::providers::sync::require_authorized_provider_session(&provider_id)?;
     runtime
         .create_prepared_provider_party(&provider_id, &selection_key, &url, resume_id.as_deref())
         .await
@@ -1180,6 +1205,7 @@ fn open_provider_browser(
     direct_url: Option<String>,
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
 ) -> Result<app_runtime::AppSnapshot, String> {
+    crate::providers::sync::require_authorized_provider_session(&provider_id)?;
     let _operation = operations.0.lock().unwrap_or_else(|e| e.into_inner());
     use crate::providers::sync::{provider_home_url, provider_id_from_str};
 
@@ -1750,6 +1776,18 @@ fn companion_remove_host() -> Result<(), String> {
 }
 
 #[tauri::command]
+fn youtube_preflight_event(
+    window: tauri::WebviewWindow,
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    event: crate::app_runtime::youtube::EmbedEvent,
+) -> Result<app_runtime::AppSnapshot, String> {
+    if window.label() != "main" {
+        return Err("The YouTube player belongs to the main Movie Party window.".into());
+    }
+    runtime.youtube_preflight_event(event)
+}
+
+#[tauri::command]
 fn youtube_event(
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
     context: providers::selection::SelectionContext,
@@ -1775,6 +1813,9 @@ fn retry_room_provider(
 ) -> Result<app_runtime::AppSnapshot, String> {
     if window.label() != "main" {
         return Err("Only the main Movie Party window can open your browser.".into());
+    }
+    if let Some(known) = runtime.snapshot().provider.provider_id {
+        crate::providers::sync::require_authorized_provider_session(&known)?;
     }
     let snapshot = runtime.retry_room_provider()?;
     runtime.open_existing_guest_destination(

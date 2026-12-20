@@ -58,6 +58,7 @@ pub struct ProviderCapability {
     pub display_name: String,
     pub support_level: String,
     pub title_resolution: String,
+    pub playback_method: &'static str,
     pub sync_available: bool,
     pub shared_available: bool,
     pub shared_reason: String,
@@ -230,18 +231,6 @@ pub fn provider_actions(provider: ProviderId) -> Vec<ProviderAction> {
     actions
 }
 
-/// The strongest evidence tier a provider actually holds.
-pub fn provider_verification(provider: ProviderId) -> &'static str {
-    if provider_actions(provider)
-        .iter()
-        .any(|action| action.evidence == ActionEvidence::LiveVerified)
-    {
-        "LIVE_VERIFIED_MACOS_PARTIAL"
-    } else {
-        "NOT_LIVE_VERIFIED"
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompatibilityRecord {
     pub provider: ProviderId,
@@ -392,14 +381,15 @@ pub fn provider_capabilities() -> Vec<ProviderCapability> {
     .map(|(provider, id, display_name, title_resolution)| ProviderCapability {
         id: id.to_string(),
         display_name: display_name.to_string(),
-        support_level: "PARTIAL".to_string(),
+        support_level: if provider == ProviderId::YouTube { "PARTIAL" } else { "UNAVAILABLE" }.into(),
         title_resolution: title_resolution.to_string(),
-        sync_available: true,
+        playback_method: if provider == ProviderId::YouTube { "YOUTUBE_EMBED" } else { "EXTERNAL_ONLY" },
+        sync_available: provider == ProviderId::YouTube,
         shared_available: false,
         shared_reason: "Provider Shared is experimental and unavailable until capture is verified on this device."
             .to_string(),
-        verification: provider_verification(provider).to_string(),
-        actions: provider_actions(provider),
+        verification: "NOT_LIVE_VERIFIED".into(),
+        actions: if provider == ProviderId::YouTube { provider_actions(provider) } else { Vec::new() },
     })
     .collect()
 }
@@ -589,6 +579,35 @@ pub fn provider_home_url(provider: ProviderId) -> &'static str {
         ProviderId::Netflix => "https://www.netflix.com/browse",
         ProviderId::Prime => "https://www.primevideo.com/",
         ProviderId::JioHotstar => "https://www.hotstar.com/in",
+    }
+}
+
+/// Public provider start pages, not an account linking or entitlement API.
+pub fn official_provider_site(id: &str) -> Result<&'static str, &'static str> {
+    provider_id_from_str(id)
+        .map(provider_home_url)
+        .ok_or("MP-PROVIDER-002 Unknown streaming service.")
+}
+
+pub fn official_provider_destination(id: &str, video_url: Option<&str>) -> Result<String, String> {
+    let home = official_provider_site(id)?;
+    match video_url {
+        None => Ok(home.into()),
+        Some(video_url) if id == "youtube" => {
+            Ok(super::content::parse_content(id, video_url)?.allowed_url)
+        }
+        Some(_) => Err("MP-PROVIDER-002 Find the title on the provider’s official site.".into()),
+    }
+}
+
+pub fn require_authorized_provider_session(id: &str) -> Result<(), String> {
+    if id == "youtube" {
+        Ok(())
+    } else {
+        Err(
+            "MP-PROVIDER-004 This provider plays in your browser only. Use a manual website room."
+                .into(),
+        )
     }
 }
 
@@ -1048,13 +1067,44 @@ mod tests {
     }
 
     #[test]
-    fn capabilities_expose_sync_without_claiming_shared_readiness() {
+    fn p3_official_handoff_only_knows_public_provider_destinations() {
+        for id in ["netflix", "prime", "jiohotstar"] {
+            assert!(official_provider_destination(id, None)
+                .unwrap()
+                .starts_with("https://"));
+            assert!(require_authorized_provider_session(id).is_err());
+            assert!(official_provider_destination(
+                id,
+                Some("https://www.youtube.com/watch?v=abcdefghijk")
+            )
+            .is_err());
+        }
+        assert!(official_provider_destination("unknown", None).is_err());
+        assert_eq!(
+            official_provider_destination("youtube", Some("https://youtu.be/abcdefghijk")).unwrap(),
+            "https://www.youtube.com/watch?v=abcdefghijk"
+        );
+        assert!(require_authorized_provider_session("youtube").is_ok());
+    }
+
+    #[test]
+    fn p3_capabilities_only_expose_official_embed_as_sync_candidate() {
         let capabilities = provider_capabilities();
 
         assert_eq!(capabilities.len(), 4);
-        assert!(capabilities
-            .iter()
-            .all(|capability| capability.sync_available));
+        for capability in &capabilities {
+            let youtube = capability.id == "youtube";
+            assert_eq!(capability.sync_available, youtube);
+            assert_eq!(
+                capability.playback_method,
+                if youtube {
+                    "YOUTUBE_EMBED"
+                } else {
+                    "EXTERNAL_ONLY"
+                }
+            );
+            assert_eq!(capability.actions.is_empty(), !youtube);
+        }
         assert!(capabilities
             .iter()
             .all(|capability| !capability.shared_available));
@@ -1063,18 +1113,16 @@ mod tests {
                 .iter()
                 .map(|capability| capability.verification.as_str())
                 .collect::<Vec<_>>(),
-            // Only YouTube has ever been driven on its real page. A summary must
-            // never read as verified for a provider nobody has loaded.
-            vec![
-                "LIVE_VERIFIED_MACOS_PARTIAL",
-                "NOT_LIVE_VERIFIED",
-                "NOT_LIVE_VERIFIED",
-                "NOT_LIVE_VERIFIED",
-            ]
+            vec!["NOT_LIVE_VERIFIED"; 4]
         );
         assert!(capabilities
             .iter()
-            .all(|capability| capability.support_level == "PARTIAL"));
+            .all(|capability| capability.support_level
+                == if capability.id == "youtube" {
+                    "PARTIAL"
+                } else {
+                    "UNAVAILABLE"
+                }));
         assert_eq!(
             capabilities
                 .iter()

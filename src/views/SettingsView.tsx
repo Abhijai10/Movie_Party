@@ -1,12 +1,11 @@
 import { StreamingCredits } from "./StreamingPartySetup";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppearanceChoice } from "../components/ThemeControl";
-import { BROWSER_CHOICES, DEFAULT_BROWSER, browserChoice, browserLabel, listBrowserAvailability,
-  readBrowserPreferences, saveBrowserPreferences, type BrowserAvailability, type BrowserChoice,
+import { DEFAULT_BROWSER, listBrowserAvailability,
+  readBrowserPreferences, saveBrowserPreferences, type BrowserAvailability,
   type BrowserPreferences } from "../backend/browserPreferences";
-import { ProviderSessionReset } from "./ProviderSessionReset";
 import { m } from "framer-motion";
-import { ArrowLeft, Download, RotateCcw } from "lucide-react";
+import { ArrowLeft, Download, Play } from "lucide-react";
 import { CinemaButton } from "../components/mp/CinemaButton";
 import { CompanionSettings } from "./CompanionSettings";
 import { MobileCompanionSettings } from "./MobileCompanionSettings";
@@ -22,13 +21,11 @@ import {
 import { SilkBackground } from "../components/mp/SilkBackground";
 import { StatusIndicator } from "../components/mp/StatusIndicator";
 import {
-  checkProviderStatus,
   commandErrorMessage,
   getAppMetadataInfo,
   getProviderCapabilities,
   getTailscaleReadiness,
-  openProviderBrowser,
-  providerSessionErrorMessage,
+  openOfficialProviderSite,
   setCallDucking,
   setDisplayName,
   type AppSnapshot,
@@ -57,16 +54,6 @@ import {
  * (§38), Strict Sync is visible but NOT disableable (§56 — it is
  * core product behavior, §14), destructive actions confirm.
  */
-/**
- * Label for the provider session control (F10).
- *
- * The action behind it is a status re-check: Movie Party's provider session
- * lives inside its managed browser. This control must not promise a logout;
- * resetting a profile is a separate, confirmed action below. Exported
- * so the honesty of this copy is pinned by a test rather than by review.
- */
-export const PROVIDER_RECHECK_LABEL = "Re-check provider session";
-
 type SettingsViewProps = {
   snapshot: AppSnapshot;
   onBack: () => void;
@@ -93,7 +80,7 @@ const SECTIONS: Array<{ id: SettingsSection; label: string }> = [
   { id: "network", label: "Network" },
   { id: "call", label: "Call" },
   { id: "storage", label: "Storage" },
-  { id: "providers", label: "Providers" },
+  { id: "providers", label: "Connected Services" },
   { id: "browser", label: "Browser setup" },
   { id: "phone", label: "Phone remote" },
   { id: "privacy", label: "Privacy" },
@@ -236,24 +223,14 @@ export function SettingsView({ snapshot, onBack, onSnapshot, showPhone }: Settin
   }, [nameDraft, snapshot.participants, onSnapshot]);
 
   const [capabilities, setCapabilities] = useState<ProviderCapability[]>([]);
-  const [providerMessages, setProviderMessages] = useState<Record<string, string>>({});
-  const [providerBusy, setProviderBusy] = useState<string | null>(null);
-  const providerAction = async (id: string, action: () => Promise<AppSnapshot>) => {
-    setProviderBusy(id);
-    try {
-      const next = await action();
-      onSnapshot?.(next);
-      setProviderMessages((previous) => ({ ...previous, [id]: next.error ?? next.provider.state }));
-    } catch (error) {
-      setProviderMessages((previous) => ({
-        ...previous,
-        [id]:
-          providerSessionErrorMessage(error) ??
-          "Could not check this provider. Open it in your chosen browser and retry.",
-      }));
-    } finally {
-      setProviderBusy(null);
-    }
+  const [providerNotice, setProviderNotice] = useState("");
+  const [providerBusy, setProviderBusy] = useState(false);
+  const openService = async (id: string) => {
+    setProviderBusy(true);
+    setProviderNotice("");
+    try { await openOfficialProviderSite(id); }
+    catch { setProviderNotice("Could not open the provider in your browser."); }
+    finally { setProviderBusy(false); }
   };
   const [tailscale, setTailscale] = useState<TailscaleReadiness | null>(null);
   const [metadata, setMetadata] = useState<MetadataDisplay>(UNKNOWN_METADATA);
@@ -693,79 +670,24 @@ export function SettingsView({ snapshot, onBack, onSnapshot, showPhone }: Settin
             </div>
           ) : null}
 
-          {section === "providers" ? (
-            <div data-testid="settings-providers" className="space-y-4">
-              <p className="mp-text-secondary text-sm">Sign in on the provider’s site. Movie Party does not store your sign-in. Existing-browser setup is not proof that a title will play. Protected capture is unsupported.</p>
-              {capabilities.map((capability) => {
-                const id = capability.id;
-                const choice = browserChoice(preferences, id);
-                const confirmed = preferences.confirmedSetup[id] === choice;
-                const live = snapshot.provider.providerId === id ? snapshot.provider.readiness : null;
-                const label = preferences.connectionLabels[choice];
-                const setup = live === "LOGIN_REQUIRED" ? "Sign-in may be required"
-                  : live === "UNAVAILABLE" ? "Title unavailable on this account or region"
-                  : confirmed ? "Sign-in confirmed by you" : "Sign-in not confirmed";
-                return (
-                  <article key={id} className="settings-provider-card rounded-xl border mp-border-rule mp-bg-wash"
-                    data-testid={'provider-card-' + id}>
-                    <header className="flex items-center justify-between">
-                      <h3 className="text-base mp-text-fg">{capability.displayName}</h3>
-                      <span className="mp-text-secondary text-xs">{id === "youtube" ? "Official player" : setup}</span>
-                    </header>
-                    {id !== "youtube" ? (
-                      <label className="mp-browser-choice text-sm">
-                        Browser {label ? '· ' + label : ""}
-                        <select className="mp-form-field" value={preferences.overrides[id] ?? ""}
-                          disabled={browserSaving} onChange={(event) => {
-                            const value = event.target.value;
-                            const overrides = value
-                              ? { ...preferences.overrides, [id]: value as BrowserChoice }
-                              : Object.fromEntries(Object.entries(preferences.overrides).filter(([key]) => key !== id));
-                            void savePreferences({ ...preferences, overrides });
-                          }}>
-                          <option value="">Use default: {browserLabel(preferences.preferred)}</option>
-                          {BROWSER_CHOICES.map(({ value, label }) => (
-                            <option key={value} value={value} disabled={browserAvailability.some((entry) => entry.choice === value && !entry.installed)}>
-                              {label}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                    ) : <p className="mp-text-secondary text-xs">Titles use the supported YouTube player when available.</p>}
-                    <div className="mt-4 mp-equal-actions settings-provider-actions">
-                      <CinemaButton variant="primary" size="settings" disabled={providerBusy != null}
-                        onClick={() => { void providerAction(id, () => openProviderBrowser(id)); }}>
-                        {confirmed ? "Open" : "Connect"}
-                      </CinemaButton>
-                      <CinemaButton variant="neutral" size="settings" icon={RotateCcw} iconPos="left"
-                        disabled={providerBusy != null} onClick={() => {
-                          void providerAction(id, () => checkProviderStatus(id));
-                        }}>{PROVIDER_RECHECK_LABEL}</CinemaButton>
-                    </div>
-                    {providerMessages[id] && <p role="status" className="mt-3 text-sm mp-text-fg">{providerMessages[id]}</p>}
-                    {id !== "youtube" && (
-                      <details className="mp-provider-options">
-                        <summary>Account setup options</summary>
-                        <CinemaButton size="settings" variant="neutral" disabled={browserSaving}
-                          onClick={() => {
-                            void savePreferences({ ...preferences, confirmedSetup: { ...preferences.confirmedSetup, [id]: choice } });
-                          }}>I signed in on this browser</CinemaButton>
-                        <CinemaButton size="settings" variant="ghost" disabled={!confirmed || browserSaving}
-                          onClick={() => {
-                            const confirmedSetup = Object.fromEntries(Object.entries(preferences.confirmedSetup).filter(([key]) => key !== id));
-                            void savePreferences({ ...preferences, confirmedSetup });
-                          }}>Clear setup confirmation</CinemaButton>
-                        {choice === "managed" ? (
-                          <ProviderSessionReset providerId={id} name={capability.displayName} onSnapshot={onSnapshot} />
-                        ) : <p className="mp-text-secondary text-xs">To switch accounts, use the browser or provider’s own controls. To disconnect the extension, go to Browser setup.</p>}
-                      </details>
-                    )}
-                  </article>
-                );
-              })}
-              {browserNotice && <p role="status">{browserNotice}</p>}
-            </div>
-          ) : null}
+          {section === "providers" && (
+            <section aria-label="Connected Services" data-testid="settings-providers" className="space-y-4">
+              <p className="mp-text-secondary text-sm">No accounts are linked. Sign in or manage subscriptions on the provider’s own site.</p>
+              {capabilities.map(({ id, displayName, playbackMethod }) => (
+                <article key={id} className="settings-provider-card rounded-xl border mp-border-rule mp-bg-wash" data-testid={'provider-card-' + id}>
+                  <h3 className="flex items-center gap-2 text-base mp-text-fg"><Play size={16} aria-hidden="true" />{displayName}</h3>
+                  <p className="mp-text-secondary text-sm">
+                    {playbackMethod === "YOUTUBE_EMBED"
+                      ? "Official public embed. No sign-in. Desktop playback not release-verified."
+                      : "External browser only. Account linking and playback sync unavailable."}
+                  </p>
+                  <CinemaButton size="settings" variant="neutral" disabled={providerBusy}
+                    onClick={() => { void openService(id); }}>Open official site</CinemaButton>
+                </article>
+              ))}
+              {providerNotice && <p role="alert">{providerNotice}</p>}
+            </section>
+          )}
 
           {section === "browser" ? (
             <div data-testid="settings-browser">

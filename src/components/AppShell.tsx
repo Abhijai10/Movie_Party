@@ -21,12 +21,10 @@ import {
   getTailscaleReadiness,
   joinParty,
   getProviderResume,
-  type ProviderDestination,
   type ProviderResume,
   leaveParty,
   leavePartyForInvite,
   markReady,
-  openProviderBrowser,
   providerSessionErrorMessage,
   previewFriendInvite,
   openTailscaleSetup,
@@ -875,7 +873,7 @@ function AppShellContent({
   };
 
   const createParty = (request: CreatePartyRequest): Promise<boolean> => {
-    if (request.source === "manualWebsite") return runOwnedCreate(request);
+    if (request.source === "manualWebsite" || request.source === "youtube") return runOwnedCreate(request);
     const source = request.source === "local" ? request.mediaPath?.trim() : request.url.trim();
     if (!source || (request.source === "provider" && request.mode !== "PROVIDER_SYNC")) {
       setCreateError(!source ? "Choose a movie or link." : "Provider capture is not supported.");
@@ -886,21 +884,7 @@ function AppShellContent({
       : { source: "provider", providerId: request.providerId, url: source, selectionKey: request.selectionKey, resumeId: request.resumeId });
   };
 
-  const openProvider = async (providerId: string, destination?: ProviderDestination): Promise<boolean> => {
-    setCreateError(null);
-    try {
-      const next = await openProviderBrowser(providerId, destination);
-      if (next.error) {
-        setCreateError(next.error);
-        return false;
-      }
-      applySnapshot(next);
-      return true;
-    } catch (error) {
-      setCreateError(createRoomErrorMessage(error));
-      return false;
-    }
-  };
+
 
   const goJoinParty = () => {
     setDevScreen(null);
@@ -1351,7 +1335,6 @@ function AppShellContent({
         providerCapabilities={providerCapabilities}
         onBack={goHome}
         onCreateParty={createParty}
-        onOpenProvider={openProvider}
       />
     );
   }

@@ -153,3 +153,15 @@ fixture, real local component, packaged platform, or physical live run),
 revision and the conditions tested. A mock, successful build, regional offer,
 login redirect, declared adapter capability, or a single happy path is not
 provider/platform verification.
+
+## P3 — Connected Services (current product decision)
+
+| Route | Current classification | Evidence not interchangeable with real service support |
+|---|---|---|
+| Netflix, Prime Video, JioHotstar on macOS/Windows | External first-party browser only. No linked account or in-app entitlement. No automatic navigation. | Regional metadata and a user opening its site establish neither a subscription nor playback. |
+| YouTube public embed, macOS | Existing official adapter; direct-link preparation and authoritative publish verified with isolated observations. No account linking. | Live packaged player identity, embedded playback and independent two-device playback are unverified. |
+| YouTube public embed, Windows | Same source/official API only; no Windows runtime acceptance. | WebView2 identity, video decoding, control and browser/OS behavior all need owner verification. |
+
+See the [P3 platform matrix and acceptance gates](../P3_CONNECTED_SERVICES_REPORT.md).
+This classification supersedes older assertions about the currently offered
+provider routes; earlier measurements remain historical.

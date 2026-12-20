@@ -19,6 +19,7 @@ export type YoutubeSnapshot = {
   lease: string | null;
   command: YoutubeCommand | null;
   metadata: YoutubeMetadata | null;
+  previewVideoId?: string;
   error: number | null;
 };
 export type Attachment = { url: string; origin: string; lease: string };
@@ -75,19 +76,19 @@ export function youtubeError(code: number | null | undefined): string | null {
   switch (code) {
     case 101:
     case 150:
-      return "The owner does not allow embedded playback. Try this video in managed Chrome.";
+      return "The owner does not allow embedded playback. Open YouTube separately or choose another video.";
     case 153:
-      return "YouTube could not identify this desktop player. Try managed Chrome.";
+      return "YouTube could not identify this desktop player. Open YouTube separately or choose another video.";
     case 100:
-      return "This video is unavailable: it may be private, removed, age-restricted or not available in this region. Use your own authorized account in Chrome, or choose another video.";
+      return "This video is unavailable: it may be private, removed, age-restricted or not available in this region. Open YouTube separately or choose another video.";
     case 2:
       return "YouTube rejected this video ID. Choose a supported video URL.";
     case 5:
-      return "This WebView could not play the video. Try managed Chrome.";
+      return "This WebView could not play the video. Open YouTube separately or choose another video.";
     case 1000:
       return "YouTube needs a click. Press play in the YouTube player once, then pause and retry Ready.";
     case 1001:
-      return "The YouTube player did not load. Check your connection, retry, or use managed Chrome.";
+      return "The YouTube player did not load. Check your connection, retry, or open YouTube separately.";
     default:
       return null;
   }

@@ -12,7 +12,7 @@ const capability: ProviderCapability = {
   id: "youtube",
   displayName: "YouTube",
   supportLevel: "SUPPORTED",
-  titleResolution: "DIRECT_URL",
+  titleResolution: "DIRECT_URL", playbackMethod: "YOUTUBE_EMBED",
   syncAvailable: true,
   sharedAvailable: false,
   sharedReason: "Off",

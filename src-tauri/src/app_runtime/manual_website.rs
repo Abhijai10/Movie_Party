@@ -18,13 +18,14 @@ pub(crate) const MANUAL_ONLY: &str =
 pub(crate) enum SupplementalRoomSource {
     None,
     Direct(direct_video::PreparedDirect),
+    Youtube(crate::providers::content::ContentIdentity),
     ManualWebsite,
 }
 impl SupplementalRoomSource {
     pub(super) fn direct_identity(&self) -> Option<crate::media::direct::DirectIdentity> {
         match self {
             Self::Direct(direct) => Some(direct.identity.clone()),
-            Self::None | Self::ManualWebsite => None,
+            Self::None | Self::ManualWebsite | Self::Youtube(_) => None,
         }
     }
 }

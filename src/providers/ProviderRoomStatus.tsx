@@ -1,14 +1,11 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
-  getProviderCapabilities,
-  openProviderBrowser,
+  openOfficialProviderSite,
   retryRoomProvider,
   setProviderManualSync,
   type AppSnapshot,
-  type ProviderCapability,
 } from "../backend/appRuntime";
 import { CinemaButton } from "../components/mp/CinemaButton";
-import { ProviderContentChooser } from "../views/ProviderContentChooser";
 import { providerContentLabel, providerContentCanRetry } from "./roomProviderState";
 import { ProviderGestureControl } from "./ProviderGestureControl";
 
@@ -21,26 +18,18 @@ export function ProviderRoomStatus({
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [capabilities, setCapabilities] = useState<ProviderCapability[]>([]);
   const content = snapshot.providerContent;
-  const providerId = content?.selection?.provider ?? null;
-  // YouTube owns its own panel and in-app player; this surface is the companion
-  // for the managed-browser providers, which had no host controls at all.
-  const companionProvider = providerId && providerId !== "youtube" ? providerId : null;
-  useEffect(() => {
-    if (!companionProvider) return;
-    let active = true;
-    void getProviderCapabilities()
-      .then((value) => {
-        if (active) setCapabilities(value);
-      })
-      .catch(() => undefined);
-    return () => {
-      active = false;
-    };
-  }, [companionProvider]);
+  const providerId = content?.selection?.provider;
+  if (providerId && providerId !== "youtube") {
+    return <section aria-label="External provider" className="space-y-2">
+      <p>This service plays outside Cinema. Use a manual website room to keep calls and chat alongside playback.</p>
+      <CinemaButton variant="neutral" onClick={() => {
+        void openOfficialProviderSite(providerId).catch(() => { setError("Could not open the provider site."); });
+      }}>Open official site</CinemaButton>
+      {error && <p role="alert">{error}</p>}
+    </section>;
+  }
   if (!content?.selection) return null;
-  const needsAttention = content.localState === "ERROR" || content.localState === "AUTH_REQUIRED";
   const run = (command: () => Promise<AppSnapshot>) => {
     setBusy(true);
     setError(null);
@@ -87,8 +76,7 @@ export function ProviderRoomStatus({
           )}
         </div>
       ) : (
-        snapshot.room.role === "HOST" &&
-        companionProvider && (
+        snapshot.room.role === "HOST" && (
           <CinemaButton
             variant="neutral"
             disabled={busy}
@@ -107,31 +95,6 @@ export function ProviderRoomStatus({
         >
           {busy ? "Opening…" : "Open in my browser"}
         </CinemaButton>
-      )}
-      {companionProvider && snapshot.room.role === "HOST" && needsAttention && (
-        <CinemaButton
-          variant="neutral"
-          disabled={busy}
-          onClick={() => { run(() => openProviderBrowser(companionProvider)); }}
-        >
-          Reopen in my browser
-        </CinemaButton>
-      )}
-      {companionProvider && snapshot.room.role === "HOST" && (
-        <details className="provider-companion-change">
-          <summary>Change title</summary>
-          <ProviderContentChooser
-            inRoom
-            capabilities={capabilities.filter((record) => record.id === companionProvider)}
-            providerId={companionProvider}
-            onProviderChange={() => undefined}
-            onOpenProvider={async (id) => {
-              try { onSnapshot(await openProviderBrowser(id)); return true; }
-              catch (reason) { setError(String(reason)); return false; }
-            }}
-            isCreating={busy}
-          />
-        </details>
       )}
       {error && <p role="alert">{error}</p>}
     </section>

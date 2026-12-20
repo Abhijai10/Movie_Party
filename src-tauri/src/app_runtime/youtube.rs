@@ -5,6 +5,9 @@ use crate::providers::{
     youtube::embed::EmbedServer,
 };
 
+pub(super) const PREVIEW_PENDING: &str =
+    "Play and pause the YouTube embed to confirm the video first.";
+
 #[derive(Default)]
 pub(super) struct YoutubeState {
     pub enabled: bool,
@@ -18,6 +21,7 @@ pub(super) struct YoutubeState {
     pub command: Option<EmbedCommand>,
     pub metadata: Option<YoutubeMetadata>,
     pub error: Option<u16>,
+    pub proposed: Option<crate::providers::content::ContentIdentity>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -62,6 +66,8 @@ pub struct YoutubeSnapshot {
     pub command: Option<EmbedCommand>,
     pub metadata: Option<YoutubeMetadata>,
     pub error: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_video_id: Option<String>,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -110,7 +116,9 @@ impl AppRuntime {
         }
     }
     pub(super) fn youtube_snapshot(state: &AppRuntimeState) -> Option<YoutubeSnapshot> {
-        Self::selected_provider(state).filter(|s| s.provider == "youtube")?;
+        if state.youtube.proposed.is_none() {
+            Self::selected_provider(state).filter(|s| s.provider == "youtube")?;
+        }
         Some(YoutubeSnapshot {
             enabled: state.youtube.enabled && !state.youtube.handoff,
             chosen: state.youtube.chosen,
@@ -118,6 +126,11 @@ impl AppRuntime {
             command: state.youtube.command.clone(),
             metadata: state.youtube.metadata.clone(),
             error: state.youtube.error,
+            preview_video_id: state
+                .youtube
+                .proposed
+                .as_ref()
+                .map(|identity| identity.content_id.clone()),
         })
     }
     pub fn youtube_driver(&self, enabled: bool) -> Result<AppSnapshot, String> {
@@ -219,14 +232,102 @@ impl AppRuntime {
         state.youtube.enabled = false;
         state.youtube.handoff = false;
         state.provider.readiness = crate::providers::sync::ProviderReadiness::Error;
-        state.error=Some("Could not prepare the YouTube player. Retry in-app playback or managed Chrome; stored sign-ins are preserved.".into());
+        state.error=Some("Could not prepare the YouTube player. Retry the in-app player or open YouTube separately.".into());
         drop(state);
         self.inner.emit(self.snapshot());
     }
+    pub(crate) async fn create_owned_youtube(
+        &self,
+        attempt: &creation_tx::OwnedPartyCreation,
+        url: &str,
+    ) -> Result<AppSnapshot, String> {
+        let identity = crate::providers::content::parse_content("youtube", url)?;
+        self.create_local_party_checked(
+            None,
+            false,
+            None,
+            None,
+            Some(attempt),
+            None,
+            SupplementalRoomSource::Youtube(identity),
+        )
+        .await
+    }
+
+    /// The expected ID is not evidence. Only the current, paused public player
+    /// with actual matching metadata can publish through the existing authority.
+    pub fn youtube_preflight_event(&self, event: EmbedEvent) -> Result<AppSnapshot, String> {
+        let mut state = self.lock();
+        let identity = state.youtube.proposed.clone().ok_or("No YouTube preview")?;
+        if !Self::is_host_role(&state)
+            || !Self::has_live_room(&state)
+            || !state.youtube.enabled
+            || state.youtube.lease.as_deref() != Some(&event.lease)
+            || event.seq <= state.youtube.seq
+        {
+            return Err("Stale YouTube preview".into());
+        }
+        state.youtube.seq = event.seq;
+        state.youtube.last_seen = Some(Instant::now());
+        if let Some(error) = event.error {
+            if ![2, 5, 100, 101, 150, 153, 1000, 1001].contains(&error) {
+                return Err("Unknown YouTube error".into());
+            }
+            state.youtube.error = Some(error);
+            return Ok(snapshot_from_state(&state));
+        }
+        let Some(meta) = event.metadata.filter(YoutubeMetadata::valid) else {
+            return Ok(snapshot_from_state(&state));
+        };
+        if event.video_id.as_deref() != Some(&identity.content_id)
+            || !event.playable
+            || !event.player.ready()
+            || !event.player.paused
+            || event.player.ended
+            || event.player.seeking
+            || event.player.duration_ms == 0
+            || event.player.position_ms > event.player.duration_ms
+        {
+            return Ok(snapshot_from_state(&state));
+        }
+        let evidence = ContentEvidence {
+            title: meta.title.clone(),
+            duration_ms: event.player.duration_ms,
+            player_content_id: event.video_id,
+        };
+        let tab = crate::providers::content::ContentTab {
+            player: Some(event.player),
+            selection_key: "youtube-preview".into(),
+            target_id: "youtube-iframe".into(),
+            title: evidence.title.clone(),
+            identity: Some(identity),
+            thumbnail_url: Some(meta.thumbnail.clone()),
+            document_id: event.lease,
+            focused: true,
+            visible: true,
+            playback_ready: true,
+            evidence: Some(evidence),
+            issue: None,
+        };
+        Self::publish_provider_tab_locked(&mut state, tab)?;
+        state.youtube.proposed = None;
+        state.youtube.metadata = Some(meta);
+        state.error = None;
+        Ok(snapshot_from_state(&state))
+    }
+
     pub fn youtube_attach(&self) -> Result<EmbedAttachment, String> {
         let mut state = self.lock();
-        let selection = Self::selected_provider(&state)
-            .filter(|s| s.provider == "youtube")
+        let video_id = state
+            .youtube
+            .proposed
+            .as_ref()
+            .map(|identity| identity.content_id.clone())
+            .or_else(|| {
+                Self::selected_provider(&state)
+                    .filter(|s| s.provider == "youtube")
+                    .map(|s| s.content_id)
+            })
             .ok_or("No selected YouTube content")?;
         if !state.youtube.enabled || state.youtube.handoff {
             return Err("The in-app player is not active".into());
@@ -251,10 +352,7 @@ impl AppRuntime {
         state.youtube.error = None;
         let server = state.youtube.server.as_ref().unwrap();
         let mut url = url::Url::parse(&server.page).map_err(|_| "Invalid local player origin")?;
-        url.set_fragment(Some(&format!(
-            "video={}&lease={}",
-            selection.content_id, lease
-        )));
+        url.set_fragment(Some(&format!("video={}&lease={}", video_id, lease)));
         Ok(EmbedAttachment {
             url: url.to_string(),
             origin: server.origin.clone(),
@@ -356,11 +454,12 @@ impl AppRuntime {
                 return;
             }
             state.youtube.last_seen = None;
+            state.youtube.error = Some(1001);
             state.playback.cancel_pending();
             state.youtube.command = None;
             Self::set_provider_selection_error(
                 &mut state,
-                "The in-app player stopped responding. Retry the player or use managed Chrome."
+                "The in-app player stopped responding. Retry the player or open YouTube separately."
                     .into(),
             );
             snapshot_from_state(&state)
@@ -406,7 +505,7 @@ impl AppRuntime {
                 }
                 state.youtube.error = Some(error);
                 state.provider_gesture_required = error == 1000;
-                state.error=Some(if error==1000 {"Click the YouTube play button to enable playback, then retry Ready."}else if error==100 {"This video is unavailable: it may be private, removed, age-restricted or not available in this region. Use your own authorized account in Chrome, or choose another video."}else{"YouTube could not play this embed. Use managed Chrome for the selected video if it is available there."}.into());
+                state.error=Some(if error==1000 {"Click the YouTube play button to enable playback, then retry Ready."}else if error==100 {"This video is unavailable: it may be private, removed, age-restricted or not available in this region. Open YouTube separately or choose another video."}else{"YouTube could not play this embed. Open YouTube separately or choose another video."}.into());
                 state.provider.readiness = crate::providers::sync::ProviderReadiness::Error;
                 Self::invalidate_youtube_content(&mut state);
                 state.room_state = RoomState::Buffering;
@@ -603,6 +702,154 @@ mod tests {
     fn context(r: &AppRuntime) -> SelectionContext {
         AppRuntime::selected_provider(&r.lock()).unwrap().context()
     }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn p3_public_youtube_link_publishes_only_observed_embed_without_browser() {
+        let _network = super::super::tests::loopback_env_lock().lock().await;
+        struct Fixture {
+            root: PathBuf,
+            old_loopback: Option<std::ffi::OsString>,
+        }
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                if let Some(prior) = self.old_loopback.take() {
+                    std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", prior);
+                } else {
+                    std::env::remove_var("MOVIE_PARTY_DEV_LOOPBACK");
+                }
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+        let fixture = Fixture {
+            root: std::env::temp_dir().join(format!("mp-p3-youtube-{}", Uuid::now_v7())),
+            old_loopback: std::env::var_os("MOVIE_PARTY_DEV_LOOPBACK"),
+        };
+        std::fs::create_dir_all(&fixture.root).unwrap();
+        std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", "1");
+        let runtime = |role: &str| {
+            let runtime = AppRuntime::new_with_key_store_for_test(Arc::new(
+                crate::secure::FakeKeyStore::new(),
+            ));
+            runtime.init_db_at_path(&fixture.root.join(format!("{role}.sqlite3")));
+            runtime.init_cache_root_for_test(fixture.root.join(role));
+            runtime.set_room_browser_launcher(Arc::new(|_, _| {
+                panic!("Public in-app creation must not launch a browser")
+            }));
+            runtime
+        };
+        let host = runtime("host");
+        let guest = runtime("guest");
+        let attempt = host
+            .begin_owned_creation("123451234512345123451234512345ab")
+            .unwrap();
+        assert!(host
+            .create_owned_youtube(&attempt, "https://www.netflix.com/watch/12345678")
+            .await
+            .is_err());
+        let draft = host
+            .create_owned_youtube(&attempt, "https://youtu.be/abcdefghijk")
+            .await
+            .unwrap();
+        assert!(draft.room.invite_code.is_some());
+        let draft = host
+            .complete_owned_creation("123451234512345123451234512345ab")
+            .unwrap();
+        assert_eq!(draft.screen, "LOBBY");
+        assert_eq!(
+            draft.youtube.unwrap().preview_video_id.as_deref(),
+            Some("abcdefghijk")
+        );
+        assert!(draft.provider_content.is_none());
+        assert_eq!(host.set_ready().screen, "LOBBY");
+        assert_eq!(host.enter_cinema().screen, "LOBBY");
+        assert!(host.host_play().sync.pending_operation.is_none());
+        guest
+            .join_party(draft.room.invite_code.unwrap())
+            .await
+            .unwrap();
+        assert!(
+            guest.snapshot().provider_content.is_none()
+                && !guest.snapshot().participants[0].media_ready
+        );
+        host.send_chat_message("Waiting for the exact public video".into())
+            .await
+            .unwrap();
+
+        let old_lease = host.youtube_attach().unwrap();
+        let preview = host.youtube_attach().unwrap();
+        assert!(preview.origin.starts_with("http://127.0.0.1:"));
+        assert!(host
+            .youtube_preflight_event(event(&old_lease.lease, 1))
+            .is_err());
+        let mut unavailable = event(&preview.lease, 1);
+        unavailable.error = Some(153);
+        let unavailable = host.youtube_preflight_event(unavailable).unwrap();
+        assert_eq!(unavailable.youtube.unwrap().error, Some(153));
+        assert!(unavailable.provider_content.is_none());
+
+        let evidence = |seq| {
+            let mut e = event(&preview.lease, seq);
+            e.metadata = Some(YoutubeMetadata {
+                title: "Observed public fixture".into(),
+                channel: "Movie Party fixture".into(),
+                thumbnail: "https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg".into(),
+            });
+            e
+        };
+        let mut wrong = evidence(2);
+        wrong.video_id = Some("dQw4w9WgXcQ".into());
+        assert!(host
+            .youtube_preflight_event(wrong)
+            .unwrap()
+            .provider_content
+            .is_none());
+        let mut playing = evidence(3);
+        playing.player.paused = false;
+        assert!(host
+            .youtube_preflight_event(playing)
+            .unwrap()
+            .provider_content
+            .is_none());
+        let mut live = evidence(4);
+        live.player.duration_ms = 0;
+        assert!(host
+            .youtube_preflight_event(live)
+            .unwrap()
+            .provider_content
+            .is_none());
+        let settled = host.youtube_preflight_event(evidence(5)).unwrap();
+        assert_eq!(settled.screen, "LOBBY");
+        assert!(settled.youtube.unwrap().preview_video_id.is_none());
+        let chosen = settled.provider_content.unwrap().selection.unwrap();
+        assert_eq!(chosen.content_id, "abcdefghijk");
+        assert_eq!(chosen.title, "Observed public fixture");
+        assert!(host.youtube_preflight_event(evidence(6)).is_err());
+
+        tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                let peer = guest.snapshot();
+                if peer
+                    .provider_content
+                    .as_ref()
+                    .and_then(|p| p.selection.as_ref())
+                    == Some(&chosen)
+                    && peer
+                        .chat
+                        .iter()
+                        .any(|line| line.body == "Waiting for the exact public video")
+                {
+                    assert!(!peer.participants[0].media_ready);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        guest.leave_party();
+        host.leave_party();
+        assert!(host.youtube_preflight_event(evidence(6)).is_err());
+    }
+
     #[test]
     fn disabled_player_and_local_room_cannot_attach() {
         let r = AppRuntime::new();

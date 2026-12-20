@@ -37,7 +37,7 @@ const snapshot: AppSnapshot = {
 };
 const provider: ProviderCapability = {
   id: "netflix", displayName: "Netflix", supportLevel: "PARTIAL",
-  titleResolution: "DIRECT_URL", syncAvailable: true, sharedAvailable: false,
+  titleResolution: "DIRECT_URL", playbackMethod: "YOUTUBE_EMBED", syncAvailable: true, sharedAvailable: false,
   sharedReason: "Synthetic evidence only; no account opened.", verification: "EXTERNAL_VERIFICATION_PENDING",
   actions: [],
 };

@@ -48,6 +48,9 @@ pub(crate) enum PartyCreationRequest {
         url: String,
         resume_id: Option<String>,
     },
+    Youtube {
+        url: String,
+    },
     ManualWebsite,
 }
 

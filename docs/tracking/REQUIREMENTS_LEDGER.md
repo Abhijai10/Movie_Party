@@ -270,3 +270,12 @@ requirement earns a status" says.
 | R-241 | One opt-in call across room views | M33B | `useRoomCall.ts`, `RoomCallAudio.tsx`, `peerMesh.ts`, `webrtc.ts` | Lobby voice before playback; scoped links survive all room views; no solo acquisition; exact room ownership | Sender/device lifecycle unit tests, hook scope, runtime generation tests | Local | AUTOMATED-ONLY | Physical WebRTC hardware and two-device transitions | M33B |
 | R-242 | Dedicated private remote and trustworthy mobile UI | M33B | `MobileCompanionSettings.tsx`, `HomeView.tsx`, `mobile-web/` | Home affordance, private link/code/QR, revocation, persistent themes, truthful command progress | Real bundled JS harness, existing phone server/concurrency tests, visual fixture | Local and hosted fixture | AUTOMATED-ONLY | Safari/iOS and Android device pairing and touches | M33B |
 | R-243 | Reproducible fixture and mobile web export | M33B | `scripts/export-mobile-web.mjs`, `docs/PHONE_REMOTE.md` | Desktop still owns the service; developer fixture synthetic, no APK/IPA/PWA | Loopback HTTP fixture routes and byte-identical exports | Local | AUTOMATED-ONLY | Release artifact and final hosted visual workflow | M33B |
+
+## P3 — Authorized connected-services boundary
+
+| ID | Requirement | Evidence and status |
+|---|---|---|
+| R-244 | Do not imply a connected streaming account without genuine authorization | Settings displays no linked accounts and has an explicit official-site handoff only. Local UI/source and typed routing tests. |
+| R-245 | Treat regional distribution offers separately from authorization and exact content | Existing TMDB/JustWatch categories; actual provider/player-confirmed public YouTube identity; other options browser only. Automated; no entitled service verified. |
+| R-246 | Start eligible public embeds with no prerequisite system-browser launch | Owned creation and lease-bound official player observations enter the existing authority. Two-runtime standard QUIC fixture and current-ID/gate coverage; physical platforms remain unverified. |
+| R-247 | Leave credentials, purchases, protected access and account controls on official services | No new account-link SDK, data store, capture, or purchase route. Explicit manual-room alternative; report [P3 evidence](../P3_CONNECTED_SERVICES_REPORT.md). |

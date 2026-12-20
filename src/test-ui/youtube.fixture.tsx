@@ -170,7 +170,7 @@ const capabilities: ProviderCapability[] = [
     id: "youtube",
     displayName: "YouTube",
     supportLevel: "PARTIAL",
-    titleResolution: "DIRECT_URL",
+    titleResolution: "DIRECT_URL", playbackMethod: "YOUTUBE_EMBED",
     syncAvailable: true,
     sharedAvailable: false,
     sharedReason:

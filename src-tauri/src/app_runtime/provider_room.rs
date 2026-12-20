@@ -270,6 +270,13 @@ impl AppRuntime {
     }
 
     pub(super) fn publish_provider_tab(&self, tab: ContentTab) -> Result<(), String> {
+        Self::publish_provider_tab_locked(&mut self.lock(), tab)
+    }
+
+    pub(super) fn publish_provider_tab_locked(
+        state: &mut AppRuntimeState,
+        tab: ContentTab,
+    ) -> Result<(), String> {
         let identity = tab.identity.as_ref().ok_or("Choose provider content")?;
         let evidence = tab
             .evidence
@@ -284,8 +291,7 @@ impl AppRuntime {
                     .into(),
             );
         }
-        let mut state = self.lock();
-        if !Self::is_host_role(&state) {
+        if !Self::is_host_role(state) {
             return Err("Only the host selects content".into());
         }
         if tab.target_id.starts_with("companion:")
@@ -318,7 +324,7 @@ impl AppRuntime {
                 state.room_state = RoomState::ReadyCheck;
             }
             state.provider_gesture_required = false;
-            Self::invalidate_provider_content(&mut state);
+            Self::invalidate_provider_content(state);
             let route = if selection.provider == "youtube" && state.youtube.enabled {
                 crate::playback::runtime::PlaybackRoute::YoutubeEmbed
             } else if let Some(choice) = state.provider_companion_route {
@@ -340,7 +346,7 @@ impl AppRuntime {
             state.provider_chooser.content_ready = true;
             let manual_sync = state.provider.manual_sync;
             Self::send_host_event(
-                &mut state,
+                state,
                 QuicServerEvent::ProviderSelection {
                     selection,
                     manual_sync,

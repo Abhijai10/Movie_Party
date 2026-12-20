@@ -4517,6 +4517,20 @@ impl AppRuntime {
                 state.provider.manual_sync = true;
                 state.provider.state = manual_website::MANUAL_ONLY.into();
                 state.local_participant.media_ready = false;
+            } else if let SupplementalRoomSource::Youtube(identity) = supplemental {
+                state.provider = AppSnapshot::default().provider;
+                state.provider.mode = "PROVIDER_SYNC".into();
+                state.provider.provider_id = Some("youtube".into());
+                state.provider.readiness = crate::providers::sync::ProviderReadiness::Navigating;
+                state.provider.state =
+                    "Play the public YouTube video, then pause it to confirm.".into();
+                state.youtube.proposed = Some(identity);
+                state.youtube.enabled = true;
+                state.youtube.chosen = true;
+                state.local_participant.media_ready = false;
+                state
+                    .playback
+                    .stage_route(crate::playback::runtime::PlaybackRoute::YoutubeEmbed);
             } else if let SupplementalRoomSource::Direct(direct) = supplemental {
                 state.provider = AppSnapshot::default().provider;
                 state.direct_video = Some(direct_video::DirectRoom::awaiting_link(
@@ -7404,6 +7418,10 @@ impl AppRuntime {
                 // The later of the two will re-enter this path.
                 return snapshot_from_state(&state);
             }
+            if state.youtube.proposed.is_some() {
+                state.error = Some(youtube::PREVIEW_PENDING.into());
+                return snapshot_from_state(&state);
+            }
             if state.provider.mode == MANUAL_WEBSITE {
                 state.error = Some(manual_website::MANUAL_ONLY.into());
                 return snapshot_from_state(&state);
@@ -7595,6 +7613,10 @@ impl AppRuntime {
     pub fn request_play_countdown(&self) -> AppSnapshot {
         let snapshot = {
             let mut state = self.lock();
+            if state.youtube.proposed.is_some() {
+                state.error = Some(youtube::PREVIEW_PENDING.into());
+                return snapshot_from_state(&state);
+            }
             if state.provider.mode == MANUAL_WEBSITE {
                 state.error = Some(manual_website::MANUAL_ONLY.into());
                 return snapshot_from_state(&state);
@@ -7723,6 +7745,10 @@ impl AppRuntime {
     pub fn host_pause(&self) -> AppSnapshot {
         let snapshot = {
             let mut state = self.lock();
+            if state.youtube.proposed.is_some() {
+                state.error = Some(youtube::PREVIEW_PENDING.into());
+                return snapshot_from_state(&state);
+            }
             if state.provider.mode == MANUAL_WEBSITE {
                 state.error = Some(manual_website::MANUAL_ONLY.into());
                 return snapshot_from_state(&state);
@@ -7781,6 +7807,10 @@ impl AppRuntime {
     pub fn host_seek(&self, target_position_ms: u64, resume_after_seek: bool) -> AppSnapshot {
         let snapshot = {
             let mut state = self.lock();
+            if state.youtube.proposed.is_some() {
+                state.error = Some(youtube::PREVIEW_PENDING.into());
+                return snapshot_from_state(&state);
+            }
             if state.provider.mode == MANUAL_WEBSITE {
                 state.error = Some(manual_website::MANUAL_ONLY.into());
                 return snapshot_from_state(&state);
@@ -9445,6 +9475,10 @@ impl AppRuntime {
             if state.guest_source_recovery_required {
                 return snapshot_from_state(&state);
             }
+            if state.youtube.proposed.is_some() {
+                state.error = Some(youtube::PREVIEW_PENDING.into());
+                return snapshot_from_state(&state);
+            }
             if state.provider.mode == MANUAL_WEBSITE {
                 state.error = Some(manual_website::MANUAL_ONLY.into());
                 return snapshot_from_state(&state);
@@ -9572,6 +9606,10 @@ impl AppRuntime {
 
     pub fn enter_cinema(&self) -> AppSnapshot {
         let mut state = self.lock();
+        if state.youtube.proposed.is_some() {
+            state.error = Some(youtube::PREVIEW_PENDING.into());
+            return snapshot_from_state(&state);
+        }
         if state.provider.mode == MANUAL_WEBSITE {
             state.error = Some(manual_website::MANUAL_ONLY.into());
             return snapshot_from_state(&state);

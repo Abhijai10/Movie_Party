@@ -202,6 +202,7 @@ export type ProviderCapability = {
   displayName: string;
   supportLevel: ProviderSupportLevel;
   titleResolution: ProviderTitleResolution;
+  playbackMethod: "YOUTUBE_EMBED" | "EXTERNAL_ONLY";
   syncAvailable: boolean;
   sharedAvailable: boolean;
   sharedReason: string;
@@ -813,6 +814,7 @@ export type PartyCreationSource =
   | { source: "local"; mediaPath: string; startPositionMs?: number }
   | { source: "provider"; providerId: string; url: string; selectionKey: string; resumeId?: string }
   | { source: "link"; url: string; resumeId?: string }
+  | { source: "youtube"; url: string }
   | { source: "manualWebsite" };
 
 export const createOwnedParty = (requestId: string, request: PartyCreationSource) =>
@@ -864,6 +866,10 @@ export function createPreparedProviderParty(
 }
 export async function openProviderBrowser(providerId: string, destination?: ProviderDestination): Promise<AppSnapshot> {
   return invokeSnapshot("open_provider_browser", { providerId, ...destination });
+}
+
+export function openOfficialProviderSite(providerId: string, videoUrl?: string): Promise<void> {
+  return invoke<null>("open_official_provider_site", { providerId, videoUrl }).then(() => undefined);
 }
 
 export async function checkProviderStatus(providerId: string): Promise<AppSnapshot> {

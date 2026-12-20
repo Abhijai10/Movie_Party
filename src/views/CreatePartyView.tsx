@@ -17,14 +17,12 @@ import {
   pickMediaFile,
   type ProviderCapability,
   type ProviderMode,
-  type ProviderDestination,
   type ProviderResume,
 } from "../backend/appRuntime";
 import { CinemaButton } from "../components/mp/CinemaButton";
 import { SilkBackground } from "../components/mp/SilkBackground";
 import { SourceCard } from "../components/mp/SourceCard";
 import { isGenericLink } from "../providers/providerSelection";
-import { ProviderContentChooser } from "./ProviderContentChooser";
 import { StreamingPartySetup } from "./StreamingPartySetup";
 import {
   droppedPathErrorMessage,
@@ -45,6 +43,7 @@ export type CreatePartyRequest =
       resumeId?: string;
     }
   | { source: "link"; url: string; resumeId?: string }
+  | { source: "youtube"; url: string }
   | { source: "manualWebsite" };
 
 type CreatePartyViewProps = {
@@ -61,7 +60,6 @@ type CreatePartyViewProps = {
   providerCapabilities: ProviderCapability[];
   onBack: () => void;
   onCreateParty: (request: CreatePartyRequest) => Promise<boolean>;
-  onOpenProvider: (providerId: string, destination?: ProviderDestination) => Promise<boolean>;
 };
 
 const sources = [
@@ -70,7 +68,7 @@ const sources = [
     key: "stream",
     icon: Play,
     title: "Streaming provider",
-    desc: "A supported provider from your own profile.",
+    desc: "Find a title or play an eligible YouTube video.",
   },
   {
     key: "link",
@@ -89,7 +87,6 @@ export function CreatePartyView({
   providerCapabilities,
   onBack,
   onCreateParty,
-  onOpenProvider,
 }: CreatePartyViewProps) {
   const [selected, setSelected] = useState<SourceKind>(initialSource ?? "local");
   // M9A: a starter from Home pins the choice so the source cards do not
@@ -98,8 +95,6 @@ export function CreatePartyView({
   const [sourcePinned, setSourcePinned] = useState(initialSource != null);
   const [dragOver, setDragOver] = useState(false);
   const [path, setPath] = useState("");
-  const [providerId, setProviderId] = useState("");
-  const [manualProvider, setManualProvider] = useState(false);
   const [status, setStatus] = useState<"idle" | "error">("idle");
   /** Honest reason a local source was refused (F3). */
   const [sourceError, setSourceError] = useState<string | null>(null);
@@ -112,12 +107,6 @@ export function CreatePartyView({
     setPath("");
     setPreparing(false);
   };
-
-  useEffect(() => {
-    if (!providerId && providerCapabilities[0]) {
-      setProviderId(providerCapabilities[0].id);
-    }
-  }, [providerCapabilities, providerId]);
 
   /**
    * Accept a dropped selection.
@@ -462,23 +451,8 @@ export function CreatePartyView({
 
             {selected === "stream" && (
               <div className="streaming-setup-stack">
-                {!manualProvider && <StreamingPartySetup
-                  capabilities={providerCapabilities} resume={providerResume} onOpenProvider={onOpenProvider}
-                  onCreateParty={onCreateParty} creating={isCreating}
-                />}
-                {!providerResume && <CinemaButton size="settings" variant="ghost" disabled={isCreating}
-                  onClick={() => { setManualProvider((shown) => !shown); }}>
-                  {manualProvider ? "Back to movie search" : "Use a provider tab or direct video link"}
-                </CinemaButton>}
-                {manualProvider && <ProviderContentChooser
-                  key={providerId}
-                  capabilities={providerCapabilities}
-                  providerId={providerId}
-                  onProviderChange={setProviderId}
-                  onOpenProvider={onOpenProvider}
-                  onCreateParty={onCreateParty}
-                  isCreating={isCreating}
-                />}
+                <StreamingPartySetup capabilities={providerCapabilities} resume={providerResume}
+                  onCreateParty={onCreateParty} creating={isCreating} />
               </div>
             )}
 

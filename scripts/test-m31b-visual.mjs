@@ -140,7 +140,6 @@ async function matrix(chromePath, destination) {
     // M32B: the real Streaming view with scoped metadata and IPC fixtures.
     // Its runtime handoff and exact-room identity are exercised by Rust.
     await navigate("M32B discovery", "provider-content.html?discovery=1", "#stream-search");
-    const button = (word) => js("Boolean(Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === " + JSON.stringify(word) + "))");
     const clickText = (word) => js("Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === " + JSON.stringify(word) + ").click()");
     const textIn = (selector, word) => js("Boolean(document.querySelector(" + JSON.stringify(selector) + ")?.textContent.includes(" + JSON.stringify(word) + "))");
     const search = (word) => js(`(() => {
@@ -167,30 +166,31 @@ async function matrix(chromePath, destination) {
     for (const kind of ["Subscription", "Free", "Rental", "Purchase"]) {
       assert(await textIn("[aria-label='Where to watch']", kind), kind);
     }
-    assert.equal(await js(`Array.from(document.querySelectorAll("[aria-label='Where to watch'] button")).some(b => b.textContent.includes('Amazon Video'))`), false);
-    await js(`Array.from(document.querySelectorAll("[aria-label='Where to watch'] button")).find(b => b.textContent.includes('YouTube')).click()`);
-    await clickText("Open YouTube");
-    await wait(() => textIn("aside", "Opened youtube search for Fixture Cinema"), "explicit provider search handoff");
-    await wait(() => textIn(".streaming-setup", "Fixture video 2"), "detected tab title");
-    const readyToCreate = () => js("Array.from(document.querySelectorAll('.streaming-setup button')).find(b => b.textContent.trim() === 'Create party')?.disabled === false");
-    assert.equal(await readyToCreate(), false, "must wait for real confirmation");
-    await clickText("Confirm this title");
-    await wait(readyToCreate, "selection confirmed and observed paused");
-    await clickText("Close selected tab");
-    await wait(async () => !await readyToCreate(), "closed tab removes create readiness");
-    await clickText("Open browser again");
-    await wait(() => textIn(".streaming-setup", "Fixture video 2"), "reopened fixture title");
-    await clickText("Confirm this title");
-    await wait(readyToCreate, "fresh confirmation after reopen");
-    await clickText("Create party");
-    await wait(() => textIn("aside", "Creating provider"), "canonical provider identity sent to creation");
+    const pickOffer = (name) => js(`Array.from(document.querySelectorAll("[aria-label='Where to watch'] button")).find(b => b.textContent.includes(${JSON.stringify(name)})).click()`);
+    await pickOffer("Amazon Prime Video");
+    assert(await textIn("[aria-label='External streaming']", "plays in your browser, not in Cinema"));
+    assert.equal(await js("document.body.dataset.explicitProvider ?? null"), null, "selection must not open a browser");
+    await clickText("Open official site");
+    await wait(() => js("document.body.dataset.explicitProvider === 'prime'"), "provider handoff needs a distinct click");
+    await clickText("Start manual website room");
+    await wait(() => textIn("aside", "Creating manualWebsite"), "external provider uses a social-only manual room");
     await clickText("Finish creation");
-    await wait(() => textIn("aside", "Created provider; checks while creating: 0"), "provider creation not interrupted by polling");
-    await clickText("Use a provider tab or direct video link");
-    await wait(() => textIn(".provider-chooser", "Select content from your provider tabs"), "manual fallback remains available");
-    assert(await button("Back to movie search"));
+    await wait(() => textIn("aside", "Created manualWebsite"), "manual room completed");
+    await pickOffer("YouTube");
+    assert(await textIn("[aria-label='Public YouTube video']", "Only eligible embeds play"));
+    assert.equal(await js("Array.from(document.querySelectorAll('.streaming-setup button')).find(b => b.textContent.trim() === 'Check in room')?.disabled"), true);
+    await js(`(() => {
+      const input = document.querySelector('[aria-label="Public YouTube video"] input');
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'https://www.youtube.com/watch?v=abcdefghijk');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await clickText("Check in room");
+    await wait(() => textIn("aside", "Creating youtube"), "exact user-selected public link reaches native creation without browser");
+    await clickText("Finish creation");
+    await wait(() => textIn("aside", "Created youtube"), "YouTube linked room completed");
+    assert(!await js("Boolean(document.body.dataset.legacyProviderCalled)"));
     await js("localStorage.removeItem('mp_tmdb_token')");
-    console.log("M32B isolated discovery fixture: ambiguity, region, offers, handoff, confirmation, tab closure and fallback passed");
+    console.log("P3 isolated discovery fixture: ambiguity, region, offers, explicit browser/manual room and public YouTube handoff passed");
 
     // M33B: shipped remote assets + synthetic API, and the actual Cinema view
     // with synthetic mode acknowledgements. No person, account or device IO.

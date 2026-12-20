@@ -368,7 +368,7 @@ export function LobbyView({
             </div>
           ) : null}
 
-          {!manual && <div className="lobby-ready-actions">
+          {!manual && !snapshot.youtube?.previewVideoId && <div className="lobby-ready-actions">
             <StatusIndicator
               state={everyoneReady ? "ready" : "waiting"}
               label={everyoneReady ? "Everyone ready" : "Waiting for everyone"}

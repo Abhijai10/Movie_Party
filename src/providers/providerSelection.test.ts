@@ -17,6 +17,7 @@ const netflix: ProviderCapability = {
   displayName: "Netflix",
   supportLevel: "SUPPORTED",
   titleResolution: "PROVIDER_SEARCH",
+  playbackMethod: "EXTERNAL_ONLY",
   syncAvailable: true,
   sharedAvailable: false,
   sharedReason:
@@ -30,6 +31,7 @@ const youtube: ProviderCapability = {
   displayName: "YouTube",
   supportLevel: "SUPPORTED",
   titleResolution: "DIRECT_URL",
+  playbackMethod: "YOUTUBE_EMBED",
   syncAvailable: true,
   sharedAvailable: false,
   sharedReason:

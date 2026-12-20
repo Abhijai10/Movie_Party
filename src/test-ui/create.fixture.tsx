@@ -36,7 +36,6 @@ function Fixture() {
           setNote(`create:${request.source}`);
           return Promise.resolve(true);
         }}
-        onOpenProvider={() => Promise.resolve(false)}
       />
       <output data-testid="fixture-note" className="sr-only">
         {note}
