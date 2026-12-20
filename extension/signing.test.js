@@ -21,7 +21,7 @@ const signedFields = () =>
   Object.fromEntries(SIGNED_FIELDS.map((name) => [name, vector.request[name]]));
 
 describe("the shared companion signing vector", () => {
-  it("is a version-3 request with a base64url key atob cannot read", () => {
+  it("is a version-4 request with a base64url key atob cannot read", () => {
     expect(vector.request.version).toBe(PROTOCOL_VERSION);
     expect(vector.secret_base64url).toMatch(/^[A-Za-z0-9_-]{43}$/);
     // The property that made pairing fail: base64url characters the standard
@@ -48,6 +48,8 @@ describe("the shared companion signing vector", () => {
       "pictureInPicture",
       "appliedCommand",
       "commandError",
+      "documentId",
+      "answeredCommand",
     ]);
     expect(canonicalPayload(signedFields())).toBe(vector.canonical_payload);
   });
@@ -83,6 +85,8 @@ describe("the shared companion signing vector", () => {
       ["readyState", 3],
       ["appliedCommand", 4],
       ["commandError", "Unsupported"],
+      ["documentId", "fixture-document-2"],
+      ["answeredCommand", 9],
     ]) {
       const mutated = await deriveToken(
         secret,

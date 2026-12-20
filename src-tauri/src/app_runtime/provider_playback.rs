@@ -462,7 +462,7 @@ impl AppRuntime {
         let Some(action) = Action::from_commit(kind) else {
             return;
         };
-        let (selection, id, generation, chrome_generation, deadline) = {
+        let (selection, id, generation, chrome_generation, deadline, companion) = {
             let state = self.lock();
             let Some(selection) = Self::selected_provider(&state) else {
                 return;
@@ -485,6 +485,13 @@ impl AppRuntime {
                         },
                     )
                 }),
+                state.provider_companion_route.map(|_| {
+                    state
+                        .provider_chooser
+                        .selected
+                        .as_ref()
+                        .map(|tab| tab.selection_key())
+                }),
             )
         };
         if self.lock().youtube.enabled {
@@ -503,6 +510,110 @@ impl AppRuntime {
             } else {
                 self.queue_youtube_command(action, target, Some(id));
             }
+            return;
+        }
+        if let Some(document_key) = companion {
+            let current = self.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let before = current
+                    .lock()
+                    .provider_chooser
+                    .selected
+                    .as_ref()
+                    .and_then(|tab| tab.player.clone());
+                let cutoff =
+                    deadline.and_then(|instant| instant.checked_add(Duration::from_millis(500)));
+                let mut position = target;
+                let mut outcome = Outcome::Rejected;
+                if action == Action::Play && !play_deadline_valid(deadline, Instant::now()) {
+                    outcome = Outcome::TimedOut;
+                } else if let Some(receipt) = document_key.as_deref().and_then(|key| {
+                    current
+                        .dispatch_companion_playback(
+                            action,
+                            target,
+                            generation,
+                            if action == Action::Play { cutoff } else { None },
+                            Some((id.as_str(), key)),
+                        )
+                        .ok()
+                }) {
+                    let started = Instant::now();
+                    let mut acknowledged = false;
+                    while started.elapsed() < Duration::from_secs(9) {
+                        let (still_current, observed, gesture) = {
+                            let state = current.lock();
+                            (
+                                state.session_generation == generation
+                                    && state.provider_chooser.selected.as_ref().is_some_and(
+                                        |tab| {
+                                            document_key.as_deref()
+                                                == Some(tab.selection_key().as_str())
+                                        },
+                                    )
+                                    && Self::selected_provider(&state).as_ref() == Some(&selection)
+                                    && state.last_committed_operation_id.as_deref()
+                                        == Some(id.as_str()),
+                                state
+                                    .provider_chooser
+                                    .selected
+                                    .as_ref()
+                                    .and_then(|tab| tab.player.clone()),
+                                state.companion.last_command_error.as_deref() == Some("Blocked"),
+                            )
+                        };
+                        if !still_current {
+                            return;
+                        }
+                        if !acknowledged {
+                            match current.companion_operation_outcome(receipt) {
+                                Some(crate::playback::contract::CommandOutcome::Applied) => {
+                                    acknowledged = true
+                                }
+                                Some(crate::playback::contract::CommandOutcome::TimedOut) => {
+                                    outcome = Outcome::TimedOut;
+                                    break;
+                                }
+                                Some(_) => {
+                                    outcome = if gesture {
+                                        Outcome::GestureRequired
+                                    } else {
+                                        Outcome::Rejected
+                                    };
+                                    break;
+                                }
+                                None => {}
+                            }
+                        }
+                        if acknowledged
+                            && observed.as_ref().is_some_and(|player| {
+                                player.verifies(action, target)
+                                    && (action != Action::Play
+                                        || before.as_ref().is_some_and(|old| {
+                                            player.position_ms > old.position_ms
+                                        }))
+                            })
+                        {
+                            position = observed.map_or(target, |player| player.position_ms);
+                            outcome = Outcome::Applied;
+                            break;
+                        }
+                        outcome = Outcome::TimedOut;
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+                let _ = current.complete_provider_report(
+                    &selection,
+                    generation,
+                    Report {
+                        context: selection.context(),
+                        operation_id: id,
+                        action,
+                        outcome,
+                        position_ms: position,
+                    },
+                );
+            });
             return;
         }
         let runtime = self.clone();
@@ -610,11 +721,13 @@ impl AppRuntime {
         // M3B: the provider/YouTube report is also the authoritative answer of
         // the canonical command the playback session issued, so it settles that
         // command in the same state model.
-        state.playback.finish_next(match outcome {
-            Outcome::Applied => crate::playback::contract::CommandOutcome::Applied,
-            Outcome::TimedOut => crate::playback::contract::CommandOutcome::TimedOut,
-            _ => crate::playback::contract::CommandOutcome::Rejected,
-        });
+        if state.provider_companion_route.is_none() {
+            state.playback.finish_next(match outcome {
+                Outcome::Applied => crate::playback::contract::CommandOutcome::Applied,
+                Outcome::TimedOut => crate::playback::contract::CommandOutcome::TimedOut,
+                _ => crate::playback::contract::CommandOutcome::Rejected,
+            });
+        }
         crate::providers::playback::diagnostic(report.action, outcome, selection.content_revision);
         if Self::is_host_role(&state) {
             let solo = state
@@ -806,7 +919,10 @@ impl AppRuntime {
 
     pub fn focus_provider_playback(&self) -> Result<AppSnapshot, String> {
         if !self.lock().provider_gesture_required {
-            return Err("Playback does not currently require a Chrome gesture.".into());
+            return Err("Playback does not currently require a browser gesture.".into());
+        }
+        if self.lock().provider_companion_route.is_some() {
+            return Err("Switch to your selected browser tab and click its player once, then return and retry Ready.".into());
         }
         let (session, generation) = {
             let mut state = self.lock();

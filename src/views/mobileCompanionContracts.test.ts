@@ -105,8 +105,8 @@ describe("Settings › Mobile companion", () => {
   it("is mounted next to the existing-browser companion in Settings", () => {
     const settingsView = readFileSync("src/views/SettingsView.tsx", "utf8");
     expect(settingsView).toContain("<MobileCompanionSettings />");
-    expect(settingsView).toContain("<CompanionSettings />");
-    expect(settingsView.indexOf("<CompanionSettings />")).toBeLessThan(
+    expect(settingsView).toContain("<CompanionSettings preferences=");
+    expect(settingsView.indexOf("<CompanionSettings preferences=")).toBeLessThan(
       settingsView.indexOf("<MobileCompanionSettings />"),
     );
   });

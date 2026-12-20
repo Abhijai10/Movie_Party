@@ -1,3 +1,4 @@
+pub mod browser_preferences;
 pub mod companion;
 pub mod continue_watching;
 pub mod friendship;
@@ -763,6 +764,7 @@ struct RuntimeInner {
     /// Count of preload executions (tests + diagnostics).
     preload_executions: std::sync::atomic::AtomicU64,
     room_browser_launcher: RwLock<Option<Arc<provider_room::RoomBrowserLauncher>>>,
+    browser_preferences: Mutex<browser_preferences::BrowserPreferenceStore>,
     /// The link this device last handed out. A screen that mounts again shows the
     /// same invitation instead of minting a replacement the user never asked for;
     /// storage decides whether it is still live.
@@ -867,6 +869,8 @@ struct AppRuntimeState {
     /// M6A: the generic page's media elements and the one this room drives.
     generic_media: crate::providers::generic::GenericRoomMedia,
     provider_chooser: crate::providers::content::ChooserSnapshot,
+    /// Set only by an explicit local chooser setup, or a guest's local route.
+    provider_companion_route: Option<browser_preferences::BrowserChoice>,
     provider_room: Arc<Mutex<crate::providers::selection::ProviderRoomAuthority>>,
     guest_provider: crate::providers::selection::GuestSelection,
     youtube: youtube::YoutubeState,
@@ -1455,6 +1459,9 @@ impl AppRuntime {
             mobile_commit_gate: Arc::new(Mutex::new(())),
             inner: Arc::new(RuntimeInner {
                 room_browser_launcher: RwLock::new(None),
+                browser_preferences: Mutex::new(
+                    browser_preferences::BrowserPreferenceStore::default(),
+                ),
                 issued_invite: Mutex::new(None),
                 rendition_commit_gate: tokio::sync::Mutex::new(()),
                 state: Mutex::new(AppRuntimeState {
@@ -1545,6 +1552,7 @@ impl AppRuntime {
                     // speaker is unpleasant, and the setting is one toggle away.
                     call_ducking_enabled: true,
                     provider_chooser: crate::providers::content::ChooserSnapshot::default(),
+                    provider_companion_route: None,
                     provider_room: Arc::new(Mutex::new(
                         crate::providers::selection::ProviderRoomAuthority::default(),
                     )),
@@ -2494,6 +2502,7 @@ impl AppRuntime {
         drop(previous);
         self.spawn_chrome_crash_watcher();
         let mut state = self.lock();
+        state.provider_companion_route = None;
         state.provider.mode = "PROVIDER_SYNC".to_string();
         state.provider.provider_id = Some(provider_id);
         state.provider.url = Some(url);
@@ -2661,6 +2670,20 @@ impl AppRuntime {
     /// launching a new browser. Validates readiness before allowing the
     /// transition. The caller must have already created the room.
     pub fn attach_launched_provider(&self, provider_id: String, url: String) -> AppSnapshot {
+        {
+            let mut state = self.lock();
+            if let Some(choice) = state.provider_companion_route {
+                state.provider.mode = "PROVIDER_SYNC".into();
+                state.provider.provider_id = Some(provider_id);
+                state.provider.url = Some(url);
+                state.screen = "LOBBY".into();
+                state
+                    .playback
+                    .set_route_without_adapter(choice.companion_playback_route());
+                state.local_participant.media_ready = state.provider_chooser.content_ready;
+                return snapshot_from_state(&state);
+            }
+        }
         // (re)attach the watch worker for the reused session.
         self.spawn_provider_watch_worker();
         // Room creation aborts the crash watcher along with every other
@@ -8016,7 +8039,7 @@ impl AppRuntime {
         // provider id. A GENERIC_LINK room has no provider id and used to return
         // here, so its play/pause/seek were silently dropped; a generic target is
         // now a first-class route.
-        let target = {
+        let (target, generation, key) = {
             let state = self.lock();
             if !Self::provider_browser_is_media(&state) {
                 return;
@@ -8034,11 +8057,53 @@ impl AppRuntime {
             else {
                 return;
             };
-            Self::provider_commit_target(&state, action)
+            (
+                Self::provider_commit_target(&state, action),
+                state.session_generation,
+                state
+                    .provider_chooser
+                    .selected
+                    .as_ref()
+                    .map(|tab| tab.selection_key()),
+            )
         };
         let Some((route, target)) = target else {
             return;
         };
+
+        if let ProviderCommitTarget::Companion { tab_id, action } = &target {
+            if *tab_id == 0 {
+                return;
+            }
+            let action = match action {
+                crate::providers::sync::ProviderSyncAction::Play => {
+                    crate::providers::playback::Action::Play
+                }
+                crate::providers::sync::ProviderSyncAction::Pause => {
+                    crate::providers::playback::Action::Pause
+                }
+                crate::providers::sync::ProviderSyncAction::Seek { .. } => {
+                    crate::providers::playback::Action::Seek
+                }
+                crate::providers::sync::ProviderSyncAction::SetPlaybackRate { .. } => return,
+            };
+            if self
+                .dispatch_companion_playback(
+                    action,
+                    target_ms,
+                    generation,
+                    None,
+                    key.as_deref().map(|key| ("", key)),
+                )
+                .is_err()
+            {
+                Self::record_provider_command_failure(
+                    &self.inner,
+                    crate::providers::sync::ProviderRuntimeError::PlayerCommandRejected,
+                );
+            }
+            return;
+        }
         let command = target.playback_command();
         let sink_inner = self.inner.clone();
         let sink_target = target.clone();
@@ -8046,51 +8111,8 @@ impl AppRuntime {
         let issued = {
             let mut state = self.lock();
             state.playback.install_remote(route, move |envelope| {
-                match &sink_target {
-                    // The extension collects the command on its next report and
-                    // acks the id. Nothing is spawned and nothing is claimed
-                    // delivered until that ack arrives.
-                    ProviderCommitTarget::Companion { tab_id, action } => {
-                        use crate::playback::contract::CommandOutcome;
-                        let (action, position_ms) = match action {
-                            crate::providers::sync::ProviderSyncAction::Play => ("play", None),
-                            crate::providers::sync::ProviderSyncAction::Pause => ("pause", None),
-                            crate::providers::sync::ProviderSyncAction::Seek { seconds } => (
-                                "seek",
-                                Some((seconds.max(0.0) * 1_000.0).round() as u64),
-                            ),
-                            // A companion page cannot be asked for a rate: HTML5
-                            // media would take it, but no provider player is
-                            // verified, so the contract says so instead of guessing.
-                            crate::providers::sync::ProviderSyncAction::SetPlaybackRate { .. } => {
-                                return CommandOutcome::Unsupported;
-                            }
-                        };
-                        let runtime = AppRuntime {
-                            inner: sink_inner.clone(),
-                            mobile_commit_gate: Arc::new(Mutex::new(())),
-                        };
-                        match runtime.companion_queue_command(
-                            envelope.id,
-                            *tab_id,
-                            action,
-                            position_ms,
-                        ) {
-                            Ok(_) => CommandOutcome::Accepted,
-                            Err(_) => {
-                                Self::record_provider_command_failure(
-                                    &sink_inner,
-                                    crate::providers::sync::ProviderRuntimeError::PlayerCommandRejected,
-                                );
-                                CommandOutcome::Rejected
-                            }
-                        }
-                    }
-                    _ => {
-                        Self::spawn_provider_action(sink_inner.clone(), sink_target.clone(), envelope.id);
-                        crate::playback::contract::CommandOutcome::Accepted
-                    }
-                }
+                Self::spawn_provider_action(sink_inner.clone(), sink_target.clone(), envelope.id);
+                crate::playback::contract::CommandOutcome::Accepted
             });
             state.playback.dispatch(command)
         };
@@ -11637,6 +11659,10 @@ impl DeferredTeardown {
     /// defect. Passing `true` keeps the browser alive across room creation.
     fn take(state: &mut AppRuntimeState, keep_chrome: bool) -> Self {
         state.player_tracks = None;
+        if !keep_chrome {
+            state.provider_companion_route = None;
+            state.provider_chooser = crate::providers::content::ChooserSnapshot::default();
+        }
         Self {
             chrome_session: if keep_chrome {
                 None
@@ -12142,7 +12168,7 @@ mod tests {
     /// MP-049 regression counter: how many reconnect workers actually started.
     pub(super) static RECONNECT_WORKERS_SPAWNED: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
-    fn loopback_env_lock() -> &'static tokio::sync::Mutex<()> {
+    pub(super) fn loopback_env_lock() -> &'static tokio::sync::Mutex<()> {
         LOOPBACK_ENV_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
     }
 

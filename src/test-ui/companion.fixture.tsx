@@ -8,6 +8,7 @@
 import { createRoot } from "react-dom/client";
 import { MotionProvider } from "../components/mp/MotionProvider";
 import { mockIPC } from "@tauri-apps/api/mocks";
+import { DEFAULT_BROWSER } from "../backend/browserPreferences";
 import { CompanionSettings } from "../views/CompanionSettings";
 import type { CompanionStatus } from "../backend/appRuntime";
 import "../styles.css";
@@ -34,7 +35,7 @@ mockIPC((command) => {
   if (command === "companion_start") return paired;
   if (command === "companion_stop") return { ...paired, listening: false };
   if (command === "companion_unlink") return { ...paired, paired: false, browser: null };
-  if (command === "companion_install_host") {
+  if (command === "companion_install_chosen_host") {
     return "/Users/someone/Library/Application Support/Google/Chrome/NativeMessagingHosts/desktop.movieparty.companion.json";
   }
   if (command === "companion_remove_host") return null;
@@ -47,7 +48,8 @@ createRoot(rootElement).render(
   <MotionProvider>
     <main style={{ padding: "24px", maxWidth: "720px" }}>
       <h1>Companion</h1>
-      <CompanionSettings />
+      <CompanionSettings preferences={{ ...DEFAULT_BROWSER, preferred: "safari" }} availability={[]}
+        onPreferences={() => {}} saving={false} />
     </main>
   </MotionProvider>,
 );

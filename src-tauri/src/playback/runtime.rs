@@ -69,6 +69,7 @@ pub enum PlaybackRoute {
     ManagedChromium,
     GenericWeb,
     Companion,
+    SafariCompanion,
 }
 
 impl PlaybackRoute {
@@ -79,6 +80,7 @@ impl PlaybackRoute {
             Self::ManagedChromium => AdapterKind::ManagedChromium,
             Self::GenericWeb => AdapterKind::GenericWeb,
             Self::Companion => AdapterKind::CompanionBrowser,
+            Self::SafariCompanion => AdapterKind::SafariCompanion,
         }
     }
 
@@ -399,7 +401,7 @@ impl RoomPlayback {
                 Some(PlaybackRoute::YoutubeEmbed) => "youtube",
                 Some(PlaybackRoute::ManagedChromium) => "provider",
                 Some(PlaybackRoute::GenericWeb) => "generic",
-                Some(PlaybackRoute::Companion) => "companion",
+                Some(PlaybackRoute::Companion | PlaybackRoute::SafariCompanion) => "companion",
                 None => return,
             };
             let media = MediaId::new(format!("room:{route}"));

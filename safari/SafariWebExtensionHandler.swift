@@ -34,13 +34,14 @@ func loopbackPort() -> UInt16? {
           let port = document["port"] as? Int,
           port > 0, port <= UInt16.max,
           let protocolVersion = document["protocol"] as? Int,
-          protocolVersion == 2 else { return nil }
+          protocolVersion == 4 else { return nil }
     return UInt16(port)
 }
 
 /// One round-trip against Movie Party's loopback listener, in the wire format
 /// `companion::encode_frame` writes: a little-endian u32 length, then JSON.
 func relay(_ payload: Data) throws -> Data {
+    guard !payload.isEmpty, payload.count <= 32 * 1024 else { throw BridgeError.refused }
     guard let port = loopbackPort() else {
         throw BridgeError.notListening
     }
@@ -50,7 +51,7 @@ func relay(_ payload: Data) throws -> Data {
     try stream.connect(host: "127.0.0.1", port: Int(port))
     try stream.send(head)
     try stream.send(payload)
-    let reply = try stream.receiveFramed(maximum: 1 << 20)
+    let reply = try stream.receiveFramed(maximum: 32 * 1024)
     try stream.close()
     return reply
 }
@@ -101,7 +102,7 @@ final class TCPConnection {
     /// reader so a runaway peer cannot balloon memory.
     func receiveFramed(maximum: Int) throws -> Data {
         let header = try read(exactly: 4)
-        let length = Int(header.withUnsafeBytes { $0.load(as: UInt32.self).littleEndian })
+        let length = Int(header.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).littleEndian })
         guard length > 0, length <= maximum else { throw BridgeError.refused }
         return try read(exactly: length)
     }
@@ -134,8 +135,8 @@ final class TCPConnection {
 /// The entry point Safari calls. One message in, one reply out, no state kept
 /// between calls: pairing, sequences and the session key all live in the
 /// extension's own storage, exactly as under Chrome.
-final class SafariWebExtensionHandler: SFSafariExtensionHandler {
-    override func beginRequest(with context: NSExtensionContext) {
+final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
+    func beginRequest(with context: NSExtensionContext) {
         let item = context.inputItems.first as? NSExtensionItem
         let message = item?.userInfo?[SFExtensionMessageKey] as? [String: Any]
         let reply: [String: Any]

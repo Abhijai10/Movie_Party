@@ -88,6 +88,9 @@ pub fn run() {
             // scheduler worker.
             let runtime = app.state::<app_runtime::AppRuntime>();
             runtime.init_db();
+            if let Ok(directory) = app.path().app_local_data_dir() {
+                runtime.load_browser_preferences(directory.join("browser-preferences.json"));
+            }
             let provider_app = app.handle().clone();
             runtime.set_room_browser_launcher(std::sync::Arc::new(move |provider, url| {
                 let operations = provider_app.state::<ChromeOperations>();
@@ -226,12 +229,15 @@ pub fn run() {
             youtube_attach,
             youtube_detach,
             youtube_event,
+            browser_preferences,
+            save_browser_preferences,
+            browser_availability,
             companion_status,
             companion_start,
             companion_stop,
             companion_new_code,
             companion_unlink,
-            companion_install_host,
+            companion_install_chosen_host,
             companion_remove_host,
             mobile_start,
             mobile_status,
@@ -916,6 +922,11 @@ fn launch_provider(
     // direct IPC callers with a valid key but a different or unsafe URL.
     let url = runtime.confirmed_provider_url(&provider_id, key, &url)?;
 
+    if runtime.existing_provider_route(&provider_id).is_some() {
+        runtime.validate_provider_ready_for_room()?;
+        return Ok(runtime.attach_launched_provider(provider_id, url));
+    }
+
     // Reuse an existing managed session for the same provider when the
     // browser is already open and ready; otherwise launch a fresh one.
     if runtime.session_matches_provider(&provider_id) {
@@ -1026,6 +1037,16 @@ fn open_provider_browser(
         .ok_or_else(|| "MP-PROVIDER-002 unsupported provider".to_string())?;
     let url = provider_home_url(provider).to_string();
 
+    let choice = if provider_id == "youtube" {
+        // YouTube's official player route remains the supported path.
+        app_runtime::browser_preferences::BrowserChoice::Managed
+    } else {
+        runtime.browser_preferences().choice(&provider_id)
+    };
+    if choice.existing() {
+        return runtime.begin_existing_provider(provider_id, choice, &url);
+    }
+
     // Reuse the existing session when the browser is already running for this
     // provider; never spawn a duplicate browser process for the same session.
     if runtime.session_matches_provider(&provider_id) {
@@ -1050,6 +1071,10 @@ fn check_provider_status(
     provider_id: String,
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
 ) -> Result<app_runtime::AppSnapshot, String> {
+    if runtime.existing_provider_route(&provider_id).is_some() {
+        runtime.refresh_provider_content(&provider_id)?;
+        return Ok(runtime.snapshot());
+    }
     if !runtime.session_matches_provider(&provider_id) {
         return Ok(runtime
             .update_provider_readiness(crate::providers::sync::ProviderReadiness::NotStarted));
@@ -1396,6 +1421,26 @@ fn tailscale_open_console(
     open_external_url(url)
 }
 
+#[tauri::command]
+fn browser_preferences(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> app_runtime::browser_preferences::BrowserPreferences {
+    runtime.browser_preferences()
+}
+
+#[tauri::command]
+fn save_browser_preferences(
+    settings: app_runtime::browser_preferences::BrowserPreferences,
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> Result<app_runtime::browser_preferences::BrowserPreferences, String> {
+    runtime.save_browser_preferences(settings)
+}
+
+#[tauri::command]
+fn browser_availability() -> Vec<app_runtime::browser_preferences::BrowserAvailability> {
+    app_runtime::browser_preferences::browser_availability()
+}
+
 /// The opt-in existing-browser companion. Starting it writes the loopback
 /// endpoint the native host reads, and nothing at all is installed here.
 #[tauri::command]
@@ -1457,8 +1502,11 @@ fn companion_unlink(
 }
 
 #[tauri::command]
-fn companion_install_host(extension_id: String) -> Result<String, String> {
-    app_runtime::AppRuntime::companion_install_host(&extension_id)
+fn companion_install_chosen_host(
+    browser: app_runtime::browser_preferences::BrowserChoice,
+    extension_id: String,
+) -> Result<String, String> {
+    app_runtime::AppRuntime::companion_install_chosen_host(browser, &extension_id)
 }
 
 /// M14: the opt-in phone remote. It serves one page on this machine's Tailscale
@@ -1555,6 +1603,9 @@ async fn focus_provider_playback(
 fn retry_room_provider(
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
 ) -> Result<app_runtime::AppSnapshot, String> {
+    if let Some((browser, provider, url)) = runtime.existing_guest_destination() {
+        app_runtime::browser_preferences::open_provider_destination(browser, &provider, &url)?;
+    }
     runtime.retry_room_provider()
 }
 

@@ -10,9 +10,9 @@
 	    loopback listener. There is no network.server: the containing app
 	    never listens, so nothing on the network can dial it.
 	  - home-relative read-only exception for exactly the desktop app's local
-	    data directory: SafariWebExtensionHandler reads the loopback
+	    endpoint file: SafariWebExtensionHandler reads the loopback
 	    companion-endpoint.json written there. Nothing else under the home
-	    directory is readable, and no writes are allowed.
+	    directory is granted by this exception, and no writes are allowed.
 	  No user-selected files, no Apple Events, no camera/microphone. The
 	  extension's own access is bounded by its manifest (activeTab + provider
 	  hosts), not by this file.
@@ -23,7 +23,7 @@
 	<true/>
 	<key>com.apple.security.temporary-exception.files.home-relative-path.read-only</key>
 	<array>
-		<string>/Library/Application Support/app.movieparty.desktop/</string>
+		<string>/Library/Application Support/app.movieparty.desktop/companion-endpoint.json</string>
 	</array>
 </dict>
 </plist>

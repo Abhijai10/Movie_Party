@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppearanceChoice } from "../components/ThemeControl";
+import { BROWSER_CHOICES, DEFAULT_BROWSER, browserChoice, browserLabel, listBrowserAvailability,
+  readBrowserPreferences, saveBrowserPreferences, type BrowserAvailability, type BrowserChoice,
+  type BrowserPreferences } from "../backend/browserPreferences";
 import { ProviderSessionReset } from "./ProviderSessionReset";
 import { m } from "framer-motion";
 import { ArrowLeft, Download, RotateCcw } from "lucide-react";
@@ -20,9 +23,6 @@ import { StatusIndicator } from "../components/mp/StatusIndicator";
 import {
   checkProviderStatus,
   commandErrorMessage,
-  listProviderDiagnostics,
-  runProviderSharedDiagnostic,
-  type StoredProviderDiagnostic,
   getAppMetadataInfo,
   getProviderCapabilities,
   getTailscaleReadiness,
@@ -123,6 +123,34 @@ function formatBytes(bytes: number): string {
 
 export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps) {
   const [section, setSection] = useState<SettingsSection>("general");
+  const [preferences, setPreferences] = useState(DEFAULT_BROWSER);
+  const [browserAvailability, setBrowserAvailability] = useState<BrowserAvailability[]>([]);
+  const [browserSaving, setBrowserSaving] = useState(false);
+  const [browserNotice, setBrowserNotice] = useState<string | null>(null);
+  useEffect(() => {
+    let active = true;
+    void Promise.all([readBrowserPreferences(), listBrowserAvailability()])
+      .then(([prefs, availability]) => {
+        if (active) {
+          setPreferences(prefs);
+          setBrowserAvailability(availability);
+        }
+      })
+      .catch(() => { if (active) setBrowserNotice("Could not read your browser settings."); });
+    return () => { active = false; };
+  }, []);
+  const savePreferences = async (settings: BrowserPreferences) => {
+    setBrowserNotice(null);
+    setBrowserSaving(true);
+    try {
+      setPreferences(await saveBrowserPreferences(settings));
+      setBrowserNotice("Browser preferences saved.");
+    } catch (error) {
+      setBrowserNotice(commandErrorMessage(error, "Could not save those browser preferences."));
+    } finally {
+      setBrowserSaving(false);
+    }
+  };
 
   // M8A: call device pickers. Choices are a local preference (two devices in a
   // room have different hardware), announced so the live call swaps the device
@@ -219,7 +247,7 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
         ...previous,
         [id]:
           providerSessionErrorMessage(error) ??
-          "Could not check this provider. Open its Movie Party browser and retry.",
+          "Could not check this provider. Open it in your chosen browser and retry.",
       }));
     } finally {
       setProviderBusy(null);
@@ -242,50 +270,7 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
     tmdbStatus.lastAttemptAtMs === tmdbStatus.lastSuccessAtMs;
   const [tmdbDialogOpen, setTmdbDialogOpen] = useState(false);
   const [tmdbDraft, setTmdbDraft] = useState("");
-  // Provider Shared diagnostic records + run state.
-  const [diagnostics, setDiagnostics] = useState<Record<string, StoredProviderDiagnostic>>({});
-  const [diagnosticRunning, setDiagnosticRunning] = useState<string | null>(null);
-  const [diagnosticMessage, setDiagnosticMessage] = useState<string | null>(null);
   const exportTimer = useRef<number | undefined>(undefined);
-
-  const refreshDiagnostics = useCallback(() => {
-    void listProviderDiagnostics().then((records) => {
-      const map: Record<string, StoredProviderDiagnostic> = {};
-      for (const record of records) {
-        map[record.providerId] = record;
-      }
-      setDiagnostics(map);
-    });
-  }, []);
-
-  useEffect(() => {
-    refreshDiagnostics();
-  }, [refreshDiagnostics]);
-
-  const runDiagnostic = (providerId: string) => {
-    if (diagnosticRunning != null) {
-      return;
-    }
-    setDiagnosticRunning(providerId);
-    setDiagnosticMessage(null);
-    void runProviderSharedDiagnostic(providerId).then((record) => {
-      setDiagnosticRunning(null);
-      if (record == null) {
-        // The wrapper logs the raw error; surface the honest reason the
-        // run could not classify (§29 — never a silent failure).
-        setDiagnosticMessage(
-          "The diagnostic could not run — see the reason in the app log (ffmpeg missing or capture permission denied are the common causes).",
-        );
-        return;
-      }
-      setDiagnostics((current) => ({ ...current, [record.providerId]: record }));
-      setDiagnosticMessage(
-        record.sharedAvailable
-          ? `Shared Mode verified for ${record.displayName} on this device.`
-          : record.sharedReason,
-      );
-    });
-  };
 
   const saveTmdbToken = () => {
     setTmdbToken(window.localStorage, tmdbDraft);
@@ -708,129 +693,85 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
 
           {section === "providers" ? (
             <div data-testid="settings-providers" className="space-y-4">
+              <p className="mp-text-secondary text-sm">Sign in on the provider’s site. Movie Party does not store your sign-in. Existing-browser setup is not proof that a title will play. Protected capture is unsupported.</p>
               {capabilities.map((capability) => {
-                const providerSnapshot =
-                  snapshot.provider.providerId === capability.id ? snapshot.provider : null;
+                const id = capability.id;
+                const choice = browserChoice(preferences, id);
+                const confirmed = preferences.confirmedSetup[id] === choice;
+                const live = snapshot.provider.providerId === id ? snapshot.provider.readiness : null;
+                const label = preferences.connectionLabels[choice];
+                const setup = live === "LOGIN_REQUIRED" ? "Sign-in may be required"
+                  : live === "UNAVAILABLE" ? "Title unavailable on this account or region"
+                  : confirmed ? "Sign-in confirmed by you" : "Sign-in not confirmed";
                 return (
-                  <article
-                    key={capability.id}
-                    className="settings-provider-card rounded-xl border mp-border-rule mp-bg-wash"
-                    data-testid={`provider-card-${capability.id}`}
-                  >
+                  <article key={id} className="settings-provider-card rounded-xl border mp-border-rule mp-bg-wash"
+                    data-testid={'provider-card-' + id}>
                     <header className="flex items-center justify-between">
                       <h3 className="text-base mp-text-fg">{capability.displayName}</h3>
-                      <span
-                        className={`text-[11px] tracking-[0.14em] uppercase px-2.5 py-1 rounded-full border ${
-                          capability.supportLevel === "SUPPORTED"
-                            ? "mp-border-success mp-text-success"
-                            : "mp-border-warning mp-text-warning"
-                        }`}
-                      >
-                        {capability.supportLevel === "SUPPORTED"
-                          ? "Supported"
-                          : capability.supportLevel === "PARTIAL"
-                            ? "Partial"
-                            : "Unavailable"}
-                      </span>
+                      <span className="mp-text-secondary text-xs">{id === "youtube" ? "Official player" : setup}</span>
                     </header>
-                    <dl className="mt-3 text-sm mp-text-secondary space-y-1.5">
-                      <div className="flex gap-3">
-                        <dt className="w-24 shrink-0 mp-text-muted">Session</dt>
-                        <dd>
-                          {providerSnapshot
-                            ? providerSnapshot.readiness === "PLAYBACK_READY"
-                              ? "Signed in"
-                              : providerSnapshot.readiness === "LOGIN_REQUIRED"
-                                ? "Login required"
-                                : "Unknown"
-                            : "Unknown"}
-                        </dd>
-                      </div>
-                      <div className="flex gap-3">
-                        <dt className="w-24 shrink-0 mp-text-muted">Shared Mode</dt>
-                        <dd data-testid={`shared-status-${capability.id}`}>
-                          {(() => {
-                            const record = diagnostics[capability.id];
-                            if (record == null) {
-                              return capability.sharedReason || "Experimental / Unsupported";
-                            }
-                            if (record.sharedAvailable) {
-                              return "Verified on this device (experimental)";
-                            }
-                            return record.sharedReason || "Unavailable on this device";
-                          })()}
-                        </dd>
-                      </div>
-                    </dl>
-                    {diagnosticMessage != null && (diagnosticRunning == null) ? (
-                      <div
-                        className="mt-3 rounded-lg border mp-border-rule mp-bg-wash px-3.5 py-2.5 text-xs mp-text-secondary"
-                        role="status"
-                        data-testid="shared-diagnostic-message"
-                      >
-                        {diagnosticMessage}
-                        {diagnosticMessage.includes("Sync Mode") ? (
-                          <span className="block mt-1.5 mp-text-muted">
-                            Provider Sync Mode is the supported path for this provider —
-                            both of you sign in on your own devices.
-                          </span>
-                        ) : null}
-                      </div>
-                    ) : null}
+                    {id !== "youtube" ? (
+                      <label className="mp-browser-choice text-sm">
+                        Browser {label ? '· ' + label : ""}
+                        <select className="mp-form-field" value={preferences.overrides[id] ?? ""}
+                          disabled={browserSaving} onChange={(event) => {
+                            const value = event.target.value;
+                            const overrides = value
+                              ? { ...preferences.overrides, [id]: value as BrowserChoice }
+                              : Object.fromEntries(Object.entries(preferences.overrides).filter(([key]) => key !== id));
+                            void savePreferences({ ...preferences, overrides });
+                          }}>
+                          <option value="">Use default: {browserLabel(preferences.preferred)}</option>
+                          {BROWSER_CHOICES.map(({ value, label }) => (
+                            <option key={value} value={value} disabled={browserAvailability.some((entry) => entry.choice === value && !entry.installed)}>
+                              {label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    ) : <p className="mp-text-secondary text-xs">Titles use the supported YouTube player when available.</p>}
                     <div className="mt-4 mp-equal-actions settings-provider-actions">
-                      <CinemaButton
-                        variant="neutral"
-                        size="settings"
-                        disabled={providerBusy != null}
-                        onClick={() => {
-                          void providerAction(capability.id, () => openProviderBrowser(capability.id));
-                        }}
-                      >
-                        Open Provider
+                      <CinemaButton variant="primary" size="settings" disabled={providerBusy != null}
+                        onClick={() => { void providerAction(id, () => openProviderBrowser(id)); }}>
+                        {confirmed ? "Open" : "Connect"}
                       </CinemaButton>
-                      <CinemaButton
-                        variant="neutral"
-                        size="settings"
-                        disabled={diagnosticRunning != null || providerBusy != null}
-                        onClick={() => {
-                          runDiagnostic(capability.id);
-                        }}
-                      >
-                        {diagnosticRunning === capability.id
-                          ? "Running diagnostic…"
-                          : "Run Shared Diagnostic"}
-                      </CinemaButton>
-                      <CinemaButton
-                        variant="neutral"
-                        size="settings"
-                        icon={RotateCcw}
-                        iconPos="left"
-                        disabled={diagnosticRunning != null || providerBusy != null}
-                        onClick={() => {
-                          // Rechecking does not clear any browser data.
-                          void providerAction(capability.id, () => checkProviderStatus(capability.id));
-                        }}
-                      >
-                        {PROVIDER_RECHECK_LABEL}
-                      </CinemaButton>
+                      <CinemaButton variant="neutral" size="settings" icon={RotateCcw} iconPos="left"
+                        disabled={providerBusy != null} onClick={() => {
+                          void providerAction(id, () => checkProviderStatus(id));
+                        }}>{PROVIDER_RECHECK_LABEL}</CinemaButton>
                     </div>
-                    {providerMessages[capability.id] && (
-                      <p role="status" className="mt-3 text-sm mp-text-fg">
-                        {providerMessages[capability.id]}
-                      </p>
+                    {providerMessages[id] && <p role="status" className="mt-3 text-sm mp-text-fg">{providerMessages[id]}</p>}
+                    {id !== "youtube" && (
+                      <details className="mp-provider-options">
+                        <summary>Account setup options</summary>
+                        <CinemaButton size="settings" variant="neutral" disabled={browserSaving}
+                          onClick={() => {
+                            void savePreferences({ ...preferences, confirmedSetup: { ...preferences.confirmedSetup, [id]: choice } });
+                          }}>I signed in on this browser</CinemaButton>
+                        <CinemaButton size="settings" variant="ghost" disabled={!confirmed || browserSaving}
+                          onClick={() => {
+                            const confirmedSetup = Object.fromEntries(Object.entries(preferences.confirmedSetup).filter(([key]) => key !== id));
+                            void savePreferences({ ...preferences, confirmedSetup });
+                          }}>Clear setup confirmation</CinemaButton>
+                        {choice === "managed" ? (
+                          <ProviderSessionReset providerId={id} name={capability.displayName} onSnapshot={onSnapshot} />
+                        ) : <p className="mp-text-secondary text-xs">To switch accounts, use the browser or provider’s own controls. To disconnect the extension, go to Browser setup.</p>}
+                      </details>
                     )}
-                    <ProviderSessionReset
-                      providerId={capability.id}
-                      name={capability.displayName}
-                      onSnapshot={onSnapshot}
-                    />
                   </article>
                 );
               })}
+              {browserNotice && <p role="status">{browserNotice}</p>}
             </div>
           ) : null}
 
-          {section === "browser" ? <div data-testid="settings-browser"><CompanionSettings /></div> : null}
+          {section === "browser" ? (
+            <div data-testid="settings-browser">
+              <CompanionSettings preferences={preferences} availability={browserAvailability} saving={browserSaving}
+                onPreferences={(next) => { void savePreferences(next); }} />
+              {browserNotice && <p role="status">{browserNotice}</p>}
+            </div>
+          ) : null}
           {section === "phone" ? <div data-testid="settings-phone"><MobileCompanionSettings /></div> : null}
 
           {section === "privacy" ? (
@@ -855,7 +796,7 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
               </Row>
               <Row
                 label="Provider credentials"
-                hint="Sign-ins stay inside each device's dedicated Chrome profile"
+                hint="Sign-ins stay inside each device’s chosen browser; Movie Party does not read them"
               >
                 Never stored by Movie Party
               </Row>

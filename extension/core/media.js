@@ -12,6 +12,8 @@
  */
 export function probeMedia() {
   try {
+    const documentKey = "__moviePartyCompanionDocument";
+    const documentId = globalThis[documentKey] ??= globalThis.crypto.randomUUID();
     const boxed = [...document.querySelectorAll("video, audio")];
     const candidates = boxed.filter((node) => {
       if (node.tagName === "AUDIO") return true;
@@ -39,6 +41,7 @@ export function probeMedia() {
         url: location.href,
         title: document.title || "",
         count: 0,
+        documentId,
         media: null,
         fullscreen,
         pictureInPicture,
@@ -66,6 +69,7 @@ export function probeMedia() {
       url: location.href,
       title: document.title || "",
       count: candidates.length,
+      documentId,
       media: {
         positionMs: Math.round(position * 1000),
         durationMs: Number.isFinite(el.duration) ? Math.round(el.duration * 1000) : 0,
@@ -90,8 +94,10 @@ export function probeMedia() {
  * `play()` is refused by autoplay policy on a tab the user has not touched; that
  * is `Blocked`, never a silent success.
  */
-export async function applyMediaCommand(action, positionMs) {
+export async function applyMediaCommand(action, positionMs, expectedDocument, expectedUrl, expectedDuration) {
   try {
+    if (expectedDocument && (globalThis.__moviePartyCompanionDocument !== expectedDocument
+        || location.href !== expectedUrl)) return { ok: false, reason: "NotReady" };
     const candidates = [...document.querySelectorAll("video, audio")].filter((node) => {
       if (node.tagName === "AUDIO") return true;
       const box = node.getBoundingClientRect();
@@ -106,6 +112,11 @@ export async function applyMediaCommand(action, positionMs) {
     candidates.sort((a, b) => score(b) - score(a));
     const el = candidates[0];
     if (!el) return { ok: false, reason: "NoMedia" };
+    if (expectedDocument && (candidates.length !== 1
+        || (Number.isFinite(expectedDuration)
+            && (!Number.isFinite(el.duration) || Math.abs(el.duration * 1000 - expectedDuration) > 1500)))) {
+      return { ok: false, reason: "NotReady" };
+    }
 
     if (action === "play") {
       try {
@@ -164,7 +175,9 @@ export function parseCommand(reply) {
   const action = typeof command.action === "string" ? command.action : "";
   if (!["play", "pause", "seek"].includes(action)) return null;
   const positionMs = Number.isSafeInteger(command.positionMs) ? command.positionMs : null;
-  return { id, action, positionMs };
+  const documentId = typeof command.documentId === "string" ? command.documentId : null;
+  const durationMs = Number.isSafeInteger(command.durationMs) ? command.durationMs : null;
+  return { id, action, positionMs, documentId, durationMs };
 }
 
 /**
@@ -177,6 +190,7 @@ export function reportFromProbe(probe) {
   const fields = {
     url: probe.url,
     title: probe.title,
+    documentId: probe.documentId,
     mediaCount: Number.isInteger(probe.count) ? probe.count : 0,
     fullscreen: Boolean(probe.fullscreen),
     pictureInPicture: Boolean(probe.pictureInPicture),
@@ -199,5 +213,5 @@ export function ackFromOutcome(commandId, outcome) {
   if (outcome && outcome.ok === true) return { appliedCommand: commandId };
   const reason =
     outcome && COMMAND_ERRORS.includes(outcome.reason) ? outcome.reason : "NotReady";
-  return { commandError: reason };
+  return { answeredCommand: commandId, commandError: reason };
 }

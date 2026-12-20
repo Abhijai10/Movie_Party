@@ -1,5 +1,99 @@
+use super::browser_preferences::{open_provider_destination, BrowserChoice};
 use super::*;
 use crate::providers::content::ChooserSnapshot;
+
+impl AppRuntime {
+    pub fn existing_provider_route(&self, provider: &str) -> Option<BrowserChoice> {
+        let state = self.lock();
+        (state.provider.provider_id.as_deref() == Some(provider))
+            .then_some(state.provider_companion_route)
+            .flatten()
+    }
+
+    pub fn begin_existing_provider(
+        &self,
+        provider: String,
+        choice: BrowserChoice,
+        url: &str,
+    ) -> Result<AppSnapshot, String> {
+        if self.lock().credentials.is_some() {
+            return Err("Leave the active party before changing its browser route.".into());
+        }
+        open_provider_destination(choice, &provider, url)?;
+        self.close_provider_session();
+        Ok(self.stage_existing_provider(provider, choice))
+    }
+
+    pub(super) fn stage_existing_provider(
+        &self,
+        provider: String,
+        choice: BrowserChoice,
+    ) -> AppSnapshot {
+        let mut state = self.lock();
+        bump_chrome_generation(&mut state);
+        let retired = state.chrome_session.take();
+        state.provider.mode = "PROVIDER_SYNC".into();
+        state.provider.provider_id = Some(provider);
+        state.provider.url = None;
+        state.provider_chooser = ChooserSnapshot::default();
+        state.provider_companion_route = Some(choice);
+        state.provider.readiness = crate::providers::sync::ProviderReadiness::Navigating;
+        state.provider.state = format!(
+            "Open the title in {}, then choose that tab in the extension.",
+            choice.label()
+        );
+        state.error = None;
+        let result = snapshot_from_state(&state);
+        drop(state);
+        drop(retired);
+        result
+    }
+
+    fn existing_chooser_snapshot(&self, provider: &str) -> Result<ChooserSnapshot, String> {
+        let state = self.lock();
+        let status = Self::companion_status_from_state(&state);
+        if !Self::is_host_role(&state) || state.provider.provider_id.as_deref() != Some(provider) {
+            return Err("Only the host can choose content in this browser.".into());
+        }
+        let choice = state
+            .provider_companion_route
+            .ok_or("Choose an existing browser first.")?;
+        let browser_matches =
+            BrowserChoice::from_paired_browser(status.browser.as_deref()) == Some(choice);
+        let live =
+            browser_matches && matches!(status.connection_state.as_str(), "paired" | "connected");
+        let mut chooser = if live {
+            state.provider_chooser.clone()
+        } else {
+            ChooserSnapshot::default()
+        };
+        chooser.browser_ready = live;
+        if !live {
+            chooser.issue = Some(format!(
+                "Pair the {} extension in Settings → Browser setup, then choose its provider tab.",
+                choice.label()
+            ));
+        } else if chooser.tabs.is_empty() {
+            chooser.issue = Some("Choose the title tab in the extension popup. Page-open and sign-in are not playback checks.".into());
+        }
+        Ok(chooser)
+    }
+
+    pub fn existing_guest_destination(&self) -> Option<(BrowserChoice, String, String)> {
+        let state = self.lock();
+        let selection = state.guest_provider.selection()?;
+        let choice = state
+            .provider_companion_route
+            .unwrap_or_else(|| self.browser_preferences().choice(&selection.provider));
+        choice.existing().then(|| {
+            (
+                choice,
+                selection.provider.clone(),
+                selection.canonical_url.clone(),
+            )
+        })
+    }
+}
 
 impl AppRuntime {
     pub fn confirmed_provider_url(
@@ -61,6 +155,9 @@ impl AppRuntime {
     }
 
     pub fn refresh_provider_content(&self, provider: &str) -> Result<ChooserSnapshot, String> {
+        if self.existing_provider_route(provider).is_some() {
+            return self.existing_chooser_snapshot(provider);
+        }
         self.with_chooser_session(provider, |session, generation| {
             let tabs = session.content_tabs(provider).map_err(|e| e.to_string())?;
             let mut state = self.lock();
@@ -93,6 +190,43 @@ impl AppRuntime {
         key: &str,
     ) -> Result<ChooserSnapshot, String> {
         let in_room = self.lock().credentials.is_some();
+        if self.existing_provider_route(provider).is_some() {
+            let preview = self.existing_chooser_snapshot(provider)?;
+            if !preview.browser_ready {
+                return Err("Pair and select a tab in the chosen browser first.".into());
+            }
+            let (chosen, snapshot) = {
+                let mut state = self.lock();
+                let status = Self::companion_status_from_state(&state);
+                if state.provider_companion_route.is_none()
+                    || BrowserChoice::from_paired_browser(status.browser.as_deref())
+                        != state.provider_companion_route
+                    || !matches!(status.connection_state.as_str(), "paired" | "connected")
+                    || state.provider.provider_id.as_deref() != Some(provider)
+                    || !Self::is_host_role(&state)
+                {
+                    return Err("The browser connection changed. Select the tab again.".into());
+                }
+                state.provider_chooser.confirm(target, key)?;
+                let chosen = state
+                    .provider_chooser
+                    .selected
+                    .clone()
+                    .ok_or("Choose a current browser tab.")?;
+                let ready = chosen.playback_ready && chosen.evidence.is_some();
+                state.provider.readiness = if ready {
+                    crate::providers::sync::ProviderReadiness::PlaybackReady
+                } else {
+                    crate::providers::sync::ProviderReadiness::Ready
+                };
+                state.provider.url = chosen.identity.as_ref().map(|id| id.allowed_url.clone());
+                (chosen, state.provider_chooser.clone())
+            };
+            if in_room {
+                self.publish_provider_tab(chosen)?;
+            }
+            return Ok(snapshot);
+        }
         self.refresh_provider_content(provider)?;
         self.with_chooser_session(provider, |session, generation| {
             // A second observation closes the preview/confirm race.
@@ -156,6 +290,14 @@ impl AppRuntime {
                 .filter(|_| input.len() <= 300)
                 .ok_or("Enter a title to search (up to 300 characters).")?
         };
+        if let Some(choice) = self.existing_provider_route(provider) {
+            open_provider_destination(choice, provider, &url)?;
+            let mut state = self.lock();
+            state.provider_chooser = ChooserSnapshot::default();
+            state.provider.url = None;
+            state.provider.readiness = crate::providers::sync::ProviderReadiness::Navigating;
+            return Ok(state.provider_chooser.clone());
+        }
         self.with_chooser_session(provider, |session, generation| {
             let target = session.page_target().map_err(|e| e.to_string())?;
             let mut page = session.connect_target(&target.id).map_err(|e| e.to_string())?;
@@ -198,7 +340,7 @@ impl AppRuntime {
             })
         });
         if !verified || !chooser.content_ready || chooser.confirmed_key.as_deref() != Some(key) {
-            return Err("Preview and confirm the selected content, then wait for its video to be ready in Chrome.".into());
+            return Err("Preview and confirm the selected content, then wait for its video to be ready in the chosen browser.".into());
         }
         Ok(())
     }

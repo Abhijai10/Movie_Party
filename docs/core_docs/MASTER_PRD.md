@@ -4778,3 +4778,17 @@ An operating-system invitation opens a review, never an automatic friendship or 
 Start in cinematic Dark unless the user has selected Light. Light retains the warm ivory and terracotta identity. A local appearance preference changes the root palette without restarting an active party, changing original-quality playback, tinting video, or changing a native player command. A black movie matte and the QR contrast field are intentional exceptions to the surrounding palette.
 
 First Run and Tailscale remain scrollable and expose recovery actions. Friend links are the primary invite flow with Tailscale reachability handled contextually. The Lobby places chat and call after readiness rather than on top of it. Browser setup and phone pairing are distinct Settings sections without any change to their existing permissions or backend commands. The phone remains a remote controller. Hosted Chromium and owner-operated installed acceptance are separate.
+
+## M32A amendment — Browser choice and provider setup
+
+Providers use Managed Chromium by default. Owners and guests can instead choose
+their own physically available browser and paired extension instance, with a
+device-local default and per-provider overrides. The optional profile label and
+user-confirmed setup are not provider accounts or proof of playback. Only the
+provider's official authorization and player controls may be used. Device
+selection is bound to the selected title and current document/room; a lost route
+or a replacement requires repair rather than a silent fallback. The official
+YouTube embed path is separate. A signed Safari containing-app build and its
+owner-operated acceptance are required before representing Safari as available
+for real rooms. Third-party provider capture, credentials and accounts are not
+handled by this integration.

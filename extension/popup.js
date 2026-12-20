@@ -16,7 +16,24 @@ const CAPABILITY_LABELS = {
   control_playback: "Play, pause or seek",
 };
 
+import { isProviderUrl } from "./core/permissions.js";
+
 const api = globalThis.browser ?? globalThis.chrome;
+let selectedSite = null;
+let sitePermission = false;
+
+async function prepareSitePermission() {
+  selectedSite = null;
+  sitePermission = false;
+  try {
+    const [tab] = await api.tabs.query({ active: true, currentWindow: true });
+    if (!isProviderUrl(tab?.url)) return;
+    selectedSite = { origins: [new URL(tab.url).origin + "/*"] };
+    if (api.permissions?.contains) sitePermission = await api.permissions.contains(selectedSite);
+  } catch {
+    // Browser-specific site controls may be necessary; authorizing stays explicit.
+  }
+}
 
 async function ask(type, extra = {}) {
   return api.runtime.sendMessage({ type, ...extra });
@@ -30,6 +47,24 @@ function start() {
   });
 
   document.getElementById("use-tab").addEventListener("click", async () => {
+    try {
+      if (!selectedSite) {
+        show("ERROR", { guidance: "Open the provider title tab before choosing it." });
+        return;
+      }
+      // On browsers that allow optional requests, grant only the selected origin.
+      // A browser that requires its site-access menu can be configured there.
+      // Request directly from the click before another asynchronous browser call.
+      if (api.permissions?.request && !sitePermission
+          && !(await api.permissions.request(selectedSite))) {
+        show("ERROR", { guidance: "Site access was not granted. Enable it for this provider in your browser’s extension settings and try again." });
+        return;
+      }
+    } catch {
+      show("ERROR", { guidance: "Allow this provider in your browser’s extension site settings, then try again." });
+      return;
+    }
+    sitePermission = true;
     const reply = await ask("USE_ACTIVE_TAB");
     show(
       reply?.ok ? "ACTIVE" : "ERROR",
@@ -125,10 +160,10 @@ function show(phase, payload = {}) {
       );
       if (payload.fullscreen) lines.push("The tab is in fullscreen.");
       if (payload.pictureInPicture) lines.push("The tab is in picture-in-picture.");
-      if (payload.mediaCount > 1) lines.push(`${payload.mediaCount} players on the page; using the largest.`);
+      if (payload.mediaCount > 1) lines.push(`${payload.mediaCount} players on the page; Movie Party will not control this tab.`);
     }
     if (payload.lastCommandError === "Blocked") {
-      lines.push("Safari blocked an automatic play. Press play in the tab once and it will follow again.");
+      lines.push("The browser blocked automatic play. Press play in the tab once and it will follow again.");
     } else if (payload.lastCommandError === "Unsupported") {
       lines.push("This page does not accept playback commands; use the tab's own controls.");
     } else if (payload.lastCommandError === "NoMedia") {
@@ -140,6 +175,7 @@ function show(phase, payload = {}) {
 }
 
 async function refresh() {
+  await prepareSitePermission();
   const status = await ask("STATUS");
   if (!status?.ok) {
     show("ERROR", { guidance: "The companion could not report its state. Reopen Movie Party." });

@@ -40,6 +40,23 @@ export function isProviderUrl(raw) {
   );
 }
 
+/** Keep only public title selectors. Never send credentials, fragments, or unrelated query values. */
+export function publicProviderUrl(raw) {
+  if (!isProviderUrl(raw)) return null;
+  const url = new URL(raw);
+  const allowed = url.hostname.includes("youtu") ? ["v", "list"]
+    : url.hostname.endsWith("netflix.com") ? ["ep", "v"]
+    : url.hostname.endsWith("primevideo.com") || url.hostname.endsWith("amazon.com") ? ["eid"] : [];
+  for (const name of [...url.searchParams.keys()]) {
+    const values = url.searchParams.getAll(name);
+    if (!allowed.includes(name) || values.length !== 1 || !/^[a-zA-Z0-9_-]{1,96}$/.test(values[0])) {
+      url.searchParams.delete(name);
+    }
+  }
+  url.hash = "";
+  return url.href;
+}
+
 /** The smallest set of permissions that can do this job. */
 export const REQUIRED_PERMISSIONS = Object.freeze({
   permissions: ["activeTab", "scripting", "storage", "nativeMessaging"],

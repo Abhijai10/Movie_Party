@@ -55,8 +55,7 @@ impl AppRuntime {
             .observe(ContentLoadingState::Opening, None)?;
         state.local_participant.media_ready = false;
         state.error = None;
-        state.provider.state =
-            "OPENING · Reopening the host's content in your managed Chrome".into();
+        state.provider.state = "OPENING · Opening the host's title in your chosen browser".into();
         Ok(snapshot_from_state(&state))
     }
 
@@ -146,7 +145,9 @@ impl AppRuntime {
                 state.provider.url = Some(selection.canonical_url);
                 state.provider.readiness = crate::providers::sync::ProviderReadiness::Navigating;
                 state.provider.state =
-                    "OPENING · Opening the host's content in your managed Chrome".into();
+                    "OPENING · Preparing the host's title in your chosen browser".into();
+                state.provider_companion_route = None;
+                state.provider_chooser = crate::providers::content::ChooserSnapshot::default();
                 state.provider_open_attempt = None;
                 state.provider_open_started = Some(Instant::now());
                 Self::invalidate_provider_content(&mut state);
@@ -236,13 +237,25 @@ impl AppRuntime {
             || !evidence.valid_for(&identity.provider_id, &identity.content_id)
         {
             return Err(
-                "Wait for the selected video's identity and playback to be verified in Chrome."
+                "Wait for the selected video's identity and playback to be verified in your browser."
                     .into(),
             );
         }
         let mut state = self.lock();
         if !Self::is_host_role(&state) {
             return Err("Only the host selects content".into());
+        }
+        if tab.target_id.starts_with("companion:")
+            && (state.provider_companion_route.is_none()
+                || !state
+                    .provider_chooser
+                    .selected
+                    .as_ref()
+                    .is_some_and(|active| {
+                        active.selection_key() == tab.selection_key() && active.playback_ready
+                    }))
+        {
+            return Err("Your browser document changed; choose the current tab again.".into());
         }
         let room_id = state.credentials.as_ref().ok_or("No room")?.room_id.clone();
         let (selection, changed) = {
@@ -538,6 +551,21 @@ impl AppRuntime {
             }
             state.provider_open_attempt =
                 Some((selection.state_epoch.clone(), selection.host_sequence));
+            let choice = if selection.provider == "youtube" {
+                super::browser_preferences::BrowserChoice::Managed
+            } else {
+                self.browser_preferences().choice(&selection.provider)
+            };
+            if choice.existing() {
+                state.provider_companion_route = Some(choice);
+                state.provider.state = format!("Open the host's title in {}, then choose the tab in the Movie Party extension.", choice.label());
+                state.provider_open_started = None;
+                state
+                    .playback
+                    .set_route_without_adapter(choice.companion_playback_route());
+                return;
+            }
+            state.provider_companion_route = None;
             state.provider_open_started = Some(Instant::now());
             state
                 .guest_provider
@@ -613,6 +641,62 @@ impl AppRuntime {
     async fn observe_room_provider(&self, room_id: &str) {
         if self.lock().youtube.enabled {
             self.check_youtube_health();
+            return;
+        }
+        let companion = {
+            let state = self.lock();
+            state.provider_companion_route.map(|_| {
+                (
+                    Self::is_host_role(&state),
+                    state.provider_chooser.clone(),
+                    state.companion.last_report_at,
+                )
+            })
+        };
+        if let Some((is_host, chooser, last)) = companion {
+            let fresh = last.is_some_and(|seen| seen.elapsed() <= Duration::from_secs(6));
+            if is_host {
+                if fresh {
+                    if let Some(tab) = chooser.selected {
+                        if tab.playback_ready
+                            && self.observe_provider_health(std::slice::from_ref(&tab))
+                        {
+                            return;
+                        }
+                    }
+                }
+                let expected = { Self::selected_provider(&self.lock()) };
+                if let Some(expected) = expected {
+                    let mut state = self.lock();
+                    if Self::selected_provider(&state).as_ref() == Some(&expected)
+                        && state.provider.readiness
+                            == crate::providers::sync::ProviderReadiness::PlaybackReady
+                    {
+                        Self::invalidate_provider_content(&mut state);
+                        state.provider.readiness =
+                            crate::providers::sync::ProviderReadiness::Navigating;
+                        state.provider.state = "The provider tab changed or disconnected. Choose it again in your extension.".into();
+                    }
+                }
+            } else if fresh {
+                if let Some(tab) = self.apply_guest_provider_observation(chooser.tabs) {
+                    let mut state = self.lock();
+                    if state.guest_provider.state == ContentLoadingState::PlaybackReady
+                        && state
+                            .provider_chooser
+                            .tabs
+                            .iter()
+                            .any(|current| current.selection_key() == tab.selection_key())
+                    {
+                        state
+                            .provider_chooser
+                            .confirm(&tab.target_id, &tab.selection_key())
+                            .ok();
+                    }
+                }
+            } else {
+                self.apply_guest_provider_observation(Vec::new());
+            }
             return;
         }
         let failed_without_session = {
@@ -918,10 +1002,10 @@ impl AppRuntime {
         };
         state.provider.state = match next {
             ContentLoadingState::AuthRequired => {
-                "AUTH_REQUIRED · Sign in on the provider's Chrome page, then open the host's title"
+                "AUTH_REQUIRED · Sign in on the provider's page, then open the host's title"
             }
             ContentLoadingState::Error => {
-                "ERROR · Content could not be verified. Open the host's title in Chrome or retry"
+                "ERROR · Content could not be verified. Open the host's title in your chosen browser or retry"
             }
             _ => "OPENING · Waiting for the host's actual video; a homepage is not ready",
         }

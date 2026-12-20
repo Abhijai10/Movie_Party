@@ -120,7 +120,7 @@ export function ProviderContentChooser({
         <p className="pc-eyebrow">Step 02 · Choose the title</p>
         <h2 className="pc-title">What are we watching?</h2>
         <p className="pc-sub">
-          Pick a provider, open the title in Chrome, choose the tab, then confirm.
+          Open a title in your chosen browser. For an existing profile, select the tab in the extension first; then confirm it here.
         </p>
       </header>
       <ol className="provider-chooser-steps" aria-label="Selection steps">
@@ -163,7 +163,7 @@ export function ProviderContentChooser({
         <h3>Open the browser</h3>
       </div>
       <p className="pc-help">
-        Chrome opens on {provider?.displayName ?? "the provider"}. Sign in there once — it stays
+        The browser opens {provider?.displayName ?? "the provider"}. Sign in there once — it stays
         signed in for next time.
       </p>
       <div className="provider-chooser-actions">
@@ -176,15 +176,15 @@ export function ProviderContentChooser({
               const opened = await onOpenProvider(providerId);
               if (!opened)
                 throw new Error(
-                  "Could not open the managed browser. Check the message above, then retry.",
+                  "Could not open the chosen browser. Check the message above, then retry.",
                 );
               return getProviderContent(providerId);
             });
           }}
         >
           {snapshot?.browserReady && fresh
-            ? "Reopen or check managed Chrome"
-            : `Open ${provider?.displayName ?? "provider"} in Chrome`}
+            ? "Reopen or check the chosen browser"
+            : `Open ${provider?.displayName ?? "provider"} in the chosen browser`}
         </CinemaButton>
         <CinemaButton
           variant="ghost"
@@ -198,13 +198,13 @@ export function ProviderContentChooser({
         </CinemaButton>
       </div>
       <p role="status">
-        {snapshot?.browserReady && fresh ? "Browser ready" : "Open the managed browser to begin"} ·{" "}
+        {snapshot?.browserReady && fresh ? "Browser ready" : "Open the chosen browser to begin"} ·{" "}
         {canCreate ? "Selected video ready" : "Content not ready for a party"}
       </p>
 
       {providerId === "youtube" && (
         <p className="pc-help">
-          Search opens YouTube in Chrome. Or paste a video link.
+          Search opens YouTube in the chosen browser. Or paste a video link.
         </p>
       )}
       <div role="group" aria-label="Find content" className="provider-chooser-find">
@@ -255,11 +255,11 @@ export function ProviderContentChooser({
               void run(() => browseProviderContent(providerId, input, direct));
             }}
           >
-            {direct ? "Open URL in Chrome" : "Search in Chrome"}
+            {direct ? "Open URL in the chosen browser" : "Search in the chosen browser"}
           </CinemaButton>
         </form>
         <p className="pc-help">
-          Pick the result in Chrome, then confirm its tab here.
+          Pick the result in the chosen browser, then confirm its tab here.
         </p>
       </div>
 
@@ -279,14 +279,14 @@ export function ProviderContentChooser({
       )}
       {busy && (
         <p role="status" className="provider-chooser-actions">
-          <Loader2 size={16} className="animate-spin" /> Checking the managed browser…
+          <Loader2 size={16} className="animate-spin" /> Checking the chosen browser…
         </p>
       )}
 
       <h3>Select content from your provider tabs</h3>
       {!snapshot?.tabs.length && (
         <p className="pc-help">
-          No tabs yet. Open a title in Chrome and it appears here.
+          No tabs yet. Open a title in the chosen browser and it appears here.
         </p>
       )}
       <ul className="provider-chooser-tabs">
@@ -329,8 +329,8 @@ export function ProviderContentChooser({
             <p className="provider-content-url">{preview.identity.allowedUrl}</p>
             <p>
               {preview.playbackReady
-                ? "Video loaded in Chrome"
-                : "Open playback in Chrome and wait for the video to load."}
+                ? "Video loaded in the chosen browser"
+                : "Open playback in the chosen browser and wait for the video to load."}
             </p>
             {snapshot?.confirmedKey === preview.selectionKey ? (
               <p className="provider-chooser-actions">

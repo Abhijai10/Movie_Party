@@ -8,7 +8,8 @@
 import { createHmac } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const PROTOCOL_VERSION = 3;
+const PROTOCOL_VERSION = 4;
+const DOCUMENT = "fixture-document-1";
 const PROVIDER_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
 
 function base64url(bytes) {
@@ -91,7 +92,7 @@ function chromeStub({
       async executeScript(request) {
         scriptCalls.push(request);
         if (scripting) return scripting(request);
-        return [{ result: null }];
+        return [{ result: { ok: true, documentId: DOCUMENT, url: PROVIDER_URL, count: 0 } }];
       },
     },
   };
@@ -169,7 +170,8 @@ describe("companion service worker", () => {
     // Recomputed here with OpenSSL, independently of the worker's WebCrypto.
     const canonical =
       `url:${Buffer.byteLength(message.url)}:${message.url}` +
-      `|tabId:${Buffer.byteLength(String(message.tabId))}:${message.tabId}`;
+      `|tabId:${Buffer.byteLength(String(message.tabId))}:${message.tabId}` +
+      `|documentId:${Buffer.byteLength(DOCUMENT)}:${DOCUMENT}`;
     const expected = createHmac("sha256", Buffer.from(bytes))
       .update(`${message.sequence}:identifyTab:${canonical}`)
       .digest("base64url");
@@ -223,6 +225,7 @@ describe("companion service worker", () => {
     const probe = {
       ok: true,
       url: PROVIDER_URL,
+      documentId: DOCUMENT,
       title: "A Film",
       count: 1,
       media: {
@@ -245,7 +248,7 @@ describe("companion service worker", () => {
         if (message.kind === "handshake") return handshakeReply(text)(message);
         if (message.kind === "reportPlayback" && !delivered) {
           delivered = true;
-          return { kind: "reportPlayback", ok: true, command: { id: 7, action: "pause" } };
+          return { kind: "reportPlayback", ok: true, command: { id: 7, action: "pause", documentId: DOCUMENT, durationMs: 600_000 } };
         }
         return { kind: message.kind, ok: true };
       },
@@ -277,7 +280,7 @@ describe("companion service worker", () => {
     // The command was applied in the page, by name, with the seek argument.
     const applied = mock.scriptCalls.filter((call) => call.func?.name === "applyMediaCommand");
     expect(applied).toHaveLength(1);
-    expect(applied[0].args).toEqual(["pause", null]);
+    expect(applied[0].args).toEqual(["pause", null, DOCUMENT, PROVIDER_URL, 600_000]);
     // Every read addressed the tab the user chose, and no other.
     for (const call of mock.scriptCalls) expect(call.target.tabId).toBe(4);
 
@@ -330,6 +333,26 @@ describe("companion service worker", () => {
     // The tab still exists, but it is not the page the user allowed any more.
     expect(begun.phase).toBe("READY");
     expect(mock.storage.has("companionTab")).toBe(false);
+  });
+
+  it("requires explicit selection after a browser restart reuses the same tab and URL with another document", async () => {
+    const { text } = urlCharSecret();
+    await startWorker({ nativeReply: handshakeReply(text) });
+    await mock.ask({ type: "PAIR", code: "ABCD2345" });
+    expect((await mock.ask({ type: "USE_ACTIVE_TAB" })).phase).toBe("ACTIVE");
+    const saved = mock.storage;
+    expect(saved.get("companionTab").documentId).toBe(DOCUMENT);
+
+    vi.resetModules();
+    await startWorker({
+      nativeReply: (message) => ({ kind: message.kind, ok: true }),
+      scripting: () => [{ result: { ok: true, documentId: "replacement-document", url: PROVIDER_URL } }],
+    }, saved);
+    expect((await mock.ask({ type: "BEGIN" })).phase).toBe("READY");
+    expect(mock.sent).toHaveLength(0);
+    expect(saved.has("companionTab")).toBe(false);
+    expect((await mock.ask({ type: "USE_ACTIVE_TAB" })).phase).toBe("ACTIVE");
+    expect(saved.get("companionTab").documentId).toBe("replacement-document");
   });
 
   it("refuses a stored key that is not 32 bytes instead of resurrecting a session", async () => {

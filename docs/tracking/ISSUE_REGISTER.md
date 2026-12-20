@@ -340,3 +340,11 @@ See the [M31A report](../M31A_REPORT.md) and [targeted follow-up evidence](../M3
 | MP-170 | Medium | Provider card density and cross-theme verification | IMPLEMENTED; HOSTED VISUAL GATE PENDING (R-225) | Provider actions condensed; existing Browser setup/Phone remote split. Run one manual CI on the exact M31B SHA. |
 
 See [M31B report](../M31B_REPORT.md).
+
+## M32A browser integration
+
+| ID | Severity | Component | Status | Evidence / remaining |
+|---|---|---|---|---|
+| MP-171 | High | Existing-browser provider host and guest were routed through managed Chrome only | FIXED IN LOCAL ROUTING | R-226, R-228, Chrome-host/Edge-guest real loopback. Installed private browsers not opened. |
+| MP-172 | High | Replaced or reloaded provider tab could leave an older command pending or settle a newer one | FIXED IN LOCAL ROUTING | R-229, document replacement, tab departure, refused/late acknowledgement, unlink and lost-ACK regressions. Actual provider lifecycle and physical timing remain untested. |
+| MP-173 | High | Safari is not ready until a properly signed containing app loads and connects | BLOCKED | R-230, no full Xcode on current test machine. Host can only verify through signed owner-operated testing. |

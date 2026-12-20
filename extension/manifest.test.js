@@ -80,11 +80,12 @@ describe("extension manifest and privacy surface", () => {
       "jiocinema.com",
       "www.jiocinema.com",
     ];
-    expect(manifest.host_permissions).toEqual(allowed.map((host) => `https://${host}/*`));
+    expect(manifest.host_permissions).toBeUndefined();
+    expect(manifest.optional_host_permissions).toEqual(allowed.map((host) => `https://${host}/*`));
     const text = JSON.stringify(manifest);
     expect(text).not.toContain("<all_urls>");
     expect(text).not.toContain("http://");
-    expect(manifest.host_permissions.every((p) => p.endsWith("/*"))).toBe(true);
+    expect(manifest.optional_host_permissions.every((p) => p.endsWith("/*"))).toBe(true);
   });
 
   it("holds its content security policy to its own files", () => {
@@ -145,9 +146,9 @@ describe("extension manifest and privacy surface", () => {
     );
     expect(bridge).toContain("app.movieparty.desktop");
     expect(bridge).toContain("companion-endpoint.json");
-    expect(bridge).toMatch(/protocolVersion == 2/);
+    expect(bridge).toMatch(/protocolVersion == 4/);
     expect(bridge).toContain("littleEndian");
-    expect(bridge).toContain("SFSafariExtensionHandler");
+    expect(bridge).toContain("NSExtensionRequestHandling");
     expect(bridge).not.toMatch(/cookies|password|history/i);
 
     const entitlements = readFileSync(

@@ -121,7 +121,7 @@ pub fn descriptor(kind: AdapterKind) -> AdapterDescriptor {
         AdapterKind::YoutubeEmbed => (AdapterAvailability::Available, "embedded iframe player"),
         AdapterKind::ManagedChromium => (AdapterAvailability::Available, "managed Chromium window"),
         AdapterKind::CompanionBrowser => (
-            AdapterAvailability::Scaffolding,
+            AdapterAvailability::Available,
             "user's own browser tab via extension",
         ),
         AdapterKind::GenericWeb => (AdapterAvailability::Available, "web <video> element"),
@@ -316,7 +316,7 @@ mod tests {
         );
         assert_eq!(
             descriptor(AdapterKind::CompanionBrowser).availability,
-            AdapterAvailability::Scaffolding
+            AdapterAvailability::Available
         );
         match descriptor(AdapterKind::SafariCompanion).availability {
             // M7A ships the Safari package and bridge; the pairing path is

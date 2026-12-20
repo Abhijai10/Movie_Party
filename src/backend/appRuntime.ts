@@ -1661,6 +1661,7 @@ export type CompanionStatus = {
   port: number;
   pairingCode: string | null;
   paired: boolean;
+  connectionState?: "idle" | "waiting" | "paired" | "connected" | "expired" | "disconnected" | "permissionDenied";
   browser: string | null;
   protocol: number;
   granted: string[];
@@ -1689,9 +1690,7 @@ export async function unlinkCompanion(): Promise<CompanionStatus> {
   return invoke<CompanionStatus>("companion_unlink");
 }
 
-export async function installCompanionHost(extensionId: string): Promise<string> {
-  return invoke<string>("companion_install_host", { extensionId });
-}
+
 
 export async function removeCompanionHost(): Promise<void> {
   await invoke("companion_remove_host");

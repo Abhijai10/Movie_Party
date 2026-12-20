@@ -49,6 +49,8 @@ mockIPC((name) => {
     ];
     case "get_provider_capabilities": return [provider];
     case "list_provider_diagnostics": return [];
+    case "browser_preferences": return { preferred: "managed", overrides: {}, connectionLabels: {}, confirmedSetup: {} };
+    case "browser_availability": return [];
     case "mobile_status": return { enabled: false, address: null, port: 0, url: null,
       pairingCode: null, pairingSecondsLeft: null, devices: [], protocolVersion: 1, maxDevices: 2, error: null };
     case "companion_status": return { listening: false, port: 0, pairingCode: null,

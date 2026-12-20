@@ -18,14 +18,12 @@ import {
 } from "./protocol.js";
 import { canSend, initialState, nextSequence, reduce, Phase } from "./session.js";
 import { decodeSecret, deriveToken } from "./auth.js";
-import { isProviderUrl } from "./permissions.js";
+import { isProviderUrl, publicProviderUrl } from "./permissions.js";
 import { applyCommand, observeTab } from "./discovery.js";
 import { ackFromOutcome, parseCommand, reportFromProbe } from "./media.js";
 
-/** How often an active session reports. One second is what the app's clock
- * correction expects from any player; a coarser tick makes drift look larger
- * than it is. */
-export const TICK_MS = 1000;
+/** Poll only a selected tab; the room's scheduled Play window is 500 ms. */
+export const TICK_MS = 250;
 
 /** Which known browser this worker runs in, from the worker's own UA string.
  * Chrome's UA also says "Safari", so the checks run most-specific first. */
@@ -78,7 +76,14 @@ export function createCompanion(api, options = {}) {
   }
 
   /** One message to Movie Party, through the bridge. Failures become states. */
-  async function send(kind, fields = {}) {
+  let outgoing = Promise.resolve();
+  function send(kind, fields = {}) {
+    const call = outgoing.then(() => sendOne(kind, fields));
+    outgoing = call.catch(() => {});
+    return call;
+  }
+
+  async function sendOne(kind, fields = {}) {
     if (secret === null) {
       session = reduce(session, { type: "PAIRING_REJECTED" });
       return { ok: false, error: "NotPaired", guidance: guidanceFor("NotPaired") };
@@ -115,7 +120,7 @@ export function createCompanion(api, options = {}) {
     return parsed;
   }
 
-  // ---- the active session: one tab, one report a second, one command at a time
+  // ---- the active session: one selected tab and one operation at a time
 
   let timer = null;
   let inFlight = false;
@@ -123,13 +128,13 @@ export function createCompanion(api, options = {}) {
   // An ack or a refusal rides on the next report, then is forgotten. Holding it
   // for a second report would make the app settle the same command twice.
   let pendingAck = null;
-  let pendingError = null;
+  let selectedDocument = null;
   let lastCommandError = null;
   let lastProbe = null;
 
-  async function rememberTab(tabId, url) {
+  async function rememberTab(tabId, url, documentId) {
     try {
-      await api.storage.local.set({ companionTab: { tabId, url } });
+      await api.storage.local.set({ companionTab: { tabId, url, documentId } });
     } catch {
       // Without the stored tab a suspended worker cannot resume the session; the
       // user points the popup at the tab again, which costs one click.
@@ -170,8 +175,17 @@ export function createCompanion(api, options = {}) {
     if (inFlight) return;
     inFlight = true;
     try {
-      const probe = await observeTab(api, session.tabId);
-      if (probe === null) {
+      const tabId = session.tabId;
+      const tab = await api.tabs.get(tabId).catch(() => null);
+      if (!isProviderUrl(tab?.url)) {
+        stopTicking();
+        await forgetTab();
+        session = reduce(session, { type: "TAB_CHANGED" });
+        return;
+      }
+      const probe = await observeTab(api, tabId);
+      if (session.tabId !== tabId || session.phase !== Phase.Active) return;
+      if (probe === null || typeof probe.documentId !== "string") {
         // A page mid-navigation refuses scripting for a moment. Only a run of
         // failures means the tab is really gone.
         misses += 1;
@@ -183,34 +197,45 @@ export function createCompanion(api, options = {}) {
       }
       misses = 0;
       lastProbe = probe;
-      const fields = { tabId: session.tabId, ...reportFromProbe(probe) };
-      if (pendingAck !== null) {
-        fields.appliedCommand = pendingAck;
-        pendingAck = null;
+      const url = publicProviderUrl(probe.url);
+      if (url === null) {
+        stopTicking();
+        await forgetTab();
+        session = reduce(session, { type: "TAB_CHANGED" });
+        return;
       }
-      if (pendingError !== null) {
-        fields.commandError = pendingError;
-        pendingError = null;
+      // A reload or in-tab title switch is observable, but it is not authority
+      // to operate on a new document. Only a fresh explicit selection can be
+      // confirmed by Movie Party.
+      if (selectedDocument?.documentId !== probe.documentId || selectedDocument.url !== url) {
+        await send("identifyTab", { url, tabId, documentId: probe.documentId });
+        selectedDocument = null;
+        pendingAck = null;
+        stopTicking();
+        await forgetTab();
+        session = reduce(session, { type: "TAB_CHANGED" });
+        return;
+      }
+      const fields = { tabId, ...reportFromProbe(probe), url };
+      if (pendingAck && pendingAck.tabId === tabId && pendingAck.documentId === probe.documentId) {
+        Object.assign(fields, pendingAck.fields);
       }
       const reply = await send("reportPlayback", fields);
       if (!reply.ok) {
-        if (["NotPaired", "ExtensionMissing", "VersionMismatch"].includes(reply.error)) {
+        if (["NotPaired", "ExtensionMissing", "VersionMismatch", "TabChanged"].includes(reply.error)) {
           stopTicking();
         }
         return;
       }
+      pendingAck = null;
       const command = parseCommand(reply);
-      if (command === null) return;
+      if (command === null || command.documentId !== probe.documentId
+          || session.tabId !== tabId || selectedDocument?.documentId !== probe.documentId) return;
 
-      const outcome = await applyCommand(api, session.tabId, command);
+      const outcome = await applyCommand(api, tabId, { ...command, observedUrl: probe.url });
       const ack = ackFromOutcome(command.id, outcome);
-      if ("appliedCommand" in ack) {
-        pendingAck = ack.appliedCommand;
-        lastCommandError = null;
-      } else {
-        pendingError = ack.commandError;
-        lastCommandError = ack.commandError;
-      }
+      pendingAck = { tabId, documentId: probe.documentId, fields: ack };
+      lastCommandError = ack.commandError ?? null;
 
       // Hands the ack over at once: a pause that reports a second late is a
       // second of film the room watched at the wrong time.
@@ -244,20 +269,26 @@ export function createCompanion(api, options = {}) {
       await forgetTab();
       return false;
     }
-    const url = typeof tab?.url === "string" ? tab.url : "";
-    if (!isProviderUrl(url)) {
+    const url = publicProviderUrl(tab?.url);
+    if (url === null || url !== stored.url || typeof stored.documentId !== "string") {
       // The tab navigated somewhere else while the worker slept: that is a
       // different page, and it is not this user's consent any more.
       await forgetTab();
       return false;
     }
+    const probe = await observeTab(api, tabId);
+    if (probe?.documentId !== stored.documentId || publicProviderUrl(probe.url) !== url) {
+      await forgetTab();
+      return false;
+    }
     session = reduce(session, { type: "SELECT_TAB", tabId, url });
-    const identified = await send("identifyTab", { url, tabId });
+    const identified = await send("identifyTab", { url, tabId, documentId: probe.documentId });
     if (!identified.ok) {
       await forgetTab();
       return false;
     }
-    await rememberTab(tabId, url);
+    selectedDocument = { documentId: probe.documentId, url };
+    await rememberTab(tabId, url, probe.documentId);
     startTicking();
     void tick();
     return true;
@@ -268,13 +299,19 @@ export function createCompanion(api, options = {}) {
       session = reduce(session, { type: "SELECT_TAB", tabId, url });
       return { ok: false, error: "OriginNotAllowed", guidance: guidanceFor("OriginNotAllowed") };
     }
-    session = reduce(session, { type: "SELECT_TAB", tabId, url });
-    const identified = await send("identifyTab", { url, tabId });
+    const probe = await observeTab(api, tabId);
+    const publicUrl = publicProviderUrl(probe?.url);
+    if (publicUrl === null || typeof probe?.documentId !== "string") {
+      return { ok: false, error: "PermissionDenied", guidance: guidanceFor("PermissionDenied") };
+    }
+    session = reduce(session, { type: "SELECT_TAB", tabId, url: publicUrl });
+    const identified = await send("identifyTab", { url: publicUrl, tabId, documentId: probe.documentId });
     if (!identified.ok) {
       await forgetTab();
       return identified;
     }
-    await rememberTab(tabId, url);
+    selectedDocument = { documentId: probe.documentId, url: publicUrl };
+    await rememberTab(tabId, publicUrl, probe.documentId);
     startTicking();
     void tick();
     return {
@@ -288,6 +325,8 @@ export function createCompanion(api, options = {}) {
   async function disconnect() {
     session = reduce(session, { type: "DISCONNECT" });
     secret = null;
+    selectedDocument = null;
+    pendingAck = null;
     await api.storage.local.remove([
       "companionSecret",
       "companionProtocol",
@@ -394,24 +433,22 @@ export function createCompanion(api, options = {}) {
       case "REPORT_CONTENT": {
         const observed = await observeTab(api, session.tabId);
         if (observed !== null) lastProbe = observed;
-        return send("reportContent", {
-          url: observed?.url ?? session.url,
-          tabId: session.tabId,
-          title: observed?.title,
-          durationMs: observed?.media?.durationMs,
-          positionMs: observed?.media?.positionMs,
-          paused: observed?.media?.paused,
-        });
+        const url = publicProviderUrl(observed?.url);
+        if (url === null || observed.documentId !== selectedDocument?.documentId) {
+          return { ok: false, error: "TabChanged", guidance: guidanceFor("TabChanged") };
+        }
+        return send("reportContent", { ...reportFromProbe(observed), url, tabId: session.tabId });
       }
       case "REPORT_PLAYBACK": {
         // A manual report still reads the page: the popup's numbers must be the
         // ones the app has, not a stale copy.
         const probe = await observeTab(api, session.tabId);
         if (probe !== null) lastProbe = probe;
-        return send("reportPlayback", {
-          tabId: session.tabId,
-          ...reportFromProbe(probe),
-        });
+        const url = publicProviderUrl(probe?.url);
+        if (url === null || probe.documentId !== selectedDocument?.documentId) {
+          return { ok: false, error: "TabChanged", guidance: guidanceFor("TabChanged") };
+        }
+        return send("reportPlayback", { ...reportFromProbe(probe), url, tabId: session.tabId });
       }
       case "NAVIGATE":
         return send("requestNavigation", { url: message.url, tabId: session.tabId });
@@ -459,14 +496,10 @@ export function createCompanion(api, options = {}) {
         .get(tabId)
         .then((tab) => {
           if (typeof tab.url === "string" && isProviderUrl(tab.url)) {
-            // Same allowlisted provider, new document: the player state is
-            // fresh, so one immediate report re-arms the session instead of
-            // waiting for the next tick to discover it.
+            // The tick observes the real active document; a navigation
+            // event's URL alone cannot re-authorize the new document.
             misses = 0;
-            void send("reportContent", { url: tab.url, tabId }).then(() => {
-              if (timer === null) startTicking();
-              void tick();
-            });
+            void tick();
           } else {
             stopTicking();
             void forgetTab();

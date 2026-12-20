@@ -95,3 +95,11 @@ rows describe the current tree. Carried evidence stands exactly as written.
 | Dark and Light semantic contrast and accessible controls | Local numerical/component checks passed | 22 contrast pairs, preference and accessible control tests; not a screenshot. |
 | Desktop widths 900×600 to 1920×1080 and emulated 1.25×/1.5× | Hosted fixture matrix pending | Manual standard CI on exact M31B SHA produces `m31b-visual`. |
 | Native Mac/Windows window, fullscreen/OS DPI, Safari and movie surface | Owner-operated, not run here | Verify actual installed theme startup and ongoing video with no account/Keychain access by the agent. |
+
+## M32A: Existing-browser provider routes
+
+| Route | Evidence | Not verified |
+|---|---|---|
+| Chrome / Edge existing profile | Opt-in unpacked packaging, one-browser host registration path, selective site permission, synthetic extension and stdio handshake, independent real room negotiation on loopback | Browser-installed pairing, permissions prompts, accounts, normal provider playback on two devices |
+| Safari existing profile | Separate source and adapter; Safari bundle ID and entitlement intent; converter dry-run | Full Xcode build/sign/load, effective installed entitlements, actual Safari communication and provider playback |
+| Managed Chromium and official YouTube | Existing fallback and official embedded route preserved; Movie Party does not silently switch to managed | newest real-browser matrix deferred |

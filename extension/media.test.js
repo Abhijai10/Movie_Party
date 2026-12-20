@@ -19,11 +19,15 @@ describe("companion media contract", () => {
       id: 3,
       action: "pause",
       positionMs: null,
+      documentId: null,
+      durationMs: null,
     });
     expect(parseCommand({ command: { id: 4, action: "seek", positionMs: 61_000 } })).toEqual({
       id: 4,
       action: "seek",
       positionMs: 61_000,
+      documentId: null,
+      durationMs: null,
     });
     for (const reply of [
       null,
@@ -99,13 +103,14 @@ describe("companion media contract", () => {
   it("acknowledges an applied command and refuses in a closed vocabulary", () => {
     expect(ackFromOutcome(9, { ok: true, positionMs: 1_000 })).toEqual({ appliedCommand: 9 });
     for (const reason of COMMAND_ERRORS) {
-      expect(ackFromOutcome(9, { ok: false, reason })).toEqual({ commandError: reason });
+      expect(ackFromOutcome(9, { ok: false, reason })).toEqual({ answeredCommand: 9, commandError: reason });
     }
     // Anything the page invents is not forwarded: the app maps copy from a fixed
     // set, so an unknown reason becomes the honest generic one.
     expect(ackFromOutcome(9, { ok: false, reason: "<script>" })).toEqual({
+      answeredCommand: 9,
       commandError: "NotReady",
     });
-    expect(ackFromOutcome(9, undefined)).toEqual({ commandError: "NotReady" });
+    expect(ackFromOutcome(9, undefined)).toEqual({ answeredCommand: 9, commandError: "NotReady" });
   });
 });

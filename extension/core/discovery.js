@@ -41,7 +41,7 @@ export async function applyCommand(api, tabId, command) {
     const [injection] = await api.scripting.executeScript({
       target: { tabId },
       func: applyMediaCommand,
-      args: [command.action, command.positionMs],
+      args: [command.action, command.positionMs, command.documentId, command.observedUrl, command.durationMs],
     });
     const result = injection?.result;
     if (!result || typeof result !== "object") return { ok: false, reason: "NotReady" };

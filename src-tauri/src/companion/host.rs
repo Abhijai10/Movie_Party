@@ -35,6 +35,9 @@ pub struct CompanionRequest {
     pub url: Option<String>,
     #[serde(default)]
     pub tab_id: Option<u64>,
+    /// Per-document identity from the extension’s isolated script world.
+    #[serde(default)]
+    pub document_id: Option<String>,
     #[serde(default)]
     pub action: Option<String>,
     #[serde(default)]
@@ -74,6 +77,8 @@ pub struct CompanionRequest {
     /// a page-supplied string.
     #[serde(default)]
     pub command_error: Option<String>,
+    #[serde(default)]
+    pub answered_command: Option<u64>,
     /// Which browser the extension runs in, as the extension reports it
     /// (`chrome`, `edge`, `safari`). Display only: authorization never reads it,
     /// so a lying client gains nothing. Stored sanitized and bounded.
@@ -105,9 +110,12 @@ pub struct CompanionResponse {
 #[serde(rename_all = "camelCase")]
 pub struct CompanionCommand {
     pub id: u64,
+    pub document_id: String,
     pub action: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 impl CompanionResponse {
@@ -234,6 +242,12 @@ pub fn canonical_payload(request: &CompanionRequest) -> String {
         request.applied_command.map(|value| value.to_string()),
     );
     push(&mut parts, "commandError", request.command_error.clone());
+    push(&mut parts, "documentId", request.document_id.clone());
+    push(
+        &mut parts,
+        "answeredCommand",
+        request.answered_command.map(|value| value.to_string()),
+    );
     parts.join("|")
 }
 
@@ -382,7 +396,7 @@ pub fn endpoint_path() -> Option<std::path::PathBuf> {
             .join(APP_IDENTIFIER)
     });
     #[cfg(target_os = "windows")]
-    let base = std::env::var_os("APPDATA")
+    let base = std::env::var_os("LOCALAPPDATA")
         .map(|appdata| std::path::PathBuf::from(appdata).join(APP_IDENTIFIER));
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let base: Option<std::path::PathBuf> = None;

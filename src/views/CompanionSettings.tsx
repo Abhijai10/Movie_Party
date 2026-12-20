@@ -1,170 +1,165 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import {
-  getCompanionStatus,
-  installCompanionHost,
-  newCompanionCode,
-  removeCompanionHost,
-  startCompanion,
-  stopCompanion,
-  unlinkCompanion,
-  type CompanionStatus,
+  newCompanionCode, startCompanion, getCompanionStatus, stopCompanion, unlinkCompanion,
+  removeCompanionHost, type CompanionStatus,
 } from "../backend/appRuntime";
-import { CinemaButton } from "../components/mp/CinemaButton";
 import {
-  companionBrowserLine,
-  companionCapabilityLines,
-  companionHeadline,
-  companionSubline,
-  usablePairingCode,
-} from "../providers/companionState";
+  BROWSER_CHOICES, browserLabel, registerChosenCompanionHost,
+  type BrowserAvailability, type BrowserChoice, type BrowserPreferences,
+} from "../backend/browserPreferences";
+import { CinemaButton } from "../components/mp/CinemaButton";
+import { companionCapabilityLines, usablePairingCode } from "../providers/companionState";
 
-/**
- * Settings › Companion. Every action here is a deliberate click: Movie Party
- * never installs, loads or talks to a browser extension by itself, and managed
- * Chrome stays the default provider path whether or not this is switched on.
- */
-export function CompanionSettings() {
+type Props = {
+  preferences: BrowserPreferences;
+  availability: BrowserAvailability[];
+  saving: boolean;
+  onPreferences: (preferences: BrowserPreferences) => void;
+};
+
+const messages: Record<NonNullable<CompanionStatus["connectionState"]>, string> = {
+  idle: "Not connected. Start pairing when the extension is installed.",
+  waiting: "Waiting for the extension to pair.",
+  expired: "The pairing code expired. Get a new code and try again.",
+  paired: "Browser paired. Select the provider tab in its extension popup.",
+  connected: "Connected to the selected tab. This is not proof of sign-in or playback.",
+  disconnected: "The selected tab stopped responding. Reopen it and select it again.",
+  permissionDenied: "This site is not accessible to the extension. Check the browser’s site access.",
+};
+
+export function CompanionSettings({ preferences, availability, saving, onPreferences }: Props) {
   const [status, setStatus] = useState<CompanionStatus | null>(null);
   const [extensionId, setExtensionId] = useState("");
   const [installedPath, setInstalledPath] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [label, setLabel] = useState("");
+  const preferred = preferences.preferred;
+  const canRegister = preferred === "chrome" || preferred === "edge";
+  const available = availability.find((entry) => entry.choice === preferred);
 
-  const run = useCallback(async (action: () => Promise<CompanionStatus | string | undefined>) => {
+  useEffect(() => {
+    let active = true;
+    let timer: number | undefined;
+    async function check() {
+      try {
+        const next = await getCompanionStatus();
+        if (active) setStatus(next);
+      } catch {
+        if (active) setStatus(null);
+      } finally {
+        if (active) timer = window.setTimeout(() => { void check(); }, 1400);
+      }
+    }
+    void check();
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, []);
+
+  const run = async (action: (() => Promise<CompanionStatus>) | (() => Promise<void>)) => {
     setBusy(true);
     setNotice(null);
     try {
-      const result = await action();
-      if (typeof result === "string") setInstalledPath(result);
-      else if (result) setStatus(result);
-      else setStatus(await getCompanionStatus());
-    } catch (reason: unknown) {
+      const next = await action();
+      if (typeof next === "object") setStatus(next);
+    } catch (reason) {
       setNotice(reason instanceof Error ? reason.message : String(reason));
     } finally {
       setBusy(false);
     }
-  }, []);
-
-  useEffect(() => {
-    let active = true;
-    void getCompanionStatus()
-      .then((value) => {
-        if (active) setStatus(value);
-      })
-      .catch(() => {
-        if (active) setNotice("The companion status could not be read.");
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
-
+  };
   const code = status ? usablePairingCode(status) : null;
+  const phase = status?.connectionState ?? (status?.paired ? "paired" : status?.listening ? "waiting" : "idle");
 
   return (
     <section className="companion-settings" aria-label="Existing browser companion">
-      <p role="status">{companionHeadline(status)}</p>
-      <p>{companionSubline(status)}</p>
-      {companionBrowserLine(status) && <p>{companionBrowserLine(status)}</p>}
-
-      <div className="companion-actions">
-        {status?.listening ? (
-          <CinemaButton size="settings"
-            variant="neutral"
-            disabled={busy}
-            onClick={() => void run(() => stopCompanion())}
-          >
-            Turn companion off
-          </CinemaButton>
-        ) : (
-          <CinemaButton size="settings" disabled={busy || !status} onClick={() => void run(() => startCompanion())}>
-            Use my existing browser
-          </CinemaButton>
-        )}
-        {status?.listening && (
-          <CinemaButton size="settings"
-            variant="neutral"
-            disabled={busy}
-            onClick={() => void run(() => newCompanionCode())}
-          >
-            New pairing code
-          </CinemaButton>
-        )}
-        {status?.paired && (
-          <CinemaButton size="settings"
-            variant="neutral"
-            disabled={busy}
-            onClick={() => void run(() => unlinkCompanion())}
-          >
-            Unlink browser
-          </CinemaButton>
-        )}
-      </div>
-
-      {code && (
-        <p className="companion-code">
-          Pairing code: <strong>{code}</strong>
-        </p>
-      )}
-
-      {status?.listening && (
-        <div className="companion-install">
-          <label htmlFor="companion-extension-id">Extension ID from Chrome or Edge</label>
-          <input
-            id="companion-extension-id"
-            value={extensionId}
-            onChange={(event) => {
-              setExtensionId(event.target.value);
-            }}
-            placeholder="32 lowercase letters"
-            maxLength={80}
-            spellCheck={false}
-            disabled={busy}
-          />
-          <div className="companion-actions">
-            <CinemaButton size="settings"
-              variant="neutral"
-              disabled={busy || extensionId.trim().length !== 32}
-              onClick={() => void run(() => installCompanionHost(extensionId.trim()))}
-            >
-              Install browser host
-            </CinemaButton>
-            <CinemaButton size="settings"
-              variant="neutral"
-              disabled={busy}
-              onClick={() =>
-                void run(async () => {
-                  await removeCompanionHost();
-                  return undefined;
-                })
-              }
-            >
-              Remove browser host
-            </CinemaButton>
-          </div>
-          {installedPath && <p role="status">Host manifest written to {installedPath}</p>}
-          <p className="companion-note">
-            Safari needs no host manifest: it loads the companion from the packaged Movie Party
-            app. Enable it in Safari › Settings › Extensions, allow the provider sites, then pair
-            with the code above.
-          </p>
-        </div>
-      )}
-
-      {status && (
-        <ul aria-label="What the companion may do">
-          {companionCapabilityLines(status).map((line) => (
-            <li key={line}>{line}</li>
+      <label className="mp-browser-choice">
+        Preferred browser
+        <select className="mp-form-field" value={preferred} disabled={saving} onChange={(event) => {
+          setLabel("");
+          onPreferences({ ...preferences, preferred: event.target.value as BrowserChoice });
+        }}>
+          {BROWSER_CHOICES.map(({ value, label }) => (
+            <option key={value} value={value} disabled={availability.some((entry) => entry.choice === value && !entry.installed)}>
+              {label}{availability.some((entry) => entry.choice === value && !entry.installed) ? " — unavailable" : ""}
+            </option>
           ))}
-        </ul>
+        </select>
+      </label>
+      <p>Provider overrides are in Settings → Providers. These choices do not change a party already in progress.</p>
+      {preferred === "managed" ? (
+        <p>Movie Party manages a separate browser window for providers. No extension is needed for this route.</p>
+      ) : (
+        <>
+          {available && !available.installed && <p role="alert">{browserLabel(preferred)} is not installed or is unavailable here.</p>}
+          <ol className="mp-browser-steps">
+            <li><strong>Install or enable the extension.</strong> {preferred === "safari"
+              ? "Safari requires a separate, signed Movie Party companion app. The desktop installer does not include it."
+              : "In your chosen browser profile, load the Movie Party Companion extension from its unpacked folder. Movie Party never installs the browser extension by itself."}</li>
+            <li><strong>Connect.</strong> Start pairing in Movie Party, then type its code in the extension popup.</li>
+            <li><strong>Allow the intended site.</strong> Open the provider, allow this site in the browser, and choose that tab in the popup.</li>
+          </ol>
+          <p>Pairing only connects the extension locally. Sign in separately on the provider’s own page.</p>
+          <p role="status">{status ? messages[phase] : "Checking the local companion…"}</p>
+          {status?.paired && status.browser && <p>Browser connected to Movie Party: {status.browser}. One connection at a time.</p>}
+          {code && <p className="companion-code">Pairing code: <strong>{code}</strong></p>}
+          <div className="companion-actions">
+            {!status?.listening ? (
+              <CinemaButton size="settings" disabled={busy || !status || available?.installed === false}
+                onClick={() => { void run(startCompanion); }}>Start pairing</CinemaButton>
+            ) : (
+              <>
+                {!status.paired && <CinemaButton size="settings" disabled={busy}
+                  onClick={() => { void run(newCompanionCode); }}>Get a new code</CinemaButton>}
+                {status.paired && <CinemaButton size="settings" variant="ghost" disabled={busy} onClick={() => {
+                  void run(unlinkCompanion);
+                }}>Unlink browser</CinemaButton>}
+                <CinemaButton size="settings" variant="ghost" disabled={busy}
+                  onClick={() => { void run(stopCompanion); }}>Turn off pairing</CinemaButton>
+              </>
+            )}
+          </div>
+          {preferred === "safari" && <p role="note">Safari is not release-verified. If you cannot enable the separate extension, choose Chrome, Edge, or managed Chromium instead.</p>}
+          <label className="mp-browser-choice">
+            Connection label (optional)
+            <input className="mp-input" maxLength={48} placeholder={preferences.connectionLabels[preferred] ?? "For example, my movie profile"}
+              value={label} onChange={(event) => { setLabel(event.target.value); }} />
+          </label>
+          <CinemaButton size="settings" variant="neutral" disabled={saving} onClick={() => {
+            const next = label.trim();
+            const labels = next
+              ? { ...preferences.connectionLabels, [preferred]: next }
+              : Object.fromEntries(Object.entries(preferences.connectionLabels).filter(([key]) => key !== preferred));
+            onPreferences({ ...preferences, connectionLabels: labels });
+          }}>Save connection label</CinemaButton>
+          <p>Movie Party does not list browser profiles or accounts. The label is just a reminder for the profile you paired.</p>
+        </>
       )}
-
+      {canRegister && (
+        <details className="companion-install">
+          <summary>Advanced: register the Chrome or Edge local host</summary>
+          <p>Only needed for an unpacked extension. Paste its ID from your browser’s Extensions page. Registration affects only this browser and this one extension.</p>
+          <label htmlFor="companion-extension-id">Extension ID</label>
+          <input id="companion-extension-id" value={extensionId} onChange={(event) => { setExtensionId(event.target.value); }} />
+          <div className="companion-actions">
+            <CinemaButton size="settings" disabled={busy || !/^[a-p]{32}$/.test(extensionId.trim())}
+              onClick={() => { void run(async () => { setInstalledPath(await registerChosenCompanionHost(preferred, extensionId.trim())); return undefined; }); }}>
+              Register in {preferred === "chrome" ? "Chrome" : "Edge"}
+            </CinemaButton>
+            <CinemaButton size="settings" variant="ghost" disabled={busy} onClick={() => {
+              void run(async () => { await removeCompanionHost(); setInstalledPath(null); });
+            }}>Remove Movie Party host registrations</CinemaButton>
+          </div>
+          {installedPath && <p role="status">Host registered. Reload the extension. Manifest: {installedPath}</p>}
+        </details>
+      )}
+      {status?.listening && <details><summary>What the extension can do</summary><ul>
+        {companionCapabilityLines(status).map((line) => <li key={line}>{line}</li>)}
+      </ul></details>}
       {status?.error && <p role="alert">{status.guidance ?? status.error}</p>}
       {notice && <p role="alert">{notice}</p>}
-      <p className="companion-note">
-        The companion has not been verified against a real provider page or a second device. If it
-        cannot do something, Movie Party says so instead of pretending.
-      </p>
     </section>
   );
 }
