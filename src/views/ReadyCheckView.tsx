@@ -1,3 +1,4 @@
+import { idleRoomCall, type RoomCall } from "../call/useRoomCall";
 import { YoutubeSlot } from "../youtube/YoutubePanel";
 import { m } from "framer-motion";
 import { ArrowLeft, ArrowRight, Film } from "lucide-react";
@@ -26,6 +27,7 @@ type ReadyCheckViewProps = {
    */
   error?: string | null;
   callTileSession: CallTileSessionState;
+  call?: RoomCall;
   onCallTileSessionChange: (next: CallTileSessionState) => void;
 };
 
@@ -36,6 +38,7 @@ export function ReadyCheckView({
   onBack,
   error,
   callTileSession,
+  call = idleRoomCall,
   onCallTileSessionChange,
 }: ReadyCheckViewProps) {
   // §25: the countdown comes from the backend's scheduled operation —
@@ -101,6 +104,7 @@ export function ReadyCheckView({
 
   const peer = snapshot.participants.find((p) => p.role !== snapshot.room.role);
   const peerName = peer?.displayName ?? "Movie partner";
+  const roomPeer = call.peers.find((entry) => entry.deviceId === peer?.id);
   const isHost = snapshot.room.role === "HOST";
 
   return (
@@ -232,17 +236,18 @@ export function ReadyCheckView({
       {/* The call tile stays reachable above the Ready Check content —
           it must never disappear behind this "Dim the Lights" screen,
           and (reservedBottomPx) never cover the Enter Cinema button. */}
-      <CallTile
+      {!snapshot.ghostMode && !snapshot.privacyMode && <CallTile
         peerName={peerName}
         remoteCameraEnabled={peer?.cameraEnabled ?? false}
         remoteMicrophoneEnabled={peer?.microphoneEnabled ?? false}
-        remoteConnected={peer?.connected ?? false}
-        remoteStream={null}
-        localStream={null}
+        remoteConnected={roomPeer?.state === "connected"}
+        remoteStream={roomPeer?.stream ?? null}
+        localStream={call.localStream}
+        callMode={snapshot.call.mode}
         session={callTileSession}
         onSessionChange={onCallTileSessionChange}
         reservedBottomPx={150}
-      />
+      />}
 
       {transitionActive && !snapshot.youtube?.enabled && (
         <m.div

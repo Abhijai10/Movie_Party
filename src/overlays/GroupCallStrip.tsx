@@ -157,7 +157,7 @@ export function GroupCallStrip({
               >
                 <VideoSurface
                   stream={member.stream}
-                  muted={false}
+                  muted
                   label={`${member.displayName}'s camera`}
                 />
                 <span className="group-call-tile-name">{member.displayName}</span>

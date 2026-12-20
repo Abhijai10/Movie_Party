@@ -363,7 +363,10 @@ mod macos {
         assert_ne!(
             runtime.episode_launch().map(|launch| launch.phase),
             Some(movie_party_lib::social::episodes::LaunchPhase::Refused),
-            "the transition was not refused"
+            "the transition was not refused: {:?}; room diagnostic: {:?}; player diagnostic: {:?}",
+            runtime.episode_launch().and_then(|launch| launch.refusal),
+            runtime.snapshot().error,
+            runtime.snapshot().player.error_message,
         );
 
         // Selecting (and announcing, and opening) the next episode is not

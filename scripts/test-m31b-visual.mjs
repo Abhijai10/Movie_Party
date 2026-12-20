@@ -192,6 +192,44 @@ async function matrix(chromePath, destination) {
     await js("localStorage.removeItem('mp_tmdb_token')");
     console.log("M32B isolated discovery fixture: ambiguity, region, offers, handoff, confirmation, tab closure and fallback passed");
 
+    // M33B: shipped remote assets + synthetic API, and the actual Cinema view
+    // with synthetic mode acknowledgements. No person, account or device IO.
+    await send("Emulation.setDeviceMetricsOverride", {
+      width: 390, height: 844, deviceScaleFactor: 1, mobile: true,
+    });
+    await navigate("M33B phone", "mobile-remote.html", "#toggle");
+    await wait(() => js("document.getElementById('connection').textContent === 'Live'"), "phone poll");
+    assert.equal(await js("document.documentElement.dataset.theme"), "dark");
+    await click("#theme-toggle");
+    assert.equal(await js("document.documentElement.dataset.theme"), "light");
+    assert(await js("document.documentElement.scrollWidth <= innerWidth + 1"), "phone overflows at 390px");
+    assert(await js("document.getElementById('toggle').getBoundingClientRect().height >= 44"), "phone play target too small");
+    await click("#toggle");
+    await wait(() => js("document.getElementById('toggle').getAttribute('data-action') === 'play'"), "phone pause acknowledgement");
+    assert.equal(await js("document.getElementById('command-notice').textContent"), "Pause request accepted.");
+    await send("Page.reload");
+    await wait(() => js("document.documentElement.dataset.theme === 'light'"), "phone theme restored");
+
+    await send("Emulation.setDeviceMetricsOverride", {
+      width: 1280, height: 800, deviceScaleFactor: 1, mobile: false,
+    });
+    await navigate("M33B modes", ownFixture("call-modes"), ".cinema-options summary");
+    await click(".cinema-options summary");
+    await click(".cinema-options-menu button:first-child");
+    await wait(() => js("document.querySelector('.cinema-mode-exit')?.textContent?.includes('Ghost')"), "Ghost from menu");
+    assert(await js("document.activeElement === document.querySelector('.cinema-mode-exit')"), "mode exit is not focused");
+    assert.equal(await js("Boolean(document.querySelector('[data-testid=cinema-chat-btn]'))"), false);
+    assert(await js("Boolean(document.querySelector('[data-testid=cinema-play-btn]'))"), "Ghost removed playback controls");
+    await send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "P", code: "KeyP", windowsVirtualKeyCode: 80, modifiers: 10 });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key: "P", code: "KeyP", windowsVirtualKeyCode: 80, modifiers: 10 });
+    await wait(() => js("document.querySelector('.cinema-mode-exit')?.textContent?.includes('Privacy')"), "Privacy by keyboard");
+    assert.equal(await js("document.querySelector('[data-testid=m31b-fixture-note]').textContent"), "capture-stopped");
+    await click(".cinema-mode-exit");
+    await wait(() => js("document.querySelector('.cinema-mode-exit')?.textContent?.includes('Ghost')"), "prior Ghost restored");
+    await click(".cinema-mode-exit");
+    await wait(() => js("document.querySelector('[data-testid=cinema-mic-btn]')?.getAttribute('aria-label') === 'Unmute microphone'"), "Privacy did not restore the microphone");
+    console.log("M33B browser fixture: phone authority/theme and cinema mode controls verified");
+
     const records = [];
     for (const [width, height, ratio] of windows) {
       await send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: ratio, mobile: false });

@@ -1,3 +1,4 @@
+import { idleRoomCall, type RoomCall } from "../call/useRoomCall";
 import { YoutubeSlot, YoutubePanel } from "../youtube/YoutubePanel";
 import { ProviderRoomStatus } from "../providers/ProviderRoomStatus";
 import { GenericMediaChooser } from "../providers/GenericMediaChooser";
@@ -35,6 +36,7 @@ type LobbyViewProps = {
    */
   error?: string | null;
   callTileSession: CallTileSessionState;
+  call?: RoomCall;
   onCallTileSessionChange: (next: CallTileSessionState) => void;
   /** Saved friends the host can prepare a room invitation for. */
   friends?: readonly StoredFriend[];
@@ -65,6 +67,7 @@ export function LobbyView({
   chat,
   error,
   callTileSession,
+  call = idleRoomCall,
   onCallTileSessionChange,
   friends = [],
 }: LobbyViewProps) {
@@ -94,6 +97,7 @@ export function LobbyView({
   const host = snapshot.participants.find((participant) => participant.role === "HOST");
   const peer = snapshot.participants.find((participant) => participant.role !== snapshot.room.role);
   const peerName = peer?.displayName ?? host?.displayName ?? "Movie partner";
+  const roomPeer = call.peers.find((entry) => entry.deviceId === peer?.id);
   const inviteCode = snapshot.room.inviteCode ?? "••••••";
   const everyoneReady =
     snapshot.participants.length > 0 &&
@@ -409,7 +413,17 @@ export function LobbyView({
                 <Video className="w-4 h-4" strokeWidth={1.7} />
                 Call
               </button>
+              <button type="button" disabled={!call.available} onClick={() => { call.toggle("audio"); }}
+                aria-pressed={call.mic}>
+                {call.mic ? "Mute microphone" : "Start voice"}
+              </button>
+              <button type="button" disabled={!call.available || snapshot.call.mode !== "VIDEO_VOICE"}
+                onClick={() => { call.toggle("video"); }} aria-pressed={call.camera}>
+                {call.camera ? "Camera off" : "Camera on"}
+              </button>
             </div>
+            {!call.available && <p className="mp-text-secondary">Call controls are available when another member joins.</p>}
+            {call.notice && <p role="status">{call.notice}</p>}
 
             {isChatOpen && !hideChat ? (
               <ChatCompose
@@ -440,9 +454,10 @@ export function LobbyView({
               peerName={peerName}
               remoteCameraEnabled={peer?.cameraEnabled ?? false}
               remoteMicrophoneEnabled={peer?.microphoneEnabled ?? false}
-              remoteConnected={peer?.connected ?? false}
-              remoteStream={null}
-              localStream={null}
+              remoteConnected={roomPeer?.state === "connected"}
+              remoteStream={roomPeer?.stream ?? null}
+              localStream={call.localStream}
+              callMode={snapshot.call.mode}
               session={callTileSession}
               onSessionChange={onCallTileSessionChange}
               placement="inline"

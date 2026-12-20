@@ -76,6 +76,9 @@ export type PeerMeshOptions = {
   preferences?: CallDevicePreferences;
   /** Aborts an initial capture that outlives the room or call. */
   signal?: AbortSignal;
+  /** Reserve media lanes without opening any unrequested hardware. */
+  explicitDevices?: boolean;
+  onDeviceEnded?: (kind: "audio" | "video") => void;
   /** Send one signal to exactly this member. */
   onSignal: (toDeviceId: string, signal: MeshSignal) => void;
   onPeersChange?: () => void;
@@ -250,6 +253,7 @@ type LinkDeps = {
   deviceId: string;
   offerer: boolean;
   localStream: MediaStream;
+  explicitMode?: CallMode;
   sessionId: string;
   peerSessions: PeerSessionState;
   now: () => number;
@@ -275,6 +279,7 @@ class PeerLink {
   private readonly connection: RTCPeerConnection;
   private readonly localStream: MediaStream;
   private readonly sessionId: string;
+  private readonly explicitMode?: CallMode;
   private readonly peerSessions: PeerSessionState;
   private readonly now: () => number;
   private readonly onSignal: (signal: MeshSignal) => void;
@@ -304,13 +309,26 @@ class PeerLink {
     this.offerer = deps.offerer;
     this.localStream = deps.localStream;
     this.sessionId = deps.sessionId;
+    this.explicitMode = deps.explicitMode;
     this.peerSessions = deps.peerSessions;
     this.now = deps.now;
     this.onSignal = deps.onSignal;
     this.onChange = deps.onChange;
     this.remoteStream = new MediaStream();
 
+    if (deps.explicitMode && typeof this.connection.addTransceiver === "function") {
+      for (const kind of ["audio", "video"] as const) {
+        if (kind === "video" && deps.explicitMode !== "VIDEO_VOICE") continue;
+        const track = this.localStream.getTracks().find((item) => item.kind === kind);
+        const lane = this.connection.addTransceiver(track ?? kind, {
+          direction: "sendrecv",
+          streams: [this.localStream],
+        });
+        this.sendersByKind.set(kind, lane.sender);
+      }
+    }
     for (const track of this.localStream.getTracks()) {
+      if ((track.kind === "audio" || track.kind === "video") && this.sendersByKind.has(track.kind)) continue;
       const sender = this.connection.addTrack(track, this.localStream) as
         | RTCRtpSender
         | undefined;
@@ -348,16 +366,14 @@ class PeerLink {
   }
 
   start(): void {
-    if (!this.offerer) {
-      return;
-    }
+    if (!this.offerer && !this.explicitMode) return;
     // The marker makes a restarted peer re-offer without waiting for a stale
     // exchange to time out; the peer answers the poke with a fresh offer.
     this.onSignal({
       signalType: "RENEGOTIATE",
       data: renegotiatePayload(this.marker(), 0, this.sessionId),
     });
-    this.enqueue(() => this.publishOffer(false));
+    if (this.offerer) this.enqueue(() => this.publishOffer(false));
   }
 
   private marker(): string {
@@ -643,10 +659,13 @@ class PeerLink {
     if (this.closed) {
       return;
     }
+    const generation = this.generation;
     const offer = await this.connection.createOffer(
       iceRestart ? { iceRestart: true } : undefined,
     );
+    if (this.isStale(generation)) return;
     await this.connection.setLocalDescription(offer);
+    if (this.isStale(generation)) return;
     this.lastOfferSdp = JSON.stringify(offer);
     this.onSignal({
       signalType: "OFFER",
@@ -870,13 +889,15 @@ type EndableTrack = MediaStreamTrack & {
  * member) and a group.
  */
 export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh> {
+  // The shipping room always uses opt-in acquisition. The old mode-driven
+  // branch remains reachable in development to exercise legacy diagnostics,
+  // but is not part of the built cinema/phone bundle.
+  const explicit = import.meta.env.PROD || options.explicitDevices === true;
   const preferences = options.preferences ?? DEFAULT_CALL_DEVICE_PREFERENCES;
-  const acquisition = await acquireRealCallMedia(
-    options.mode,
-    options.cameraEnabled,
-    options.microphoneEnabled,
-    preferences,
-  );
+  const acquisition = explicit && !options.cameraEnabled && !options.microphoneEnabled
+    ? { stream: new MediaStream(), usedRealMedia: false, errorCode: null, deviceFallback: false }
+    : await acquireRealCallMedia(options.mode, options.cameraEnabled, options.microphoneEnabled,
+      preferences, explicit ? { signal: options.signal } : undefined);
 
   const intentionallyStopped = new WeakSet();
   const stopOwnedTrack = (track: MediaStreamTrack) => {
@@ -976,9 +997,58 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
     state.generation = 0;
   };
 
-  const syncLinks = async () => {
-    const current = localStream;
-    await Promise.all([...links.values()].map((link) => link.replaceTracks(current)));
+  let trackSync = Promise.resolve();
+  const syncLinks = () => {
+    trackSync = trackSync.then(async () => {
+      if (!closed) await Promise.all([...links.values()].map((link) => link.replaceTracks(localStream)));
+    });
+    return trackSync;
+  };
+
+  const renewExplicitCapture = async (force: boolean) => {
+    const generation = ++captureGeneration;
+    stripTracks(localStream, (track) => track.kind === "audio"
+      ? !desiredMicrophoneEnabled : !desiredCameraEnabled);
+    void syncLinks();
+    notifyPeers();
+    const wantVideo = desiredCameraEnabled && !captureRevoked.video &&
+      (force || localStream.getVideoTracks().length === 0);
+    const wantAudio = desiredMicrophoneEnabled && !captureRevoked.audio &&
+      (force || localStream.getAudioTracks().length === 0);
+    if (!wantVideo && !wantAudio) return;
+    const result = await acquireRealCallMedia(options.mode, wantVideo, wantAudio, preferencesNow, {
+      signal: options.signal,
+    });
+    if (isStaleCapture(generation) || options.signal?.aborted) {
+      stopOwnedStream(result.stream);
+      return;
+    }
+    const acquired = result.stream.getTracks();
+    for (const track of acquired) {
+      if ((track.kind === "audio" && !wantAudio) || (track.kind === "video" && !wantVideo)) {
+        stopOwnedTrack(track);
+        continue;
+      }
+      stripTracks(localStream, (previous) => previous.kind === track.kind);
+      localStream.addTrack(track);
+      watchTrack(track);
+    }
+    capture = { usedRealMedia: acquired.length > 0, mediaErrorCode: result.errorCode,
+      deviceFallback: result.deviceFallback };
+    notifyCapture();
+    if (wantAudio && localStream.getAudioTracks().length === 0) {
+      captureRevoked.audio = true;
+      desiredMicrophoneEnabled = false;
+      options.onDeviceEnded?.("audio");
+    }
+    if (wantVideo && localStream.getVideoTracks().length === 0) {
+      captureRevoked.video = true;
+      desiredCameraEnabled = false;
+      options.onDeviceEnded?.("video");
+    }
+    await syncLinks();
+    if (isStaleCapture(generation)) return;
+    notifyPeers();
   };
 
   const handleTrackEnded = (track: MediaStreamTrack) => {
@@ -996,6 +1066,11 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
     if (localStream.getTracks().includes(track)) {
       localStream.removeTrack(track);
       void syncLinks();
+    }
+    if (explicit && (track.kind === "audio" || track.kind === "video")) {
+      if (track.kind === "audio") desiredMicrophoneEnabled = false;
+      else desiredCameraEnabled = false;
+      options.onDeviceEnded?.(track.kind);
     }
     notifyPeers();
   };
@@ -1093,6 +1168,7 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
             { deviceId: member.deviceId, role: member.role },
           ),
           localStream,
+          explicitMode: explicit ? options.mode : undefined,
           sessionId: localSessionId,
           peerSessions: sessionStateFor(deviceId),
           now: () => performance.now(),
@@ -1138,27 +1214,23 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
       link.apply(signal);
     },
     setCameraEnabled(enabled: boolean) {
-      if (closed || options.mode !== "VIDEO_VOICE") {
-        return;
-      }
-      desiredCameraEnabled = enabled;
-      for (const track of localStream.getVideoTracks()) {
-        track.enabled = enabled;
-      }
-      notifyPeers();
+      mesh.setLocalTracksEnabled(enabled, desiredMicrophoneEnabled);
     },
     setMicrophoneEnabled(enabled: boolean) {
-      if (closed) {
-        return;
-      }
-      desiredMicrophoneEnabled = enabled;
-      for (const track of localStream.getAudioTracks()) {
-        track.enabled = enabled;
-      }
-      notifyPeers();
+      mesh.setLocalTracksEnabled(desiredCameraEnabled, enabled);
     },
     setLocalTracksEnabled(cameraEnabled: boolean, microphoneEnabled: boolean) {
       if (closed) {
+        return;
+      }
+      if (explicit) {
+        const video = options.mode === "VIDEO_VOICE" && cameraEnabled;
+        if (video === desiredCameraEnabled && microphoneEnabled === desiredMicrophoneEnabled) return;
+        if (video && !desiredCameraEnabled) captureRevoked.video = false;
+        if (microphoneEnabled && !desiredMicrophoneEnabled) captureRevoked.audio = false;
+        desiredCameraEnabled = video;
+        desiredMicrophoneEnabled = microphoneEnabled;
+        void renewExplicitCapture(false);
         return;
       }
       if (options.mode === "VIDEO_VOICE") {
@@ -1178,6 +1250,10 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
         return;
       }
       preferencesNow = next;
+      if (explicit) {
+        await renewExplicitCapture(true);
+        return;
+      }
       const videoTracks = localStream
         .getVideoTracks()
         .filter((track) => track.readyState === "live");
@@ -1250,6 +1326,14 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
     },
     async applyCameraTier(camera: CameraTierState) {
       if (closed || options.mode !== "VIDEO_VOICE") {
+        return;
+      }
+      if (explicit) {
+        await Promise.all([
+          ...localStream.getVideoTracks().map((track) =>
+            track.applyConstraints(trackConstraintsForTier(camera)).catch(() => undefined)),
+          ...[...links.values()].map((link) => link.applySenderParameters(camera)),
+        ]);
         return;
       }
       const generation = ++captureGeneration;

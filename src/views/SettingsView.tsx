@@ -70,6 +70,7 @@ export const PROVIDER_RECHECK_LABEL = "Re-check provider session";
 type SettingsViewProps = {
   snapshot: AppSnapshot;
   onBack: () => void;
+  showPhone?: boolean;
   /** Applied after a successful rename so the whole app sees the new name. */
   onSnapshot?: (next: AppSnapshot) => void;
 };
@@ -122,8 +123,8 @@ function formatBytes(bytes: number): string {
   return `${label} ${units[exponent] ?? "B"}`;
 }
 
-export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps) {
-  const [section, setSection] = useState<SettingsSection>("general");
+export function SettingsView({ snapshot, onBack, onSnapshot, showPhone }: SettingsViewProps) {
+  const [section, setSection] = useState<SettingsSection>(showPhone ? "phone" : "general");
   const [preferences, setPreferences] = useState(DEFAULT_BROWSER);
   const [browserAvailability, setBrowserAvailability] = useState<BrowserAvailability[]>([]);
   const [browserSaving, setBrowserSaving] = useState(false);
@@ -590,7 +591,7 @@ export function SettingsView({ snapshot, onBack, onSnapshot }: SettingsViewProps
             <div data-testid="settings-call">
               <Row
                 label="Camera device"
-                hint="Video calls only; the device is released when the camera is off"
+                hint="Camera stays off until you turn it on in the room."
               >
                 <select
                   aria-label="Camera device"

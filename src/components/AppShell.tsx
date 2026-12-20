@@ -53,6 +53,8 @@ import {
   type SharePlanView,
   type OnboardingView,
   setSharedControls,
+  setGhostMode,
+  setPrivacyMode,
   showHome,
   showJoinParty,
   showJoinPartyForInvite,
@@ -97,6 +99,8 @@ import { LobbyView } from "../views/LobbyView";
 import { ReadyCheckView } from "../views/ReadyCheckView";
 import { PartnerConnectView } from "../views/PartnerConnectView";
 import { TailscaleSetupView } from "../views/TailscaleSetupView";
+import { useRoomCall, type RoomCall } from "../call/useRoomCall";
+import { RoomCallAudio } from "../call/RoomCallAudio";
 import { createCallTileSessionState, type CallTileSessionState } from "../overlays/callTileState";
 import { listRecentMedia, localStorageOrNull } from "../schedule/recentMedia";
 import { LoadingState } from "./LoadingState";
@@ -128,12 +132,13 @@ type LocalScreen =
 type ClosePromptState = { visible: boolean; isHost: boolean };
 type DevScreen = "HOME" | "CREATE" | "JOIN" | "LOBBY" | "READY" | "CINEMA" | null;
 const developmentPreviewEnabled =
-  typeof window !== "undefined" &&
+  import.meta.env.DEV && typeof window !== "undefined" &&
   (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1");
 
 export function AppShell() {
   const { snapshot, setSnapshot } = useAppSnapshot();
   const [isCreating, setIsCreating] = useState(false);
+  const roomCall = useRoomCall(isCreating ? null : snapshot, setSnapshot);
   return (
     <>
       <AppShellContent
@@ -141,7 +146,9 @@ export function AppShell() {
         setSnapshot={setSnapshot}
         isCreating={isCreating}
         setIsCreating={setIsCreating}
+        roomCall={roomCall}
       />
+      <RoomCallAudio peers={roomCall.peers} />
       <YoutubeRuntime snapshot={snapshot} onSnapshot={setSnapshot} allowAutomatic={!isCreating} />
     </>
   );
@@ -152,13 +159,16 @@ function AppShellContent({
   setSnapshot,
   isCreating,
   setIsCreating,
+  roomCall,
 }: {
   snapshot: AppSnapshot | null;
   setSnapshot: (next: AppSnapshot) => boolean;
   isCreating: boolean;
   setIsCreating: (next: boolean) => void;
+  roomCall: RoomCall;
 }) {
   const [localScreen, setLocalScreen] = useState<LocalScreen>(null);
+  const [openPhoneSettings, setOpenPhoneSettings] = useState(false);
   // M19A: a watchlist entry the user tapped "Schedule" on, carried into the
   // schedule form. Cleared by every other way into that screen.
   const [schedulePrefill, setSchedulePrefill] = useState<{
@@ -639,7 +649,8 @@ function AppShellContent({
   };
 
   // navigation helpers.
-  const goSettings = () => {
+  const goSettings = (phone = false) => {
+    setOpenPhoneSettings(phone);
     abandonFlows();
     setCommandError(null);
     setDevScreen(null);
@@ -994,6 +1005,13 @@ function AppShellContent({
   return (
     <>
       {renderScreen()}
+      {snapshot && (snapshot.ghostMode || snapshot.privacyMode) &&
+        (appScreen === "LOBBY" || appScreen === "READY_CHECK") && (
+          <button type="button" className="cinema-mode-exit" onClick={() => {
+            const change = snapshot.privacyMode ? setPrivacyMode : setGhostMode;
+            runSnapshotCommand(() => change(false, snapshot.sessionGeneration), "Could not exit the mode.");
+          }}>{snapshot.privacyMode ? "Exit Privacy Mode" : "Exit Ghost Mode"}</button>
+        )}
       {queuedInvite && review ? (
         <IncomingInvitation
           key={queuedInvite.id}
@@ -1097,7 +1115,8 @@ function AppShellContent({
           upcoming={upcoming}
           preloadProgress={preloadProgress}
           mediaNameById={mediaNameFor}
-          onOpenSettings={goSettings}
+          onOpenSettings={() => { goSettings(); }}
+          onOpenPhone={() => { goSettings(true); }}
           onOpenSchedule={() => {
             goSchedule();
           }}
@@ -1126,7 +1145,7 @@ function AppShellContent({
   if (appScreen === "SETTINGS") {
     return (
       <>
-        <SettingsView snapshot={snapshot} onBack={goHome} onSnapshot={applySnapshot} />
+        <SettingsView snapshot={snapshot} onBack={goHome} onSnapshot={applySnapshot} showPhone={openPhoneSettings} />
         {debugHudEnabled ? <DebugHud snapshot={snapshot} /> : null}
       </>
     );
@@ -1357,6 +1376,7 @@ function AppShellContent({
           onToggleSharedControls={handleToggleSharedControls}
           onSnapshot={applySnapshot}
           error={commandError}
+          call={roomCall}
           callTileSession={callTileSession}
           onCallTileSessionChange={setCallTileSession}
           friends={friends}
@@ -1395,6 +1415,7 @@ function AppShellContent({
           runSnapshotCommand(backToLobby, "Movie Party could not return to the lobby.");
         }}
         error={commandError}
+        call={roomCall}
         callTileSession={callTileSession}
         onCallTileSessionChange={setCallTileSession}
       />
@@ -1412,6 +1433,7 @@ function AppShellContent({
         chat={chat}
         onSnapshot={setSnapshot}
         onLeave={requestLeaveOrEnd}
+        call={roomCall}
         callTileSession={callTileSession}
         onCallTileSessionChange={setCallTileSession}
       />
@@ -1442,7 +1464,8 @@ function AppShellContent({
         upcoming={upcoming}
         preloadProgress={preloadProgress}
         mediaNameById={mediaNameFor}
-        onOpenSettings={goSettings}
+        onOpenSettings={() => { goSettings(); }}
+        onOpenPhone={() => { goSettings(true); }}
         onOpenSchedule={() => {
           goSchedule();
         }}

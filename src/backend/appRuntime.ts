@@ -1196,16 +1196,18 @@ export async function submitCallSignal(
     data: string;
   },
   toDeviceId?: string,
+  sessionGeneration?: number,
 ): Promise<AppSnapshot> {
-  return invokeSnapshot("submit_call_signal", { signal, toDeviceId: toDeviceId ?? null });
+  return invokeSnapshot("submit_call_signal", { signal, toDeviceId: toDeviceId ?? null,
+    ...(sessionGeneration === undefined ? {} : { sessionGeneration }) });
 }
 
-export async function setMicrophoneEnabled(enabled: boolean): Promise<AppSnapshot> {
-  return invokeSnapshot("set_microphone_enabled", { enabled });
+export async function setMicrophoneEnabled(enabled: boolean, sessionGeneration?: number): Promise<AppSnapshot> {
+  return invokeSnapshot("set_microphone_enabled", { enabled, ...(sessionGeneration === undefined ? {} : { sessionGeneration }) });
 }
 
-export async function setCameraEnabled(enabled: boolean): Promise<AppSnapshot> {
-  return invokeSnapshot("set_camera_enabled", { enabled });
+export async function setCameraEnabled(enabled: boolean, sessionGeneration?: number): Promise<AppSnapshot> {
+  return invokeSnapshot("set_camera_enabled", { enabled, ...(sessionGeneration === undefined ? {} : { sessionGeneration }) });
 }
 
 /** M8A: duck the movie while a voice/video conversation is audible. */
@@ -1213,12 +1215,12 @@ export async function setCallDucking(enabled: boolean): Promise<AppSnapshot> {
   return invokeSnapshot("set_call_ducking", { enabled });
 }
 
-export async function setPrivacyMode(enabled: boolean): Promise<AppSnapshot> {
-  return invokeSnapshot("set_privacy_mode", { enabled });
+export async function setPrivacyMode(enabled: boolean, sessionGeneration?: number): Promise<AppSnapshot> {
+  return invokeSnapshot("set_privacy_mode", { enabled, ...(sessionGeneration === undefined ? {} : { sessionGeneration }) });
 }
 
-export async function setGhostMode(enabled: boolean): Promise<AppSnapshot> {
-  return invokeSnapshot("set_ghost_mode", { enabled });
+export async function setGhostMode(enabled: boolean, sessionGeneration?: number): Promise<AppSnapshot> {
+  return invokeSnapshot("set_ghost_mode", { enabled, ...(sessionGeneration === undefined ? {} : { sessionGeneration }) });
 }
 
 /**

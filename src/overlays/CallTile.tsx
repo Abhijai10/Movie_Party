@@ -67,7 +67,6 @@ export function CallTile({
     }
   }, [callMode, session, onSessionChange]);
   const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
-  const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
   const selfViewRef = useRef<HTMLVideoElement | null>(null);
   const dragOffset = useRef({ x: 0, y: 0 });
   const activePointerId = useRef<number | null>(null);
@@ -111,19 +110,7 @@ export function CallTile({
     }
   }, [remoteStream, showLiveRemoteVideo]);
 
-  useEffect(() => {
-    const element = remoteAudioRef.current;
-    if (!element) {
-      return;
-    }
-    if (element.srcObject !== remoteStream) {
-      element.srcObject = remoteStream;
-    }
-    if (remoteStream) {
-      void element.play().catch(() => undefined);
-    }
-  }, [remoteStream]);
-
+  const hasLocalVideo = (localStream?.getVideoTracks().length ?? 0) > 0;
   useEffect(() => {
     const element = selfViewRef.current;
     if (!element) {
@@ -135,7 +122,7 @@ export function CallTile({
     if (localStream) {
       void element.play().catch(() => undefined);
     }
-  }, [localStream]);
+  }, [localStream, hasLocalVideo]);
 
   const clampPosition = useCallback(
     (x: number, y: number) => {
@@ -341,6 +328,7 @@ export function CallTile({
           <video
             ref={remoteVideoRef}
             className="camera-remote-video"
+            muted
             autoPlay
             playsInline
             aria-label={`${peerName} video`}
@@ -354,15 +342,12 @@ export function CallTile({
             {initials}
           </div>
         )}
-        {/* Remote audio: attached whenever wire media exists; autoplay
-            policy is satisfied by the user gesture that started the call. */}
-        <audio ref={remoteAudioRef} autoPlay aria-label={`${peerName} audio`} />
         {remote.showMutedIndicator ? (
           <span className="remote-muted-indicator" aria-label={`${peerName} microphone muted`}>
             <MicOff className="w-3.5 h-3.5" strokeWidth={1.8} />
           </span>
         ) : null}
-        {localStream && localStream.getVideoTracks().length > 0 ? (
+        {hasLocalVideo ? (
           <video
             ref={selfViewRef}
             className="camera-self-view"

@@ -119,3 +119,11 @@ rows describe the current tree. Carried evidence stands exactly as written.
 | Native macOS source staging and fallback | Authorized generated media, staged libmpv and FakeKeyStore; real native/range/rendition tests plus deterministic ownership scenarios | Physical SSD dismount/low-space, sleep/wake, long soak |
 | Room creation and cancellation | Exact fake-source failure, guarded listener publication and cancellation, local and prepared-provider IPC | Owner-operated installed browsers and provider accounts |
 | Remote and cross-platform room | Real loopback QUIC including mid-transfer guest → host and rejoin on the canonical rendition | Hosted Windows and external Tailscale devices |
+
+## M33B — Call and phone remote
+
+| Surface | Evidence | Not verified |
+|---|---|---|
+| Cinema social controls and pre-playback call | Rendered markup, shortcut/state checks, exact generation fencing, synthetic peer/capture/replacement and native media playback tests | Actual packaged WebView keyboard/focus, native permission prompts, audible two-device call, wireless handoff |
+| Phone remote | Real bundled HTML/CSS/JS, isolated native phone HTTP suite and fake projected data. Desktop serves authorized private address only; no Android/iOS application or service worker. | iOS Safari and Android device pairing, QR scanner, touch/shortcut behavior, private Tailscale reachability |
+| Hosted visual fixture | Actual control markup and real mobile assets extended in existing CI fixture | Running the hosted visual/browser matrix; deferred to final workflow |

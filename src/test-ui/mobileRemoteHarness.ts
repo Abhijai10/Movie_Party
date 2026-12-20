@@ -125,6 +125,7 @@ export class FakeNode {
 
 export class FakeDocument {
   readyState = "complete";
+  readonly documentElement = new FakeNode("html");
   visibilityState: "visible" | "hidden" = "visible";
 
   private readonly elements = new Map<string, FakeNode>();

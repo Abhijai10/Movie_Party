@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  acquireRealCallMedia,
   buildCallMediaIntent,
   cameraToggleAction,
   microphoneToggleAction,
@@ -124,5 +125,54 @@ describe("M8A — ICE path summary for the tailnet", () => {
     expect(summary.candidateType).toBe("unknown");
     expect(summary.isTailscaleInterface).toBe(false);
     expect(summary.roundTripTimeMs).toBe(null);
+  });
+});
+
+describe("M33B actual media API constraints", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("does not touch the device API before consent and opens only the requested kind", async () => {
+    class FixtureStream {
+      getTracks() { return []; }
+      getAudioTracks() { return []; }
+      getVideoTracks() { return []; }
+    }
+    const capture = vi.fn((constraints: MediaStreamConstraints) => {
+      expect(Boolean(constraints.audio || constraints.video)).toBe(true);
+      return Promise.resolve(new FixtureStream());
+    });
+    vi.stubGlobal("MediaStream", FixtureStream);
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: capture } });
+    await acquireRealCallMedia("VIDEO_VOICE", false, false, undefined, {});
+    expect(capture).not.toHaveBeenCalled();
+    await acquireRealCallMedia("VIDEO_VOICE", false, true, undefined, {});
+    expect(capture.mock.calls.at(-1)?.[0]?.video).toBe(false);
+    expect(typeof capture.mock.calls.at(-1)?.[0]?.audio).toBe("object");
+    await acquireRealCallMedia("VIDEO_VOICE", true, false, undefined, {});
+    expect(capture.mock.calls.at(-1)?.[0]?.audio).toBe(false);
+    expect(typeof capture.mock.calls.at(-1)?.[0]?.video).toBe("object");
+  });
+
+  it("permission that resolves after Privacy activation stops the track before it is usable", async () => {
+    const controller = new AbortController();
+    const track = { enabled: true, stop: vi.fn(), kind: "audio" };
+    class FixtureStream {
+      constructor(private readonly tracks: typeof track[] = []) {}
+      getTracks() { return this.tracks; }
+      getAudioTracks() { return this.tracks; }
+      getVideoTracks() { return []; }
+    }
+    let deliver: (stream: FixtureStream) => void = () => undefined;
+    const late = new Promise<FixtureStream>((resolve) => { deliver = resolve; });
+    vi.stubGlobal("MediaStream", FixtureStream);
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: () => late } });
+    const waiting = acquireRealCallMedia("VIDEO_VOICE", false, true, undefined,
+      { signal: controller.signal });
+    controller.abort();
+    deliver(new FixtureStream([track]));
+    const result = await waiting;
+    expect(result.usedRealMedia).toBe(false);
+    expect(result.stream.getTracks()).toHaveLength(0);
+    expect(track.stop).toHaveBeenCalledTimes(1);
   });
 });

@@ -104,7 +104,7 @@ class FakeSender {
   replaceTrackFailure: Error | null = null;
   replaceTrackCalls: Array<FakeTrack | null> = [];
 
-  constructor(track: FakeTrack) {
+  constructor(track: FakeTrack | null) {
     this.track = track;
   }
 
@@ -157,6 +157,12 @@ class FakePeerConnection {
     const sender = new FakeSender(track);
     this.senders.push(sender);
     return sender;
+  }
+
+  addTransceiver(track: FakeTrack | string): { sender: FakeSender } {
+    const sender = new FakeSender(typeof track === "string" ? null : track);
+    this.senders.push(sender);
+    return { sender };
   }
 
   getSenders(): FakeSender[] {
@@ -700,6 +706,101 @@ describe("M27B — capture ownership, sender identity and signaling hygiene", ()
     usedRealMedia: true,
     errorCode: null,
     deviceFallback: false,
+  });
+
+  it("M33B listen-only starts without hardware; voice and camera attach to pre-negotiated lanes", async () => {
+    const signals: MeshSignal[] = [];
+    const mesh = await startPeerMesh({
+      selfId: "device-host", role: "HOST", mode: "VIDEO_VOICE",
+      cameraEnabled: false, microphoneEnabled: false, explicitDevices: true,
+      onSignal: (_peer, signal) => signals.push(signal),
+    });
+    mesh.reconcile([{ deviceId: "guest", role: "GUEST" }, { deviceId: "guest2", role: "GUEST" }]);
+    await settle();
+    expect(acquireMedia).not.toHaveBeenCalled();
+    const links = [...FakePeerConnection.instances];
+    expect(links).toHaveLength(2);
+    expect(links.every((link) => link.senders.length === 2 && link.senders.every((sender) => sender.track === null))).toBe(true);
+    const offers = signals.filter((signal) => signal.signalType === "OFFER").length;
+    const voice = localStream("audio");
+    acquireMedia.mockImplementationOnce(() => Promise.resolve(acquisition(voice)));
+    mesh.setLocalTracksEnabled(false, true);
+    await settle();
+    expect(acquireMedia.mock.calls[0]?.slice(1, 3)).toEqual([false, true]);
+    expect(links.every((link) => link.senders[0]?.track === voice.getAudioTracks()[0])).toBe(true);
+    const camera = localStream("video");
+    acquireMedia.mockImplementationOnce(() => Promise.resolve(acquisition(camera)));
+    mesh.setLocalTracksEnabled(true, true);
+    await settle();
+    expect(acquireMedia.mock.calls[1]?.slice(1, 3)).toEqual([true, false]);
+    expect(links.every((link) => link.senders[1]?.track === camera.getVideoTracks()[0])).toBe(true);
+    expect(signals.filter((signal) => signal.signalType === "OFFER")).toHaveLength(offers);
+    mesh.reconcile([{ deviceId: "guest2", role: "GUEST" }]);
+    expect(links[0]?.closed).toBe(true);
+    expect(links[1]?.closed).toBe(false);
+    expect(voice.getAudioTracks()[0]?.stopCount).toBe(0);
+    mesh.close();
+    expect(links[1]?.closed).toBe(true);
+    expect(voice.getAudioTracks()[0]?.stopCount).toBe(1);
+    expect(camera.getVideoTracks()[0]?.stopCount).toBe(1);
+  });
+
+  it("M33B late microphone permission after entering Privacy is discarded; exit does not reacquire", async () => {
+    const controller = new AbortController();
+    const opts = {
+      selfId: "host", role: "HOST" as const, mode: "VIDEO_VOICE" as const,
+      cameraEnabled: false, microphoneEnabled: false, explicitDevices: true,
+      signal: controller.signal, onSignal: () => undefined,
+    };
+    const mesh = await startPeerMesh(opts);
+    mesh.reconcile([{ deviceId: "guest", role: "GUEST" }]);
+    const late = localStream("audio");
+    const result = deferred<ReturnType<typeof acquisition>>();
+    acquireMedia.mockImplementationOnce(() => result.promise);
+    mesh.setLocalTracksEnabled(false, true);
+    expect(acquireMedia).toHaveBeenCalledTimes(1);
+    controller.abort();
+    mesh.close();
+    result.resolve(acquisition(late));
+    await settle();
+    expect(late.getAudioTracks()[0]?.stopCount).toBe(1);
+    expect(mesh.localStream.getTracks()).toHaveLength(0);
+
+    const after = await startPeerMesh({ ...opts, signal: undefined });
+    after.reconcile([{ deviceId: "guest", role: "GUEST" }]);
+    await settle();
+    expect(acquireMedia).toHaveBeenCalledTimes(1);
+    expect(after.localStream.getTracks()).toHaveLength(0);
+    after.close();
+  });
+
+  it("M33B a device selection overtakes a pending acquisition and permission withdrawal blocks refresh", async () => {
+    const ended = vi.fn();
+    const mesh = await startPeerMesh({
+      selfId: "host", role: "HOST", mode: "VIDEO_VOICE",
+      cameraEnabled: false, microphoneEnabled: false, explicitDevices: true,
+      onDeviceEnded: ended, onSignal: () => undefined,
+    });
+    mesh.reconcile([{ deviceId: "guest", role: "GUEST" }]);
+    const old = deferred<ReturnType<typeof acquisition>>();
+    const earlier = localStream("audio");
+    const preferred = localStream("audio");
+    acquireMedia.mockImplementationOnce(() => old.promise)
+      .mockImplementationOnce(() => Promise.resolve(acquisition(preferred)));
+    mesh.setLocalTracksEnabled(false, true);
+    await mesh.setPreferences({ ...DEFAULT_CALL_DEVICE_PREFERENCES, microphoneId: "preferred-mic" });
+    old.resolve(acquisition(earlier));
+    await settle();
+    expect(earlier.getAudioTracks()[0]?.stopCount).toBe(1);
+    expect(mesh.localStream.getAudioTracks()[0]).toBe(preferred.getAudioTracks()[0]);
+    preferred.getAudioTracks()[0]?.endExternally();
+    await settle();
+    await mesh.setPreferences(DEFAULT_CALL_DEVICE_PREFERENCES);
+    expect(ended).toHaveBeenCalledExactlyOnceWith("audio");
+    expect(mesh.localStream.getTracks()).toHaveLength(0);
+    expect(acquireMedia).toHaveBeenCalledTimes(2);
+    expect(FakePeerConnection.instances[0]?.senders[0]?.track).toBeNull();
+    mesh.close();
   });
 
   it("an acquisition that resolves after close() is discarded and stopped", async () => {

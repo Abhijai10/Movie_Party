@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <meta name="color-scheme" content="dark" />
+    <meta name="color-scheme" content="dark light" />
     <meta name="robots" content="noindex, nofollow" />
     <title>Movie Party remote</title>
     <link rel="stylesheet" href="styles.css" />
@@ -13,20 +13,19 @@
     />
   </head>
   <body>
-    <main class="remote" id="remote" aria-live="polite">
+    <main class="remote" id="remote">
       <header class="remote__bar">
         <span class="remote__dot" aria-hidden="true"></span>
         <span class="remote__brand">Movie Party</span>
-        <span class="remote__link" id="connection" data-state="connecting">Connecting</span>
+        <span class="remote__link" id="connection" data-state="connecting" role="status">Connecting</span>
+        <button class="button button--quiet remote__theme" id="theme-toggle" type="button"
+          aria-label="Light theme" aria-pressed="false">Light</button>
       </header>
 
       <section class="panel" id="pairing" hidden>
-        <p class="eyebrow">PAIR THIS PHONE</p>
-        <h1 class="display">One code, then the lights go down.</h1>
-        <p class="lede">
-          Type the six digits the desktop shows under Settings, Mobile companion.
-          This phone can then pause, chat and react — and never becomes the host.
-        </p>
+        <h1 class="display">Pair this phone</h1>
+        <p class="lede">Control this laptop from your phone. Movies play on the laptop, not on this remote.</p>
+        <p class="fineprint">Enter the code from Movie Party’s Phone remote settings. Both devices need to be on Tailscale.</p>
         <form class="pair-form" id="pair-form" autocomplete="off">
           <label class="field">
             <span class="field__label">Six-digit code</span>
@@ -84,6 +83,7 @@
           </button>
         </div>
         <p class="transport__readout" id="playback-readout">No film loaded</p>
+        <p class="notice" id="command-notice" role="status" hidden></p>
         <div class="meter" id="progress" role="presentation"><span class="meter__fill" id="progress-fill"></span></div>
 
         <div class="callout" id="readonly-note" hidden>
@@ -126,8 +126,7 @@
       </section>
 
       <section class="panel" id="offline" hidden>
-        <p class="eyebrow">DESKTOP NOT ANSWERING</p>
-        <h1 class="display">The desktop went quiet.</h1>
+        <h1 class="display">Laptop offline</h1>
         <p class="lede" id="offline-reason">
           Check that Movie Party is open on the desktop and that both devices are
           on your Tailscale network, then try again.

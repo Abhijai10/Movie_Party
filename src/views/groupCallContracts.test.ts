@@ -2,6 +2,8 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 const CINEMA = readFileSync(new URL("./CinemaView.tsx", import.meta.url), "utf8");
+const HOOK = readFileSync(new URL("../call/useRoomCall.ts", import.meta.url), "utf8");
+const SHELL = readFileSync(new URL("../components/AppShell.tsx", import.meta.url), "utf8");
 const MESH = readFileSync(new URL("../call/peerMesh.ts", import.meta.url), "utf8");
 const STRIP = readFileSync(
   new URL("../overlays/GroupCallStrip.tsx", import.meta.url),
@@ -9,24 +11,27 @@ const STRIP = readFileSync(
 );
 
 describe("M19C — the group call is wired, not just available", () => {
-  it("CinemaView runs the mesh and reconciles its roster", () => {
-    expect(CINEMA).toContain("startPeerMesh(");
-    expect(CINEMA).toContain("mesh.reconcile(");
-    expect(CINEMA).toContain("setCallPeers(mesh.peers())");
-    expect(CINEMA).not.toContain("startRealCallSession(");
+  it("owns exactly one room call above all views, including their playback and audio remounts", () => {
+    expect(SHELL.match(/useRoomCall\(/g)).toHaveLength(1);
+    expect(SHELL.match(/call=\{roomCall\}/g)).toHaveLength(3);
+    expect(SHELL).toContain("<RoomCallAudio peers={roomCall.peers} />");
+    expect(HOOK).toContain("startPeerMesh(");
+    expect(HOOK).toContain(".mesh.reconcile(members");
+    expect(CINEMA).not.toContain("startPeerMesh(");
   });
 
-  it("routes every snapshot signal by its sender", () => {
-    expect(CINEMA).toContain("signal.fromDeviceId ?? solePeerId");
-    expect(CINEMA).toContain("mesh.applySignal({");
-    expect(CINEMA).toContain("asCallSignalType(signal.signalType)");
-    // The old role-filtered single-stream cursor must not come back.
-    expect(CINEMA).not.toContain("nextPendingSignals(");
-  });
-
-  it("targets the member the signal is for", () => {
-    expect(CINEMA).toContain("submitCallSignal(signal, toDeviceId)");
+  it("routes authenticated room signals only to a still-seated sender and to this receiver", () => {
+    expect(HOOK).toContain("!seated.has(signal.fromDeviceId)");
+    expect(HOOK).toContain("signal.toDeviceId !== self");
+    expect(HOOK).toContain("mesh.applySignal(");
+    expect(HOOK).toContain("submitCallSignal(signal, deviceId, generation)");
     expect(MESH).toContain("onSignal: (toDeviceId: string, signal: MeshSignal) => void");
+  });
+
+  it("settles explicit device intent without letting a newer unrelated snapshot discard its receipt", () => {
+    expect(HOOK).toContain("pending.current.get(kind) !== request || current.current.scope !== scope");
+    expect(HOOK).not.toContain("|| !apply(next)");
+    expect(HOOK).toMatch(/apply\(next\);\s*const accepted = kind === "audio"/);
   });
 
   it("shares one capture across every connection", () => {
@@ -34,48 +39,30 @@ describe("M19C — the group call is wired, not just available", () => {
     // Capture happens in startPeerMesh, once, before any link exists.
     const start = MESH.indexOf("export async function startPeerMesh");
     const firstLink = MESH.indexOf("createMoviePartyPeerConnection()");
+    expect(MESH.indexOf("acquireRealCallMedia(", start)).toBeGreaterThan(start);
     expect(MESH.indexOf("acquireRealCallMedia(", start)).toBeLessThan(firstLink);
   });
 
   it("shows the group strip only when there is more than one pair", () => {
-    expect(CINEMA).toContain("callPeers.length > 1 ?");
+    expect(CINEMA).toContain("!isSocialHiddenMode && callPeers.length > 1 ?");
     expect(CINEMA).toContain("<GroupCallStrip");
     expect(STRIP).toContain('aria-label="Group call"');
     expect(STRIP).toContain("element.srcObject = stream");
   });
 
-  it("aborts a pending capture startup when the call tears down for Privacy Mode", () => {
-    expect(CINEMA).toContain("signal: captureAbort.signal");
-    expect(CINEMA).toContain("captureAbort.abort()");
-    expect(CINEMA).toContain("const isPrivacyMode = snapshot.privacyMode");
-  });
-
-  it("names the failing pair instead of failing the party", () => {
-    expect(CINEMA).toContain("The rest of the party continues");
+  it("aborts a pending or live capture in the owned call and retains native sender guards", () => {
+    expect(HOOK).toContain("signal: controller.signal");
+    expect(HOOK).toContain("controller.abort()");
+    expect(CINEMA).toContain("call.suspend()");
     expect(MESH).toContain('"MP-CALL-013"');
     expect(MESH).toContain("iceRestartAttempted");
+    expect(MESH).toContain("stopCallStream");
   });
 
-  it("gates video on the measured capacity without cutting voice", () => {
-    expect(CINEMA).toContain("callCapacityAdvice({");
-    expect(CINEMA).toContain("callCapacityNote(");
-    expect(CINEMA).toContain("effectiveCameraEnabled");
-  });
-
-  it("asks the capacity model before a group's camera opens", () => {
-    expect(CINEMA).toContain("partyCameraAllowed(");
-    // The pre-M13 fallback that opened a group's camera on a snapshot with no
-    // capacity field at all.
-    expect(CINEMA).not.toContain("snapshot.room.partyCapacity == null ||");
-    // The gate reaches capture, and the microphone never goes through it.
-    expect(CINEMA).toContain("cameraEnabled: effectiveCameraEnabled");
-    expect(CINEMA).toContain("microphoneEnabled: localMicrophoneEnabled");
-  });
-
-  it("applies mute, camera and privacy across every pair", () => {
-    expect(CINEMA).toContain("setLocalTracksEnabled(");
-    expect(CINEMA).toContain("isPrivacyMode ||");
-    expect(MESH).toContain("for (const link of links.values())");
-    expect(MESH).toContain("stopCallStream(localStream)");
+  it("gates video on the measured capacity without applying that gate to voice", () => {
+    expect(HOOK).toContain("callCapacityAdvice({");
+    expect(HOOK).toContain("partyCameraAllowed({");
+    expect(HOOK).toContain("setLocalTracksEnabled(effectiveCamera, mic");
+    expect(HOOK).toContain("microphoneEnabled: false, cameraEnabled: false, explicitDevices: true");
   });
 });

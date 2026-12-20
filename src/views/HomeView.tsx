@@ -24,6 +24,7 @@ type HomeViewProps = {
   mediaNameById: (mediaId: string) => string;
   /** (§55–§62): open Settings. */
   onOpenSettings: () => void;
+  onOpenPhone?: () => void;
   /** (§18): open the Schedule form. */
   onOpenSchedule: () => void;
   /** Open the Friends tab (invite links + friend list). */
@@ -134,6 +135,7 @@ export function HomeView({
   preloadProgress,
   mediaNameById,
   onOpenSettings,
+  onOpenPhone,
   onOpenSchedule,
   onOpenFriends,
   onOpenWatchlist,
@@ -205,6 +207,9 @@ export function HomeView({
             testId="home-settings-btn"
             iconOnly
           />
+          {onOpenPhone && (
+            <button type="button" className="mp-input" onClick={onOpenPhone}>Phone remote</button>
+          )}
           <ThemeToggle />
           <StatusIndicator state="sync" label="Strict Sync" className="home-header-status" />
         </div>

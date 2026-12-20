@@ -979,6 +979,14 @@ impl AppRuntime {
             return;
         }
         let mut state = self.lock();
+        // Reception can overlap the next legitimate launch (or echo back
+        // into the host). An older frame is not a refusal of that launch.
+        if Self::is_host_role(&state)
+            || (matches!(verdict, crate::social::episodes::SourceVerdict::Stale)
+                && state.episode_launch.is_some())
+        {
+            return;
+        }
         state.error = Some(format!("{}: {}", verdict.code(), verdict.message()));
         if let Some(launch) = state.episode_launch.as_mut() {
             launch.phase = crate::social::episodes::LaunchPhase::Refused;

@@ -4816,3 +4816,18 @@ the applied acknowledgement. The previous player and verified cache remain
 available while the replacement is evaluated. A sparse original which cannot
 serve all bytes pauses explicitly and offers canonical movie retry. Protected
 providers remain in the browser; no account or capture scope changes.
+
+## M33B amendment — Room calls and the phone remote
+
+Users who share a connected room can opt into voice or video from the lobby.
+A single device call follows that room into ready check and cinema, including
+browser-playback route changes; its lifetime ends with the room or last peer.
+Ghost is a local display preference and leaves transmission alone. Privacy
+also releases this device's camera and microphone. Leaving Privacy does not
+turn either device back on. Shortcuts only apply while Movie Party owns focus.
+
+The phone is a remote for the laptop, not a movie player. Home and Settings
+open the same Phone remote controls. The desktop owns the private Tailscale
+address, short-lived pairing code, grant, revocation and stop actions. The
+bundled web UI has a persistent dark purple or warm ivory appearance. A mobile
+browser shortcut is a bookmark, not a native application or offline PWA.

@@ -38,7 +38,7 @@ const view: MobileRoomView = {
   serverTimeMs: now,
   protocolVersion: 1,
   screen: "cinema",
-  room: { state: "playing", role: "guest", hostOnlyControls: true },
+  room: { state: "playing", role: "host", hostOnlyControls: true },
   playback: {
     state: "playing",
     positionMs: 1_832_000,
@@ -83,6 +83,10 @@ async function main() {
   const parsed = new DOMParser().parseFromString(markup, "text/html");
   const remote = parsed.getElementById("remote");
   if (!remote) throw new Error("phone remote fixture: index.html has no #remote");
+  const label = document.createElement("p");
+  label.className = "fineprint";
+  label.textContent = "Preview · simulated laptop";
+  remote.prepend(label);
   document.body.replaceChildren(remote);
 
   // Answer the page's own API the way the Rust server would, so a click in the

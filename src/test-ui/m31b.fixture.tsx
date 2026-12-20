@@ -10,6 +10,8 @@ import { ErrorScreenView } from "../views/ErrorScreenView";
 import { SettingsView } from "../views/SettingsView";
 import { TailscaleSetupView } from "../views/TailscaleSetupView";
 import { FirstRunView } from "../views/FirstRunView";
+import { CinemaView } from "../views/CinemaView";
+import { idleRoomCall } from "../call/useRoomCall";
 import { LobbyView } from "../views/LobbyView";
 import { ReadyCheckView } from "../views/ReadyCheckView";
 import { ScheduleView } from "../views/ScheduleView";
@@ -39,9 +41,28 @@ const provider: ProviderCapability = {
   sharedReason: "Synthetic evidence only; no account opened.", verification: "EXTERNAL_VERIFICATION_PENDING",
   actions: [],
 };
+let callFixture = {
+  ...snapshot, screen: "CINEMA",
+  call: { ...snapshot.call, mode: "VOICE_ONLY" as const,
+    microphone: { enabled: true } },
+};
+let ghostBeforePrivacy = false;
 mockWindows("main");
-mockIPC((name) => {
+mockIPC((name, args) => {
+  const enabled = Boolean((args as { enabled?: boolean } | undefined)?.enabled);
   switch (name) {
+    case "set_ghost_mode":
+      callFixture = { ...callFixture, ghostMode: enabled };
+      return callFixture;
+    case "set_privacy_mode":
+      if (enabled) ghostBeforePrivacy = callFixture.ghostMode;
+      callFixture = { ...callFixture, privacyMode: enabled, ghostMode: enabled || ghostBeforePrivacy,
+        call: { ...callFixture.call, microphone: { enabled: false } } };
+      return callFixture;
+    case "attach_native_video_surface":
+    case "detach_native_video_surface":
+    case "resize_native_video_surface":
+      return callFixture;
     case "get_tailscale_readiness": return offline;
     case "get_prerequisite_statuses": return [
       { id: "player", label: "Movie playback", state: "OK", detail: "Synthetic fixture" },
@@ -63,7 +84,7 @@ mockIPC((name) => {
 function Fixture() {
   const params = new URLSearchParams(window.location.search);
   const view = params.get("view");
-  const [state, setState] = useState(snapshot);
+  const [state, setState] = useState(view === "call-modes" ? callFixture : snapshot);
   const [note, setNote] = useState("");
   const [call, setCall] = useState({ ...createCallTileSessionState(), isHidden: true });
   const chat = useRoomChat(state, setState);
@@ -104,6 +125,12 @@ function Fixture() {
         openLabel="Review invitation"
         onOpen={async () => { await Promise.resolve(); onAction(); }}
         onDismiss={async () => { await Promise.resolve(); onBack(); }} />;
+      break;
+    case "call-modes":
+      page = <CinemaView snapshot={state} chat={chat} onSnapshot={setState}
+        onLeave={onBack} callTileSession={call} onCallTileSessionChange={setCall}
+        call={{ ...idleRoomCall, mic: state.call.microphone.enabled,
+          suspend: () => { setNote("capture-stopped"); } }} />;
       break;
     case "cinema":
       // Chrome + the production overlay on a black matte, not libmpv footage.

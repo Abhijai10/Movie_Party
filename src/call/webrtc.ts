@@ -419,6 +419,7 @@ export async function acquireRealCallMedia(
   cameraEnabled: boolean,
   microphoneEnabled: boolean,
   preferences: CallDevicePreferences = DEFAULT_CALL_DEVICE_PREFERENCES,
+  explicit?: { signal?: AbortSignal },
 ): Promise<CallMediaAcquisition> {
   if (mode === "OFF") {
     return { stream: new MediaStream(), usedRealMedia: false, errorCode: null, deviceFallback: false };
@@ -430,7 +431,13 @@ export async function acquireRealCallMedia(
   // local track.enabled flips — a camera enabled mid-session must already
   // have a track to enable (re-acquiring would need a renegotiation).
   // The initial enabled state is applied to the acquired tracks below.
-  const constraints = buildCallMediaConstraints(mode, preferences);
+  const intent = explicit
+    ? { audio: microphoneEnabled, ...(cameraEnabled ? {} : { video: false }) }
+    : undefined;
+  const constraints = buildCallMediaConstraints(mode, preferences, intent);
+  if (explicit?.signal?.aborted || (!constraints.audio && !constraints.video)) {
+    return { stream: new MediaStream(), usedRealMedia: false, errorCode: null, deviceFallback: false };
+  }
   const devices = typeof navigator !== "undefined" ? navigator.mediaDevices : undefined;
   if (!devices?.getUserMedia) {
     return {
@@ -462,14 +469,14 @@ export async function acquireRealCallMedia(
     const name = error instanceof DOMException ? error.name : "";
     const missingDevice = name === "OverconstrainedError" || name === "NotFoundError";
     const hasChosenDevice = preferences.microphoneId !== null || preferences.cameraId !== null;
-    if (!missingDevice || !hasChosenDevice) {
+    if (explicit?.signal?.aborted || !missingDevice || !hasChosenDevice) {
       const errorCode =
         name === "NotAllowedError" || name === "SecurityError" ? "MP-CALL-011" : "MP-CALL-012";
       return { stream: new MediaStream(), usedRealMedia: false, errorCode, deviceFallback: false };
     }
     try {
       stream = await devices.getUserMedia(
-        buildCallMediaConstraints(mode, DEFAULT_CALL_DEVICE_PREFERENCES),
+        buildCallMediaConstraints(mode, DEFAULT_CALL_DEVICE_PREFERENCES, intent),
       );
       deviceFallback = true;
     } catch (retryError) {
@@ -482,6 +489,10 @@ export async function acquireRealCallMedia(
     }
   }
 
+  if (explicit?.signal?.aborted) {
+    stopCallStream(stream);
+    return { stream: new MediaStream(), usedRealMedia: false, errorCode: null, deviceFallback: false };
+  }
   return {
     stream: enableTracks(stream),
     usedRealMedia: true,

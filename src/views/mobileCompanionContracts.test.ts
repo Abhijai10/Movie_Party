@@ -87,7 +87,7 @@ describe("phone remote page", () => {
 
   it("shows a visible offline state instead of a stale room", () => {
     expect(script).toContain("showOffline");
-    expect(page).toContain("The desktop went quiet.");
+    expect(page).toContain("Laptop offline");
   });
 
   it("reads the fixture's page and script past the dev server's stale src-tauri cache", () => {
@@ -101,14 +101,16 @@ describe("phone remote page", () => {
   });
 });
 
-describe("Settings › Mobile companion", () => {
-  it("is mounted next to the existing-browser companion in Settings", () => {
-    const settingsView = readFileSync("src/views/SettingsView.tsx", "utf8");
-    expect(settingsView).toContain("<MobileCompanionSettings />");
-    expect(settingsView).toContain("<CompanionSettings preferences=");
-    expect(settingsView.indexOf("<CompanionSettings preferences=")).toBeLessThan(
-      settingsView.indexOf("<MobileCompanionSettings />"),
-    );
+describe("Settings › Phone remote", () => {
+  it("mounts the remote in its own section and has a Home entry into that section", () => {
+    const view = readFileSync("src/views/SettingsView.tsx", "utf8");
+    const shell = readFileSync("src/components/AppShell.tsx", "utf8");
+    const phone = view.slice(view.indexOf('section === "phone"'), view.indexOf('section === "privacy"'));
+    expect(phone).toContain("<MobileCompanionSettings />");
+    expect(phone).not.toContain("CompanionSettings preferences");
+    expect(shell).toMatch(/onOpenPhone=\{\(\) => \{ goSettings\(true\); \}\}/);
+    expect(shell).toContain("showPhone={openPhoneSettings}");
+    expect(settings).toContain("navigator.clipboard.writeText(status.url");
   });
 
   it("talks only to the mobile commands the backend exposes", () => {
@@ -172,7 +174,7 @@ function roomView(options: {
   return {
     serverTimeMs: options.at,
     screen: "cinema",
-    room: { state: playbackState, role: options.role ?? "guest", hostOnlyControls: true },
+    room: { state: playbackState, role: options.role ?? "host", hostOnlyControls: true },
     playback: {
       state: playbackState,
       positionMs: options.positionMs ?? 0,
@@ -198,6 +200,63 @@ function pairedPhone(): RemotePage {
 }
 
 describe("phone remote runtime (shipped app.js, synthetic DOM)", () => {
+  it("persists the light choice without changing or sending a phone credential", () => {
+    const phone = pairedPhone();
+    phone.boot();
+    const toggle = phone.element("theme-toggle");
+    expect(phone.document.documentElement.getAttribute("data-theme")).toBe("dark");
+    toggle.dispatch("click");
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    expect(phone.document.documentElement.getAttribute("data-theme")).toBe("light");
+    expect(phone.window.localStorage.getItem("movieparty.remote.theme")).toBe("light");
+    expect(phone.calls).toHaveLength(1);
+    expect(phone.call(0).path).toBe("/api/state");
+    const fresh = loadRemotePage({ html: page, script });
+    fresh.window.localStorage.setItem("movieparty.remote.theme", phone.window.localStorage.getItem("movieparty.remote.theme") ?? "");
+    fresh.boot();
+    expect(fresh.document.documentElement.getAttribute("data-theme")).toBe("light");
+    expect(fresh.calls).toHaveLength(0);
+  });
+
+  it("Host-only playback is unavailable on a guest phone even with a playback grant", async () => {
+    const phone = pairedPhone();
+    phone.boot();
+    await phone.call(0).respond(200, { state: roomView({ at: 1000, role: "guest" }) });
+    await phone.flush();
+    expect(phone.element("toggle").disabled).toBe(true);
+    expect(phone.element("readonly-note").textContent).toContain("Only the host");
+    phone.element("toggle").dispatch("click");
+    await phone.flush();
+    expect(phone.calls).toHaveLength(1);
+  });
+
+  it("blocks repeated transport taps, still queues distinct chat, and displays confirmed outcomes", async () => {
+    const phone = pairedPhone();
+    phone.boot();
+    await phone.call(0).respond(200, { state: roomView({ at: 1000 }) });
+    await phone.flush();
+    phone.element("toggle").dispatch("click");
+    phone.element("toggle").dispatch("click");
+    phone.element("seek-forward").dispatch("click");
+    expect(phone.element("toggle").disabled).toBe(true);
+    phone.element("chat-text").value = "hello";
+    phone.element("chat-form").dispatch("submit");
+    phone.element("chat-form").dispatch("submit");
+    await phone.flush();
+    expect(phone.calls).toHaveLength(2);
+    await phone.call(1).respond(200, { state: roomView({ at: 1001, state: "paused" }) });
+    await phone.flush();
+    expect(phone.element("command-notice").textContent).toBe("Pause request accepted.");
+    expect(phone.element("toggle").disabled).toBe(false);
+    expect(phone.calls).toHaveLength(3);
+    expect(phone.call(2).body() ?? "").toContain('"text":"hello"');
+    await phone.call(2).respond(200, { state: roomView({ at: 1002, state: "paused" }) });
+    await phone.flush();
+    expect(phone.calls).toHaveLength(3);
+    expect(phone.element("command-notice").textContent).toBe("Message sent.");
+    expect(phone.element("playback-readout").textContent).toContain("Paused");
+  });
+
   it("refreshes in place when the phone returns to the foreground, never by reloading", async () => {
     const phone = pairedPhone();
     phone.boot();

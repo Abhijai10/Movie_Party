@@ -366,3 +366,14 @@ See [M31B report](../M31B_REPORT.md).
 | MP-179 | High | A failed replacement could destroy the old player's live transfer; an incomplete original was called playable | FIXED (local evidence) | R-236/R-237; staged replacement, RAII resource cleanup and actionable paused recovery. |
 | MP-180 | High | Generic source launch and front-end cancellation could leave a backend room or stale invitation | FIXED (local evidence) | R-239; staged source and owned create, receipt and cancel. |
 | MP-181 | Medium | Host could announce a new source before registering receipts and proceed while guests were unverified | FIXED (local evidence) | R-238; matching live-client acknowledgements gate resume; bounded retries and truthful status. |
+
+## M33B — Capture lifetime and phone remote usability
+
+| ID | Priority | Finding | Disposition | Evidence |
+|---|---|---|---|---|
+| MP-182 | High | View-scoped call could capture early and restart through a room-view change | FIXED (local evidence) | R-241; one room lease, explicit selective capture, sender retirement, stale device and room tests. |
+| MP-183 | High | Discoverability, mode independence and late capture recovery were not established | FIXED (local evidence) | R-240/R-241; More controls, persistent Exit, fenced generation and Privacy regression. |
+| MP-184 | Medium | An old episode advance could make the current local launch appear refused | FIXED (local evidence) | Normal repeated episode transition regression; stale verdict only represents its own launch. |
+| MP-185 | Medium | Phone remote lacked Home entry, theme choice and robust duplicate-intent display | FIXED (local evidence) | R-242/R-243; command lifecycle and actual production asset projection tests. |
+| MP-186 | Medium | Packaged call and mobile companion physical acceptance remains separate | OPEN (physical/hosted) | [M33B evidence](../M33B_REPORT.md); no installed app, personal device or live Tailscale used. |
+| MP-187 | Medium | A local native performance run can exceed the 3 s first-frame limit in attach without dropping steady frames | OBSERVED (quiet retests pass; cause unconfirmed) | [M33B evidence](../M33B_REPORT.md); both 5.7–6.4 s misses preserved; unchanged player fixture later passed at 2.539 s and 2.310 s without changing the guard. |

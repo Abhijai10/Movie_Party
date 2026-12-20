@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   getMobileStatus,
   mobilePairingQr,
@@ -19,14 +19,13 @@ import {
   deviceLine,
   groupedPairingCode,
   mobileHeadline,
-  mobileSubline,
   mobileUrlLine,
   pairingClock,
   pairingSecondsLeft,
 } from "../mobile/mobileRemoteState";
 
 /**
- * Settings › Mobile companion.
+ * Settings › Phone remote.
  *
  * The phone remote is off until someone turns it on here. Everything this panel
  * shows is what the desktop's own server reports: the Tailscale address it
@@ -39,69 +38,79 @@ export function MobileCompanionSettings() {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [expires, setExpires] = useState(0);
+  const [clock, setClock] = useState(Date.now);
+  const live = useRef(false);
+  const actionPending = useRef(false);
+  const loadId = useRef(0);
 
   const load = useCallback(async (next?: MobileStatus) => {
+    const id = ++loadId.current;
     try {
       const value = next ?? (await getMobileStatus());
+      if (!live.current || id !== loadId.current || (!next && actionPending.current)) return;
+      const now = Date.now();
       setStatus(value);
+      setClock(now);
+      setExpires(now + (pairingSecondsLeft(value) ?? 0) * 1000);
       setLoadError(null);
-      if (value.url) {
-        const svg = await mobilePairingQr();
-        setQr(svg);
-      } else {
-        setQr(null);
-      }
     } catch (reason: unknown) {
-      setLoadError(reason instanceof Error ? reason.message : String(reason));
+      if (live.current && id === loadId.current) {
+        setLoadError(reason instanceof Error ? reason.message : String(reason));
+      }
     }
   }, []);
 
-  const run = useCallback(
-    async (action: () => Promise<MobileStatus>) => {
-      setBusy(true);
-      setNotice(null);
-      try {
-        await load(await action());
-      } catch (reason: unknown) {
-        setNotice(reason instanceof Error ? reason.message : String(reason));
-        await load();
-      } finally {
-        setBusy(false);
-      }
-    },
-    [load],
-  );
+  const run = useCallback(async (action: () => Promise<MobileStatus>) => {
+    if (actionPending.current) return;
+    actionPending.current = true;
+    ++loadId.current;
+    setBusy(true);
+    setNotice(null);
+    try {
+      await load(await action());
+    } catch (reason: unknown) {
+      if (live.current) setNotice(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      actionPending.current = false;
+      if (live.current) setBusy(false);
+    }
+  }, [load]);
 
   useEffect(() => {
-    // An object flag: the cleanup runs in another closure, so a plain `let`
-    // would be narrowed to `true` here and lint would rightly complain.
-    const guard = { active: true };
-    void (async () => {
-      try {
-        const value = await getMobileStatus();
-        if (guard.active) await load(value);
-      } catch (reason: unknown) {
-        if (guard.active) {
-          setLoadError(reason instanceof Error ? reason.message : String(reason));
-        }
-      }
-    })();
+    live.current = true;
+    void load();
+    let tick = 0;
+    const timer = window.setInterval(() => {
+      setClock(Date.now());
+      if (++tick % 4 === 0 && !actionPending.current) void load();
+    }, 1_000);
     return () => {
-      guard.active = false;
+      live.current = false;
+      window.clearInterval(timer);
     };
   }, [load]);
 
-  const code = groupedPairingCode(status?.pairingCode ?? null);
-  const seconds = pairingSecondsLeft(status);
+  useEffect(() => {
+    setQr(null);
+    if (!status?.url) return;
+    let active = true;
+    void mobilePairingQr().then((svg) => {
+      if (active) setQr(svg);
+    }).catch(() => undefined);
+    return () => { active = false; };
+  }, [status?.url]);
+
+  const seconds = Math.max(0, Math.ceil((expires - clock) / 1000));
+  const code = seconds > 0 ? groupedPairingCode(status?.pairingCode) : null;
   const url = mobileUrlLine(status);
-  const devices = useMemo(() => status?.devices ?? [], [status]);
+  const devices = status?.devices ?? [];
 
   if (loadError && !status) {
     return (
-      <section className="mobile-remote" aria-label="Mobile companion">
+      <section className="mobile-remote" aria-label="Phone remote">
         <p role="alert">
-          The phone remote's status could not be read: {loadError}. This is the desktop
-          backend, not Tailscale — reopen Movie Party if it keeps happening.
+          Couldn’t read the phone remote: {loadError}. Reopen Movie Party if it continues.
         </p>
       </section>
     );
@@ -109,7 +118,7 @@ export function MobileCompanionSettings() {
 
   if (!status) {
     return (
-      <section className="mobile-remote" aria-label="Mobile companion">
+      <section className="mobile-remote" aria-label="Phone remote">
         <p role="status">Reading the phone remote's state…</p>
         <div className="mobile-remote__skeleton" aria-hidden="true" />
       </section>
@@ -117,12 +126,12 @@ export function MobileCompanionSettings() {
   }
 
   return (
-    <section className="mobile-remote" aria-label="Mobile companion" data-testid="mobile-remote">
-      <h3 className="mobile-remote__title">Mobile companion</h3>
+    <section className="mobile-remote" aria-label="Phone remote" data-testid="mobile-remote">
+      <h3 className="mobile-remote__title">Control this laptop from your phone.</h3>
+      <p>Movies play on the laptop. Connect both devices to Tailscale.</p>
       <p role="status" data-testid="mobile-remote-headline">
         {mobileHeadline(status)}
       </p>
-      <p>{mobileSubline(status)}</p>
 
       {status.error && (
         <p role="alert" className="mobile-remote__error">
@@ -130,7 +139,7 @@ export function MobileCompanionSettings() {
         </p>
       )}
       {notice && (
-        <p role="alert" className="mobile-remote__error">
+        <p role="status">
           {notice}
         </p>
       )}
@@ -141,15 +150,14 @@ export function MobileCompanionSettings() {
             variant="neutral"
             disabled={busy}
             onClick={() => {
-              setQr(null);
               void run(() => stopMobileRemote());
             }}
           >
-            Turn the phone remote off
+            Turn remote off
           </CinemaButton>
         ) : (
           <CinemaButton size="settings" disabled={busy} onClick={() => void run(() => startMobileRemote())}>
-            Pair a phone
+            Start remote
           </CinemaButton>
         )}
         {status.enabled && (
@@ -169,30 +177,40 @@ export function MobileCompanionSettings() {
         </p>
       )}
 
-      {url && <p className="mobile-remote__url">{url}</p>}
+      {url && (
+        <div>
+          <p className="mobile-remote__url">{url}</p>
+          <CinemaButton variant="neutral" size="settings"
+            onClick={() => {
+              void (async () => {
+                try {
+                  await navigator.clipboard.writeText(status.url ?? "");
+                  setNotice("Private link copied.");
+                } catch { setNotice("Copy the address shown above."); }
+              })();
+            }}>
+            Copy private link
+          </CinemaButton>
+          {qr && <div className="mobile-remote__qr" role="img"
+            aria-label="QR code for the private phone remote link"
+            dangerouslySetInnerHTML={{ __html: qr }} />}
+        </div>
+      )}
 
       {code && (
         <div className="mobile-remote__pair" data-testid="mobile-remote-code">
           <p className="mobile-remote__code">{code}</p>
           <p className="mobile-remote__note">
-            Single use. Expires in {pairingClock(seconds)}. Only a phone on your tailnet can
-            reach this address.
+            Scan or open the private link and enter this code. Expires in {pairingClock(seconds)}.
           </p>
-          {qr && (
-            <div
-              className="mobile-remote__qr"
-              aria-label="QR code for the phone remote address"
-              dangerouslySetInnerHTML={{ __html: qr }}
-            />
-          )}
+
         </div>
       )}
 
       <h4 className="mobile-remote__subtitle">Phones with access</h4>
       {devices.length === 0 ? (
         <p className="mobile-remote__empty" data-testid="mobile-remote-empty">
-          No phone is paired. A paired phone can pause, chat and react — never take over as
-          host.
+          No phone is paired.
         </p>
       ) : (
         <ul className="mobile-remote__devices">

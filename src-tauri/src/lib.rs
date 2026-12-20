@@ -881,40 +881,45 @@ fn submit_call_signal(
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
     signal: call::CallSignal,
     to_device_id: Option<String>,
+    session_generation: Option<u64>,
 ) -> Result<app_runtime::AppSnapshot, String> {
-    runtime.submit_call_signal(signal, to_device_id)
+    runtime.submit_call_signal_for_session(signal, to_device_id, session_generation)
 }
 
 #[tauri::command]
 fn set_microphone_enabled(
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
     enabled: bool,
-) -> app_runtime::AppSnapshot {
-    runtime.set_microphone_enabled(enabled)
+    session_generation: Option<u64>,
+) -> Result<app_runtime::AppSnapshot, String> {
+    runtime.set_microphone_enabled_for_session(enabled, session_generation)
 }
 
 #[tauri::command]
 fn set_camera_enabled(
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
     enabled: bool,
-) -> app_runtime::AppSnapshot {
-    runtime.set_camera_enabled(enabled)
+    session_generation: Option<u64>,
+) -> Result<app_runtime::AppSnapshot, String> {
+    runtime.set_camera_enabled_for_session(enabled, session_generation)
 }
 
 #[tauri::command]
 fn set_privacy_mode(
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
     enabled: bool,
-) -> app_runtime::AppSnapshot {
-    runtime.set_privacy_mode(enabled)
+    session_generation: Option<u64>,
+) -> Result<app_runtime::AppSnapshot, String> {
+    runtime.set_privacy_mode_for_session(enabled, session_generation)
 }
 
 #[tauri::command]
 fn set_ghost_mode(
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
     enabled: bool,
-) -> app_runtime::AppSnapshot {
-    runtime.set_ghost_mode(enabled)
+    session_generation: Option<u64>,
+) -> Result<app_runtime::AppSnapshot, String> {
+    runtime.set_ghost_mode_for_session(enabled, session_generation)
 }
 
 #[tauri::command]

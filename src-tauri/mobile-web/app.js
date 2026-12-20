@@ -9,14 +9,19 @@
   "use strict";
 
   var STORAGE_KEY = "movieparty.remote.v1";
+  var THEME_KEY = "movieparty.remote.theme";
+  var theme = "dark";
+  var booted = false;
+  var pairingInFlight = false;
   var POLL_MS = 2500;
   var REQUEST_TIMEOUT_MS = 8000;
 
   /** Unique per command attempt, reused by the one retry of a lost response. */
   var requestCounter = 0;
+  var requestTab = Math.random().toString(36).slice(2, 11);
   function nextRequestId() {
     requestCounter += 1;
-    return "cmd-" + Date.now().toString(36) + "-" + requestCounter.toString(36);
+    return "cmd-" + Date.now().toString(36) + "-" + requestTab + "-" + requestCounter.toString(36);
   }
 
   var state = {
@@ -40,6 +45,7 @@
     // Commands are serialized, not dropped: a pause queued behind a chat still
     // reaches the desktop.
     queue: Promise.resolve(),
+    pending: new Map(),
   };
 
   function el(id) {
@@ -56,6 +62,14 @@
     if (node) node.hidden = hidden;
   }
 
+  function applyTheme(next) {
+    theme = next === "light" ? "light" : "dark";
+    if (document.documentElement) document.documentElement.setAttribute("data-theme", theme);
+    var toggle = el("theme-toggle");
+    if (toggle) toggle.setAttribute("aria-pressed", String(theme === "light"));
+    try { window.localStorage.setItem(THEME_KEY, theme); } catch { /* session-only choice */ }
+  }
+
   function loadCredential() {
     try {
       var raw = window.localStorage.getItem(STORAGE_KEY);
@@ -67,7 +81,7 @@
         state.deviceName = saved.deviceName || "";
       }
     } catch {
-      window.localStorage.removeItem(STORAGE_KEY);
+      try { window.localStorage.removeItem(STORAGE_KEY); } catch { /* storage unavailable */ }
     }
   }
 
@@ -77,6 +91,10 @@
     state.deviceName = payload.deviceName || "";
     state.epoch += 1;
     state.viewAt = 0;
+    state.pending.clear();
+    state.queue = Promise.resolve();
+    setBusy(false);
+    noticeFromCommand('');
     try {
       window.localStorage.setItem(
         STORAGE_KEY,
@@ -97,6 +115,10 @@
     state.deviceName = "";
     state.epoch += 1;
     state.viewAt = 0;
+    state.pending.clear();
+    state.queue = Promise.resolve();
+    setBusy(false);
+    noticeFromCommand('');
     try {
       window.localStorage.removeItem(STORAGE_KEY);
     } catch {
@@ -424,21 +446,21 @@
     text("room-title", room.role === "host" ? "Your party" : "You're in the party");
     text("room-role", room.role === "host" ? "Host" : "Guest");
 
-    var control = can("controlPlayback");
+    var control = can("controlPlayback") && (!room.hostOnlyControls || room.role === "host");
     var play = el("toggle");
     var back = el("seek-back");
     var forward = el("seek-forward");
     var playing = playback.state === "playing";
     if (play) {
-      play.disabled = !control;
+      play.disabled = !control || room.state === "ended" || playbackCommandPending();
       play.setAttribute("aria-label", playing ? "Pause" : "Play");
       play.setAttribute("data-action", playing ? "pause" : "play");
       play.innerHTML = playing
         ? '<svg viewBox="0 0 24 24" aria-hidden="true" width="26" height="26"><path d="M8 5h3v14H8zM13 5h3v14h-3z" fill="currentColor"/></svg>'
         : '<svg viewBox="0 0 24 24" aria-hidden="true" width="26" height="26"><path d="M8 5l11 7-11 7z" fill="currentColor"/></svg>';
     }
-    if (back) back.disabled = !control;
-    if (forward) forward.disabled = !control;
+    if (back) back.disabled = !control || room.state === "ended" || playbackCommandPending();
+    if (forward) forward.disabled = !control || room.state === "ended" || playbackCommandPending();
     if (transport) transport.hidden = view.screen !== "cinema" && room.state === "idle";
 
     text("playback-readout", describePlayback(playback, room));
@@ -450,7 +472,12 @@
     }
 
     var readOnly = el("readonly-note");
-    if (readOnly) readOnly.hidden = control;
+    if (readOnly) {
+      readOnly.hidden = control;
+      readOnly.textContent = can("controlPlayback") && room.hostOnlyControls && room.role !== "host"
+        ? "Only the host controls playback in this room."
+        : "Playback permission is off for this phone. Change it on the laptop.";
+    }
 
     renderPeople(view.participants || []);
     renderChat(view.chat || []);
@@ -517,21 +544,45 @@
     }
   }
 
+  function playbackCommandPending() {
+    return state.pending.has("transport");
+  }
+
   function send(action, extra) {
     if (!state.token) return Promise.resolve(false);
+    var transport = action === "play" || action === "pause" || action === "seek";
+    if (transport && (el("toggle") && el("toggle").disabled)) return Promise.resolve(false);
+    var key = transport ? "transport" : action + JSON.stringify(extra || {});
+    if (state.pending.has(key)) return state.pending.get(key);
     var token = state.token;
     var epoch = state.epoch;
-    state.queue = state.queue
+    var command = state.queue
       .then(function () {
         // A command queued for a session that has since been unpaired or
         // replaced is dropped rather than sent with a stale credential.
         if (token !== state.token || epoch !== state.epoch) return false;
         return runCommand(action, extra, token, epoch);
       })
-      .catch(function () {
-        return false;
+      .catch(function () { return false; })
+      .finally(function () {
+        if (state.pending.get(key) !== command) return;
+        state.pending.delete(key);
+        if (transport) updateTransport();
       });
-    return state.queue;
+    state.pending.set(key, command);
+    state.queue = command;
+    if (transport) updateTransport();
+    return command;
+  }
+
+  function updateTransport() {
+    var room = state.view && state.view.room;
+    var disabled = !room || !can("controlPlayback") || room.state === "ended" ||
+      (room.hostOnlyControls && room.role !== "host") || playbackCommandPending();
+    ["toggle", "seek-back", "seek-forward"].forEach(function (id) {
+      var node = el(id);
+      if (node) node.disabled = disabled;
+    });
   }
 
   async function runCommand(action, extra, token, epoch) {
@@ -570,6 +621,9 @@
         return false;
       }
       if (result.payload && result.payload.state) renderRoom(result.payload.state);
+      var success = { play: "Play request accepted.", pause: "Pause request accepted.",
+        seek: "Seek request accepted.", chat: "Message sent.", react: "Reaction sent." };
+      noticeFromCommand(success[action] || "Request accepted.");
       return true;
     } catch {
       if (token === state.token && epoch === state.epoch) {
@@ -577,19 +631,18 @@
       }
       return false;
     } finally {
-      state.busy = false;
-      setBusy(false);
+      if (token === state.token && epoch === state.epoch) {
+        state.busy = false;
+        setBusy(false);
+      }
     }
   }
 
   function noticeFromCommand(message) {
-    var node = el("playback-readout");
+    var node = el("command-notice");
     if (!node) return;
-    var previous = node.textContent;
     node.textContent = message;
-    window.setTimeout(function () {
-      if (node.textContent === message) node.textContent = previous;
-    }, 4000);
+    node.hidden = !message;
   }
 
   function setBusy(busy) {
@@ -622,6 +675,8 @@
       notice("A pairing code is six digits.");
       return;
     }
+    if (pairingInFlight) return;
+    pairingInFlight = true;
     var submit = el("pair-submit");
     if (submit) submit.disabled = true;
     setConnection("", "Pairing");
@@ -647,11 +702,16 @@
       showOffline("The desktop did not answer. Check the address and that both devices are on your Tailscale network.");
       setConnection("", "Offline");
     } finally {
+      pairingInFlight = false;
       if (submit) submit.disabled = false;
     }
   }
 
   function wire() {
+    var themeToggle = el("theme-toggle");
+    if (themeToggle) themeToggle.addEventListener("click", function () {
+      applyTheme(theme === "dark" ? "light" : "dark");
+    });
     var pairForm = el("pair-form");
     if (pairForm) {
       pairForm.addEventListener("submit", function (event) {
@@ -712,6 +772,11 @@
   }
 
   function boot() {
+    if (booted) return;
+    booted = true;
+    var savedTheme = null;
+    try { savedTheme = window.localStorage.getItem(THEME_KEY); } catch { /* use default */ }
+    applyTheme(savedTheme);
     loadCredential();
     wire();
     if (state.token) {

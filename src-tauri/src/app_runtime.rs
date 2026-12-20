@@ -6673,10 +6673,11 @@ impl AppRuntime {
                     // M12: the host names the episode; a guest applies exactly
                     // that one. A guest that sends this frame is not the host
                     // and holds no control grant, so it is dropped instead.
-                    if state
-                        .invite
-                        .as_ref()
-                        .is_none_or(|invite| invite.host_device_id != envelope.sender)
+                    if Self::is_host_role(&state)
+                        || state
+                            .invite
+                            .as_ref()
+                            .is_none_or(|invite| invite.host_device_id != envelope.sender)
                     {
                         return;
                     }
@@ -10886,75 +10887,77 @@ impl AppRuntime {
         signal: CallSignal,
         to_device_id: Option<String>,
     ) -> Result<AppSnapshot, String> {
+        self.submit_call_signal_for_session(signal, to_device_id, None)
+    }
+
+    pub fn submit_call_signal_for_session(
+        &self,
+        signal: CallSignal,
+        to_device_id: Option<String>,
+        session_generation: Option<u64>,
+    ) -> Result<AppSnapshot, String> {
         let signal_type_str = format!("{:?}", signal.signal_type).to_ascii_uppercase();
         let data = signal.data.clone();
         // M19C: every signal belongs to exactly one pair. Resolve the pair
         // BEFORE validating, so the ledger and the queue entry are keyed by the
         // member the SDP is for, and an unaddressed offer in a group is refused
         // instead of being guessed onto one member's connection.
-        let (pair_id, wire_target) = {
-            let state = self.lock();
-            Self::resolve_call_pair(&state, to_device_id.as_deref())?
-        };
-        let snapshot = {
-            let mut state = self.lock();
-            if state.call.mode == CallMode::Off || state.privacy_mode {
-                state.call.status = CallRuntimeStatus::Unavailable;
-                state.call.connected = false;
-                return Err("MP-CALL-009 call unavailable".to_string());
-            }
-            validate_signal_for_peer(
-                &signal,
-                &mut state.call_signal_ledger,
-                pair_id.as_deref().unwrap_or(""),
-            )?;
-            state.call.status = match signal.signal_type {
-                CallSignalType::Answer => CallRuntimeStatus::Connected,
-                CallSignalType::Ice if state.call.connected => CallRuntimeStatus::Connected,
-                CallSignalType::Offer | CallSignalType::Renegotiate => {
-                    if state.call.connected {
-                        CallRuntimeStatus::Reconnecting
-                    } else {
-                        CallRuntimeStatus::Connecting
-                    }
+        let mut state = self.lock();
+        Self::check_call_generation(&state, session_generation)?;
+        let (pair_id, wire_target) = Self::resolve_call_pair(&state, to_device_id.as_deref())?;
+        if state.call.mode == CallMode::Off || state.privacy_mode {
+            state.call.status = CallRuntimeStatus::Unavailable;
+            state.call.connected = false;
+            return Err("MP-CALL-009 call unavailable".to_string());
+        }
+        validate_signal_for_peer(
+            &signal,
+            &mut state.call_signal_ledger,
+            pair_id.as_deref().unwrap_or(""),
+        )?;
+        state.call.status = match signal.signal_type {
+            CallSignalType::Answer => CallRuntimeStatus::Connected,
+            CallSignalType::Ice if state.call.connected => CallRuntimeStatus::Connected,
+            CallSignalType::Offer | CallSignalType::Renegotiate => {
+                if state.call.connected {
+                    CallRuntimeStatus::Reconnecting
+                } else {
+                    CallRuntimeStatus::Connecting
                 }
-                CallSignalType::Ice => CallRuntimeStatus::Connecting,
-            };
-            state.call.connected = state.call.status == CallRuntimeStatus::Connected;
-            let from_device_id = state.local_participant.id.clone();
-            state.call_signals.push(CallSignalSnapshot {
-                signal_type: signal_type_str.clone(),
-                data: data.clone(),
-                from_device_id,
-                to_device_id: pair_id.clone(),
-                created_host_time_us: self.host_time_us(),
-            });
-            // Connected/reconnecting changes whether a conversation is audible.
-            apply_movie_ducking(&mut state);
-            snapshot_from_state(&state)
+            }
+            CallSignalType::Ice => CallRuntimeStatus::Connecting,
         };
+        state.call.connected = state.call.status == CallRuntimeStatus::Connected;
+        let from_device_id = state.local_participant.id.clone();
+        state.call_signals.push(CallSignalSnapshot {
+            signal_type: signal_type_str.clone(),
+            data: data.clone(),
+            from_device_id,
+            to_device_id: pair_id.clone(),
+            created_host_time_us: self.host_time_us(),
+        });
+        // Connected/reconnecting changes whether a conversation is audible.
+        apply_movie_ducking(&mut state);
 
-        // M5: Send call signal over QUIC to the peer. M19C: the host addresses
-        // the exact guest the pair belongs to; a two-person room keeps the V1
-        // unaddressed wire shape so nothing about it changes.
-        if Self::is_host_role(&self.lock()) {
+        // Publish over the same locked room that accepted this call signal.
+        // A stale UI callback cannot select the next room's transport.
+        if Self::is_host_role(&state) {
             Self::send_host_event(
-                &mut self.lock(),
+                &mut state,
                 QuicServerEvent::CallSignal {
                     signal_type: signal_type_str,
                     data,
                     to_device_id: wire_target,
                 },
             );
-        } else if let Some(client) = self.lock().client.clone() {
-            let st = signal_type_str;
-            let target = wire_target;
+        } else if let Some(client) = state.client.clone() {
             tokio::spawn(async move {
-                let _ = client.send_call_signal(st, data, target).await;
+                let _ = client
+                    .send_call_signal(signal_type_str, data, wire_target)
+                    .await;
             });
         }
-
-        Ok(snapshot)
+        Ok(snapshot_from_state(&state))
     }
 
     /// Which member a locally produced call signal belongs to.
@@ -10988,8 +10991,26 @@ impl AppRuntime {
         }
     }
 
+    fn check_call_generation(state: &AppRuntimeState, expected: Option<u64>) -> Result<(), String> {
+        if expected.is_some_and(|generation| state.session_generation != generation) {
+            Err("MP-CALL-009 the room changed before this call action".into())
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn set_microphone_enabled(&self, enabled: bool) -> AppSnapshot {
+        self.set_microphone_enabled_for_session(enabled, None)
+            .expect("a call action without a generation guard cannot be stale")
+    }
+
+    pub fn set_microphone_enabled_for_session(
+        &self,
+        enabled: bool,
+        session_generation: Option<u64>,
+    ) -> Result<AppSnapshot, String> {
         let mut state = self.lock();
+        Self::check_call_generation(&state, session_generation)?;
         state.call.microphone.enabled = enabled && !state.privacy_mode;
         if state.privacy_mode {
             state.call.status = CallRuntimeStatus::Unavailable;
@@ -10997,7 +11018,7 @@ impl AppRuntime {
         }
         state.local_participant.microphone_enabled = state.call.microphone.enabled;
         apply_movie_ducking(&mut state);
-        snapshot_from_state(&state)
+        Ok(snapshot_from_state(&state))
     }
 
     /// M8A: turn movie-volume ducking on or off.
@@ -11012,7 +11033,17 @@ impl AppRuntime {
     }
 
     pub fn set_camera_enabled(&self, enabled: bool) -> AppSnapshot {
+        self.set_camera_enabled_for_session(enabled, None)
+            .expect("a call action without a generation guard cannot be stale")
+    }
+
+    pub fn set_camera_enabled_for_session(
+        &self,
+        enabled: bool,
+        session_generation: Option<u64>,
+    ) -> Result<AppSnapshot, String> {
         let mut state = self.lock();
+        Self::check_call_generation(&state, session_generation)?;
         state.call.camera = if enabled && !state.privacy_mode {
             CameraState::tier_b_enabled()
         } else {
@@ -11023,12 +11054,25 @@ impl AppRuntime {
             state.call.connected = false;
         }
         state.local_participant.camera_enabled = state.call.camera.enabled;
-        snapshot_from_state(&state)
+        Ok(snapshot_from_state(&state))
     }
 
     pub fn set_privacy_mode(&self, enabled: bool) -> AppSnapshot {
+        self.set_privacy_mode_for_session(enabled, None)
+            .expect("a call action without a generation guard cannot be stale")
+    }
+
+    pub fn set_privacy_mode_for_session(
+        &self,
+        enabled: bool,
+        session_generation: Option<u64>,
+    ) -> Result<AppSnapshot, String> {
         let mut state = self.lock();
-        if enabled && !state.privacy_mode {
+        Self::check_call_generation(&state, session_generation)?;
+        if enabled == state.privacy_mode {
+            return Ok(snapshot_from_state(&state));
+        }
+        if enabled {
             state.ghost_mode_before_privacy = state.ghost_mode;
         }
         state.privacy_mode = enabled;
@@ -11047,15 +11091,26 @@ impl AppRuntime {
             // prior visual Ghost state after the user leaves Privacy Mode.
             state.ghost_mode = state.ghost_mode_before_privacy;
         }
-        snapshot_from_state(&state)
+        apply_movie_ducking(&mut state);
+        Ok(snapshot_from_state(&state))
     }
 
     pub fn set_ghost_mode(&self, enabled: bool) -> AppSnapshot {
+        self.set_ghost_mode_for_session(enabled, None)
+            .expect("a call action without a generation guard cannot be stale")
+    }
+
+    pub fn set_ghost_mode_for_session(
+        &self,
+        enabled: bool,
+        session_generation: Option<u64>,
+    ) -> Result<AppSnapshot, String> {
         let mut state = self.lock();
+        Self::check_call_generation(&state, session_generation)?;
         if !state.privacy_mode {
             state.ghost_mode = enabled;
         }
-        snapshot_from_state(&state)
+        Ok(snapshot_from_state(&state))
     }
 
     pub fn allowed_reactions(&self) -> Vec<String> {
@@ -13752,6 +13807,83 @@ mod tests {
         assert!(snapshot.ghost_mode);
         assert!(snapshot.call.camera.enabled);
         assert!(snapshot.call.microphone.enabled);
+    }
+
+    #[test]
+    fn m33b_call_actions_from_an_old_room_do_not_touch_its_replacement() {
+        let runtime = AppRuntime::new_without_emitter();
+        let old = runtime.snapshot().session_generation;
+        runtime.set_microphone_enabled(false);
+        runtime.set_camera_enabled(false);
+        {
+            let mut state = runtime.lock();
+            super::bump_session_generation(&mut state);
+        }
+        let new = runtime.snapshot().session_generation;
+        assert_ne!(old, new);
+        assert!(runtime
+            .set_microphone_enabled_for_session(true, Some(old))
+            .is_err());
+        assert!(runtime
+            .set_camera_enabled_for_session(true, Some(old))
+            .is_err());
+        assert!(runtime.set_ghost_mode_for_session(true, Some(old)).is_err());
+        assert!(runtime
+            .set_privacy_mode_for_session(true, Some(old))
+            .is_err());
+        let receipt = runtime.submit_call_signal_for_session(
+            CallSignal {
+                signal_type: CallSignalType::Offer,
+                data: "{}".to_owned(),
+            },
+            None,
+            Some(old),
+        );
+        assert!(receipt.unwrap_err().contains("the room changed"));
+        let snapshot = runtime.snapshot();
+        assert_eq!(snapshot.session_generation, new);
+        assert!(!snapshot.call.microphone.enabled && !snapshot.call.camera.enabled);
+        assert!(!snapshot.ghost_mode && !snapshot.privacy_mode);
+        assert!(snapshot.call_signals.is_empty());
+    }
+
+    #[test]
+    fn m33b_ghost_and_privacy_keep_distinct_idempotent_device_contracts() {
+        let runtime = AppRuntime::new_without_emitter();
+        let room = runtime.snapshot().session_generation;
+        runtime.set_camera_enabled(true);
+        runtime.set_microphone_enabled(true);
+        runtime
+            .set_ghost_mode_for_session(true, Some(room))
+            .unwrap();
+        let unchanged = runtime
+            .set_privacy_mode_for_session(false, Some(room))
+            .unwrap();
+        assert!(
+            unchanged.ghost_mode
+                && unchanged.call.microphone.enabled
+                && unchanged.call.camera.enabled
+        );
+        runtime
+            .set_privacy_mode_for_session(true, Some(room))
+            .unwrap();
+        let still_private = runtime
+            .set_camera_enabled_for_session(true, Some(room))
+            .unwrap();
+        assert!(!still_private.call.camera.enabled && !still_private.call.microphone.enabled);
+        let restored = runtime
+            .set_privacy_mode_for_session(false, Some(room))
+            .unwrap();
+        assert!(restored.ghost_mode && !restored.privacy_mode);
+        assert!(!restored.call.camera.enabled && !restored.call.microphone.enabled);
+        assert!(
+            runtime
+                .set_microphone_enabled_for_session(true, Some(room))
+                .unwrap()
+                .call
+                .microphone
+                .enabled
+        );
     }
 
     #[test]
@@ -19798,6 +19930,50 @@ mod m13_group_runtime {
             Some(1),
             "the host's own advance still applies"
         );
+    }
+
+    #[test]
+    fn m33b_stale_episode_echo_does_not_refuse_the_current_launch() {
+        use crate::social::episodes::{LaunchPhase, SourceVerdict};
+        let runtime = guest_runtime();
+        let playlist = two_episode_playlist();
+        let later = playlist.items[1].episode_id.clone();
+        let earlier = playlist.items[0].episode_id.clone();
+        let playlist_id = playlist.playlist_id.clone();
+        runtime.lock().episode_playlists = vec![playlist];
+        assert!(runtime
+            .apply_peer_episode_advance(&playlist_id, &later, 2, None, Some("current"))
+            .1
+            .follows());
+        runtime.lock().episode_launch.as_mut().unwrap().phase = LaunchPhase::Loading;
+        let frame = guest_envelope(
+            "host-device",
+            2,
+            crate::network::quic::ServerEvent::EpisodeAdvance {
+                playlist_id: playlist_id.clone(),
+                episode_id: earlier,
+                ordinal: 1,
+                from_episode_id: None,
+                source: None,
+                transition_id: Some("retired".into()),
+            },
+        );
+        AppRuntime::apply_peer_event(&runtime.inner, &frame, frame.event.clone());
+        assert_eq!(
+            runtime.episode_launch().unwrap().phase,
+            LaunchPhase::Loading
+        );
+        assert!(runtime.snapshot().error.is_none());
+
+        // Also protect a verdict arriving just as this device becomes host.
+        runtime.lock().local_participant.role = "Host".into();
+        runtime.record_episode_verdict(SourceVerdict::Stale);
+        assert_eq!(
+            runtime.episode_launch().unwrap().phase,
+            LaunchPhase::Loading
+        );
+        assert_eq!(runtime.current_episode().unwrap().episode_id, later);
+        assert!(runtime.snapshot().error.is_none());
     }
 
     fn host_with_playlist(
