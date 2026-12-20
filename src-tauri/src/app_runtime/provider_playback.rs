@@ -110,9 +110,14 @@ impl AppRuntime {
             self.queue_youtube_command(Action::Pause, position, None);
             return;
         }
+        let managed_youtube = self.lock().youtube.managed_fallback;
+        if managed_youtube {
+            self.pause_managed_youtube_for_recovery().await;
+            return;
+        }
         let context = {
             let mut state = self.lock();
-            if state.provider.manual_sync {
+            if state.provider.manual_sync || state.youtube.managed_fallback {
                 return;
             }
             if (!state.sync.strict_sync_paused && state.room_state != RoomState::Ended)
@@ -148,6 +153,119 @@ impl AppRuntime {
             }
         }
     }
+    async fn pause_managed_youtube_for_recovery(&self) {
+        let (selection, target, document, session, room_generation, browser_generation, receipt) = {
+            let mut state = self.lock();
+            if !state.youtube.managed_fallback
+                || state.youtube.handoff
+                || state.provider.manual_sync
+                || (!state.sync.strict_sync_paused && state.room_state != RoomState::Ended)
+                || state.playback.pending_len() != 0
+                || state.chrome_session.is_none()
+            {
+                return;
+            }
+            let Some(selection) = Self::selected_provider(&state) else {
+                return;
+            };
+            let Some(tab) = state.provider_chooser.selected.as_ref().filter(|tab| {
+                tab.playback_ready
+                    && tab.player.as_ref().is_some_and(|p| !p.paused)
+                    && tab
+                        .identity
+                        .as_ref()
+                        .is_some_and(|i| selection.matches_identity(i))
+                    && tab
+                        .evidence
+                        .as_ref()
+                        .is_some_and(|e| managed_youtube_evidence_matches(&selection, e))
+            }) else {
+                return;
+            };
+            let (target, document) = (tab.target_id.clone(), tab.selection_key());
+            state
+                .playback
+                .install_remote(PlaybackRoute::ManagedChromium, |_| CommandOutcome::Accepted);
+            let Ok((CommandOutcome::Accepted, Some(receipt))) =
+                state.playback.dispatch_with_receipt(PlaybackCommand::Pause)
+            else {
+                return;
+            };
+            let session = state.chrome_session.take().expect("guarded above");
+            (
+                selection,
+                target,
+                document,
+                session,
+                state.session_generation,
+                state.chrome_generation,
+                receipt,
+            )
+        };
+        let runtime = self.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let still_current = |state: &AppRuntimeState| {
+                state.session_generation == room_generation
+                    && state.chrome_generation == browser_generation
+                    && state.youtube.managed_fallback
+                    && !state.provider.manual_sync
+                    && Self::selected_provider(state).as_ref() == Some(&selection)
+                    && state.playback.is_pending(receipt)
+                    && state
+                        .provider_chooser
+                        .selected
+                        .as_ref()
+                        .is_some_and(|tab| tab.selection_key() == document)
+            };
+            let outcome = (|| {
+                if !still_current(&runtime.lock()) {
+                    return Err(Outcome::Rejected);
+                }
+                let mut page = session.legacy_target(&target).map_err(|_| Outcome::Rejected)?;
+                let current = observe_selected(&mut page, &selection, true)?;
+                if !still_current(&runtime.lock()) {
+                    return Err(Outcome::Rejected);
+                }
+                if current.paused {
+                    return Ok(());
+                }
+                let response = page
+                    .evaluate(&crate::providers::playback::action_expression(Action::Pause, current.position_ms))
+                    .map_err(|_| Outcome::TimedOut)?;
+                if response["result"]["value"].as_str() == Some("APPLIED")
+                    && response.get("exceptionDetails").is_none()
+                    && observe_selected(&mut page, &selection, true)?.paused
+                {
+                    Ok(())
+                } else {
+                    Err(Outcome::Rejected)
+                }
+            })();
+            runtime.restore_room_browser(Some(session), browser_generation);
+            let mut state = runtime.lock();
+            if !still_current(&state) {
+                state.playback.finish_receipt(receipt, CommandOutcome::Superseded);
+                return;
+            }
+            let command_outcome = match outcome {
+                Ok(()) => CommandOutcome::Applied,
+                Err(Outcome::TimedOut) => CommandOutcome::TimedOut,
+                Err(_) => CommandOutcome::Rejected,
+            };
+            state.playback.finish_receipt(receipt, command_outcome);
+            if command_outcome != CommandOutcome::Applied {
+                state.error = Some("Pause was not verified in the optional browser. Pause the video there, then retry Ready.".into());
+                state.local_participant.media_ready = false;
+                state.provider.readiness = crate::providers::sync::ProviderReadiness::Error;
+            }
+        }).await;
+        if result.is_err() {
+            self.lock()
+                .playback
+                .finish_receipt(receipt, CommandOutcome::Rejected);
+        }
+    }
+
     pub(super) fn observe_provider_health(
         &self,
         tabs: &[crate::providers::content::ContentTab],
@@ -485,7 +603,17 @@ impl AppRuntime {
         let Some(action) = Action::from_commit(kind) else {
             return;
         };
-        let (selection, id, generation, chrome_generation, deadline, companion, youtube, receipt) = {
+        let (
+            selection,
+            id,
+            generation,
+            chrome_generation,
+            deadline,
+            companion,
+            youtube,
+            managed_youtube,
+            receipt,
+        ) = {
             let mut state = self.lock();
             if state.provider.manual_sync {
                 return;
@@ -565,6 +693,7 @@ impl AppRuntime {
                 }),
                 companion,
                 youtube,
+                state.youtube.managed_fallback,
                 receipt,
             )
         };
@@ -733,7 +862,7 @@ impl AppRuntime {
             let (outcome, position) = if let Some(session) = session {
                 let result = (|| {
                     let mut page = session.legacy_page().map_err(|_| Outcome::Rejected)?;
-                    let before = observe_selected(&mut page, &selection)?;
+                    let before = observe_selected(&mut page, &selection, managed_youtube)?;
                     if action == Action::Play && !play_deadline_valid(deadline, Instant::now()) {
                         return Err(Outcome::TimedOut);
                     }
@@ -762,13 +891,13 @@ impl AppRuntime {
                         Some("APPLIED") if response.get("exceptionDetails").is_none() => {}
                         _ => return Err(Outcome::Rejected),
                     }
-                    let after = observe_selected(&mut page, &selection)?;
+                    let after = observe_selected(&mut page, &selection, managed_youtube)?;
                     if !after.verifies(action, target) {
                         return Err(Outcome::Rejected);
                     }
                     if action == Action::Play {
                         std::thread::sleep(Duration::from_millis(180));
-                        let advancing = observe_selected(&mut page, &selection)?;
+                        let advancing = observe_selected(&mut page, &selection, managed_youtube)?;
                         if !advancing.verifies(action, target)
                             || advancing.position_ms <= after.position_ms
                         {
@@ -1077,9 +1206,30 @@ impl AppRuntime {
     }
 }
 
+/// Observing an ordinary player briefly change duration is allowed for an
+/// in-app YouTube timeline. It is not authorization for the optional managed
+/// route to issue a command into an unrelated/replacement timeline.
+pub(super) fn managed_youtube_evidence_matches(
+    selection: &ProviderSelection,
+    observed: &crate::providers::selection::ContentEvidence,
+) -> bool {
+    selection.provider == "youtube"
+        && selection.evidence.duration_ms > 0
+        && observed.duration_ms > 0
+        && selection
+            .evidence
+            .duration_ms
+            .abs_diff(observed.duration_ms)
+            <= 1500
+        && selection
+            .evidence
+            .matches(observed, &selection.provider, &selection.content_id)
+}
+
 fn observe_selected(
     page: &mut crate::providers::chrome::CdpPageSession,
     selection: &ProviderSelection,
+    managed_youtube: bool,
 ) -> Result<Observation, Outcome> {
     let response = page
         .evaluate(crate::providers::chrome::content::OBSERVE_PAGE)
@@ -1093,13 +1243,22 @@ fn observe_selected(
     let evidence = crate::providers::selection::ContentEvidence {
         title: v["title"].as_str().unwrap_or("").trim().into(),
         duration_ms: v["durationMs"].as_u64().unwrap_or(0),
-        player_content_id: v["playerContentId"].as_str().map(str::to_owned),
+        player_content_id: v[if managed_youtube {
+            "activePlayerContentId"
+        } else {
+            "playerContentId"
+        }]
+        .as_str()
+        .map(str::to_owned),
     };
-    if !selection.matches_identity(&identity)
-        || !selection
+    let matching = if managed_youtube {
+        managed_youtube_evidence_matches(selection, &evidence)
+    } else {
+        selection
             .evidence
             .matches(&evidence, &selection.provider, &selection.content_id)
-    {
+    };
+    if !selection.matches_identity(&identity) || !matching {
         return Err(Outcome::Rejected);
     }
     serde_json::from_value(v["player"].clone()).map_err(|_| Outcome::Rejected)

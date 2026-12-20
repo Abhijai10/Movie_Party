@@ -12917,7 +12917,13 @@ fn apply_recovery_to_state(state: &mut AppRuntimeState, event: FailureEvent, pla
             state.network.path = "Revalidating".to_string();
         }
         FailureEvent::ChromeCrash | FailureEvent::ProviderPageClosed => {
-            state.provider.state = "Recovery required".to_string();
+            if state.youtube.managed_fallback {
+                state.youtube.managed_fallback = false;
+                state.provider.state =
+                    "The optional browser closed. Choose a playback option again.".into();
+            } else {
+                state.provider.state = "Recovery required".to_string();
+            }
             state.provider.readiness = crate::providers::sync::ProviderReadiness::NotStarted;
             state.local_participant.media_ready = false;
         }

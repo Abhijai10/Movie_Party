@@ -153,6 +153,8 @@ const initial: AppSnapshot = {
 initial.youtube = {
   enabled: true,
   chosen: true,
+  canOpenManagedFallback: false,
+  managedFallback: false,
   lease: null,
   command: null,
   metadata: null,
@@ -198,7 +200,8 @@ const capabilities: ProviderCapability[] = [
 mockIPC((command) => {
   if (command === "get_provider_capabilities") return capabilities;
   if (command === "youtube_driver")
-    return { ...initial, youtube: { ...initial.youtube, enabled: false } };
+    return { ...initial, youtube: { ...initial.youtube, enabled: true, error: null, managedFallback: false } };
+  if (command === "open_official_provider_site") return undefined;
   return null;
 });
 function Fixture() {

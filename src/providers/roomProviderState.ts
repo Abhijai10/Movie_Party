@@ -8,19 +8,10 @@ export function providerContentLabel(state: LoadingState): string {
     CONTENT_CONFIRMED: "Content identity confirmed",
     PLAYBACK_READY: "Video ready",
     ERROR: "Content needs attention",
-    AUTH_REQUIRED: "Sign in in Chrome",
+    AUTH_REQUIRED: "Check access in the selected player",
   };
   return labels[state];
 }
-/**
- * Retry re-opens the host's chosen content in the local managed browser, so the
- * backend accepts it for a guest only (`retry_room_provider` refuses a host).
- * The host's recovery is its own browser or a different title instead.
- */
-export function providerContentCanRetry(role: string, state: LoadingState): boolean {
-  return role === "GUEST" && (state === "ERROR" || state === "AUTH_REQUIRED");
-}
-
 export type ProviderEvidence = {
   live: number;
   automated: number;

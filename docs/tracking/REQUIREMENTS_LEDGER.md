@@ -287,3 +287,11 @@ requirement earns a status" says.
 | R-248 | Reduce paused native render work without changing surfaces or gates | Pinned 1080p fixture, interleaved paused CPU samples and strict production libmpv/CALayer tests. Windows and physical screen acceptance remain unverified. |
 | R-249 | Do not ship Settings and Discover on Home's eager graph | Vite before/after initial module bytes; aggregate under existing CI cap. Loading/error surfaces preserve the parent call/room shell. Native UI paint and hosted browser run are unverified. |
 | R-250 | Prove ordinary control and teardown under bounded traffic | Real loopback transfers plus concurrent control, isolated roommate socket reuse and existing recovery suites; no claim about WAN shaping or sustained device usage. See [A2 report](../A2_PERFORMANCE_RESILIENCE_REPORT.md). |
+
+### M32A amendment — optional browser compatibility
+
+| ID | Requirement | Local evidence and limits |
+|---|---|---|
+| R-251 | In-app first; optional managed window only for an explicitly selected, locally verified current public video after compatible failure | Separate main-window IPC with authoritative context/readiness gating, stale/Privacy/refusal tests, guest selection replacement test and rendered UI/IPC fixtures. Real browser pending. |
+| R-252 | External window is not readiness; retain room/social state and settle only an observed current-player command | Existing `RoomPlayback` managed adapter and exact target checks; fixture-owned open/close and chat, existing call and transport suite. No physical call or account acceptance claim. |
+| R-253 | Manual/paired/built/verified are distinct, including Safari | P3 providers remain separate manual browsing. Current companion cannot prove the P3 player's public YouTube ID; Chrome/Edge protocol and Safari source/fixture wiring preserved but no new released playback claim. [M32A evidence](../M32A_OPTIONAL_BROWSER_FALLBACK_REPORT.md). |

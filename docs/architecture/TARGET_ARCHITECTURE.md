@@ -153,3 +153,16 @@ documented; a quiet fixture is not a latency guarantee for all devices.
   room generations. The [A2 report](../A2_PERFORMANCE_RESILIENCE_REPORT.md)
   records the rejected stream-priority prototype and unverified platform
   boundaries.
+
+### M32A: explicit optional browser handoff
+
+The official in-app route has no implicit browser fallback. A distinct local
+action may choose the owned managed window after the current public embed
+was verified locally and later suffers a compatible WebView failure, never
+for a reported access/embedding refusal. The request carries the current
+selection context, not a supplied browser URL. The managed window is
+attached to the existing room adapter/generation and cannot replace the
+host selection, imply Ready, or take over call/chat. The verified recovery
+pause belongs to the same adapter. Default-browser opening and unsupported
+subscription/site playback remain visibly manual. Source scaffolds, paired protocol clients, and physically verified integrations
+are separate support states; see [the M32A report](../M32A_OPTIONAL_BROWSER_FALLBACK_REPORT.md).

@@ -1620,9 +1620,6 @@ export async function listenToSnapshots(
   }
 }
 
-export async function retryRoomProvider(): Promise<AppSnapshot> {
-  return invoke<AppSnapshot>("retry_room_provider");
-}
 
 /** M5B: the host's explicitly labeled limited mode. */
 export async function setProviderManualSync(enabled: boolean): Promise<AppSnapshot> {

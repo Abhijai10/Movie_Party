@@ -16,6 +16,8 @@ export type YoutubeMetadata = { title: string; channel: string; thumbnail: strin
 export type YoutubeSnapshot = {
   enabled: boolean;
   chosen: boolean;
+  canOpenManagedFallback: boolean;
+  managedFallback: boolean;
   lease: string | null;
   command: YoutubeCommand | null;
   metadata: YoutubeMetadata | null;

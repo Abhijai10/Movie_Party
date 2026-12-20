@@ -401,3 +401,10 @@ See [M31B report](../M31B_REPORT.md).
 | MP-194 | Medium | Paused render polling queried inactive libmpv frame geometry. | FIXED on the measured local path; required rendering/encode thresholds unchanged. |
 | MP-195 | Medium | Settings and Discover contributed to eager startup JS. | FIXED in the build graph with isolated loading/error fallback; actual installed paint not claimed. |
 | MP-196 | Medium | Local bulk traffic can inflate control RTT; simple priority tuning did not consistently help tails. | MEASURED, optimization rejected; retain hard ordinary liveness regression and avoid claiming WAN certification. |
+
+### M32A amendment — optional browser compatibility
+
+| ID | Priority | Finding | Status and evidence |
+|---|---|---|---|
+| MP-197 | High | A selected video could expose the generic guest browser button without clearly distinguishing system browsing from managed start. | Local fix: dedicated explicit current-selection/failure command; in-app-only reattach; invalidation on title change; separate manual notice. Real browser acceptance open. |
+| MP-198 | High | A window launch is not proof of playback or a paired browser's current video. | Verified adapter path for managed selection and observed recovery pause. Existing Chrome/Edge companion cannot supply exact active YouTube player ID on the current evidence, and Safari build/device remains blocked. Do not promote these paths on the strength of setup or source checks. |

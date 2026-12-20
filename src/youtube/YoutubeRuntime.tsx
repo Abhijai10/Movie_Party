@@ -2,27 +2,45 @@ import { messageDue, sameSlotBox, unobscured, type SlotBox } from "./visibility"
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { AppSnapshot } from "../backend/appRuntime";
-import { acceptsMessage, contextKey, type Attachment, type PlayerEvent } from "./types";
+import { acceptsMessage, contextKey, type Attachment, type PlayerEvent, type SelectionContext } from "./types";
 
-let disposeCurrent: (() => void) | null = null;
-/** Removing the owned iframe stops its media synchronously before Chrome opens. */
+let disposeCurrent: { key: string; dispose: () => void } | null = null;
+/** Removing the owned iframe stops its media before the chosen browser opens. */
 export function stopYoutubeFrame() {
-  disposeCurrent?.();
+  disposeCurrent?.dispose();
   disposeCurrent = null;
 }
-let handoff: { enabled: boolean; promise: Promise<AppSnapshot> } | null = null;
-export function setYoutubeDriver(enabled: boolean): Promise<AppSnapshot> {
-  if (handoff?.enabled === enabled) return handoff.promise;
+let handoff: { key: string; promise: Promise<AppSnapshot> } | null = null;
+function handoffYoutube(key: string, run: () => Promise<AppSnapshot>): Promise<AppSnapshot> {
+  if (handoff?.key === key) return handoff.promise;
   if (handoff) return Promise.reject(new Error("Wait for the current player handoff to finish."));
-  stopYoutubeFrame();
-  const promise = invoke<AppSnapshot>("youtube_driver", { enabled });
-  handoff = { enabled, promise };
+  const promise = run();
+  handoff = { key, promise };
   void promise
     .finally(() => {
       if (handoff?.promise === promise) handoff = null;
     })
     .catch(() => undefined);
   return promise;
+}
+export function setYoutubeDriver(): Promise<AppSnapshot> {
+  return handoffYoutube("embed", () => {
+    stopYoutubeFrame();
+    return invoke<AppSnapshot>("youtube_driver");
+  });
+}
+/** No effect/view transition calls this action; the specific user control does. */
+export function openManagedYoutubeFallback(room: string, context: SelectionContext): Promise<AppSnapshot> {
+  const { state_epoch, host_sequence, content_revision } = context;
+  const selected = { state_epoch, host_sequence, content_revision };
+  const key = `${room}:${contextKey(selected)}`;
+  return handoffYoutube(key, () => {
+    if (disposeCurrent && disposeCurrent.key !== key) {
+      return Promise.reject(new Error("The selected video changed. Choose playback again."));
+    }
+    stopYoutubeFrame();
+    return invoke<AppSnapshot>("open_managed_youtube_fallback", { context: selected });
+  });
 }
 
 export function shouldAutoStart(
@@ -70,7 +88,7 @@ export function YoutubeRuntime({
   useEffect(() => {
     if (!auto) return;
     let disposed = false;
-    void setYoutubeDriver(true)
+    void setYoutubeDriver()
       .then((next) => {
         if (!disposed) output.current(next);
       })
@@ -107,7 +125,7 @@ export function YoutubeRuntime({
       setAttachment(null);
       if (lease) void invoke("youtube_detach", { lease: lease.lease }).catch(() => undefined);
     };
-    disposeCurrent = shutdown;
+    disposeCurrent = { key, dispose: shutdown };
     void invoke<Attachment>("youtube_attach")
       .then((value) => {
         if (disposed) {
@@ -227,7 +245,7 @@ export function YoutubeRuntime({
       clearInterval(timer);
       window.removeEventListener("message", receive);
       shutdown();
-      if (disposeCurrent === shutdown) disposeCurrent = null;
+      if (disposeCurrent?.dispose === shutdown) disposeCurrent = null;
     };
   }, [enabled, key]);
   return (

@@ -76,7 +76,7 @@ export function CompanionSettings({ preferences, availability, saving, onPrefere
   return (
     <section className="companion-settings" aria-label="Existing browser companion">
       <label className="mp-browser-choice">
-        Preferred browser
+        Preferred browser for compatible optional playback
         <select className="mp-form-field" value={preferred} disabled={saving} onChange={(event) => {
           setLabel("");
           onPreferences({ ...preferences, preferred: event.target.value as BrowserChoice });
@@ -88,11 +88,13 @@ export function CompanionSettings({ preferences, availability, saving, onPrefere
           ))}
         </select>
       </label>
-      <p>Provider overrides are in Settings → Providers. These choices do not change a party already in progress.</p>
+      <p>Movie Party plays compatible sources in Cinema first. Saving a browser preference never opens a browser or changes an active player.</p>
       {preferred === "managed" ? (
-        <p>Movie Party manages a separate browser window for providers. No extension is needed for this route.</p>
+        <p>If an already verified public YouTube video cannot play in Cinema, the room may offer a separate managed Chromium window. No extension is needed for that fallback.</p>
       ) : (
         <>
+          <p>A paired extension does not make a site eligible for synchronized playback. Browser-only services remain manual.</p>
+          {preferred === "safari" && <p>Safari’s companion is wired in source; the signed build, pairing and real playback have not been verified.</p>}
           {available && !available.installed && <p role="alert">{browserLabel(preferred)} is not installed or is unavailable here.</p>}
           <ol className="mp-browser-steps">
             <li><strong>Install or enable the extension.</strong> {preferred === "safari"

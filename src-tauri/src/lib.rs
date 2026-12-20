@@ -236,8 +236,8 @@ pub fn run() {
             provider_resume_candidate,
             browse_provider_content,
             validate_provider_content,
-            retry_room_provider,
             youtube_driver,
+            open_managed_youtube_fallback,
             youtube_attach,
             youtube_detach,
             youtube_event,
@@ -1312,21 +1312,36 @@ fn navigate_provider_title(
 #[tauri::command]
 async fn youtube_driver(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
-    enabled: bool,
 ) -> Result<app_runtime::AppSnapshot, String> {
+    if window.label() != "main" {
+        return Err("The YouTube player belongs to the main Movie Party window.".into());
+    }
     let runtime = runtime.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        if enabled {
-            let operations = app.state::<ChromeOperations>();
-            let _operation = operations.0.lock().unwrap_or_else(|e| e.into_inner());
-            runtime.youtube_driver(true)
-        } else {
-            runtime.youtube_driver(false)
-        }
+        let operations = app.state::<ChromeOperations>();
+        let _operation = operations.0.lock().unwrap_or_else(|e| e.into_inner());
+        runtime.youtube_driver()
     })
     .await
     .map_err(|_| "Player handoff failed".to_string())?
+}
+
+#[tauri::command]
+async fn open_managed_youtube_fallback(
+    window: tauri::WebviewWindow,
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    context: providers::selection::SelectionContext,
+) -> Result<app_runtime::AppSnapshot, String> {
+    if window.label() != "main" {
+        return Err("Only the main Movie Party window can open the optional browser.".into());
+    }
+    let runtime = runtime.inner().clone();
+    // The configured room launcher already serializes process creation.
+    tauri::async_runtime::spawn_blocking(move || runtime.open_managed_youtube_fallback(&context))
+        .await
+        .map_err(|_| "Could not open the optional browser.".to_string())?
 }
 #[tauri::command]
 fn youtube_attach(
@@ -1804,24 +1819,6 @@ async fn focus_provider_playback(
     tauri::async_runtime::spawn_blocking(move || runtime.focus_provider_playback())
         .await
         .map_err(|_| "Could not focus managed Chrome".to_string())?
-}
-
-#[tauri::command]
-fn retry_room_provider(
-    window: tauri::WebviewWindow,
-    runtime: tauri::State<'_, app_runtime::AppRuntime>,
-) -> Result<app_runtime::AppSnapshot, String> {
-    if window.label() != "main" {
-        return Err("Only the main Movie Party window can open your browser.".into());
-    }
-    if let Some(known) = runtime.snapshot().provider.provider_id {
-        crate::providers::sync::require_authorized_provider_session(&known)?;
-    }
-    let snapshot = runtime.retry_room_provider()?;
-    runtime.open_existing_guest_destination(
-        app_runtime::browser_preferences::open_provider_destination,
-    )?;
-    Ok(snapshot)
 }
 
 #[tauri::command]

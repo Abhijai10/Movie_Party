@@ -43,6 +43,7 @@ impl AppRuntime {
             .unwrap_or_else(|e| e.into_inner()) = Some(launcher);
     }
 
+    #[cfg(test)]
     pub fn retry_room_provider(&self) -> Result<AppSnapshot, String> {
         let mut state = self.lock();
         let selection = state
@@ -161,11 +162,21 @@ impl AppRuntime {
         };
         state.provider.manual_sync = manual_sync;
         let mut retired_player = None;
+        let mut retired_browser = None;
         if changed {
             if let Some(selection) = state.guest_provider.selection().cloned() {
                 state.provider_gesture_required = false;
                 if state.room_state == RoomState::Ended {
                     state.room_state = RoomState::ReadyCheck;
+                }
+                // A change retires consent for the previous title. In-app
+                // YouTube rooms always get the official player for the new
+                // title; no amount of polling opens the old fallback again.
+                if state.provider.provider_id.as_deref() == Some("youtube") || state.youtube.enabled
+                {
+                    let embed = selection.provider == "youtube"
+                        && (state.youtube.chosen || state.youtube.enabled);
+                    retired_browser = Self::reset_youtube_source(&mut state, embed);
                 }
                 state.provider.mode = "PROVIDER_SYNC".into();
                 state.provider.provider_id = Some(selection.provider);
@@ -213,6 +224,9 @@ impl AppRuntime {
             }
         }
         drop(state);
+        if let Some(mut browser) = retired_browser {
+            tauri::async_runtime::spawn_blocking(move || browser.close_gracefully());
+        }
         if let Some(player) = retired_player {
             tauri::async_runtime::spawn_blocking(move || {
                 player.lock().unwrap_or_else(|e| e.into_inner()).close();
@@ -846,12 +860,17 @@ impl AppRuntime {
                 state.chrome_generation,
                 provider,
                 expected_selection,
+                state.youtube.managed_fallback,
             )
         };
-        let (mut session, generation, provider, expected_selection) = context;
+        let (mut session, generation, provider, expected_selection, managed_youtube) = context;
         let result = tokio::task::spawn_blocking(move || {
             let observed = if session.is_alive() {
-                session.content_tabs(&provider).map_err(|e| e.to_string())
+                if managed_youtube {
+                    session.youtube_fallback_tabs().map_err(|e| e.to_string())
+                } else {
+                    session.content_tabs(&provider).map_err(|e| e.to_string())
+                }
             } else {
                 Err("Managed Chrome closed. Retry provider content.".into())
             };
@@ -902,6 +921,58 @@ impl AppRuntime {
                 return;
             }
         };
+        if managed_youtube {
+            // A fallback choice is for this exact verified video. Seeing a
+            // different title in the managed window cannot replace the room
+            // source, supply Ready or make it a candidate for any command.
+            let current = |state: &AppRuntimeState| {
+                state.chrome_generation == generation
+                    && state.youtube.managed_fallback
+                    && Self::selected_provider(state) == expected_selection
+            };
+            let verified: Vec<_> = tabs
+                .into_iter()
+                .filter(|tab| {
+                    tab.issue.is_none()
+                        && expected_selection.as_ref().is_some_and(|selection| {
+                            tab.identity
+                                .as_ref()
+                                .is_some_and(|id| selection.matches_identity(id))
+                                && tab.evidence.as_ref().is_some_and(|seen| {
+                                    super::provider_playback::managed_youtube_evidence_matches(
+                                        selection, seen,
+                                    )
+                                })
+                        })
+                })
+                .collect();
+            if self.observe_provider_health_if(&verified, current) {
+                let is_host = Self::is_host_role(&self.lock());
+                let pinned = if is_host {
+                    let mut state = self.lock();
+                    if !current(&state) {
+                        None
+                    } else if let [tab] = verified.as_slice() {
+                        if Self::publish_provider_tab_locked(&mut state, tab.clone()).is_ok() {
+                            Some(tab.clone())
+                        } else {
+                            None
+                        }
+                    } else {
+                        Self::set_provider_selection_error(
+                            &mut state, "The optional browser has not verified the selected video's active player. Return to Cinema or play separately without sync.".into());
+                        None
+                    }
+                } else {
+                    self.apply_guest_provider_observation_if(verified, current)
+                };
+                if let (Some(browser), Some(tab)) = (session.as_ref(), pinned.as_ref()) {
+                    browser.pin_content_target(Some(tab));
+                }
+            }
+            self.restore_room_browser(session.take(), generation);
+            return; // Managed fallback's recovery pause uses RoomPlayback, not broad legacy polling.
+        }
         let pause_targets: Vec<_> = tabs
             .iter()
             .filter(|t| t.identity.is_some() && t.evidence.is_some())

@@ -174,3 +174,12 @@ provider routes; earlier measurements remain historical.
 | Windows software GDI/WebView2 | Same library-side no-frame guard, no platform presentation redesign | Windows runtime, Chromium/Edge/Safari product matrix and physical hardware |
 | Web shell | Smaller eager Home graph at the unchanged aggregate budget; isolated first-load/errors | Native app timing and DOM commit/paint; installed or hosted browser not run |
 | QUIC flow and snapshots | Same wire authority, ordinary mixed-transfer and eight repeated socket-release workloads | Shaped WAN/device timings, hardware capture scheduling, full app IPC overhead |
+
+### M32A amendment — optional fallback only
+
+| Route | Local status | Release and physical work |
+|---|---|---|
+| Public YouTube → optional managed Chromium | Prior verified in-app selection on the same device plus later local compatibility failure; separate user action, exact current adapter and no synthetic Ready. | Real external window and provider observations pending. |
+| Explicit default-browser/website opening | Manual only. No automatic browser, transfer or synchronized video acknowledgment, and room chat/call retained. | Physical owner-operated device and site only if permitted. |
+| Existing Chrome/Edge companion | Protocol, tab selection and real local coordinator path validated in fixtures; no verified P3 YouTube player ID in current reports. | Do not advertise synchronized P3 browser playback from this evidence. |
+| Safari companion | Not built; SDK source/dry-run and synthetic Safari route verified separately; no physical verification. | Full Xcode converter/signing, actual Safari pairing and separately authorized player check. |

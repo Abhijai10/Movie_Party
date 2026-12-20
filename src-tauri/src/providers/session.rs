@@ -22,6 +22,9 @@ pub(crate) trait ProviderSession: std::fmt::Debug + Send {
     // Tabs include document identity, safe destination, gesture and observable
     // playback readiness/capabilities. Merely opening a page proves none of these.
     fn content_tabs(&self, provider: &str) -> Result<Vec<ContentTab>, ManagedChromeError>;
+    fn youtube_fallback_tabs(&self) -> Result<Vec<ContentTab>, ManagedChromeError> {
+        Ok(Vec::new()) // No fallback authority unless the adapter can prove the active player's ID.
+    }
     fn pin_content_target(&self, tab: Option<&ContentTab>);
     fn focus_content(&self, target: &str) -> Result<(), ManagedChromeError>;
     fn open_destination(&self, provider: &str, url: &str, direct: bool) -> Result<(), String>;
@@ -48,6 +51,9 @@ impl ProviderSession for ManagedChromeSession {
     }
     fn content_tabs(&self, provider: &str) -> Result<Vec<ContentTab>, ManagedChromeError> {
         self.content_tabs(provider)
+    }
+    fn youtube_fallback_tabs(&self) -> Result<Vec<ContentTab>, ManagedChromeError> {
+        self.youtube_fallback_tabs()
     }
     fn pin_content_target(&self, tab: Option<&ContentTab>) {
         self.pin_content_target(tab);

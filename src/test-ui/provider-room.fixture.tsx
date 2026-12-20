@@ -14,7 +14,11 @@ import { useRoomChat } from "../chat/useRoomChat";
 import { LobbyView } from "../views/LobbyView";
 import { createCallTileSessionState } from "../overlays/callTileState";
 import "../styles.css";
-// §M5B: `?role=HOST&provider=netflix&manual=1` seeds the initial snapshot. The
+const eligibleYoutube = {
+  enabled: true, chosen: true, canOpenManagedFallback: true, managedFallback: false,
+  lease: null, command: null, metadata: null, error: 5,
+};
+// §M5B: `?role=HOST&provider=managed&manual=1` seeds the initial snapshot. The
 // fixture's audit bar stays in the page flow below 1024px (not fixed over the
 // lobby controls), so a phone-width check can scroll to and reach its toggles;
 // URL params let the same states render at 390px.
@@ -107,11 +111,17 @@ function withQueryParams(snapshot: AppSnapshot): AppSnapshot {
   const provider = params.get("provider");
   const manual = params.get("manual");
   const generic = params.get("generic") === "1";
-  if (!role && !provider && !manual && !generic) return snapshot;
+  const managed = provider === "managed" || manual !== null;
   const netflix = provider === "netflix";
   const selection = snapshot.providerContent?.selection;
   return {
     ...snapshot,
+    youtube: generic || netflix ? null : {
+      ...eligibleYoutube,
+      enabled: !managed,
+      canOpenManagedFallback: !managed,
+      managedFallback: managed,
+    },
     room: {
       ...snapshot.room,
       role: role === "HOST" ? "HOST" : role === "GUEST" ? "GUEST" : snapshot.room.role,
@@ -163,19 +173,23 @@ let fail = false;
 // throw the view back to the guest/YouTube screen.
 const current = { snapshot: initial };
 mockIPC((command, payload) => {
-  if (command === "retry_room_provider") {
-    if (fail)
-      throw new Error("Fixture: managed Chrome is unavailable. Retry after installing Chrome.");
+  if (command === "open_managed_youtube_fallback") {
+    if (fail) throw new Error("Fixture: managed Chromium is unavailable.");
     return {
-      ...initial,
+      ...current.snapshot,
+      youtube: { ...eligibleYoutube, enabled: false, canOpenManagedFallback: false, managedFallback: true },
       provider: {
-        ...initial.provider,
-        state: "OPENING · Opening selected content",
+        ...current.snapshot.provider,
+        state: "OPENING · Waiting for the selected browser video",
         readiness: "NAVIGATING",
       },
-      providerContent: { ...initial.providerContent, localState: "OPENING" },
+      providerContent: { ...current.snapshot.providerContent, localState: "OPENING" },
     };
   }
+  if (command === "youtube_driver") {
+    return { ...current.snapshot, youtube: { ...eligibleYoutube, error: null, canOpenManagedFallback: false } };
+  }
+  if (command === "open_official_provider_site") return undefined;
   if (command === "focus_provider_playback") {
     if (fail) throw new Error("Isolated fixture: Chrome is busy");
     return initial;
@@ -232,15 +246,14 @@ function Fixture() {
     ...snapshot,
     room: { ...snapshot.room, role },
   });
-  // The manual-sync switch only exists for the managed-browser providers, so the
-  // fixture can also swap YouTube for Netflix to reach that control.
-  const managed = snapshot.providerContent?.selection?.provider === "netflix";
+  const usingExternalProvider = snapshot.providerContent?.selection?.provider === "netflix";
   const withProvider = (provider: "youtube" | "netflix"): AppSnapshot => {
     const content = snapshot.providerContent;
     if (!content?.selection) return snapshot;
     const netflix = provider === "netflix";
     return {
       ...snapshot,
+      youtube: netflix ? null : eligibleYoutube,
       providerContent: {
         ...content,
         selection: {
@@ -305,6 +318,7 @@ function Fixture() {
             if (!content) return;
             setSnapshot({
               ...initial,
+              youtube: { ...eligibleYoutube, enabled: false, canOpenManagedFallback: false, managedFallback: true },
               providerContent: {
                 ...content,
                 gestureRequired: true,
@@ -337,10 +351,10 @@ function Fixture() {
         </button>
         <button
           onClick={() => {
-            setSnapshot(withProvider(managed ? "youtube" : "netflix"));
+            setSnapshot(withProvider(usingExternalProvider ? "youtube" : "netflix"));
           }}
         >
-          {managed ? "Use YouTube content" : "Use Netflix content"}
+          {usingExternalProvider ? "Use YouTube content" : "Use Netflix content"}
         </button>
       </aside>
     </>

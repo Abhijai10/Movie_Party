@@ -1,12 +1,11 @@
 import { useState } from "react";
 import {
   openOfficialProviderSite,
-  retryRoomProvider,
   setProviderManualSync,
   type AppSnapshot,
 } from "../backend/appRuntime";
 import { CinemaButton } from "../components/mp/CinemaButton";
-import { providerContentLabel, providerContentCanRetry } from "./roomProviderState";
+import { providerContentLabel } from "./roomProviderState";
 import { ProviderGestureControl } from "./ProviderGestureControl";
 
 export function ProviderRoomStatus({
@@ -23,13 +22,13 @@ export function ProviderRoomStatus({
   if (providerId && providerId !== "youtube") {
     return <section aria-label="External provider" className="space-y-2">
       <p>This service plays outside Cinema. Use a manual website room to keep calls and chat alongside playback.</p>
-      <CinemaButton variant="neutral" onClick={() => {
+      {!snapshot.privacyMode && <CinemaButton variant="neutral" onClick={() => {
         void openOfficialProviderSite(providerId).catch(() => { setError("Could not open the provider site."); });
-      }}>Open official site</CinemaButton>
+      }}>Open official site</CinemaButton>}
       {error && <p role="alert">{error}</p>}
     </section>;
   }
-  if (!content?.selection) return null;
+  if (!content?.selection || !snapshot.youtube?.managedFallback) return null;
   const run = (command: () => Promise<AppSnapshot>) => {
     setBusy(true);
     setError(null);
@@ -56,7 +55,7 @@ export function ProviderRoomStatus({
       {content.playbackPhase === "FAILED" && (
         <p>Playback was not confirmed. Check the video in your browser, then retry Ready.</p>
       )}
-      <p>Video plays in your browser, using your own account.</p>
+      <p>Video plays in the optional managed Chromium window. Only verified player commands are synchronized.</p>
       {snapshot.provider.manualSync ? (
         <div className="provider-manual-sync" role="status">
           <p>
@@ -86,16 +85,7 @@ export function ProviderRoomStatus({
           </CinemaButton>
         )
       )}
-      {content.gestureRequired && !snapshot.youtube?.enabled && <ProviderGestureControl />}
-      {(content.browserOpenAvailable || providerContentCanRetry(snapshot.room.role, content.localState)) && !snapshot.privacyMode && (
-        <CinemaButton
-          variant="neutral"
-          disabled={busy}
-          onClick={() => { run(retryRoomProvider); }}
-        >
-          {busy ? "Opening…" : "Open in my browser"}
-        </CinemaButton>
-      )}
+      {content.gestureRequired && <ProviderGestureControl />}
       {error && <p role="alert">{error}</p>}
     </section>
   );

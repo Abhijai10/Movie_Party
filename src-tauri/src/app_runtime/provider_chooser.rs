@@ -109,6 +109,7 @@ impl AppRuntime {
         Ok(chooser)
     }
 
+    #[cfg(test)]
     pub fn open_existing_guest_destination(
         &self,
         open: impl FnOnce(BrowserChoice, &str, &str) -> Result<(), String>,

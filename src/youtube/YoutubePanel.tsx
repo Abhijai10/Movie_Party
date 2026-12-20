@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { openOfficialProviderSite, type AppSnapshot } from "../backend/appRuntime";
 import { CinemaButton } from "../components/mp/CinemaButton";
-import { setYoutubeDriver } from "./YoutubeRuntime";
+import { openManagedYoutubeFallback, setYoutubeDriver } from "./YoutubeRuntime";
 import { youtubeError } from "./types";
 
 export function YoutubeSlot() {
@@ -19,10 +19,28 @@ export function YoutubePanel({
   onSnapshot: (next: AppSnapshot) => void;
 }) {
   const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
   const youtube = snapshot.youtube;
   const selection = snapshot.providerContent?.selection;
-  if (!youtube || (!youtube.previewVideoId && selection?.provider !== "youtube")) return null;
-  const message = youtubeError(youtube.error);
+  if (
+    snapshot.privacyMode ||
+    !youtube ||
+    (!youtube.previewVideoId && selection?.provider !== "youtube")
+  )
+    return null;
+  const message = youtube.managedFallback ? null : youtubeError(youtube.error);
+  const room = snapshot.room.roomId;
+  const run = (action: () => Promise<unknown>, failure: string) => {
+    setError("");
+    setBusy(true);
+    void action()
+      .catch(() => {
+        setError(failure);
+      })
+      .finally(() => {
+        setBusy(false);
+      });
+  };
   return (
     <section className="youtube-panel" aria-label="YouTube playback details">
       {youtube.metadata?.thumbnail && (
@@ -37,18 +55,57 @@ export function YoutubePanel({
       <h2>{youtube.metadata?.title ?? selection?.title ?? "Check the YouTube video"}</h2>
       <p>{youtube.metadata?.channel ?? "Channel details are not available yet"} · YouTube</p>
       {message && <p role="alert">{message}</p>}
-      <p>{youtube.previewVideoId
-        ? "Play the video once, then pause to confirm the exact title."
-        : "Play and pause the official player before marking Ready. YouTube controls ads and availability."}</p>
+      <p>
+        {youtube.previewVideoId
+          ? "Play the video once, then pause to confirm the exact title."
+          : youtube.managedFallback
+            ? "Optional browser mode. Video is outside Movie Party. Play and pause in managed Chromium to prepare; wait for Movie Party to confirm Ready."
+            : "Play and pause the official player before marking Ready. YouTube controls ads and availability."}
+      </p>
       {!youtube.enabled && !youtube.previewVideoId && (
-        <CinemaButton onClick={() => { void setYoutubeDriver(true).then(onSnapshot).catch(() => { setError("Could not restart the in-app player."); }); }}>
+        <CinemaButton
+          disabled={busy}
+          onClick={() => {
+            run(() => setYoutubeDriver().then(onSnapshot), "Could not restart the in-app player.");
+          }}
+        >
           Use in-app YouTube player
         </CinemaButton>
       )}
-      <CinemaButton variant="neutral" onClick={() => {
-        setError("");
-        void openOfficialProviderSite("youtube", selection?.canonical_url ?? (youtube.previewVideoId ? "https://www.youtube.com/watch?v=" + youtube.previewVideoId : undefined)).catch(() => { setError("Could not open YouTube."); });
-      }}>Open YouTube separately</CinemaButton>
+      {youtube.canOpenManagedFallback && room && selection && (
+        <CinemaButton
+          variant="neutral"
+          disabled={busy}
+          onClick={() => {
+            run(
+              () => openManagedYoutubeFallback(room, selection).then(onSnapshot),
+              "Managed Chromium could not open this video. Retry in Cinema or open YouTube separately.",
+            );
+          }}
+        >
+          Switch to managed Chromium
+        </CinemaButton>
+      )}
+      <p>Prefer your own browser? Opening YouTube separately won’t sync its controls.</p>
+      <CinemaButton
+        variant="neutral"
+        disabled={busy}
+        onClick={() => {
+          run(
+            () =>
+              openOfficialProviderSite(
+                "youtube",
+                selection?.canonical_url ??
+                  (youtube.previewVideoId
+                    ? "https://www.youtube.com/watch?v=" + youtube.previewVideoId
+                    : undefined),
+              ),
+            "Could not open YouTube.",
+          );
+        }}
+      >
+        Open YouTube separately
+      </CinemaButton>
       {error && <p role="alert">{error}</p>}
     </section>
   );
