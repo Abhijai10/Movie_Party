@@ -1,6 +1,6 @@
 # Movie Party private engineering handoff · 0.9.10
 
-**Conditional go for owner-operated Apple Silicon testing only.** Prompt #20 remains open for an exact-source Windows x64 installer. This is not a signed public release, physical acceptance, or prompt #21.
+**Conditional go for private owner testing on compatible Mac and Windows systems; no public release.** The exact-source Windows installer now exists. Safari signing, a signed release manifest and actual cross-device acceptance remain open. Packaging tooling changes after the app build do not change the candidate SHA.
 
 ## Immutable source and engineering gate
 
@@ -14,6 +14,7 @@
 | Target | File | Bytes | SHA-256 |
 | --- | --- | ---: | --- |
 | macOS arm64 | `Movie-Party-v0.9.10-d9e1d0a9b3f8-macos-aarch64.app.zip` | 16,645,127 | `4525451f8d3680dd025e335c84a6b76d7e410e08fb9c94cb1cc2384c2c3de7c1` |
+| Windows x64 (private, unsigned) | `Windows x64 - Private Test/Movie-Party-v0.9.10-d9e1d0a9b3f8-windows-x64-setup.exe` | 41,836,931 | `30d76172c55da7db9392f795cd5f2f32fc1bdc54c4a68aedaed9fee80a1a4af1` |
 | Chrome/Edge | `Movie-Party-Companion-v0.9.10-d9e1d0a9b3f8-Chrome-Edge.zip` | 23,025 | `1ecc2b4cd5f94326530416172fee55ff4a3ea3464db10ccd42050981a9d03e97` |
 | Phone web remote | `Movie-Party-Mobile-Remote-v0.9.10-d9e1d0a9b3f8-private-web.zip` | 14,246 | `7b7501f381f587c43ab357fcfb4075cd91946eb4f6edad1d7ed8a20f8edadded` |
 
@@ -33,9 +34,17 @@ The tested packages and accompanying integrity files are under `~/Downloads/Movi
 | --- | --- |
 | Mac package authenticity | App bundle is ad-hoc signed, not Developer ID signed or notarized. Strict verification validates the seal, not the author. Respect the OS decision; never disable security checks. |
 | Checksums and signing | `SHA256SUMS` validates all delivered files, excluding itself; each destination was checked against its originals. An owned tampered archive copy failed against its original checksum. No release manifest signature was created: private signing authority not available/authorized. Tracked public verification fingerprint: `f4ef9d489b172f3a2a60a79eaaa74784eb6b0cba5efe4189e5f78490f412f2e9`; the public key alone does not authenticate these files. |
-| Windows x64 | No same-SHA hosted installer exists from standard CI. Run the existing private [RC test workflow](https://github.com/Abhijai10/Movie_Party/actions/workflows/rc-build.yml) only when authorized and when remote main is still exactly the build SHA; it runs its own release gates and publishes workflow artifacts only, never a release. Read exact run and job results, then verify PE/NSIS architecture, embedded source/version, packaged native runtime, licence notices, native host and deep-link resources, and the provider's SHA-256/provenance. An ordinary Windows Rust pass does not fill this gate. |
-| Safari | No containing app or extension was built. The exact full-Xcode readiness check before the App Store update returned exit 69 (no diagnostic, not proof of any one cause). The update must finish before a read-only recheck; actual Apple extension signing/capabilities remain separately authorized. No template, fake package, credentials, or Apple security workaround. |
+| Windows x64 | [Private RC #9](https://github.com/Abhijai10/Movie_Party/actions/runs/50764070731), retry: shared gate and Windows package job passed. Installer and provenance match the hosted ZIP and both embedded checksums; no Authenticode certificate. Read-only NSIS extraction verified 25,193,984-byte AMD64 movie-party.exe with version 0.9.10 and exact short source, 121,097,728-byte AMD64 mpv-2.dll, native-messaging registry and deep-link strings, and shipped native licence notices. Registry installation, clean first launch and playback are not proven on Windows. |
+| Safari | Full SSD Xcode 26.6/SDK 26.5 generated the actual macOS app and extension targets. Both real Swift sources type-checked; all 11 shipped extension assets match. The updated helper prepares only those targets, corrects generated bundle IDs/version and fixes the previous unreferenced bridge. Converter warnings: no manifest icons; background module type support requires runtime confirmation. No owner-authorized Apple development/distribution signing team has been supplied for both targets. No signed extension is delivered; enablement, site permission and pairing remain unverified. |
 | Physical acceptance | Normal OS installation/launch, full movie and repeat session, real two-device/Tailscale audio-video and reconnect, browser/phone pairing, actual entitled providers, Safari, and Windows physical run remain owner-operated. See PHYSICAL_ACCEPTANCE_CHECKLIST.md. |
 | Follow-up | For future repeated packaging, ensure the normal Mac staging path disables unused X11 and excludes placeholders before sealing; this was verified in the isolated test-package stage only. Do not apply this handoff to other SHAs. |
 
-Open START_HERE.md for the normal owner-operation order and verification commands. No tags, releases, pushes or workflow dispatches were performed for this private handoff.
+Open START_HERE.md and the separate **PACKAGE_STATUS_ADDENDUM.md** in the private Downloads folder. The latter supersedes stale platform availability in the original, immutable handoff guides. No public release, automatic install, signing, or new workflow dispatch in this closeout.
+
+## Packaging repair and verification after the original handoff
+
+The separate hosted Mac RC archive job failed because zip changed to the bundle parent and resolved a relative staging destination from there. A regression recreated the same error. Anchoring the store before changing working directory fixed it: all five Mac archive tests passed; packaging the exact signed original under a workflow-style relative output produced 27 entries, passed strict signature and extraction verification, and reproduced the original SHA-256 byte for byte. No hosted rerun is claimed.
+
+For a new Safari preparation only, set DEVELOPER_DIR to the approved full Xcode Developer directory and run `bash scripts/make-safari-extension.sh --prepare-only`. This does not sign or install. The converter creates a fresh project, references the real SwiftUI app and native handler in the right targets, embeds only the allowlisted Chrome/Edge-equivalent extension source, sets both bundle identifiers and the app version, and avoids loading the template storyboard. The project lists both targets with Xcode. Do not enable unsigned extensions. Normal signed construction is a separate owner-authorized process for both targets.
+
+No runtime source, package identity, permissions, or product behavior was changed by these tooling repairs. Standard CI #63 remains evidence for the candidate, not the later tooling commit.

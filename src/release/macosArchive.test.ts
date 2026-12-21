@@ -78,7 +78,7 @@ function makeBundle(parent: string, options: { version?: string } = {}): string 
   return app;
 }
 
-function runArchive(app: string, artifactDir: string, extra: string[] = []) {
+function runArchive(app: string, artifactDir: string, extra: string[] = [], cwd?: string) {
   return spawnSync(
     process.execPath,
     [
@@ -94,7 +94,7 @@ function runArchive(app: string, artifactDir: string, extra: string[] = []) {
       "--skip-codesign",
       ...extra,
     ],
-    { encoding: "utf8" },
+    { encoding: "utf8", cwd },
   );
 }
 
@@ -152,6 +152,15 @@ describe.skipIf(!hasArchiveTools)("clean macOS release archive", () => {
     const sums = readFileSync(join(destDir, "SHA256SUMS"), "utf8");
     expect(sums).toContain(`${provenance.artifact.sha256}  ${provenance.artifact.name}`);
     expect(sums).toContain("release-provenance.json");
+  });
+
+  it("anchors the workflow's relative artifact directory to the invocation directory, not the app bundle", () => {
+    const root = tempDir();
+    const app = makeBundle(join(root, "target", "release", "bundle", "macos"));
+    const result = runArchive(app, "release-artifacts", [], root);
+    expect(result.status, result.stderr || result.stdout).toBe(0);
+    expect(existsSync(join(root, "release-artifacts", "v0.9.9", sourceSha, "release-provenance.json"))).toBe(true);
+    expect(existsSync(join(dirname(app), "release-artifacts"))).toBe(false);
   });
 
   it("refuses to overwrite an immutable artifact on a repeated run", () => {

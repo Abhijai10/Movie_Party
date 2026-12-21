@@ -3,7 +3,7 @@
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source_dir="$root/extension"
-out="$root/target/companion/chromium"
+out="${MOVIE_PARTY_COMPANION_OUT:-$root/target/companion/chromium}"
 mkdir -p "$out/core"
 for file in manifest.json background.js popup.html popup.js; do
   install -m 0644 "$source_dir/$file" "$out/$file"

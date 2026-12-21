@@ -221,7 +221,8 @@ export async function createArchive(options) {
   if (!/^[0-9a-f]{40}$/.test(sourceSha)) {
     fail("--source-sha must be the full 40-character lowercase commit SHA");
   }
-  const artifactDir = options["artifact-dir"] ?? "release-artifacts";
+  // zip runs in the bundle parent; the artifact store belongs to our caller.
+  const artifactDir = path.resolve(options["artifact-dir"] ?? "release-artifacts");
   const appPath = path.resolve(options.app);
   if (!fs.existsSync(appPath)) fail(`app bundle not found: ${appPath}`);
 

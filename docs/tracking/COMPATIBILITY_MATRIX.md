@@ -207,6 +207,7 @@ provider routes; earlier measurements remain historical.
 | Apple Silicon Mac | Actual .app ZIP, arm64, 13 bundle- or system-resolved native dylibs, ad-hoc signature, four external subtitle demux formats and real MP4/WebM on the exact packaged runtime | Apple notarization, physical install/launch, full-length movie, hardware call capture or actual browser/device tests |
 | Chrome and Edge | Tested unpacked extension files/version plus native-host mode in the desktop binary | Browser store install, authorized provider-account playback, real companion permissions and pairing |
 | iOS Safari and Android Chrome | Same HTML/CSS/JS embedded in desktop and in exported phone remote ZIP | Browser/phone live pairing and standalone video playback |
-| Safari extension, Windows x64 | Prerequisites examined; no exact containing bundle or installer accepted in the handoff | Signed Safari extension, Windows installer/release runtime, physical testing |
+| Windows x64 | Private RC #9 exact-source NSIS, unsigned; x64 desktop executable, libmpv, notices, native-host/deep-link registration strings and checksums independently inspected | Actual installation, registration, first launch, native playback and real devices |
+| Safari extension | Two proper macOS Xcode targets, Swift type-check and 11 exact shipped extension resources | Authorized signing for both targets, actual installation, Safari permissions and pairing |
 
 See [private engineering report](../M35B_PRIVATE_TEST_PACKAGES.md), installation guide and separate owner checklist.
