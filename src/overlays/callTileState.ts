@@ -8,7 +8,7 @@ export type CallTileSessionState = {
   isMinimized: boolean;
   isHidden: boolean;
   /**
-   * UI_UX_SPEC §28: card width in px — default 220, user-resizable within
+   * UI_UX_SPEC §28: card width in px — default 184, user-resizable within
    * the 120–360 clamp. The minimized circle (§29) ignores this value.
    */
   sizePx: number;
@@ -21,12 +21,12 @@ export type CallTileSessionState = {
 };
 
 /** §28: default card width. */
-export const CAMERA_CARD_DEFAULT_PX = 220;
+export const CAMERA_CARD_DEFAULT_PX = 184;
 /** §28: resizable clamp. */
 export const CAMERA_CARD_MIN_PX = 120;
 export const CAMERA_CARD_MAX_PX = 360;
-/** Default card height: 16:9 stage for the default width plus the header. */
-export const CAMERA_CARD_DEFAULT_HEIGHT_PX = 190;
+/** Default camera tile height; the controls overlay does not reserve a row. */
+export const CAMERA_CARD_DEFAULT_HEIGHT_PX = 150;
 /**
  * Voice-only calls have no stage to show. Keeping the 16:9 hole would hide a
  * film behind an empty rectangle, so the card collapses to a header-height

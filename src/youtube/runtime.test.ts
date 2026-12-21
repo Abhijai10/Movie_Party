@@ -2,7 +2,7 @@ import { expect, it, vi } from "vitest";
 import type { AppSnapshot } from "../backend/appRuntime";
 const ipc = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/core", () => ({ invoke: ipc }));
-import { openManagedYoutubeFallback, setYoutubeDriver, stopYoutubeFrame, shouldAutoStart } from "./YoutubeRuntime";
+import { activePlayerRoute, openManagedYoutubeFallback, setYoutubeDriver, stopYoutubeFrame, shouldAutoStart } from "./YoutubeRuntime";
 const selection = { state_epoch: "synthetic-selection", host_sequence: 3, content_revision: 1 };
 it("serializes player handoff and coalesces StrictMode duplicate requests", async () => {
   let finish: ((value: AppSnapshot) => void) | undefined;
@@ -31,4 +31,22 @@ it("only requests the in-app player on first eligible render, never a browser", 
   expect(shouldAutoStart(true, false, true)).toBe(true);
   expect(shouldAutoStart(true, true, true)).toBe(false);
   expect(shouldAutoStart(false, false, true)).toBe(false);
+});
+
+it("keeps only the same owned preview lease through promotion into the current selection", () => {
+  const pending = {
+    room: { roomId: "same-room" }, youtube: { previewVideoId: "abcdefghijk", lease: "lease-a" },
+  } as AppSnapshot;
+  const content = { ...selection, provider: "youtube", content_id: "abcdefghijk" };
+  const confirmed = { ...pending,
+    youtube: { lease: "lease-a" },
+    providerContent: { selection: content },
+  } as AppSnapshot;
+  const preview = activePlayerRoute(pending, null, "lease-a");
+  const picked = activePlayerRoute(confirmed, preview, "lease-a");
+  expect(preview).not.toBeNull();
+  expect(picked?.binding).toBe(preview?.binding);
+  expect(activePlayerRoute(confirmed, preview, "stale-lease")?.binding).not.toBe(preview?.binding);
+  const replacement = { ...confirmed, providerContent: { selection: { ...content, host_sequence: 9 } } } as AppSnapshot;
+  expect(activePlayerRoute(replacement, picked, "lease-a")?.binding).not.toBe(picked?.binding);
 });

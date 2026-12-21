@@ -2,6 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it } from "vitest";
 import { YoutubePanel } from "./YoutubePanel";
 import type { AppSnapshot } from "../backend/appRuntime";
+import { providerRoomSnapshot } from "../test-ui/room-fixture-state";
 
 const youtube = {
   enabled: true,
@@ -13,17 +14,25 @@ const youtube = {
   managedFallback: false,
   canOpenManagedFallback: false,
 };
+const baseProvider = providerRoomSnapshot.providerContent;
+if (!baseProvider?.selection) throw new Error("Invalid provider fixture");
 const fixture: AppSnapshot = {
-  room: { roomId: "owned-room" },
-  providerContent: { selection: { provider: "youtube", title: "Public fixture" } },
+  ...providerRoomSnapshot,
+  room: { ...providerRoomSnapshot.room, roomId: "owned-room", role: "HOST" },
+  participants: [],
+  provider: { ...providerRoomSnapshot.provider, readiness: "PLAYBACK_READY" },
+  providerContent: { ...baseProvider, selection: {
+    ...baseProvider.selection, provider: "youtube", title: "Public fixture",
+  }, localState: "PLAYBACK_READY" },
   youtube,
-} as AppSnapshot;
+};
 
-function render(patch: Partial<NonNullable<AppSnapshot["youtube"]>>, privacyMode = false) {
+function render(patch: Partial<NonNullable<AppSnapshot["youtube"]>>, privacyMode = false, lobby = false) {
   return renderToStaticMarkup(
     <YoutubePanel
       snapshot={{ ...fixture, privacyMode, youtube: { ...youtube, ...patch } }}
       onSnapshot={() => {}}
+      lobbyActions={lobby ? { onOpenCinema: () => {}, onReady: () => {} } : undefined}
     />,
   );
 }
@@ -51,4 +60,16 @@ it("labels the outside player and provides a way back without claiming launch is
   expect(page).toContain("wait for Movie Party to confirm Ready");
   expect(page).toContain("Use in-app YouTube player");
   expect(page).not.toContain("This WebView could not play");
+});
+
+it("shows but guards Cinema while previewing; offers it for a confirmed video", () => {
+  const pending = render({ previewVideoId: "abcdefghijk" }, false, true);
+  expect(pending).toMatch(/<button[^>]*disabled=""[^>]*data-testid="youtube-open-cinema"/);
+  expect(pending).toContain("then pause it");
+  const verified = render({}, false, true);
+  expect(verified).toContain('data-testid="youtube-ready-check"');
+  expect(verified).not.toMatch(/<button[^>]*disabled=""[^>]*data-testid="youtube-open-cinema"/);
+  const denied = render({ error: 150 }, false, true);
+  expect(denied).toMatch(/<button[^>]*disabled=""[^>]*data-testid="youtube-open-cinema"/);
+  expect(denied).toContain("does not allow embedded playback");
 });

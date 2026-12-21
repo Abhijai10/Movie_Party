@@ -1,5 +1,5 @@
 import { Maximize2, MicOff, Minus, Video } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import {
   canInitiateDragFrom,
   clampCallTilePosition,
@@ -39,6 +39,8 @@ type CallTileProps = {
   placement?: "floating" | "inline";
 };
 
+const COMPACT_RESIZE_STEP = 12;
+
 export function CallTile({
   peerName,
   remoteConnected,
@@ -52,6 +54,12 @@ export function CallTile({
   placement = "floating",
 }: CallTileProps) {
   const tileRef = useRef<HTMLElement>(null);
+  const transferFocus = useRef(false);
+  useLayoutEffect(() => {
+    if (!transferFocus.current) return;
+    transferFocus.current = false;
+    tileRef.current?.querySelector<HTMLButtonElement>(session.isMinimized ? ".camera-restore-control" : "[data-video-toggle]")?.focus();
+  }, [session.isMinimized]);
   // Voice ↔ video switches resize a card that is still at a default height,
   // and leave a height the user chose alone.
   const previousMode = useRef(callMode);
@@ -240,7 +248,23 @@ export function CallTile({
           className="camera-card-resize"
           data-call-tile-control
           aria-label="Resize camera card"
-          title="Drag to resize (width 120–360 px, height 150–480 px)"
+          title="Drag or use arrow keys to resize"
+          onKeyDown={(event) => {
+            const horizontal = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
+            const vertical = event.key === "ArrowUp" ? -1 : event.key === "ArrowDown" ? 1 : 0;
+            if (!horizontal && !vertical) return;
+            event.preventDefault();
+            event.stopPropagation();
+            const sizePx = clampCameraCardSize(session.sizePx + horizontal * COMPACT_RESIZE_STEP);
+            const heightPx = clampCameraCardHeight(session.heightPx + vertical * COMPACT_RESIZE_STEP);
+            updateSession({
+              sizePx,
+              heightPx,
+              position: clampCallTilePosition(session.position,
+                { width: window.innerWidth, height: window.innerHeight },
+                { width: sizePx, height: heightPx }, reservedBottomPx, reservedTopPx),
+            });
+          }}
           onPointerDown={(event) => {
             event.preventDefault();
             event.stopPropagation();
@@ -287,7 +311,7 @@ export function CallTile({
       {session.isMinimized ? null : (
         <header className="camera-card-header">
           <strong>{peerName}</strong>
-          <div>
+          <div className="camera-card-actions">
             <button
               type="button"
               onClick={() => {
@@ -304,6 +328,7 @@ export function CallTile({
             <button
               type="button"
               onClick={() => {
+                transferFocus.current = true;
                 onSessionChange(minimizeCallTile(session));
               }}
               aria-label="Minimize call tile"
@@ -350,7 +375,9 @@ export function CallTile({
           <button
             type="button"
             className="camera-restore-control"
-            onClick={() => {
+            onClick={(event) => {
+              event.stopPropagation();
+              transferFocus.current = true;
               onSessionChange(restoreCallTile(session));
             }}
             aria-label="Restore call tile"

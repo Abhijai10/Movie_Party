@@ -1,5 +1,5 @@
 import { m } from "framer-motion";
-import { ArrowRight, Bookmark, CalendarDays, Film, Play, Settings, Sparkles, Ticket, UserPlus, Users } from "lucide-react";
+import { ArrowRight, Bookmark, CalendarDays, Film, Play, Settings, Smartphone, Sparkles, Ticket, UserPlus, Users } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import type { ResumeView, StoredSchedule } from "../backend/appRuntime";
 import { MovieCarouselHero } from "../components/mp/MovieCarouselHero";
@@ -112,12 +112,7 @@ export function resumeActionCopy(kind: ResumeView["sourceKind"]): { detail: stri
   }
 }
 
-/**
- * Header action chip — an unmistakable BUTTON: icon + label + border +
- * background affordance. The hero's decorative words ("Cinema · Sync ·
- * Together") stay plain and low-contrast, so controls never blend into
- * copy.
- */
+/** Compact, named app-header action. */
 function NavChip({
   icon: Icon,
   label,
@@ -138,10 +133,10 @@ function NavChip({
       aria-label={label}
       title={label}
       data-testid={testId}
-      className="flex items-center gap-2 px-3.5 py-2 rounded-full border mp-border-rule mp-bg-wash hover:mp-bg-hover hover:mp-border-border transition mp-text-secondary hover:mp-text-fg"
+      className="home-nav-chip"
     >
       <Icon className="w-4 h-4" strokeWidth={1.7} />
-      {iconOnly ? null : <span className="text-[11px] tracking-[0.18em] uppercase">{label}</span>}
+      {iconOnly ? null : <span>{label}</span>}
     </button>
   );
 }
@@ -183,27 +178,16 @@ export function HomeView({
         <SilkBackground />
       </div>
 
-      <header className="home-header relative z-10 flex flex-wrap items-center justify-between gap-4 px-12 pt-8">
-        <div className="flex items-center gap-3">
+      <header className="home-header">
+        <div className="home-brand">
           <img
             src={logoMark}
             alt="Movie Party logo"
             className="w-9 h-9 rounded-full object-cover"
-            style={{ boxShadow: "0 0 24px var(--mp-glow)" }}
           />
           <span className="font-serif-display text-xl tracking-tight mp-text-fg">Movie Party</span>
         </div>
-        <div
-          className="hidden lg:flex items-center gap-6 text-[11px] tracking-[0.32em] uppercase mp-text-muted select-none"
-          aria-hidden="true"
-        >
-          <span>Cinema</span>
-          <span className="w-px h-3 mp-bg-wash" />
-          <span>Sync</span>
-          <span className="w-px h-3 mp-bg-wash" />
-          <span>Together</span>
-        </div>
-        <div className="home-header-actions flex items-center gap-2.5">
+        <nav className="home-header-actions" aria-label="Main navigation">
           <NavChip
             icon={CalendarDays}
             label="Schedule"
@@ -231,14 +215,14 @@ export function HomeView({
             iconOnly
           />
           {onOpenPhone && (
-            <button type="button" className="mp-input" onClick={onOpenPhone}>Phone remote</button>
+            <NavChip icon={Smartphone} label="Phone remote" onClick={onOpenPhone} testId="home-phone-btn" />
           )}
           <ThemeToggle />
-          <StatusIndicator state="sync" label="Strict Sync" className="home-header-status" />
-        </div>
+        </nav>
+        <StatusIndicator state="sync" label="Strict Sync" className="home-header-status" />
       </header>
 
-      <main className="home-main relative z-10 max-w-[1300px] w-full mx-auto px-12 py-10 grid grid-cols-12 gap-10 items-center flex-1">
+      <main className="home-main relative z-10 max-w-[1300px] w-full mx-auto px-12 py-10 grid grid-cols-12 gap-10 items-start flex-1">
         <m.section
           initial={{ opacity: 0, y: 24 }}
           animate={{ opacity: 1, y: 0 }}
@@ -295,7 +279,7 @@ export function HomeView({
                     key: "online",
                     icon: Play,
                     title: "Watch online",
-                    detail: "Play from YouTube or a site you are already signed in to.",
+                    detail: "Watch eligible YouTube videos or open a website separately.",
                     testId: "home-watch-online-btn",
                     primary: false,
                     onClick: () => {
@@ -533,7 +517,7 @@ export function HomeView({
           initial={{ opacity: 0, scale: 0.95 }}
           animate={{ opacity: 1, scale: 1 }}
           transition={{ duration: 1.2, ease: "easeOut", delay: 0.2 }}
-          className="col-span-12 lg:col-span-6 lg:sticky lg:top-8 h-[600px] relative"
+          className="col-span-12 lg:col-span-6 lg:sticky lg:top-8 home-artwork relative"
         >
           <MovieCarouselHero />
         </m.section>

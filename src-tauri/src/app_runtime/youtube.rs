@@ -332,7 +332,8 @@ impl AppRuntime {
     }
 
     /// The expected ID is not evidence. Only the current, paused public player
-    /// with actual matching metadata can publish through the existing authority.
+    /// with verified observations can publish through the existing authority.
+    /// Optional oEmbed metadata is descriptive, not a prerequisite for playback.
     pub fn youtube_preflight_event(&self, event: EmbedEvent) -> Result<AppSnapshot, String> {
         let mut state = self.lock();
         let identity = state.youtube.proposed.clone().ok_or("No YouTube preview")?;
@@ -353,9 +354,6 @@ impl AppRuntime {
             state.youtube.error = Some(error);
             return Ok(snapshot_from_state(&state));
         }
-        let Some(meta) = event.metadata.filter(YoutubeMetadata::valid) else {
-            return Ok(snapshot_from_state(&state));
-        };
         if event.video_id.as_deref() != Some(&identity.content_id)
             || !event.playable
             || !event.player.ready()
@@ -367,8 +365,11 @@ impl AppRuntime {
         {
             return Ok(snapshot_from_state(&state));
         }
+        let meta = event.metadata.filter(YoutubeMetadata::valid);
         let evidence = ContentEvidence {
-            title: meta.title.clone(),
+            title: meta
+                .as_ref()
+                .map_or_else(|| "YouTube video".to_string(), |meta| meta.title.clone()),
             duration_ms: event.player.duration_ms,
             player_content_id: event.video_id,
         };
@@ -378,7 +379,7 @@ impl AppRuntime {
             target_id: "youtube-iframe".into(),
             title: evidence.title.clone(),
             identity: Some(identity),
-            thumbnail_url: Some(meta.thumbnail.clone()),
+            thumbnail_url: meta.as_ref().map(|meta| meta.thumbnail.clone()),
             document_id: event.lease,
             focused: true,
             visible: true,
@@ -390,7 +391,7 @@ impl AppRuntime {
         state.youtube.proposed = None;
         state.youtube.error = None;
         state.youtube.verified_embed = Self::selected_provider(&state).map(|entry| entry.context());
-        state.youtube.metadata = Some(meta);
+        state.youtube.metadata = meta;
         state.error = None;
         Ok(snapshot_from_state(&state))
     }
@@ -922,12 +923,16 @@ mod tests {
             .unwrap()
             .provider_content
             .is_none());
-        let settled = host.youtube_preflight_event(evidence(5)).unwrap();
+        // oEmbed is optional for display. Only the real player's current,
+        // exact, playable, paused observation may settle without it.
+        let settled = host
+            .youtube_preflight_event(event(&preview.lease, 5))
+            .unwrap();
         assert_eq!(settled.screen, "LOBBY");
         assert!(settled.youtube.unwrap().preview_video_id.is_none());
         let chosen = settled.provider_content.unwrap().selection.unwrap();
         assert_eq!(chosen.content_id, "abcdefghijk");
-        assert_eq!(chosen.title, "Observed public fixture");
+        assert_eq!(chosen.title, "YouTube video");
         assert!(host.youtube_preflight_event(evidence(6)).is_err());
 
         tokio::time::timeout(Duration::from_secs(6), async {

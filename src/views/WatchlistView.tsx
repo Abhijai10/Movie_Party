@@ -288,7 +288,6 @@ export function WatchlistView({ onBack, onSchedule }: WatchlistViewProps) {
             <button type="button" onClick={onBack} className="qi-back" data-testid="watchlist-back-btn">
               <ArrowLeft className="w-4 h-4" strokeWidth={1.6} /> Back
             </button>
-            <span className="qi-brand">Watchlist</span>
           </div>
           <span className="qi-net" data-tone="ready">
             <span className="qi-net__dot" aria-hidden="true" />
@@ -296,14 +295,9 @@ export function WatchlistView({ onBack, onSchedule }: WatchlistViewProps) {
           </span>
         </header>
 
-        <section className="qi-hero">
-          <p className="qi-eyebrow">Shared with friends</p>
-          <h1 className="qi-title">Movies you both want to watch</h1>
-          <p className="qi-lead">
-            Propose a movie here and everyone in your next party sees it. The list lives on each
-            device and syncs while you are in a party together — there is no account or server
-            holding it.
-          </p>
+        <section className="watchlist-intro" aria-labelledby="watchlist-title">
+          <h1 id="watchlist-title" className="qi-title">Watchlist</h1>
+          <p className="qi-lead">Save movies for your next party. Your list stays on this device and syncs with friends when you’re in a party together.</p>
         </section>
 
         <section className="qi-card" aria-labelledby="wl-add-heading">
@@ -372,7 +366,7 @@ export function WatchlistView({ onBack, onSchedule }: WatchlistViewProps) {
                   <Tv className="w-3.5 h-3.5" strokeWidth={1.6} /> {draft.fileName}
                 </span>
               ) : (
-                <span className="wl-hint">No file — it will play from a provider.</span>
+                <span className="wl-hint">No local file attached.</span>
               )}
               <button
                 type="button"

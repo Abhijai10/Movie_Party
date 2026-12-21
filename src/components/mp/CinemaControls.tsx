@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { formatMs } from "../../playback/formatMs";
 import {
   Pause,
@@ -32,6 +33,7 @@ type CinemaControlsProps = {
   isPlaying: boolean;
   currentMs: number;
   durationMs: number | null;
+  tracks?: ReactNode;
   onSeekRelative: (deltaMs: number) => void;
   onTogglePlayback: () => void;
   /**
@@ -66,6 +68,7 @@ export function CinemaControls({
   isPlaying,
   currentMs,
   durationMs,
+  tracks,
   onSeekRelative,
   onTogglePlayback,
   playbackDisabled,
@@ -154,7 +157,7 @@ export function CinemaControls({
         </div>
 
         <div className="mt-5 flex items-center justify-between gap-4 cinema-dock-row">
-          <div className="flex items-center gap-3">
+          <div className="cinema-dock-playback flex items-center gap-3">
             {/* AUD-16: an ended room must not offer "Play", which reads as
                 resume. The label states that playback is unavailable rather
                 than naming an action, because at ENDED there is no action. */}
@@ -221,11 +224,12 @@ export function CinemaControls({
               </>
             ) : null}
 
-            <div className="font-mono-mp text-xs mp-text-secondary tracking-widest ml-2">
+            <div className="cinema-elapsed font-mono-mp text-xs mp-text-secondary tracking-widest">
               {formatMs(currentMs)}
               <span className="mp-text-muted"> / </span>
               {durationMs == null ? "--:--" : formatMs(durationMs)}
             </div>
+            {tracks}
           </div>
 
           <div className="flex items-center gap-1.5">
@@ -240,7 +244,7 @@ export function CinemaControls({
                 >
                   <MessageCircle className="w-4 h-4" strokeWidth={1.6} />
                 </IconBtn>
-                <IconBtn onClick={onShowCallTile} label="Show call" active={!callTileHidden} testId="cinema-call-btn">
+                <IconBtn onClick={onShowCallTile} label={callTileHidden ? "Show call tile" : "Hide call tile"} active={!callTileHidden} testId="cinema-call-btn">
                   <Video className="w-4 h-4" strokeWidth={1.6} />
                 </IconBtn>
                 <IconBtn

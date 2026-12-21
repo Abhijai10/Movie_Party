@@ -163,13 +163,13 @@ describe("call tile minimize semantics", () => {
 // ── §28/§29: camera card spec values ─────────────────────
 
 describe("camera card size + persistence (UI_UX_SPEC §28)", () => {
-  it("defaults to 220px and clamps user resizes to 120–360", () => {
-    expect(CAMERA_CARD_DEFAULT_PX).toBe(220);
-    expect(clampCameraCardSize(CAMERA_CARD_DEFAULT_PX)).toBe(220);
+  it("defaults to 184px and clamps user resizes to 120–360", () => {
+    expect(CAMERA_CARD_DEFAULT_PX).toBe(184);
+    expect(clampCameraCardSize(CAMERA_CARD_DEFAULT_PX)).toBe(184);
     expect(clampCameraCardSize(90)).toBe(120);
     expect(clampCameraCardSize(500)).toBe(360);
     expect(clampCameraCardSize(240.6)).toBe(241);
-    expect(clampCameraCardSize(Number.NaN)).toBe(220);
+    expect(clampCameraCardSize(Number.NaN)).toBe(184);
   });
 
   it("clamps vertical resizes to 150–480 with the same default recovery", () => {
@@ -177,8 +177,8 @@ describe("camera card size + persistence (UI_UX_SPEC §28)", () => {
     expect(clampCameraCardHeight(90)).toBe(150);
     expect(clampCameraCardHeight(900)).toBe(480);
     expect(clampCameraCardHeight(220.4)).toBe(220);
-    expect(clampCameraCardHeight(Number.NaN)).toBe(190);
-    expect(clampCameraCardHeight(Number.POSITIVE_INFINITY)).toBe(190);
+    expect(clampCameraCardHeight(Number.NaN)).toBe(150);
+    expect(clampCameraCardHeight(Number.POSITIVE_INFINITY)).toBe(150);
   });
 
   it("persists the position to localStorage and restores it (§28)", () => {

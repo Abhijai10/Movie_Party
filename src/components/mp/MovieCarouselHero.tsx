@@ -38,6 +38,7 @@ export function MovieCarouselHero() {
   const [features, setFeatures] = useState<TmdbFeature[]>(FALLBACK_FEATURES);
   const [usingTmdb, setUsingTmdb] = useState(false);
   const [index, setIndex] = useState(0);
+  const [failedPoster, setFailedPoster] = useState<string | null>(null);
   // Reduced motion: the wall holds a single still feature — no rotation,
   // no slide transitions. Auto-advance is decorative, so it pauses first.
   const prefersReducedMotion = useReducedMotion() ?? false;
@@ -101,6 +102,7 @@ export function MovieCarouselHero() {
   const next = featureAt(wall, index + 1);
   const after = featureAt(wall, index + 2);
   const hasTmdbArt = feature.posterUrl != null || feature.backdropUrl != null;
+  const featurePoster = feature.posterUrl !== failedPoster ? feature.posterUrl : null;
 
   return (
     <div
@@ -184,19 +186,16 @@ export function MovieCarouselHero() {
             style={{ background: `linear-gradient(160deg, ${feature.from} 0%, ${feature.to} 100%)` }}
             data-testid={`hero-feature-${feature.title}`}
           >
-            {feature.posterUrl ? (
+            {featurePoster ? (
               <img
-                src={feature.posterUrl}
+                src={featurePoster}
                 alt=""
                 className="absolute inset-0 w-full h-full object-cover"
                 loading="eager"
-                onError={(event) => {
-                  // Poster failed → the gradient wall stays, fully readable.
-                  event.currentTarget.style.display = "none";
-                }}
+                onError={() => { setFailedPoster(featurePoster); }}
               />
             ) : null}
-            {feature.posterUrl ? (
+            {featurePoster ? (
               <div
                 className="absolute inset-0"
                 style={{
@@ -214,27 +213,26 @@ export function MovieCarouselHero() {
             </div>
 
             <div className="flex-1 flex flex-col items-center justify-end pb-10 px-6 text-center relative">
-              <span
-                aria-hidden="true"
-                className="absolute -bottom-8 -right-3 font-serif-display text-[190px] leading-none mp-text-muted select-none"
-              >
-                {feature.title.charAt(0)}
-              </span>
+              {!featurePoster && (
+                <span aria-hidden="true" className="home-cover-monogram" data-testid="hero-cover-fallback">
+                  {feature.title.charAt(0)}
+                </span>
+              )}
               <p
-                className="text-[10px] tracking-[0.3em] uppercase"
+                className="relative text-[10px] tracking-[0.3em] uppercase"
                 style={{ color: feature.accent }}
               >
                 {feature.year !== "—" ? `Now Trending · ${feature.year}` : "Now Trending"}
               </p>
               <h2
-                className="mt-3 font-serif-display mp-text-fg text-[34px] leading-[1.05] tracking-tight"
+                className="relative mt-3 font-serif-display mp-text-fg text-[34px] leading-[1.05] tracking-tight"
                 style={{ textShadow: "0 2px 18px rgba(0,0,0,0.55)" }}
               >
                 {feature.title}
               </h2>
               {feature.tagline ? (
                 <p
-                  className="mt-3 text-sm italic mp-text-secondary line-clamp-2 max-w-[240px]"
+                  className="relative mt-3 text-sm italic mp-text-secondary line-clamp-2 max-w-[240px]"
                   style={{ textShadow: "0 1px 8px rgba(0,0,0,0.5)" }}
                 >
                   {feature.tagline}

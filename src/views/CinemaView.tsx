@@ -1,5 +1,4 @@
 import { DirectVideoLink } from "../components/mp/DirectVideoLink";
-import { formatMs } from "../playback/formatMs";
 import { YoutubeSlot, YoutubePanel } from "../youtube/YoutubePanel";
 import { useCallback, useEffect, useMemo, useRef, useState, type SyntheticEvent } from "react";
 import { idleRoomCall, type RoomCall } from "../call/useRoomCall";
@@ -518,6 +517,7 @@ export function CinemaView({
           });
       }}
       onLeave={onLeave}
+      tracks={!youtube ? <TrackMenu visible={controlsVisible} onTracksChange={setLocalTracks} /> : null}
     />
   );
   const handleRemoveMember = (deviceId: string) => {
@@ -541,7 +541,25 @@ export function CinemaView({
   return (
     <main className={`cinema-shell ${youtube ? "youtube-cinema" : ""}`} aria-label="Cinema mode">
       <SilkBackground variant="dim" />
-      {roomModes && <div className="room-mode-cinema">{roomModes}</div>}
+      <header className="cinema-topbar" aria-label="Cinema controls and status">
+        <div className="cinema-room-status" aria-live="polite">
+          {syncIndicator === "IN_SYNC" ? <StatusIndicator state="sync" label="In sync" /> :
+            syncIndicator === "SYNCING" ? <StatusIndicator state="waiting" label={snapshot.player.state === "BUFFERING" ? "Buffering" : "Syncing"} /> : null}
+        </div>
+        <div className="cinema-topbar-actions">
+          <GroupRosterOverlay
+          participants={snapshot.participants}
+          isHost={isHost}
+          buffering={snapshot.buffer.bufferingParticipants ?? []}
+          bufferingIds={snapshot.buffer.bufferingParticipantIds}
+          capacity={snapshot.room.partyCapacity}
+          onRemove={isHost ? handleRemoveMember : undefined}
+          removingDeviceId={removingDeviceId}
+          error={groupRosterError}
+        />
+          {roomModes}
+        </div>
+      </header>
       {youtube && (
         <div className="youtube-stage">
           {snapshot.youtube?.enabled && <YoutubeSlot />}
@@ -590,28 +608,8 @@ export function CinemaView({
               ) : null}
             </div>
           )}
-          <span className="player-position">
-            {formatMs(snapshot.player.positionMs)}
-            {snapshot.player.durationMs != null ? ` / ${formatMs(snapshot.player.durationMs)}` : ""}
-            {snapshot.player.state === "BUFFERING" && " (Buffering...)"}
-            {snapshot.player.errorMessage && (
-              <span className="player-error">{snapshot.player.errorMessage}</span>
-            )}
-          </span>
+          {snapshot.player.errorMessage && <p className="player-error" role="status">{snapshot.player.errorMessage}</p>}
         </div>
-        {/* AUD-16: an ended room is not synchronizing anything, so the
-            indicator is omitted rather than falling into its "not playing"
-            branch and reading "Syncing". */}
-        {syncIndicator === "NONE" ? null : (
-          <div className="sync-indicator" aria-live="polite">
-            <span aria-hidden="true" />
-            {syncIndicator === "IN_SYNC" ? (
-              <StatusIndicator state="sync" label="In sync" showLabel={false} />
-            ) : (
-              <StatusIndicator state="waiting" label="Syncing" showLabel={false} />
-            )}
-          </div>
-        )}
         {!isSocialHiddenMode && <CallTile
           peerName={focusedCallMember?.displayName ?? peerName}
           remoteConnected={
@@ -623,7 +621,7 @@ export function CinemaView({
           onSessionChange={onCallTileSessionChange}
           callMode={callMode}
           reservedBottomPx={CINEMA_DOCK_RESERVED_BOTTOM_PX}
-          reservedTopPx={roomModes ? 52 : 0}
+          reservedTopPx={youtube ? 0 : 68}
         />}
         {!isSocialHiddenMode && callPeers.length > 1 ? (
           <GroupCallStrip
@@ -774,16 +772,6 @@ export function CinemaView({
           }}
         />
         <ProviderStatusOverlay snapshot={snapshot} />
-        <GroupRosterOverlay
-          participants={snapshot.participants}
-          isHost={isHost}
-          buffering={snapshot.buffer.bufferingParticipants ?? []}
-          bufferingIds={snapshot.buffer.bufferingParticipantIds}
-          capacity={snapshot.room.partyCapacity}
-          onRemove={isHost ? handleRemoveMember : undefined}
-          removingDeviceId={removingDeviceId}
-          error={groupRosterError}
-        />
         {(privacyNotice || call.notice) ? (
           <div className="privacy-toast" role="status" aria-live="polite">
             {privacyNotice || call.notice}
@@ -793,7 +781,6 @@ export function CinemaView({
           <ReactionTray warning={reactionWarning} onSendReaction={sendReaction} />
         ) : null}
         {!youtube && controls}
-        {!youtube ? <TrackMenu visible={controlsVisible} onTracksChange={setLocalTracks} /> : null}
       </section>
       {youtube && <footer className="youtube-controls">{controls}</footer>}
     </main>

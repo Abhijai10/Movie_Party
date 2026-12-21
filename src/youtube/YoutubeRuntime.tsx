@@ -59,6 +59,19 @@ function playerKey(snapshot: AppSnapshot | null): string | null {
     : selected?.provider === "youtube" ? `${snapshot.room.roomId}:${contextKey(selected)}` : null;
 }
 
+type ActiveRoute = { logical: string; binding: string; preview?: string; room: string };
+export function activePlayerRoute(snapshot: AppSnapshot | null, previous: ActiveRoute | null, ownedLease: string | null): ActiveRoute | null {
+  const logical = playerKey(snapshot);
+  const room = snapshot?.room.roomId;
+  if (!logical || !room) return null;
+  if (logical === previous?.logical) return previous;
+  const selection = snapshot.providerContent?.selection;
+  const promoted = previous?.room === room && !!previous.preview &&
+    selection?.provider === "youtube" && selection.content_id === previous.preview &&
+    ownedLease !== null && snapshot.youtube?.lease === ownedLease;
+  return { logical, binding: promoted ? previous.binding : logical, preview: snapshot.youtube?.previewVideoId, room };
+}
+
 export function YoutubeRuntime({
   snapshot,
   onSnapshot,
@@ -70,7 +83,9 @@ export function YoutubeRuntime({
 }) {
   const frame = useRef<HTMLIFrameElement>(null),
     current = useRef(snapshot),
-    output = useRef(onSnapshot);
+    output = useRef(onSnapshot),
+    route = useRef<ActiveRoute | null>(null),
+    ownedLease = useRef<string | null>(null);
   current.current = snapshot;
   output.current = onSnapshot;
   const [attachment, setAttachment] = useState<Attachment | null>(null),
@@ -82,7 +97,10 @@ export function YoutubeRuntime({
     height: number;
     visible: boolean;
   } | null>(null);
-  const key = playerKey(snapshot);
+  // Preflight promotes the same live video and lease into a room selection.
+  // Keep that one owned player; any different content/context still detaches.
+  route.current = activePlayerRoute(snapshot, route.current, ownedLease.current);
+  const key = route.current?.binding;
   const enabled = Boolean(key && snapshot?.youtube?.enabled);
   const auto = shouldAutoStart(Boolean(key), snapshot?.youtube?.chosen, allowAutomatic);
   useEffect(() => {
@@ -123,7 +141,10 @@ export function YoutubeRuntime({
       send({ type: "dispose" });
       frame.current?.removeAttribute("src");
       setAttachment(null);
-      if (lease) void invoke("youtube_detach", { lease: lease.lease }).catch(() => undefined);
+      if (lease) {
+        if (ownedLease.current === lease.lease) ownedLease.current = null;
+        void invoke("youtube_detach", { lease: lease.lease }).catch(() => undefined);
+      }
     };
     disposeCurrent = { key, dispose: shutdown };
     void invoke<Attachment>("youtube_attach")
@@ -133,6 +154,7 @@ export function YoutubeRuntime({
           return;
         }
         lease = value;
+        ownedLease.current = lease.lease;
         const url = new URL(value.url);
         const hash = new URLSearchParams(url.hash.slice(1));
         hash.set("parent", location.origin);
@@ -164,7 +186,7 @@ export function YoutubeRuntime({
           const now = current.current;
           const selection = now?.providerContent?.selection;
           const pending = now?.youtube?.previewVideoId;
-          if (playerKey(now) !== key) return;
+          if (route.current?.binding !== key) return;
           try {
             const next = pending
               ? await invoke<AppSnapshot>("youtube_preflight_event", { event: payload })

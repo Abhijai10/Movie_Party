@@ -25,7 +25,8 @@
     serial = 0,
     execution = 0,
     metadata = null,
-    blocked = false;
+    blocked = false,
+    playerError = null;
   const post = (extra = {}) => {
     if (stopped) return;
     try {
@@ -52,7 +53,8 @@
             ended: state === 0,
             seeking: state === 3,
           },
-          playable: played && (state === 1 || state === 2) && visible,
+          playable: playerError === null && played && (state === 1 || state === 2) && visible,
+          ...(playerError === null ? {} : { error: playerError }),
           metadata,
           result: lastResult,
           ...extra,
@@ -205,10 +207,17 @@
           post();
         },
         onStateChange: (event) => {
-          if (event.data === 1) played = true;
+          if (event.data === 1) {
+            played = true;
+            playerError = null;
+          }
           post();
         },
-        onError: (event) => post({ error: event.data }),
+        onError: (event) => {
+          played = false;
+          playerError = event.data;
+          post();
+        },
         onAutoplayBlocked: () => {
           blocked = true;
           post({ error: 1000 });

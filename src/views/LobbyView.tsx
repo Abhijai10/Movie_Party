@@ -227,6 +227,10 @@ export function LobbyView({
             </div>
           </div>
 
+          {snapshot.youtube && <YoutubePanel snapshot={snapshot} onSnapshot={onSnapshot} lobbyActions={{
+            onOpenCinema: onCinema,
+            onReady,
+          }} />}
           {snapshot.youtube?.enabled ? (
             <YoutubeSlot />
           ) : (
@@ -312,7 +316,6 @@ export function LobbyView({
 
           {!snapshot.privacyMode && (manual || snapshot.directVideo?.ready === false) &&
             <DirectVideoLink room={snapshot.directVideo ?? undefined} onSnapshot={onSnapshot} />}
-          <YoutubePanel snapshot={snapshot} onSnapshot={onSnapshot} />
           {!snapshot.youtube?.enabled && (
             <ProviderRoomStatus snapshot={snapshot} onSnapshot={onSnapshot} />
           )}
@@ -367,7 +370,7 @@ export function LobbyView({
             </div>
           ) : null}
 
-          {!manual && !snapshot.youtube?.previewVideoId && <div className="lobby-ready-actions">
+          {!manual && (!snapshot.youtube || snapshot.youtube.managedFallback) && <div className="lobby-ready-actions">
             <StatusIndicator
               state={everyoneReady ? "ready" : "waiting"}
               label={everyoneReady ? "Everyone ready" : "Waiting for everyone"}

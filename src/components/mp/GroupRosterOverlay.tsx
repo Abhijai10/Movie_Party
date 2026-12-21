@@ -125,7 +125,7 @@ export function GroupRosterOverlay({
   const watching = participants.filter((participant) => participant.connected).length;
 
   return (
-    <div className="pointer-events-none fixed top-[72px] right-6 z-40 flex flex-col items-end gap-3">
+    <div className="cinema-roster">
       <button
         type="button"
         onClick={() => {
@@ -147,6 +147,7 @@ export function GroupRosterOverlay({
       </button>
 
       {open ? (
+        <div className="cinema-roster-popover">
         <GroupRosterPanel
           participants={participants}
           isHost={isHost}
@@ -160,6 +161,7 @@ export function GroupRosterOverlay({
             setOpen(false);
           }}
         />
+        </div>
       ) : null}
     </div>
   );

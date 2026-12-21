@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { ArrowRight } from "lucide-react";
 import { openOfficialProviderSite, type AppSnapshot } from "../backend/appRuntime";
 import { CinemaButton } from "../components/mp/CinemaButton";
 import { openManagedYoutubeFallback, setYoutubeDriver } from "./YoutubeRuntime";
@@ -14,9 +15,11 @@ export function YoutubeSlot() {
 export function YoutubePanel({
   snapshot,
   onSnapshot,
+  lobbyActions,
 }: {
   snapshot: AppSnapshot;
   onSnapshot: (next: AppSnapshot) => void;
+  lobbyActions?: { onOpenCinema: () => void; onReady: () => void };
 }) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -30,6 +33,8 @@ export function YoutubePanel({
     return null;
   const message = youtube.managedFallback ? null : youtubeError(youtube.error);
   const room = snapshot.room.roomId;
+  const preview = Boolean(youtube.previewVideoId);
+  const canContinue = !preview && youtube.enabled && !message && snapshot.providerContent?.localState === "PLAYBACK_READY";
   const run = (action: () => Promise<unknown>, failure: string) => {
     setError("");
     setBusy(true);
@@ -42,26 +47,24 @@ export function YoutubePanel({
       });
   };
   return (
-    <section className="youtube-panel" aria-label="YouTube playback details">
-      {youtube.metadata?.thumbnail && (
-        <img
-          width="120"
-          height="70"
-          src={youtube.metadata.thumbnail}
-          alt={`Thumbnail for ${youtube.metadata.title}`}
-          referrerPolicy="no-referrer"
-        />
+    <section className={`youtube-panel${lobbyActions ? " youtube-lobby-panel" : ""}`} aria-label="YouTube playback details">
+      <h2>{youtube.metadata?.title ?? selection?.title ?? "YouTube preview"}</h2>
+      {message && <p role="alert" id="youtube-lobby-gate">{message}</p>}
+      {lobbyActions && !youtube.managedFallback && (
+        <>
+          {!message && <p id="youtube-lobby-gate" role="status">
+            {canContinue ? "Video confirmed. Use Ready check to start together." : "Play the video, then pause it to confirm."}
+          </p>}
+          <div className="youtube-lobby-actions">
+            <CinemaButton size="compact" icon={ArrowRight} disabled={!canContinue}
+              aria-describedby="youtube-lobby-gate" data-testid="youtube-open-cinema"
+              onClick={lobbyActions.onOpenCinema}>Open Cinema</CinemaButton>
+            {canContinue && <CinemaButton size="compact" variant="ghost" data-testid="youtube-ready-check"
+              onClick={lobbyActions.onReady}>Ready check</CinemaButton>}
+          </div>
+        </>
       )}
-      <h2>{youtube.metadata?.title ?? selection?.title ?? "Check the YouTube video"}</h2>
-      <p>{youtube.metadata?.channel ?? "Channel details are not available yet"} · YouTube</p>
-      {message && <p role="alert">{message}</p>}
-      <p>
-        {youtube.previewVideoId
-          ? "Play the video once, then pause to confirm the exact title."
-          : youtube.managedFallback
-            ? "Optional browser mode. Video is outside Movie Party. Play and pause in managed Chromium to prepare; wait for Movie Party to confirm Ready."
-            : "Play and pause the official player before marking Ready. YouTube controls ads and availability."}
-      </p>
+      {youtube.managedFallback && <p>Video is outside Movie Party. Play and pause there, then wait for Movie Party to confirm Ready.</p>}
       {!youtube.enabled && !youtube.previewVideoId && (
         <CinemaButton
           disabled={busy}
@@ -86,9 +89,11 @@ export function YoutubePanel({
           Switch to managed Chromium
         </CinemaButton>
       )}
-      <p>Prefer your own browser? Opening YouTube separately won’t sync its controls.</p>
       <CinemaButton
-        variant="neutral"
+        variant="ghost"
+        size="compact"
+        aria-label="Open YouTube separately"
+        title="Opening YouTube separately won’t sync its controls."
         disabled={busy}
         onClick={() => {
           run(

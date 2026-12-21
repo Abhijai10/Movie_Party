@@ -204,10 +204,24 @@ mockIPC((command) => {
   if (command === "open_official_provider_site") return undefined;
   return null;
 });
+const fixtureYoutube = initial.youtube;
+const fixtureProvider = initial.providerContent;
+const journeyPreview = { ...fixtureYoutube, previewVideoId: "abcdefghijk", error: null };
+const journeyConfirmed: NonNullable<AppSnapshot["providerContent"]> = {
+  ...fixtureProvider, selection: fixtureProvider?.selection ?? null,
+  peerState: "CONTENT_CONFIRMED", localState: "PLAYBACK_READY",
+};
+
 function Fixture() {
-  const [snapshot, setSnapshot] = useState(initial),
+  const params = new URLSearchParams(location.search);
+  const journey = params.has("journey");
+  const [snapshot, setSnapshot] = useState<AppSnapshot>(() => {
+    if (!journey) return initial;
+    return { ...initial, screen: "LOBBY", providerContent: null,
+      youtube: journeyPreview };
+  }),
     [call, setCall] = useState({ ...createCallTileSessionState(), isHidden: true });
-  const page = new URLSearchParams(location.search).get("page");
+  const page = journey ? snapshot.screen.toLowerCase() : params.get("page");
   const props = {
     snapshot,
     onSnapshot: setSnapshot,
@@ -217,15 +231,25 @@ function Fixture() {
   };
   return (
     <>
+      {journey && page === "lobby" && snapshot.youtube?.previewVideoId && (
+        <div aria-label="Owned test inputs">
+          <button data-testid="simulate-player-confirmed" onClick={() => { setSnapshot((current) => ({
+            ...current, providerContent: journeyConfirmed, youtube: { ...journeyPreview, previewVideoId: undefined },
+          })); }}>Deliver verified official player fixture</button>
+          <button data-testid="simulate-player-unavailable" onClick={() => { setSnapshot((current) => ({
+            ...current, youtube: { ...journeyPreview, error: 150 },
+          })); }}>Deliver embedding denial fixture</button>
+        </div>
+      )}
       {page === "lobby" ? (
         <LobbyView
           {...props}
           onBack={() => undefined}
-          onReady={() => undefined}
-          onCinema={() => undefined}
+          onReady={() => { setSnapshot((current) => ({ ...current, screen: "READY_CHECK" })); }}
+          onCinema={() => { setSnapshot((current) => ({ ...current, screen: "CINEMA" })); }}
           onToggleSharedControls={() => undefined}
         />
-      ) : page === "ready" ? (
+      ) : page === "ready" || page === "ready_check" ? (
         <ReadyCheckView
           {...props}
           onBack={() => undefined}

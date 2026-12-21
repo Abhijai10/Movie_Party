@@ -532,17 +532,11 @@ export function CreatePartyView({
                       </p>
                     </div>
                   </div>
-                  <div className="mt-4 grid gap-4 min-w-0">
-                    <span className="text-[11px] tracking-[0.24em] uppercase mp-text-muted truncate">
-                      Your screening is ready to open
-                    </span>
-                    {/* Same size language as the rest of the app: the two
-                        actions sit on one row, each at its natural single
-                        -line width — never stretched by a narrow grid
-                        column into a tall wrapped pill. */}
-                    <div className="mp-equal-actions create-confirm-actions">
+                  <div className="mt-4 min-w-0">
+                    <div className="create-confirm-actions">
                       <CinemaButton
                         variant="ghost"
+                        size="compact"
                         disabled={isCreating}
                         onClick={() => {
                           setPreparing(false);
@@ -552,14 +546,15 @@ export function CreatePartyView({
                       </CinemaButton>
                       <CinemaButton
                         onClick={create}
+                        size="compact"
                         disabled={isCreating}
                         icon={isCreating ? Loader2 : ArrowRight}
                         className={isCreating ? "[&_svg]:animate-spin" : ""}
                         data-testid="create-room-btn"
                       >
                         {isCreating
-                          ? "Creating"
-                          : "Create cinema room"}
+                          ? "Creating…"
+                          : "Create room"}
                       </CinemaButton>
                     </div>
                   </div>

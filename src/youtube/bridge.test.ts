@@ -138,6 +138,17 @@ describe("official YouTube bridge", () => {
     expect(youtubeError(code)).toBeTruthy();
     h.send({ type: "dispose" });
   });
+  it("does not become playable on a periodic observation after YouTube refuses playback", async () => {
+    vi.useFakeTimers();
+    const h = harness();
+    h.send({ type: "visible", visible: true });
+    h.setState(1);
+    h.setState(2);
+    expect(h.messages.at(-1)).toMatchObject({ playable: true });
+    h.events.onError?.({ data: 150 });
+    await vi.advanceTimersByTimeAsync(600);
+    expect(h.messages.at(-1)).toMatchObject({ playable: false, error: 150 });
+  });
   it("ignores forged origins, senders and duplicate commands", async () => {
     vi.useFakeTimers();
     const h = harness();
