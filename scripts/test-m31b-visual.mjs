@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
+import { createServer as createTcpServer } from "node:net";
 import path from "node:path";
 import os from "node:os";
 import { pathToFileURL } from "node:url";
@@ -49,9 +50,19 @@ const wait = async (work, label) => {
   throw new Error("Timed out: " + label);
 };
 
+async function bindOwned(server) {
+  await new Promise((done, fail) => {
+    server.once("error", fail);
+    server.listen(0, "127.0.0.1", done);
+  });
+  const address = server.address();
+  assert(address && typeof address !== "string");
+  return "http://127.0.0.1:" + address.port;
+}
+
 async function matrix(chromePath, destination) {
   const profile = await allocateVisualProfile();
-  let server, http, watched, control;
+  let server, http, deny, canary, watched, control;
   let stage = "start isolated Vite listener";
   let chromiumStderr = "";
   const records = [];
@@ -64,18 +75,30 @@ async function matrix(chromePath, destination) {
       response.writeHead(404);
       response.end("Owned visual fixtures only.");
     }));
-    await new Promise((done, fail) => {
-      http.once("error", fail);
-      http.listen(0, "127.0.0.1", done);
+    const base = await bindOwned(http);
+    // Route every non-fixture destination to an owned listener that drops
+    // the connection without reading or forwarding it. The exact fixture
+    // scheme/port is the only bypass, not all of localhost. This fence also
+    // covers requests outside the page's CDP target. In contrast to a
+    // Fetch.requestPaused interceptor, it cannot race navigation canceling
+    // a request ID or park a legitimate font fetch awaiting an acknowledgment.
+    let deniedConnections = 0, canaryRequests = 0;
+    deny = createTcpServer((socket) => { deniedConnections++; socket.destroy(); });
+    const denyUrl = await bindOwned(deny);
+    canary = createHttpServer((_request, response) => {
+      canaryRequests++;
+      response.writeHead(204);
+      response.end();
     });
-    const address = http.address();
-    assert(address && typeof address !== "string");
-    const base = "http://127.0.0.1:" + address.port;
+    const canaryUrl = await bindOwned(canary);
     stage = "start owned Chromium via inherited CDP pipes";
     const chrome = spawn(chromePath, [
       "--headless=new", "--remote-debugging-pipe",
       "--user-data-dir=" + profile.path, "--no-first-run", "--no-default-browser-check",
-      "--disable-background-networking", "--disable-sync", "--use-mock-keychain", "about:blank",
+      "--disable-background-networking", "--disable-sync", "--use-mock-keychain",
+      "--proxy-server=" + denyUrl, "--proxy-bypass-list=<-loopback>;" + base,
+      "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", "--disable-quic",
+      "about:blank",
     ], { detached: true, stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"] });
     watched = watchBrowser(chrome);
     chrome.stderr.setEncoding("utf8").on("data", (chunk) => {
@@ -102,17 +125,6 @@ async function matrix(chromePath, destination) {
     // actual font requests, fonts.ready, and the same screenshots/checks.
     await send("Network.enable");
     await send("Network.setCacheDisabled", { cacheDisabled: true });
-    // This fixture may fetch only its owned loopback server or document-local
-    // bytes. Disallow ordinary external page subrequests in addition to HTTPS.
-    let interceptionError;
-    browser.on("Fetch.requestPaused", ({ requestId, request }) => {
-      const url = new URL(request.url);
-      const allowed = url.origin === base || ["data:", "blob:", "about:"].includes(url.protocol);
-      void (allowed ? send("Fetch.continueRequest", { requestId })
-        : send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" }))
-        .catch((error) => { interceptionError ??= error; });
-    });
-    await send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
     await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
     const js = async (expression) => {
       const answer = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
@@ -121,7 +133,6 @@ async function matrix(chromePath, destination) {
     };
     const navigate = async (name, route, selector, label = name) => {
       stage = "mount " + label;
-      if (interceptionError) throw interceptionError;
       await send("Page.navigate", { url: base + "/src/test-ui/" + route });
       await wait(async () => {
         try {
@@ -144,6 +155,23 @@ async function matrix(chromePath, destination) {
     const focused = () => js("document.activeElement?.matches(':focus-visible') && getComputedStyle(document.activeElement).outlineStyle !== 'none'");
 
     await navigate("bootstrap", "home.html", "[data-testid=home-theme-toggle]");
+    stage = "verify the fixture-only network fence";
+    const deniedBefore = deniedConnections;
+    const deniedCheck = async (url) => js(`(async () => {
+      try {
+        await fetch(${JSON.stringify(url)}, { mode: "no-cors", cache: "no-store" });
+        return false;
+      } catch {
+        return true;
+      }
+    })()`);
+    assert(await deniedCheck(canaryUrl + "/not-the-fixture"), "an unlisted loopback origin was accessible");
+    assert.equal(canaryRequests, 0, "Chromium reached a non-fixture loopback listener");
+    assert(deniedConnections > deniedBefore, "the unlisted destination did not reach the owned deny listener");
+    const externalBefore = deniedConnections;
+    assert(await deniedCheck("http://movie-party-visual.invalid/not-the-fixture"), "an external origin was accessible");
+    assert(deniedConnections > externalBefore, "the external-shaped request did not reach the owned deny listener");
+    console.log("M31B network fence: owned fixture rendered; non-fixture loopback and external-shaped requests refused");
     await js("localStorage.removeItem('movie-party.theme')");
     await navigate("default", "m31b.html", "[aria-labelledby=loading-title]");
     assert.equal(await js("document.documentElement.dataset.theme"), "dark");
@@ -314,7 +342,7 @@ async function matrix(chromePath, destination) {
         }
       }
     }
-    if (interceptionError) throw interceptionError;
+    assert.equal(canaryRequests, 0, "Chromium reached a non-fixture loopback listener");
     await writeFile(path.join(destination, "matrix.json"), JSON.stringify(records, null, 2) + "\n");
     console.log("M31B visual fixture matrix: " + records.length + " cases passed");
   }, async () => cleanupVisualSteps([
@@ -330,6 +358,11 @@ async function matrix(chromePath, destination) {
       http?.closeAllConnections();
       http?.close();
       await server?.close();
+    },
+    async () => {
+      canary?.closeAllConnections();
+      canary?.close();
+      deny?.close();
     },
   ]), async (error) => {
     // Preserve the original error before teardown can encounter its own issue.

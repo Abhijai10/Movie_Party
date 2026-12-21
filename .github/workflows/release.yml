@@ -225,6 +225,7 @@ jobs:
           ../scripts/make-test-media-macos.sh 12 "$fixture" --width 640 --height 480 --with-audio
           MP_RENDITION_SOURCE="$fixture" cargo test --lib p1_ -- --test-threads=1 | tee ../target/p1-direct-runtime.log
           grep -Eq '^test result: ok\. 5 passed; 0 failed; 0 ignored;' ../target/p1-direct-runtime.log
+          bash ../scripts/test-staged-direct-webm-macos.sh
 
       # two_person_acceptance's s13 drives two production MpvPlayers against the
       # bundled runtime and committed audio/subtitle fixtures. The plain CI job

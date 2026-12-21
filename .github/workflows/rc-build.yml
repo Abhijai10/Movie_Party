@@ -258,6 +258,10 @@ jobs:
           bash ./scripts/build-libmpv-macos.sh
           ls -la src-tauri/mpv_runtime/
 
+      - name: Verify WebM against the staged macOS runtime
+        shell: bash
+        run: bash scripts/test-staged-direct-webm-macos.sh
+
       - run: pnpm install --frozen-lockfile
 
       # Explicit target, matching release.yml: the project ships Apple Silicon.

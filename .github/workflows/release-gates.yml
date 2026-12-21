@@ -46,14 +46,16 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
       # Most of the library suite needs no staged libmpv runtime. The
-      # exceptions — bundled_runtime_is_loadable and the two macOS
-      # real-avconvert encode tests whose output is measured through the
-      # libmpv-backed probe_media — are covered by the runtime smoke tests in
-      # the release workflow, on the runtime that release is about to ship.
-      # Skipped EXPLICITLY and reported here, never silently passed.
+      # runtime-dependent cases are covered by the staged macOS release
+      # verification. The separately staged Mac RC also checks both WebM
+      # runtime cases. Skipped EXPLICITLY here, never silently passed.
       - run: |
           cargo test --lib -- --test-threads=1 \
             --skip bundled_runtime_is_loadable \
             --skip a_real_avconvert_encode_is_supervised_and_its_output_is_measured \
-            --skip a_real_encode_of_representative_media_reports_its_cost
-          echo "EXPLICIT SKIP: 3 lib-suite tests that need the libmpv runtime did not execute (bundled_runtime_is_loadable and the two macOS real-avconvert encode tests in media/encode.rs; no libmpv runtime in this gate). They run for real in the release workflow's macOS runtime verification."
+            --skip a_real_encode_of_representative_media_reports_its_cost \
+            --skip p1_real_mpv_prepares_and_seeks_without_a_browser_or_origin_url \
+            --skip p1_real_party_independent_origins_ready_play_pause_seek_chat_call_and_rejoin \
+            --skip direct_webm_uses_owned_decoder_with_measured_startup \
+            --skip direct_webm_party_independent_origins_ready_play_pause_seek_chat_call_and_rejoin
+          echo "EXPLICIT SKIP: 7 lib-suite cases require a staged libmpv runtime and did not run in this gate; native runtime, two encodes, and four MP4/WebM decoder and room cases. They run against the staged macOS runtime in release verification."
