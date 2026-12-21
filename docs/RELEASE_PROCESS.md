@@ -451,3 +451,9 @@ with the new key — old manifests then fail verification, which is the point.
 | DMG | `hdiutil` is denied by the OS sandbox | `release.yml` on Actions, or run the same `npx tauri build` on an unsandboxed Mac |
 | CI/RC runs at this SHA | The workspace has no GitHub token | Push, then `gh workflow run ci.yml --ref main` and `rc-build.yml` with the same ref, and read the run for that SHA |
 | Installed-app acceptance | Installing into `/Applications` and launching the packaged app are blocked by this project's testing rule (Keychain/browser rule) unless the owner explicitly authorizes the install and launch | Owner-run install from the verified zip, using `docs/RELEASE_INTEGRITY.md` and the rollback note in `docs/M22A_REPORT.md` |
+
+## 8. Private 0.9.10 packaging checkpoint
+
+[Private engineering handoff and exact artifact inventory](M35B_PRIVATE_TEST_PACKAGES.md) records the d9e1d0a9b3f8 macOS arm64 archive, Chrome/Edge companion and mobile remote assets, with source parity and checksum evidence. These are not a public release. The ordinary successful CI run did not build a Windows installer; verify the **same SHA** and own release gates on the separately authorized private RC workflow. The existing workflow checks out its dispatch ref, so confirm main before dispatch rather than assuming a later documentation SHA is equivalent.
+
+For this Mac candidate, the pinned LGPL FFmpeg needed unused X11 disabled in staging, and the signed staged runtime had to omit the empty directory placeholder before clean archiving. Do not rely on a build machine’s available Homebrew libraries or skip signature verification. The report covers Windows/Safari and manifest gaps explicitly. Owner must use the normal OS installation path, not a security override.

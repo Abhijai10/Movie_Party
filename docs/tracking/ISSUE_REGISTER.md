@@ -463,3 +463,11 @@ See [M31B report](../M31B_REPORT.md).
 | ID | Priority | Finding | Status / evidence |
 |---|---|---|---|
 | MP-217 | CI gate | Full Chromium 159.0.8154.58 occasionally leaves local fonts pending on repeat, warm-cache visual-fixture navigation; hosted artifact stopped at Watchlist after 42 cases, reproduced with responsive font probes and no request reaching the Vite fixture. | Narrow cold-cache isolation for the controlled fixture page only. Existing fonts.ready behavior, all visual thresholds and original cases unchanged; three local exact-version matrices passed with 76 verified screenshots each. Exact hosted Ubuntu retry and production warm-cache behavior remain separate. See [M35A evidence](../M35A_FINAL_ENGINEERING_ACCEPTANCE.md#hosted-visual-follow-up--run-61). |
+
+### Private packaging and hosted CI checkpoint
+
+| ID | Priority | Finding | Status / evidence |
+|---|---|---|---|
+| MP-218 | Packaging gate | The locally staged arm64 FFmpeg closure depended on an optional Homebrew X11 library; the original app was not portable to a normal clean Mac. | Blocked initial package withheld. Rebuilt only the six pinned LGPL FFmpeg dylibs with unused X11 disabled, verified 13 runtime dependencies against system or bundle paths, then confirmed real decode and subtitle tracks from the actual packaged library. This is fixed in the local artifact; normal build reproducibility guard remains open. |
+| MP-219 | Packaging gate | The Tauri resource seal included an empty runtime placeholder that the clean archive deliberately omits. | On the isolated candidate only, exclude the placeholder before Tauri bundle sealing; archive and extracted deep and strict signature gates stayed mandatory. Normal pipeline guard remains open. |
+| MP-220 | Packaging gate | The standard green d9e1d0a9b3f8 CI does not produce the Windows x64 installer, validate a signed Safari containing app or provide a signed release manifest. | Exact Windows RC artifact and verified provenance, completed Safari prerequisites and authorized signing all remain unavailable in this handoff. Owner-operated physical acceptance remains separate. [Checkpoint](../M35B_PRIVATE_TEST_PACKAGES.md). |

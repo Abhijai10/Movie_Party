@@ -199,3 +199,14 @@ provider routes; earlier measurements remain historical.
 | Room screens and app fullscreen | Room-owned call identity, synthetic receiver lifecycles, labelled room controls and official embed permission boundary | Actual packaged fullscreen, hardware camera/mic in both themes and two-device peer acceptance |
 | macOS native picture-in-picture | Existing native video layer, real window-state type and standard return control; no second capture owner | Actual PiP window operation; call tile/stream stays in the main app, not in native PiP |
 | Web embed, manual site and secondary platforms | Public YouTube source/room fixture and explicit manual website do not share capture or narrow owner access; no automatic external launch | Actual YouTube/installed browser/phone; no arbitrary embedded website or Windows native PiP |
+
+### Private 0.9.10 engineering packages (d9e1d0a9b3f8)
+
+| Surface | Verified at this source | Not claimed |
+|---|---|---|
+| Apple Silicon Mac | Actual .app ZIP, arm64, 13 bundle- or system-resolved native dylibs, ad-hoc signature, four external subtitle demux formats and real MP4/WebM on the exact packaged runtime | Apple notarization, physical install/launch, full-length movie, hardware call capture or actual browser/device tests |
+| Chrome and Edge | Tested unpacked extension files/version plus native-host mode in the desktop binary | Browser store install, authorized provider-account playback, real companion permissions and pairing |
+| iOS Safari and Android Chrome | Same HTML/CSS/JS embedded in desktop and in exported phone remote ZIP | Browser/phone live pairing and standalone video playback |
+| Safari extension, Windows x64 | Prerequisites examined; no exact containing bundle or installer accepted in the handoff | Signed Safari extension, Windows installer/release runtime, physical testing |
+
+See [private engineering report](../M35B_PRIVATE_TEST_PACKAGES.md), installation guide and separate owner checklist.
