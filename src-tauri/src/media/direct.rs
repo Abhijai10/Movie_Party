@@ -28,6 +28,22 @@ const MAX_URL: usize = 8_192;
 const REDIRECTS: usize = 3;
 const CACHE_BLOCKS: usize = 4;
 pub const DIRECT_VERSION: u16 = 1;
+pub const DIRECT_WEBM_VERSION: u16 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectFormat {
+    Mp4,
+    WebM,
+}
+
+impl DirectFormat {
+    fn version(self) -> u16 {
+        match self {
+            Self::Mp4 => DIRECT_VERSION,
+            Self::WebM => DIRECT_WEBM_VERSION,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum DirectError {
@@ -38,18 +54,18 @@ pub enum DirectError {
     #[error("MP-DIRECT-003 This is a website, not a direct video file. No browser was opened.")]
     Website,
     #[error(
-        "MP-DIRECT-004 HLS streams are not supported for direct parties. Use a seekable MP4 file."
+        "MP-DIRECT-004 HLS streams are not supported for direct parties. Use a seekable MP4 or WebM file."
     )]
     Hls,
     #[error(
-        "MP-DIRECT-005 DASH streams are not supported for direct parties. Use a seekable MP4 file."
+        "MP-DIRECT-005 DASH streams are not supported for direct parties. Use a seekable MP4 or WebM file."
     )]
     Dash,
     #[error("MP-DIRECT-006 This link expired or needs access Movie Party does not have. Paste a fresh video link you can use.")]
     Expired,
-    #[error("MP-DIRECT-007 This server does not offer a stable, seekable video. Use a fixed MP4 with byte-range support.")]
+    #[error("MP-DIRECT-007 This server does not offer a stable, seekable video. Use a fixed MP4 or WebM with byte-range support.")]
     NotSeekable,
-    #[error("MP-DIRECT-008 This video could not be decoded as a supported MP4.")]
+    #[error("MP-DIRECT-008 This video could not be decoded as a supported MP4 or WebM.")]
     Unsupported,
     #[error("MP-DIRECT-009 This device could not fetch the video. Check the connection and retry, or paste a fresh link.")]
     Connection,
@@ -76,14 +92,29 @@ pub struct DirectIdentity {
     pub duration_ms: u64,
 }
 
+fn valid_fingerprint(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 impl DirectIdentity {
+    pub(crate) fn recognizes_media_id(id: &str) -> bool {
+        let Some((version, fingerprint)) = id
+            .strip_prefix("direct-v")
+            .and_then(|id| id.split_once(':'))
+        else {
+            return false;
+        };
+        let Ok(number) = version.parse::<u16>() else {
+            return false;
+        };
+        matches!(number, DIRECT_VERSION | DIRECT_WEBM_VERSION)
+            && version == number.to_string()
+            && valid_fingerprint(fingerprint)
+    }
+
     pub fn valid(&self) -> bool {
-        self.version == DIRECT_VERSION
-            && self.fingerprint.len() == 64
-            && self
-                .fingerprint
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit())
+        matches!(self.version, DIRECT_VERSION | DIRECT_WEBM_VERSION)
+            && valid_fingerprint(&self.fingerprint)
             && (16..=MAX_MEDIA_LEN).contains(&self.byte_length)
             && (1..=24 * 60 * 60 * 1_000).contains(&self.duration_ms)
     }
@@ -415,7 +446,7 @@ fn read_header_line(
     Ok(String::from_utf8_lossy(&line).into_owned())
 }
 
-fn media_type(response: &RangeResponse) -> Result<(), DirectError> {
+fn media_type(response: &RangeResponse) -> Result<Option<DirectFormat>, DirectError> {
     let content_type = response
         .content_type
         .as_deref()
@@ -432,16 +463,14 @@ fn media_type(response: &RangeResponse) -> Result<(), DirectError> {
         | "audio/mpegurl"
         | "audio/x-mpegurl" => Err(DirectError::Hls),
         "application/dash+xml" => Err(DirectError::Dash),
-        ""
-        | "video/mp4"
-        | "application/mp4"
-        | "application/octet-stream"
-        | "binary/octet-stream" => Ok(()),
+        "video/mp4" | "application/mp4" => Ok(Some(DirectFormat::Mp4)),
+        "video/webm" => Ok(Some(DirectFormat::WebM)),
+        "" | "application/octet-stream" | "binary/octet-stream" => Ok(None),
         _ => Err(DirectError::Unsupported),
     }
 }
 
-fn check_signature(bytes: &[u8]) -> Result<(), DirectError> {
+fn check_signature(bytes: &[u8]) -> Result<DirectFormat, DirectError> {
     let head = bytes.get(..bytes.len().min(512)).expect("bounded prefix");
     let text = String::from_utf8_lossy(head);
     let text = text.trim_start_matches('\u{feff}').trim_start();
@@ -455,6 +484,11 @@ fn check_signature(bytes: &[u8]) -> Result<(), DirectError> {
     if lower.starts_with("<!doctype html") || lower.starts_with("<html") {
         return Err(DirectError::Website);
     }
+    if let Some(header) = head.strip_prefix(&[0x1a, 0x45, 0xdf, 0xa3]) {
+        return webm_header(header)
+            .then_some(DirectFormat::WebM)
+            .ok_or(DirectError::Unsupported);
+    }
     if bytes.get(4..8) != Some(b"ftyp") || bytes.len() < 16 {
         return Err(DirectError::Unsupported);
     }
@@ -462,7 +496,59 @@ fn check_signature(bytes: &[u8]) -> Result<(), DirectError> {
     if !(16..=bytes.len()).contains(&box_len) {
         return Err(DirectError::Unsupported);
     }
-    Ok(())
+    Ok(DirectFormat::Mp4)
+}
+
+// EBML also starts non-WebM containers. Require the exact declared DocType
+// of a finite EBML header, not a magic prefix or a substring inside a field.
+fn webm_header(input: &[u8]) -> bool {
+    fn take_vint(input: &mut &[u8], size: bool) -> Option<u64> {
+        let first = *input.first()?;
+        let width = first.leading_zeros() as usize + 1;
+        let raw = input.get(..width)?;
+        if width > if size { 8 } else { 4 } {
+            return None;
+        }
+        let mut value = u64::from(if size {
+            first & (0xff_u16 >> width) as u8
+        } else {
+            first
+        });
+        for byte in &raw[1..] {
+            value = (value << 8) | u64::from(*byte);
+        }
+        if size && value == (1_u64 << (7 * width)) - 1 {
+            return None;
+        }
+        *input = &input[width..];
+        Some(value)
+    }
+
+    fn take_payload<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let len = take_vint(input, true)?;
+        let len = usize::try_from(len).ok()?;
+        let (data, tail) = input.split_at_checked(len)?;
+        *input = tail;
+        Some(data)
+    }
+
+    fn probe(mut input: &[u8]) -> Option<bool> {
+        let mut header = take_payload(&mut input)?;
+        let mut doc_type = None;
+        while !header.is_empty() {
+            let id = take_vint(&mut header, false)?;
+            let payload = take_payload(&mut header)?;
+            if id == 0x4282 {
+                if doc_type.is_some() {
+                    return Some(false);
+                }
+                doc_type = Some(payload);
+            }
+        }
+        Some(doc_type == Some(b"webm"))
+    }
+
+    probe(input).unwrap_or(false)
 }
 
 fn normalize_status(response: &RangeResponse) -> Result<(), DirectError> {
@@ -529,6 +615,7 @@ fn range_total(response: &RangeResponse, start: u64, end: u64) -> Result<u64, Di
 type RangeCache = VecDeque<(u64, Arc<[u8]>)>;
 
 pub struct DirectMedia {
+    format: DirectFormat,
     target: PinnedTarget,
     etag: String,
     length: u64,
@@ -573,8 +660,11 @@ impl DirectMedia {
             })
             .ok_or(DirectError::Restricted)??;
         normalize_status(&response)?;
-        media_type(&response)?;
-        check_signature(&response.bytes)?;
+        let declared = media_type(&response)?;
+        let format = check_signature(&response.bytes)?;
+        if declared.is_some_and(|declared| declared != format) {
+            return Err(DirectError::Unsupported);
+        }
         let length = range_total(&response, 0, SAMPLE - 1)?;
         let etag = response
             .etag
@@ -585,9 +675,13 @@ impl DirectMedia {
 
         // Independently resolve successive partitions of the object, even on
         // another URL/CDN. HTTP etags are per origin, never the cross-peer ID.
-        // The final bounded window covers end-indexed MP4 metadata.
+        // Include the tail for end indexes and retain the exact MP4 v1 identity
+        // for existing rooms and saved entries. A WebM-only peer vote is v2.
         let mut hasher = Sha256::new();
-        hasher.update(b"Movie Party independent MP4 identity v1");
+        match format {
+            DirectFormat::Mp4 => hasher.update(b"Movie Party independent MP4 identity v1"),
+            DirectFormat::WebM => hasher.update(b"Movie Party independent WebM identity v2"),
+        }
         hasher.update(length.to_be_bytes());
         let windows = [
             0,
@@ -613,6 +707,7 @@ impl DirectMedia {
         // access material. This label remains local and is never on the wire.
         let source_label = target.url.host_str().unwrap_or("video link").to_owned();
         Ok(Arc::new(Self {
+            format,
             target,
             etag,
             length,
@@ -625,11 +720,16 @@ impl DirectMedia {
 
     pub fn identity(&self, duration_ms: u64) -> DirectIdentity {
         DirectIdentity {
-            version: DIRECT_VERSION,
+            version: self.format.version(),
             fingerprint: self.fingerprint.clone(),
             byte_length: self.length,
             duration_ms,
         }
+    }
+
+    #[cfg(any(feature = "mpv", test))]
+    pub(crate) fn format(&self) -> DirectFormat {
+        self.format
     }
 
     pub fn source_label(&self) -> &str {
@@ -722,6 +822,34 @@ fn checked_range(
     Ok(response.bytes)
 }
 
+#[cfg(test)]
+mod direct_format_tests {
+    use super::*;
+
+    #[test]
+    fn webm_requires_a_complete_unique_doctype() {
+        let ebml = [0x1a, 0x45, 0xdf, 0xa3];
+        let cases: &[(&[u8], bool)] = &[
+            (b"\x87\x42\x82\x84webm", true),
+            (b"\x8b\x42\x82\x88matroska", false),
+            (b"\x86\xec\x84webm", false), // bytes inside a Void, not a DocType
+            (b"\x8e\x42\x82\x84webm\x42\x82\x84webm", false),
+            (b"\x87\x42\x82\x84web", false),
+            (b"\xff\x42\x82\x84webm", false), // unknown-size header
+            (b"\x82\x42\x82", false),
+            (b"\x83\x42\x82\x00", false),
+        ];
+        for (suffix, expected) in cases {
+            let bytes = [ebml.as_slice(), suffix].concat();
+            assert_eq!(
+                check_signature(&bytes) == Ok(DirectFormat::WebM),
+                *expected,
+                "{suffix:?}"
+            );
+        }
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) mod fixtures {
     use super::*;
@@ -740,6 +868,11 @@ pub(crate) mod fixtures {
     impl Origin {
         pub const CLIP: &'static [u8] =
             include_bytes!("../../tests/fixtures/movie_party_test_with_audio_320x240.mp4");
+
+        // Original synthetic checkerboard frames and Opus silence, 320×240,
+        // four seconds, with one cue per second; no third-party media.
+        pub const WEBM: &'static [u8] =
+            include_bytes!("../../tests/fixtures/movie_party_test_with_audio_320x240.webm");
 
         pub fn start(bytes: Vec<u8>, etag: &'static str, slow_retry: bool) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("owned origin");
@@ -838,6 +971,8 @@ pub(crate) mod fixtures {
             "/dash" => ("application/dash+xml", b"<MPD type=\"static\"><Period duration=\"PT2S\"/></MPD>"),
             "/page" => ("text/html", b"<!doctype html><html>Hello</html>"),
             "/bad-mime" => ("text/plain", clip),
+            "/mp4-mime" => ("video/mp4", clip),
+            "/webm-mime" => ("video/webm", clip),
             "/invalid" => ("video/mp4", b"this is not a movie"),
             "/flat" => {
                 write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", clip.len())?;
@@ -897,6 +1032,120 @@ pub(crate) mod fixtures {
                 "do not fetch a manifest's segments"
             );
         }
+    }
+
+    #[test]
+    fn direct_webm_mime_bytes_and_legacy_mp4_identity_are_distinct() {
+        let webm = Origin::start(Origin::WEBM.to_vec(), r#""webm""#, false);
+        let mp4 = Origin::start(Origin::CLIP.to_vec(), r#""mp4""#, false);
+        let a = DirectMedia::probe(&webm.url("/content"), webm.route()).unwrap();
+        let b = DirectMedia::probe(&webm.url("/webm-mime"), webm.route()).unwrap();
+        assert_eq!(a.format(), DirectFormat::WebM);
+        assert_eq!(a.identity(4_000).version, DIRECT_WEBM_VERSION);
+        assert!(a.identity(4_000).matches(&b.identity(4_000)));
+        let v1 = DirectMedia::probe(&mp4.url("/mp4-mime"), mp4.route())
+            .unwrap()
+            .identity(4_000);
+        assert_eq!(v1.version, DIRECT_VERSION);
+        assert!(!v1.matches(&a.identity(4_000)));
+        assert_eq!(
+            DirectMedia::probe(&mp4.url("/webm-mime"), mp4.route()).err(),
+            Some(DirectError::Unsupported)
+        );
+        assert_eq!(
+            DirectMedia::probe(&webm.url("/mp4-mime"), webm.route()).err(),
+            Some(DirectError::Unsupported)
+        );
+    }
+
+    #[cfg(feature = "mpv")]
+    #[test]
+    fn direct_webm_uses_owned_decoder_with_measured_startup() {
+        use crate::media::player::{LocalPlayer, MpvPlayer, PlayerState};
+
+        // Same loopback route and decoder for both. Relative codec numbers are
+        // observations for these small fixtures, not a performance guarantee.
+        let measure = std::env::var("MP_MEASURE_DIRECT").ok();
+        let indices: &[usize] = match measure.as_deref() {
+            Some("mp4") => &[0],
+            Some("webm") => &[1],
+            _ => &[0, 1, 1, 0, 0, 1],
+        };
+        let mut times = [Vec::new(), Vec::new()];
+        for &i in indices {
+            let bytes = [Origin::CLIP, Origin::WEBM][i];
+            let origin = Origin::start(bytes.to_vec(), r#""comparison""#, false);
+            let started = std::time::Instant::now();
+            let source = DirectMedia::probe(&origin.url("/content"), origin.route()).unwrap();
+            let mut player = MpvPlayer::prepare_direct(source).expect("decoded paused frame");
+            times[i].push(started.elapsed().as_millis());
+            assert_eq!(
+                player.property_text("path").as_deref(),
+                Some("moviepartydirect://movie")
+            );
+            assert_eq!(player.video_height(), Some(240));
+            assert!(!player.tracks().unwrap().audio.is_empty());
+            assert_eq!(player.snapshot().state, PlayerState::Paused);
+            let seek_started = std::time::Instant::now();
+            player.verify_direct_seek(900).unwrap();
+            let seek_ms = seek_started.elapsed().as_millis();
+            assert!(player.snapshot().position_ms.abs_diff(900) <= 150);
+            if let Some(codec @ ("mp4" | "webm")) = measure.as_deref() {
+                use std::{process::Command, time::Instant};
+                fn process_sample() -> (u64, f64) {
+                    let id = std::process::id().to_string();
+                    let output = Command::new("/bin/ps")
+                        .args(["-p", &id, "-o", "rss=", "-o", "time="])
+                        .output()
+                        .expect("sample only the owned test process");
+                    assert!(output.status.success());
+                    let line = std::str::from_utf8(&output.stdout).unwrap();
+                    let mut fields = line.split_whitespace();
+                    let rss_kib = fields.next().unwrap().parse::<u64>().unwrap();
+                    let cpu_s = fields
+                        .next()
+                        .unwrap()
+                        .split(':')
+                        .fold(0.0, |sum, field| sum * 60.0 + field.parse::<f64>().unwrap());
+                    (rss_kib, cpu_s)
+                }
+
+                player.set_volume(0.0).unwrap();
+                let paused_rss = process_sample().0;
+                let drops_before = player.dropped_frames();
+                player.play().unwrap();
+                let start = Instant::now();
+                let mut frames = 0;
+                let mut readings = Vec::new();
+                readings.push(process_sample());
+                for deadline_ms in [400, 800, 1_200, 1_600] {
+                    while start.elapsed() < Duration::from_millis(deadline_ms) {
+                        frames += u32::from(player.render_next_frame().is_some());
+                        std::thread::sleep(Duration::from_millis(8));
+                    }
+                    readings.push(process_sample());
+                }
+                let elapsed_ms = start.elapsed().as_millis();
+                let running_position = player.snapshot().position_ms;
+                assert!(running_position >= 2_100 && frames >= 8);
+                let dropped = drops_before
+                    .zip(player.dropped_frames())
+                    .map(|(a, b)| b.saturating_sub(a));
+                player.pause().unwrap();
+                let peak_rss_kib = readings.iter().map(|s| s.0).max().unwrap();
+                let cpu_seconds = readings.last().unwrap().1 - readings[0].1;
+                eprintln!(
+                    "DIRECT_PERF {codec} probe_frame_ms={} seek_ms={seek_ms} steady_ms={elapsed_ms} cpu_seconds={cpu_seconds:.2} paused_rss_kib={paused_rss} sampled_peak_rss_kib={peak_rss_kib} rendered_updates={frames} mpv_drops={dropped:?}",
+                    times[i].last().unwrap(),
+                );
+            }
+            player.close();
+            assert!(origin.calls() <= 7);
+        }
+        eprintln!(
+            "Direct room probe and native decoded preroll, MP4 {:?} ms; WebM {:?} ms",
+            times[0], times[1]
+        );
     }
 
     #[test]

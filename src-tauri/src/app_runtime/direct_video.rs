@@ -348,13 +348,22 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn p1_real_party_independent_origins_ready_play_pause_seek_chat_call_and_rejoin() {
+        let input = std::env::var_os("MP_RENDITION_SOURCE")
+            .and_then(|path| std::fs::read(path).ok())
+            .unwrap_or_else(|| Origin::CLIP.to_vec());
+        verify_direct_room(input).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_webm_party_independent_origins_ready_play_pause_seek_chat_call_and_rejoin() {
+        verify_direct_room(Origin::WEBM.to_vec()).await;
+    }
+
+    async fn verify_direct_room(input: Vec<u8>) {
         let _loopback_guard = crate::app_runtime::tests::loopback_env_lock().lock().await;
         let fixture = FixtureDirectory::new();
         let host = fixture.runtime("host");
         let guest = fixture.runtime("guest");
-        let input = std::env::var_os("MP_RENDITION_SOURCE")
-            .and_then(|path| std::fs::read(path).ok())
-            .unwrap_or_else(|| Origin::CLIP.to_vec());
         let host_origin = Origin::start(input.clone(), "\"a\"", false);
         let guest_origin = Origin::start(input.clone(), "\"b\"", false);
         let mut other_bytes = input;
@@ -479,14 +488,27 @@ mod tests {
                 && guest.snapshot().sync.room_state == "PAUSED"
         })
         .await;
-        host.host_seek(900, false);
+        host.host_seek(1_250, false);
         check("both native timelines seek", || {
             [host.snapshot(), guest.snapshot()].iter().all(|snapshot| {
                 snapshot.sync.room_state == "PAUSED"
-                    && snapshot.player.position_ms.abs_diff(900) <= 120
+                    && snapshot.player.position_ms.abs_diff(1_250) <= 120
             })
         })
         .await;
+
+        // Run the ordinary leave-time history hook on the real paused room.
+        // Its reverse lookup must work for either identity version, without
+        // persisting an origin URL.
+        {
+            let mut state = host.lock();
+            host.capture_interrupted_session(&mut state);
+        }
+        let resume = host
+            .direct_resume_candidate(&format!("media:{}", expected.media_id()))
+            .expect("saved direct room is eligible to resume");
+        assert_eq!(resume.0, expected.media_id());
+        assert!(resume.2.abs_diff(1_250) <= 120);
 
         // Drop only the fixture guest's owned QUIC connection: the media
         // credential and decoder stay local and need no P2P re-download.
@@ -520,6 +542,20 @@ mod tests {
             "an expired retry does not discard a still-working decoder"
         );
         guest.leave_party();
+        host.leave_party();
+        let attempt = host
+            .begin_owned_creation("0123456789abcdef0123456789abcde0")
+            .unwrap();
+        let resumed = host
+            .create_direct_with_destination(
+                &attempt,
+                host_origin.url("/redirect"),
+                host_origin.route(),
+                Some(resume),
+            )
+            .await
+            .expect("the same media via a fresh link resumes through native seek");
+        assert!(resumed.player.position_ms.abs_diff(1_250) <= 150);
         host.leave_party();
         let local = fixture.0.join("ordinary-local.mp4");
         std::fs::write(&local, Origin::CLIP).unwrap();

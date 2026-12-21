@@ -20,7 +20,7 @@ export function DirectVideoLink({ room, onSnapshot }: {
         }).finally(() => { setChecking(false); });
       }} />
     <p className="mp-text-muted text-xs mt-2">{room
-      ? "Use your own MP4 link for the same movie."
+      ? "Use your own MP4 or WebM link for the same version."
       : "Video plays outside Movie Party. Match playback by hand; chat and calls stay here."}</p>
     {error && <p role="alert" className="mp-text-danger text-sm mt-2">{error}</p>}
   </section>;

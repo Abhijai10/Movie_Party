@@ -21,7 +21,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use crate::media::direct::{DirectError, DirectMedia};
+use crate::media::direct::{DirectError, DirectFormat, DirectMedia};
 
 use super::tracks::{assemble_tracks, external_subtitle_flags, RawTrack};
 use super::{
@@ -603,13 +603,20 @@ impl MpvPlayer {
                 mpv_set_string(handle, &fns, "ytdl", "no")
                     .map_err(|message| PlayerError::InitFailed { reason: message })?;
             }
-            for (name, value) in [
-                ("demuxer-lavf-format", "mov"),
-                (
-                    "demuxer-lavf-o",
+            let (demuxer, options) = match registration.source.format() {
+                DirectFormat::Mp4 => (
+                    "mov",
                     "enable_drefs=0,use_absolute_path=0,protocol_whitelist=moviepartydirect",
                 ),
+                DirectFormat::WebM => ("matroska", "protocol_whitelist=moviepartydirect"),
+            };
+            for (name, value) in [
+                ("demuxer-lavf-format", demuxer),
+                ("demuxer-lavf-o", options),
                 ("load-unsafe-playlists", "no"),
+                // Never resolve neighboring segments, captions, audio or
+                // cover art on behalf of a remote source.
+                ("ordered-chapters", "no"),
                 ("autoload-files", "no"),
                 ("cache", "yes"),
                 ("demuxer-max-bytes", "16MiB"),

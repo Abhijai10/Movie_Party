@@ -342,9 +342,8 @@ pub fn resume_decision(
     match candidate.source_kind.as_str() {
         "directVideo" => {
             let known = candidate.media_id.as_deref().is_some_and(|id| {
-                id.strip_prefix("direct-v1:").is_some_and(|value| {
-                    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-                }) && candidate.session_id == format!("media:{id}")
+                crate::media::direct::DirectIdentity::recognizes_media_id(id)
+                    && candidate.session_id == format!("media:{id}")
             }) && candidate
                 .duration_ms
                 .is_some_and(|duration| duration > position_ms);
@@ -533,15 +532,20 @@ mod tests {
             "directVideo",
             Some("https://example.com/path?private=ignored"),
         );
-        input.media_id = Some(format!("direct-v1:{}", "a".repeat(64)));
-        input.session_id = format!("media:{}", input.media_id.as_deref().unwrap());
         input.duration_ms = Some(600_000);
         input.position_ms = 180_000;
-        let mut stored = new_candidate(input, 1).unwrap();
-        assert!(stored.source_label.is_none());
-        assert!(resume_decision(&stored, |_| false).can_resume);
-        stored.media_id = Some("title or file path is not identity".into());
-        assert!(!resume_decision(&stored, |_| false).can_resume);
+        for (version, supported) in [("1", true), ("2", true), ("02", false), ("3", false)] {
+            let media_id = format!("direct-v{version}:{}", "a".repeat(64));
+            input.session_id = format!("media:{media_id}");
+            input.media_id = Some(media_id);
+            let mut stored = new_candidate(input.clone(), 1).unwrap();
+            assert!(stored.source_label.is_none());
+            assert_eq!(resume_decision(&stored, |_| false).can_resume, supported);
+            stored.session_id = "different source".into();
+            assert!(!resume_decision(&stored, |_| false).can_resume);
+            stored.media_id = Some("title or file path is not identity".into());
+            assert!(!resume_decision(&stored, |_| false).can_resume);
+        }
     }
 
     #[test]

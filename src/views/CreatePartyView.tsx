@@ -74,7 +74,7 @@ const sources = [
     key: "link",
     icon: Link2,
     title: "Paste video link",
-    desc: "Play a seekable MP4 directly in Movie Party.",
+    desc: "Play a seekable MP4 or WebM directly in Movie Party.",
   },
 ] as const;
 
@@ -488,7 +488,7 @@ export function CreatePartyView({
                   />
                   <p className="mt-5 mp-text-muted text-xs leading-relaxed">
                     {directResumeId ? "Paste a fresh link for the same video." :
-                      "Use an MP4 link, not a website, live stream or playlist."}
+                      "Use an MP4 or WebM link, not a website, live stream or playlist."}
                     {" "}Your link stays on this device.
                   </p>
                   {!directResumeId && <CinemaButton variant="ghost" size="settings" disabled={isCreating}

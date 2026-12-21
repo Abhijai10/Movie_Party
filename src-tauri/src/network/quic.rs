@@ -1,4 +1,4 @@
-use crate::media::direct::{DirectIdentity, DIRECT_VERSION};
+use crate::media::direct::{DirectIdentity, DIRECT_VERSION, DIRECT_WEBM_VERSION};
 use crate::providers::selection::{
     ProviderRoomAuthority, ProviderRoomDescriptor, ProviderSelection, SelectionAck,
     SELECTION_VERSION,
@@ -154,6 +154,8 @@ pub struct HelloPayload {
     pub provider_selection_version: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct_video_version: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_webm_version: Option<u16>,
 }
 
 impl HelloPayload {
@@ -169,6 +171,7 @@ impl HelloPayload {
             public_key: identity.public_key_base64(),
             provider_selection_version: Some(SELECTION_VERSION),
             direct_video_version: Some(DIRECT_VERSION),
+            direct_webm_version: cfg!(feature = "mpv").then_some(DIRECT_WEBM_VERSION),
         }
     }
 }
@@ -3475,7 +3478,12 @@ fn validate_handshake(
         };
     }
 
-    if authorization.direct_video.is_some() && hello.direct_video_version != Some(DIRECT_VERSION) {
+    if authorization.direct_video.as_ref().is_some_and(|direct| {
+        !direct.valid()
+            || hello.direct_video_version != Some(DIRECT_VERSION)
+            || (direct.version == DIRECT_WEBM_VERSION
+                && hello.direct_webm_version != Some(DIRECT_WEBM_VERSION))
+    }) {
         return ServerResponse::AuthReject {
             code: "DIRECT_VIDEO_UPDATE_REQUIRED".to_string(),
         };
@@ -5843,6 +5851,49 @@ mod tests {
             guest.wait_idle().await;
         }
         server_task.abort();
+    }
+
+    #[cfg(feature = "mpv")]
+    #[test]
+    fn previous_direct_clients_can_join_mp4_but_get_an_update_prompt_for_webm() {
+        let credentials = RoomCredentials::new_for_tests();
+        let guest = DeviceIdentity::from_seed_for_tests(TEST_GUEST_DEVICE_ID, [21; 32]);
+        let mut hello = HelloPayload::local("Guest", &guest);
+        hello.direct_webm_version = None;
+        let legacy_json = serde_json::to_value(&hello).unwrap();
+        assert!(legacy_json.get("direct_webm_version").is_none());
+        let newer = HelloPayload::local("Guest", &guest);
+        let outcome = |hello: HelloPayload, version| {
+            let mut authorization = super::HostAuthorization::for_tests(TEST_DEVICE_ID);
+            authorization.direct_video = Some(crate::media::direct::DirectIdentity {
+                version,
+                fingerprint: "a".repeat(64),
+                byte_length: 50_000,
+                duration_ms: 4_000,
+            });
+            super::validate_handshake(
+                &credentials,
+                &super::AuthReplayGuard::default(),
+                hello,
+                signed_auth_request(&guest, &credentials, "webm-compat"),
+                "Host".to_string(),
+                &authorization,
+            )
+        };
+        assert!(matches!(
+            outcome(hello.clone(), super::DIRECT_VERSION),
+            ServerResponse::AuthAccept(_)
+        ));
+        assert_eq!(
+            outcome(hello, super::DIRECT_WEBM_VERSION),
+            ServerResponse::AuthReject {
+                code: "DIRECT_VIDEO_UPDATE_REQUIRED".to_string(),
+            }
+        );
+        assert!(matches!(
+            outcome(newer, super::DIRECT_WEBM_VERSION),
+            ServerResponse::AuthAccept(_)
+        ));
     }
 
     // ── MP-15: device id / public key binding ────────────────────────────
