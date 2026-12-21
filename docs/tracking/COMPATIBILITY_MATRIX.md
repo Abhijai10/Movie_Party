@@ -211,3 +211,5 @@ provider routes; earlier measurements remain historical.
 | Safari extension | Two proper macOS Xcode targets, Swift type-check and 11 exact shipped extension resources | Authorized signing for both targets, actual installation, Safari permissions and pairing |
 
 See [private engineering report](../M35B_PRIVATE_TEST_PACKAGES.md), installation guide and separate owner checklist.
+
+The [independent final acceptance](../M35_FINAL_RELEASE_ACCEPTANCE.md) distinguishes the actual browser fixture, standalone WebKit feasibility, native bundled runtime and physical platform/entitlement results. The private 0.9.10 package matrix above is not release certification.

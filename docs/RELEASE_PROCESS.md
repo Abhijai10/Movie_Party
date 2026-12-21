@@ -1,5 +1,7 @@
 # Release process
 
+**0.9.10 promotion is on hold.** See [final release acceptance](M35_FINAL_RELEASE_ACCEPTANCE.md) for the exact-source private candidates, independent evidence and open gates. The descriptions below document the existing workflows, not permission to dispatch them. In particular, live upload can precede signature verification; it is not a fail-closed publication gate.
+
 How Movie Party is released, what the artifacts are, and what is deliberately *not* in place.
 Written after the v0.9.8 post-mortem, which found three consecutive releases shipping the wrong
 release notes.
@@ -454,6 +456,6 @@ with the new key — old manifests then fail verification, which is the point.
 
 ## 8. Private 0.9.10 packaging checkpoint
 
-[Private engineering handoff and exact artifact inventory](M35B_PRIVATE_TEST_PACKAGES.md) records the d9e1d0a9b3f8 macOS arm64 archive, Chrome/Edge companion and mobile remote assets, with source parity and checksum evidence. These are not a public release. The ordinary successful CI run did not build a Windows installer; verify the **same SHA** and own release gates on the separately authorized private RC workflow. The existing workflow checks out its dispatch ref, so confirm main before dispatch rather than assuming a later documentation SHA is equivalent.
+[Private engineering handoff and exact artifact inventory](M35B_PRIVATE_TEST_PACKAGES.md) records the d9e1d0a9b3f8 macOS arm64 archive, unsigned Windows x64 installer from private RC #9, Chrome/Edge companion and mobile remote assets, with source parity and checksum evidence. These are not a public release. Ordinary CI #63 did not build that Windows installer. Hosted Mac RC failed at archive staging; the relative path was corrected and verified locally, without a hosted rerun. A future private build must identify its dispatch ref rather than assume a documentation SHA is that original package source.
 
 For this Mac candidate, the pinned LGPL FFmpeg needed unused X11 disabled in staging, and the signed staged runtime had to omit the empty directory placeholder before clean archiving. Do not rely on a build machine’s available Homebrew libraries or skip signature verification. The report covers Windows/Safari and manifest gaps explicitly. Owner must use the normal OS installation path, not a security override.

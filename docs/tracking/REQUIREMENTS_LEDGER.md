@@ -331,3 +331,10 @@ requirement earns a status" says.
 | R-267 | Match browser and mobile artifacts to the actual test build | Chrome/Edge manifest, imports and compiled native host mode checked. All three phone web assets are identical in ZIP, source and real desktop binary. No standalone phone player or verified Safari containing app. |
 | R-268 | Deliver immutable originals with working integrity checks | Ad-hoc signed Mac ZIP and extraction, exact file inventory, duplicate-safe handoff and archive tamper rejection. No authority to sign the release manifest. |
 | R-269 | Provide an exact Windows installer and separate owner-operated physical acceptance | Exact matching private RC artifact delivered and verified (NSIS contents, AMD64 binary/native DLL, source, version and checksums). Physical installation, linked-browser and phone checks remain open. [Full checkpoint](../M35B_PRIVATE_TEST_PACKAGES.md). |
+
+### Independent final 0.9.10 acceptance
+
+| ID | Requirement | Evidence / limits |
+|---|---|---|
+| R-270 | Distinguish source/browser/native/install evidence and unsupported provider routes | [Final acceptance](../M35_FINAL_RELEASE_ACCEPTANCE.md) traces single owner, supported native MP4/WebM/public embed and manual paths, and keeps Windows/Safari/device/account gates separate. |
+| R-271 | Publish only an exact and completely verified release; preserve rollback | Private artifacts immutable. Draft-before-public-signing sequencing, fresh hosted package verification, signed/installed acceptance, and physical upgrade/rollback are open. No publication. |
