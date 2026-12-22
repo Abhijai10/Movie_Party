@@ -220,6 +220,100 @@ async fn m33a_source_launch_failure_and_both_cancel_windows_leave_no_room() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m36b_random_cold_http_seeks_drive_only_the_owned_guest_worker() {
+    use tokio::io::AsyncReadExt;
+    let _network = super::tests::loopback_env_lock().lock().await;
+    let _loopback = Loopback::start();
+    let dir = Scratch::new();
+    let chunk = crate::media::manifest::DEFAULT_CHUNK_SIZE_BYTES as usize;
+    let byte = |offset: usize| ((offset / chunk * 41 + offset % chunk % 251) % 256) as u8;
+    let path = dir.0.join("random-seek-fixture.mp4");
+    let file_len = 5 * chunk + 173;
+    {
+        let mut f = std::fs::File::create(&path).unwrap();
+        for first in (0..file_len).step_by(8192) {
+            f.write_all(
+                &(first..(first + 8192).min(file_len))
+                    .map(byte)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        }
+    }
+    let host = runtime(&dir.0, "seek-host");
+    let guest = runtime(&dir.0, "seek-guest");
+    let room = host
+        .create_local_party(Some(path.to_string_lossy().into_owned()), false)
+        .await
+        .unwrap();
+    let invite = room::parse_invite(&room.room.invite_code.unwrap()).unwrap();
+    let (client, _) = QuicClient::connect(
+        room::invite_socket_addr(&invite).unwrap(),
+        invite.server_certificate_fingerprint.clone(),
+        room::invite_to_credentials(&invite),
+        guest.inner.identity(),
+        "Seek fixture guest".into(),
+    )
+    .await
+    .unwrap();
+    guest.inject_client_for_test(client);
+    guest.guest_fetch_media().await.unwrap();
+    let (addr, route, cache) = {
+        let s = guest.lock();
+        let h = s.range_server_handle.as_ref().unwrap();
+        let url = url::Url::parse(&h.media_url).unwrap();
+        (
+            h.addr,
+            format!("{}?{}", url.path(), url.query().unwrap()),
+            s.guest_cache.as_ref().unwrap().clone(),
+        )
+    };
+    assert_eq!(cache.lock().await.missing_chunks(), [1, 2, 3, 4, 5]);
+    let start_attempts = guest.lock().media_chunk_fetch_attempts;
+    // Each first request jumps into a demonstrably absent, distinct region.
+    // The last cell is short, with the requested range ending at exact EOF.
+    // Repeating chunk 4 must use admitted bytes and no additional fetch.
+    for (i, index) in [4usize, 1, 5, 2, 3, 4].into_iter().enumerate() {
+        let cold = i < 5;
+        assert_eq!(
+            cache.lock().await.chunk_map().is_available(index as u64),
+            !cold
+        );
+        let start = index * chunk + if index == 5 { 140 } else { 997 };
+        let len = 33usize;
+        let end = start + len - 1;
+        if index == 5 {
+            assert_eq!(end + 1, file_len);
+        }
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(format!("GET {route} HTTP/1.1\r\nHost: localhost\r\nRange: bytes={start}-{end}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut reply = Vec::new();
+        tokio::time::timeout(Duration::from_secs(8), s.read_to_end(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        let split = reply.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        assert!(reply[..split].starts_with(b"HTTP/1.1 206"));
+        let headers = std::str::from_utf8(&reply[..split])
+            .unwrap()
+            .to_ascii_lowercase();
+        assert!(headers.contains(&format!("content-range: bytes {start}-{end}/{file_len}")));
+        assert_eq!(
+            reply[split + 4..],
+            (start..=end).map(byte).collect::<Vec<_>>()
+        );
+        assert!(cache.lock().await.chunk_map().is_available(index as u64));
+        assert_eq!(
+            guest.lock().media_chunk_fetch_attempts,
+            start_attempts + (i as u32 + 1).min(5)
+        );
+    }
+    assert!(cache.lock().await.complete());
+    guest.leave_party();
+    host.leave_party();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn m36b_real_worker_caps_unavailable_host_and_resumes_on_new_connection() {
     use tokio::io::AsyncReadExt;
     let _network = super::tests::loopback_env_lock().lock().await;
