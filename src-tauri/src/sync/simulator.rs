@@ -428,6 +428,7 @@ impl SyncSimulator {
 
     fn readiness(&self, player: FakePlayer) -> ParticipantReadiness {
         ParticipantReadiness {
+            adapter_confirmed: false,
             player_ready: matches!(player.state, PlayerState::Ready | PlayerState::Paused),
             buffer_ahead_ms: player.buffer_ahead_ms,
             stalled: player.state == PlayerState::Buffering,

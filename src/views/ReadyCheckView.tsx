@@ -4,6 +4,7 @@ import { m } from "framer-motion";
 import { ArrowLeft, ArrowRight, Film } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { AppSnapshot } from "../backend/appRuntime";
+import { hasCurrentQuorum } from "../sync/readyQuorum";
 import { countdownDisplayFrom, countdownHandoff } from "../sync/countdownModel";
 import { CinemaButton } from "../components/mp/CinemaButton";
 import { ParticipantRoster } from "../components/mp/ParticipantRoster";
@@ -17,6 +18,7 @@ type ReadyCheckViewProps = {
   snapshot: AppSnapshot;
   /** §25: host presses Start — schedules the backend-owned countdown. */
   onRequestCountdown: () => void;
+  onRetryReady?: () => void;
   /** §25: called when the countdown completes so the shell enters cinema. */
   onStarted: () => void;
   /** Leave Ready Check and return to the lobby (cleanup is backend-owned). */
@@ -35,6 +37,7 @@ type ReadyCheckViewProps = {
 export function ReadyCheckView({
   snapshot,
   onRequestCountdown,
+  onRetryReady,
   onStarted,
   onBack,
   error,
@@ -55,7 +58,7 @@ export function ReadyCheckView({
   const prefersReducedMotion = useReducedMotion();
 
   const everyoneReady =
-    snapshot.participants.every((participant) => participant.mediaReady) &&
+    hasCurrentQuorum(snapshot.readyVote, snapshot.participants) &&
     (snapshot.media != null || snapshot.provider.url != null || snapshot.directVideo?.ready === true) &&
     snapshot.network.connected &&
     snapshot.room.strictSync;
@@ -120,14 +123,7 @@ export function ReadyCheckView({
       <header className="relative z-30 flex flex-wrap items-center justify-between gap-2 px-4 pt-4 sm:px-12 sm:pt-8">
         <button
           type="button"
-          disabled={transitionActive}
-          onClick={() => {
-            // §25: once the countdown is scheduled the commit is in
-            // flight; Back is disabled until it completes. Otherwise Back
-            // genuinely returns to the lobby — the backend clears the
-            // readiness votes so neither side is stuck on this screen.
-            onBack();
-          }}
+          onClick={onBack}
           className="flex items-center gap-2 mp-text-secondary hover:mp-text-fg transition text-sm tracking-wider disabled:opacity-30 disabled:hover:mp-text-fg"
           data-testid="ready-back-btn"
         >
@@ -205,7 +201,7 @@ export function ReadyCheckView({
         >
           <StatusIndicator
             state={everyoneReady ? "ready" : "waiting"}
-            label={everyoneReady ? "Everyone is ready" : "Preparing cinema"}
+            label={snapshot.readyVote === "pending" ? "Waiting for host confirmation" : snapshot.readyVote === "rejected" ? "Readiness not confirmed" : !isHost && snapshot.readyVote === "accepted" ? "Your readiness is confirmed" : everyoneReady ? "Everyone is ready" : "Preparing cinema"}
           />
         </m.div>
 
@@ -215,14 +211,16 @@ export function ReadyCheckView({
           transition={{ duration: 0.8, delay: 1.1 }}
           className="mt-10"
         >
-          {countdown === null ? (
+          {onRetryReady && ["rejected", "invalidated", "waitingForMedia"].includes(snapshot.readyVote ?? "") ? (
+            <CinemaButton onClick={onRetryReady}>Try Ready again</CinemaButton>
+          ) : countdown === null ? (
             <CinemaButton
               onClick={enterCinema}
               icon={ArrowRight}
-              disabled={!everyoneReady}
+              disabled={!isHost || !everyoneReady}
               data-testid="enter-cinema-btn"
             >
-              {everyoneReady ? "Enter Cinema" : "Waiting for readiness"}
+              {!isHost ? "Waiting for host" : everyoneReady ? "Enter Cinema" : "Waiting for readiness"}
             </CinemaButton>
           ) : (
             <div

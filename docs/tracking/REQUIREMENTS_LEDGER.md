@@ -338,3 +338,9 @@ requirement earns a status" says.
 |---|---|---|
 | R-270 | Distinguish source/browser/native/install evidence and unsupported provider routes | [Final acceptance](../M35_FINAL_RELEASE_ACCEPTANCE.md) traces single owner, supported native MP4/WebM/public embed and manual paths, and keeps Windows/Safari/device/account gates separate. |
 | R-271 | Publish only an exact and completely verified release; preserve rollback | Private artifacts immutable. Draft-before-public-signing sequencing, fresh hosted package verification, signed/installed acceptance, and physical upgrade/rollback are open. No publication. |
+
+## Current M36A implementation evidence
+| Requirement | Evidence / limits |
+|---|---|
+| Readiness and retraction across current source and seat | [Synchronized playback correctness](../M36A_PLAYBACK_CORRECTNESS.md) separates user intent, adapter observation, measured headroom and host receipt. |
+| Never commit a superseded decoder or a stale countdown | The same report traces real two-decoder loopback tests, stalled preparation, live membership and the separate physical acceptance limit. |

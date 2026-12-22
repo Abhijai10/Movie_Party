@@ -4,6 +4,7 @@ pub mod continue_watching;
 pub(crate) mod creation_tx;
 mod direct_video;
 mod manual_website;
+mod readiness;
 use manual_website::{SupplementalRoomSource, MODE as MANUAL_WEBSITE};
 pub mod friendship;
 mod guest_media_tx;
@@ -219,6 +220,8 @@ pub struct AppSnapshot {
     pub revision: u64,
     #[serde(default)]
     pub session_generation: u64,
+    #[serde(default)]
+    pub ready_vote: String,
     pub screen: String,
     pub room: RoomSnapshot,
     pub participants: Vec<ParticipantSnapshot>,
@@ -300,6 +303,7 @@ impl Default for AppSnapshot {
         Self {
             revision: 0,
             session_generation: 0,
+            ready_vote: "idle".into(),
             screen: "HOME".to_string(),
             room: RoomSnapshot {
                 room_id: None,
@@ -869,6 +873,13 @@ struct AppRuntimeState {
     invite: Option<room::MoviePartyInvite>,
     host_session: Option<HostSession>,
     client: Option<QuicClient>,
+    ready_phase: &'static str,
+    ready_revision: u64,
+    ready_source: Option<String>,
+    #[cfg(test)]
+    ready_delivery_test: (bool, u64),
+    ballots: HashMap<String, (u64, quic::ReadinessBallot)>,
+    play_votes: (String, std::collections::BTreeSet<String>),
     room_state: RoomState,
     sync_coordinator: Arc<Mutex<LocalSyncCoordinator>>,
     /// M18A: the guest's negotiated view of the host's generic website source.
@@ -1587,6 +1598,13 @@ impl AppRuntime {
                     invite: None,
                     host_session: None,
                     client: None,
+                    ready_phase: "idle",
+                    ready_revision: 0,
+                    ready_source: None,
+                    #[cfg(test)]
+                    ready_delivery_test: (false, 0),
+                    ballots: Default::default(),
+                    play_votes: Default::default(),
                     recommendations: Vec::new(),
                     watch_history: Vec::new(),
                     viewing_stats: Vec::new(),
@@ -4033,6 +4051,11 @@ impl AppRuntime {
     /// ghost readiness cannot hold (or wrongly allow) the next start.
     fn forget_member(state: &mut AppRuntimeState, device_id: &str) {
         state.peers.remove(device_id);
+        state.ballots.remove(device_id);
+        state.play_votes.1.remove(device_id);
+        if state.peers.connected_count() == 0 {
+            Self::cancel_pending_play(state);
+        }
         // M19C: a removed member's half-open call exchange must not block the
         // next session with that id, and its queued SDP must not linger.
         state.call_signal_ledger.reset_peer(device_id);
@@ -4356,6 +4379,7 @@ impl AppRuntime {
             )
         }
         .map_err(|e| e.to_string())?
+        .with_scoped_readiness()
         .with_invite_expiry(invite_expires_at_ms)
         .with_max_guests(capacity.guests)
         .with_direct_video(supplemental.direct_identity())
@@ -4564,7 +4588,7 @@ impl AppRuntime {
                 direct.install(&mut state);
             } else if let Some(ref m) = manifest {
                 state.local_participant.media_ready = true;
-                state.local_participant.buffer_ahead_ms = 5_000;
+                state.local_participant.buffer_ahead_ms = 0; // populated by the player, not by selecting a file
                 state.media = Some(m.clone());
                 state.transfer = Some(transfer_progress(m, 0, 0, 0));
 
@@ -5094,6 +5118,15 @@ impl AppRuntime {
     // M1: called by QUIC server background task when guest authenticates
     fn apply_host_event(&self, event: QuicHostEvent) {
         match event {
+            QuicHostEvent::ScopedReady {
+                sender,
+                seat,
+                ballot,
+                accepted,
+            } => {
+                let ok = self.apply_ready_ballot(&sender, seat, ballot);
+                accepted.store(ok, Ordering::Release);
+            }
             QuicHostEvent::PeerAuthenticated {
                 device_id,
                 display_name,
@@ -5110,6 +5143,9 @@ impl AppRuntime {
                     microphone_enabled: false,
                     buffer_ahead_ms: 0,
                 });
+                state.ballots.remove(&device_id);
+                Self::cancel_pending_play(&mut state);
+                Self::refresh_group_consensus(&mut state);
                 state.network.connected = true;
                 state.network.path = if state.peers.len() > 1 {
                     format!("{} members authenticated over QUIC", state.peers.len())
@@ -5232,13 +5268,18 @@ impl AppRuntime {
                 self.record_rendition_commit_ack(&device_id, &switch_id, &media_id);
             }
             QuicHostEvent::GuestPlayReady {
-                broadcaster_device_id: _,
+                broadcaster_device_id,
                 operation_id,
                 ready,
                 position_ms,
                 buffer_ahead_ms: _,
             } => {
-                self.on_guest_play_ready(&operation_id, ready, position_ms);
+                self.record_guest_play_vote(
+                    &broadcaster_device_id,
+                    &operation_id,
+                    ready,
+                    position_ms,
+                );
             }
             QuicHostEvent::GuestPauseReady {
                 operation_id,
@@ -5322,6 +5363,17 @@ impl AppRuntime {
                 return;
             }
             if state.commit_scheduled_for.is_some() {
+                return;
+            }
+            if state.member_control.is_some()
+                && (state.play_votes.0 != operation_id
+                    || !state.peers.iter().any(|p| p.connected)
+                    || state
+                        .peers
+                        .iter()
+                        .filter(|p| p.connected)
+                        .any(|p| !state.play_votes.1.contains(&p.id)))
+            {
                 return;
             }
             let execute_at = state.pending_operation_execute_at_us;
@@ -5874,12 +5926,6 @@ impl AppRuntime {
         } else if self.lock().guest_provider.selection().is_some() {
             return Err(ReconnectFailure::Terminal("Provider selection negotiation was lost. Rejoin with compatible Movie Party versions.".into()));
         }
-        if let Some(direct) = direct_vote {
-            client
-                .send_media_ready(true, 5_000, Some(direct))
-                .await
-                .map_err(reconnect_failure)?;
-        }
         let canonical_room_state = client
             .heartbeat_room_state()
             .await
@@ -5890,6 +5936,14 @@ impl AppRuntime {
                 return Err(ReconnectFailure::Retryable);
             }
             state.client = Some(client);
+            // A new authenticated seat must receive a new receipt. Re-establish only a
+            // previously confirmed intent for the same validated direct descriptor.
+            if direct_vote.is_some() && Self::current_ready_phase(&state) == "accepted" {
+                self.send_ready_locked(&mut state, true);
+            } else {
+                state.ready_phase = "invalidated";
+                state.local_readiness = ParticipantReadiness::not_ready("reconnected");
+            }
             // A guest's roster holds exactly its host, so the reconnect path
             // refreshes that single entry rather than guessing among members.
             if let Some(peer) = state.peers.sole_mut() {
@@ -5945,7 +5999,12 @@ impl AppRuntime {
                 member.connected = false;
                 member.media_ready = false;
             }
+            state.ballots.remove(device_id);
+            state.play_votes.1.remove(device_id);
             let remaining = state.peers.connected_count();
+            if remaining == 0 {
+                Self::cancel_pending_play(&mut state);
+            }
             if remaining > 0 {
                 // M19B: the remaining group's vote must be recomputed without
                 // the departed member, so one drop cannot hold the room in
@@ -5977,6 +6036,11 @@ impl AppRuntime {
     fn apply_disconnect(inner: &Arc<RuntimeInner>) -> Result<(), ()> {
         let mut state = inner.lock();
         state.peers.mark_all_disconnected();
+        state.ballots.clear();
+        state.play_votes = Default::default();
+        Self::cancel_pending_play(&mut state);
+        state.ready_revision = 0;
+        state.ready_phase = "invalidated";
         state.network.connected = false;
         state.network.path = "Peer disconnected".to_string();
         let _ = state
@@ -6257,26 +6321,50 @@ impl AppRuntime {
                     }
                     state.pending_operation_kind = Some("PLAY".to_string());
                     state.pending_operation_target_ms = target_position_ms;
-                    // The play-readiness gate mirrors the coordinator's
-                    // recorded local readiness (set by set_ready) rather than
-                    // the volatile player-buffer field, so that the guest's
-                    // auto-answer is consistent with the host's all_ready check.
-                    let local_buffer = state
-                        .sync_coordinator
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .guest_ready
-                        .buffer_ahead_ms;
-                    let ready =
-                        state.local_participant.media_ready && local_buffer >= minimum_buffer_ms;
-                    let position_ms = state.sync.position_ms;
-                    let buffer_ahead_ms = state.buffer.guest_buffer_ahead_ms;
-                    let client = state.client.clone();
-                    if let Some(client) = client {
+                    if let Some(client) = state.client.clone() {
+                        let runtime = Self::from_inner(inner);
+                        let generation = state.session_generation;
+                        let revision = state.ready_revision;
+                        let scope = Self::ballot_source(&state);
                         tokio::spawn(async move {
-                            let _ = client
-                                .send_play_ready(operation_id, ready, position_ms, buffer_ahead_ms)
-                                .await;
+                            // An authoritative PREPARE can overtake the UDP stream carrying our acknowledgement.
+                            // Never vote from stale state, or block a network callback waiting for its own lock.
+                            let end = tokio::time::Instant::now() + Duration::from_secs(7);
+                            loop {
+                                let answer = {
+                                    let s = runtime.lock();
+                                    if s.session_generation != generation
+                                        || s.pending_operation_id.as_deref() != Some(&operation_id)
+                                        || s.ready_revision != revision
+                                        || scope != Self::ballot_source(&s)
+                                        || !s
+                                            .client
+                                            .as_ref()
+                                            .is_some_and(|c| c.is_same_connection(&client))
+                                    {
+                                        return;
+                                    }
+                                    if s.ready_phase == "pending"
+                                        && tokio::time::Instant::now() < end
+                                    {
+                                        None
+                                    } else {
+                                        let observed = Self::readiness_evidence(&s);
+                                        Some((
+                                            Self::current_ready_phase(&s) == "accepted"
+                                                && observed.satisfies(minimum_buffer_ms),
+                                            s.player_snapshot.position_ms,
+                                            observed.buffer_ahead_ms,
+                                        ))
+                                    }
+                                };
+                                if let Some((ready, pos, ms)) = answer {
+                                    let _ =
+                                        client.send_play_ready(operation_id, ready, pos, ms).await;
+                                    return;
+                                }
+                                tokio::time::sleep(Duration::from_millis(25)).await;
+                            }
                         });
                     }
                 }
@@ -6290,6 +6378,12 @@ impl AppRuntime {
                         || state.playback.has_dispatched_operation(&operation_id)
                         || (Self::selected_provider(&state).is_some()
                             && state.commit_scheduled_for.is_some())
+                    {
+                        return;
+                    }
+                    if state.client.is_some()
+                        && (Self::current_ready_phase(&state) != "accepted"
+                            || state.pending_operation_id.as_deref() != Some(&operation_id))
                     {
                         return;
                     }
@@ -6391,6 +6485,11 @@ impl AppRuntime {
                     target_position_ms,
                     execute_at_host_mono_us,
                 } => {
+                    if state.client.is_some()
+                        && state.pending_operation_id.as_deref() != Some(&operation_id)
+                    {
+                        return;
+                    }
                     if state.last_committed_operation_id.as_deref() == Some(&operation_id)
                         || state.playback.has_dispatched_operation(&operation_id)
                         || (Self::selected_provider(&state).is_some()
@@ -6494,6 +6593,11 @@ impl AppRuntime {
                     execute_at_host_mono_us,
                     resume_after_seek,
                 } => {
+                    if state.client.is_some()
+                        && state.pending_operation_id.as_deref() != Some(&operation_id)
+                    {
+                        return;
+                    }
                     if state.last_committed_operation_id.as_deref() == Some(&operation_id)
                         || state.playback.has_dispatched_operation(&operation_id)
                         || (Self::selected_provider(&state).is_some()
@@ -6657,25 +6761,20 @@ impl AppRuntime {
                     coordinator_play_state,
                     buffer_ahead_ms: _,
                 } => {
+                    // The host already owns the canonical coordinator; replaying a queued
+                    // echo could overwrite a newer scoped retraction or room operation.
+                    if Self::is_host_role(&state) {
+                        return;
+                    }
                     state
                         .sync_coordinator
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .apply_coordinator_state(host_ready, guest_ready, &coordinator_play_state);
                     // Peer readiness mirrors the coordinator's genuine flags:
-                    // the host reflects the members' ready, the guest reflects
-                    // the host's ready. Never fabricated locally.
-                    let is_host = Self::is_host_role(&state);
-                    if is_host {
-                        // M13: the coordinator's `guest_ready` is the group's
-                        // aggregated peer readiness, so every connected member
-                        // reflects the same authoritative flag.
-                        for member in state.peers.iter_mut() {
-                            if member.connected {
-                                member.media_ready = guest_ready;
-                            }
-                        }
-                    } else if let Some(peer) = state.peers.sole_mut() {
+                    // the guest mirrors the host. The host only accepts individual
+                    // seats' scoped ballots, never an aggregate self-echo.
+                    if let Some(peer) = state.peers.sole_mut() {
                         peer.media_ready = host_ready;
                     }
                     let room_state = state
@@ -6689,6 +6788,15 @@ impl AppRuntime {
                     // Check screen follows back — neither side may be left
                     // stranded on the waiting-room screen. This only
                     // lowers READY_CHECK → LOBBY, never invents a new room.
+                    if room_state == RoomState::Lobby
+                        && !guest_ready
+                        && state.pending_operation_kind.as_deref() == Some("PLAY")
+                    {
+                        state.playback_intent_epoch = state.playback_intent_epoch.wrapping_add(1);
+                        state.pending_operation_id = None;
+                        state.pending_operation_kind = None;
+                        state.commit_scheduled_for = None;
+                    }
                     if room_state == RoomState::Lobby && state.screen == "READY_CHECK" {
                         state.screen = "LOBBY".to_string();
                         state.local_participant.media_ready = false;
@@ -7367,21 +7475,12 @@ impl AppRuntime {
         if state.peers.is_empty() {
             return None;
         }
-        let blocking: Vec<String> = state
-            .peers
-            .blocking_members(5_000)
-            .into_iter()
-            .map(|member| member.display_name)
-            .collect();
+        let (blocking, evidence) = Self::roster_evidence(state);
         state
             .sync_coordinator
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .guest_ready(if blocking.is_empty() {
-                ParticipantReadiness::ready(5_000)
-            } else {
-                ParticipantReadiness::not_ready("group")
-            });
+            .unwrap_or_else(|e| e.into_inner())
+            .guest_ready(evidence);
         Some(blocking)
     }
 
@@ -7390,17 +7489,13 @@ impl AppRuntime {
     /// roster is never ready: removing the last guest must not leave a stale
     /// `ready` vote behind for the next start.
     fn refresh_group_consensus(state: &mut AppRuntimeState) {
-        let ready = state.peers.all_ready(5_000);
+        let (_, evidence) = Self::roster_evidence(state);
         let mut coordinator = state
             .sync_coordinator
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        coordinator.guest_ready(if ready {
-            ParticipantReadiness::ready(5_000)
-        } else {
-            ParticipantReadiness::not_ready("group")
-        });
-        coordinator.update_readiness_consensus(5_000);
+            .unwrap_or_else(|e| e.into_inner());
+        coordinator.guest_ready(evidence);
+        coordinator.update_readiness_consensus(READY_MINIMUM_BUFFER_MS);
         state.room_state = coordinator.room_state;
     }
 
@@ -7451,7 +7546,7 @@ impl AppRuntime {
                 }
                 return snapshot_from_state(&state);
             }
-            if deferred.is_some() && !state.peers.blocking_members(5_000).is_empty() {
+            if deferred.is_some() && !Self::roster_evidence(&state).0.is_empty() {
                 // ReadyState and the commit receipt can arrive in either order.
                 // The later of the two will re-enter this path.
                 return snapshot_from_state(&state);
@@ -7573,12 +7668,13 @@ impl AppRuntime {
                 sync_room_snapshot(&mut state);
                 return snapshot_from_state(&state);
             }
-            state.local_participant.media_ready = true;
+            let evidence = Self::readiness_evidence(&state);
+            state.local_participant.media_ready = evidence.player_ready;
             state
                 .sync_coordinator
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .host_ready(ParticipantReadiness::ready(5_000));
+                .unwrap_or_else(|e| e.into_inner())
+                .host_ready(evidence);
 
             let target_position = state.sync.position_ms;
             let lead = clock::play_lead_us(state.peer_rtt_p95_us);
@@ -7719,6 +7815,16 @@ impl AppRuntime {
                     Some("MP-MEDIA-001 player unavailable; cannot start playback".to_string());
                 sync_room_snapshot(&mut state);
                 return snapshot_from_state(&state);
+            }
+            // Ready Check invokes this path, not the Cinema play button. Recheck
+            // today's media evidence and source instead of trusting an earlier click.
+            if state.host_session.is_some() {
+                let evidence = Self::readiness_evidence(&state);
+                if Self::current_ready_phase(&state) != "accepted" || !evidence.satisfies(READY_MINIMUM_BUFFER_MS) {
+                    state.error = Some("Confirm readiness for the current movie before starting.".into());
+                    return snapshot_from_state(&state);
+                }
+                state.sync_coordinator.lock().unwrap_or_else(|e| e.into_inner()).host_ready(evidence);
             }
             let target_position = state.sync.position_ms;
             let now = monotonic_us();
@@ -8354,7 +8460,6 @@ impl AppRuntime {
     fn local_media_genuinely_ready(state: &AppRuntimeState) -> bool {
         if let Some(direct) = &state.direct_video {
             return direct.vote().is_some()
-                && !direct.checking()
                 && state.player.is_some()
                 && state.player_snapshot.error_message.is_none();
         }
@@ -9137,6 +9242,7 @@ impl AppRuntime {
             };
             let mut last_position: u64 = 0;
             let mut last_state_name = String::new();
+            let mut last_headroom = None;
             let mut was_buffering = false;
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -9169,7 +9275,17 @@ impl AppRuntime {
                 };
                 let position_changed = snap.position_ms != last_position;
                 let state_changed = format!("{:?}", snap.state) != last_state_name;
-                if position_changed || state_changed {
+                let headroom_ms = snap.buffered_ahead_ms.unwrap_or(cache_headroom_ms);
+                let threshold_changed = last_headroom.is_some_and(|old: u64| {
+                    (old < READY_MINIMUM_BUFFER_MS) != (headroom_ms < READY_MINIMUM_BUFFER_MS)
+                });
+                let buffer_changed = last_headroom.is_none_or(|old: u64| {
+                    old.abs_diff(headroom_ms) >= 250
+                        || (old < READY_MINIMUM_BUFFER_MS)
+                            != (headroom_ms < READY_MINIMUM_BUFFER_MS)
+                });
+                if position_changed || state_changed || buffer_changed {
+                    last_headroom = Some(headroom_ms);
                     let mut buffering_now =
                         matches!(snap.state, crate::media::player::PlayerState::Buffering);
                     let mut buffer_transition = None;
@@ -9196,7 +9312,6 @@ impl AppRuntime {
                     // libmpv's buffering value is authoritative when present.
                     // The sparse-cache calculation is the conservative fallback
                     // when the backend cannot expose it.
-                    let headroom_ms = snap.buffered_ahead_ms.unwrap_or(cache_headroom_ms);
                     state.local_participant.buffer_ahead_ms = headroom_ms;
                     state.buffer.guest_buffer_ahead_ms = headroom_ms;
                     state.buffer.percent = Self::transfer_percent(&state);
@@ -9249,9 +9364,23 @@ impl AppRuntime {
                             correction = Some(decision);
                         }
                     }
-                    if buffering_now != was_buffering {
-                        buffer_transition = Some((snap.position_ms, headroom_ms, buffering_now));
-                        was_buffering = buffering_now;
+                    // Track a local stall until there is enough observed headroom.
+                    // Merely transitioning Buffering -> Paused is not a recovery.
+                    if buffering_now && !was_buffering {
+                        was_buffering = true;
+                        buffer_transition = Some((snap.position_ms, headroom_ms, true));
+                    } else if was_buffering
+                        && !buffering_now
+                        && headroom_ms >= READY_MINIMUM_BUFFER_MS
+                    {
+                        was_buffering = false;
+                        buffer_transition = Some((snap.position_ms, headroom_ms, false));
+                    }
+                    if threshold_changed
+                        && Self::current_ready_phase(&state) == "accepted"
+                        && !Self::is_host_role(&state)
+                    {
+                        runtime.send_ready_locked(&mut state, true);
                     }
                     // AUD-03: end of movie. Checked before the snapshot is
                     // built so the room state the frontend receives is
@@ -9528,50 +9657,30 @@ impl AppRuntime {
             state.screen = "READY_CHECK".to_string();
             let is_host = Self::is_host_role(&state);
 
-            // V1 correctness: readiness must reflect genuinely usable media.
-            // Never fabricate media readiness to let the UI advance.
-            let genuinely_ready = Self::local_media_genuinely_ready(&state);
-            state.local_participant.media_ready = genuinely_ready;
-            if !genuinely_ready {
-                state.error = Some("MP-MEDIA-001 media is not ready for playback".to_string());
+            let evidence = Self::readiness_evidence(&state);
+            state.local_participant.media_ready = evidence.player_ready;
+            state.local_readiness = evidence;
+            if !evidence.player_ready {
+                state.ready_phase = "waitingForMedia";
+                state.error = Some(
+                    "Media is not ready for playback. Wait for it to open, then try Ready again."
+                        .into(),
+                );
                 sync_room_snapshot(&mut state);
                 return snapshot_from_state(&state);
             }
+            state.error = None;
             if is_host {
-                // The local readiness record feeds the next episode
-                // transition's gate in `advance_episode`. A transition clears
-                // it, so without this a second advance in the same session
-                // would hold on "not everyone ready" after this device had
-                // just said it was ready.
-                state.local_readiness = ParticipantReadiness::ready(5_000);
-                state
+                state.ready_phase = "accepted";
+                state.ready_source = Self::ballot_source(&state);
+                let mut c = state
                     .sync_coordinator
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .host_ready(ParticipantReadiness::ready(5_000));
-                // READY_CHECK consensus: once both participants are ready the
-                // coordinator fires CoordinatorStateUpdate (canonical), which
-                // both sides apply. No play is started here.
-                state
-                    .sync_coordinator
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .update_readiness_consensus(5_000);
+                    .unwrap_or_else(|e| e.into_inner());
+                c.host_ready(evidence);
+                c.update_readiness_consensus(READY_MINIMUM_BUFFER_MS);
             } else {
-                state
-                    .sync_coordinator
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .guest_ready(ParticipantReadiness::ready(5_000));
-                // Guest readiness must reach the host coordinator: send
-                // ReadyState over QUIC (fire-and-forget; the host coordinator
-                // is the canonical source and drives consensus back to us).
-                if let Some(client) = state.client.clone() {
-                    let direct_vote = state.direct_video.as_ref().and_then(|direct| direct.vote());
-                    tokio::spawn(async move {
-                        let _ = client.send_media_ready(true, 5_000, direct_vote).await;
-                    });
-                }
+                self.send_ready_locked(&mut state, true);
             }
             // Peer readiness is propagated from the peer's genuine state via
             // GuestReadyState / CoordinatorStateUpdate — never fabricated
@@ -9616,14 +9725,14 @@ impl AppRuntime {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .retract_readiness();
             state.local_participant.media_ready = false;
-            if state.direct_video.is_some() {
-                if let Some(client) = state.client.clone() {
-                    tokio::spawn(async move {
-                        let _ = client.send_media_ready(false, 0, None).await;
-                    });
-                }
-                state.commit_scheduled_for = None;
+            if Self::is_host_role(&state) {
+                state.ready_phase = "retracted";
+            } else {
+                self.send_ready_locked(&mut state, false);
             }
+            state.playback_intent_epoch = state.playback_intent_epoch.wrapping_add(1);
+            state.commit_scheduled_for = None;
+            state.local_readiness = ParticipantReadiness::not_ready("back-to-lobby");
             if let Some(record) = state.last_rendition_commit.as_mut() {
                 record.resume_requested = false;
             }
@@ -12143,13 +12252,7 @@ impl AppRuntime {
                 .unwrap_or(cache_headroom_ms);
             state.local_participant.buffer_ahead_ms = state.buffer.guest_buffer_ahead_ms;
             state.buffer.percent = Self::transfer_percent(&state);
-            if !Self::is_host_role(&state) && ready && state.buffer.guest_buffer_ahead_ms >= 5_000 {
-                state
-                    .sync_coordinator
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .guest_ready(crate::sync::consensus::ParticipantReadiness::ready(5_000));
-            }
+            // Download progress is adapter evidence. It is not a user Ready vote.
             let retired = state.player.replace(player.0.clone());
             state.playback.install_native(player.0.clone());
             state.transfer_task = transfer_task.0.take();
@@ -12440,6 +12543,11 @@ fn party_capacity_snapshot(state: &AppRuntimeState) -> PartyCapacitySnapshot {
 /// longer owns; an in-flight CDP round-trip compares it so it can never
 /// reinsert a Chrome session that teardown already closed and dropped.
 fn bump_session_generation(state: &mut AppRuntimeState) {
+    state.ready_phase = "idle";
+    state.ready_revision = 0;
+    state.ready_source = None;
+    state.ballots.clear();
+    state.play_votes = Default::default();
     state.session_generation = state.session_generation.wrapping_add(1);
     state.provider_open_consent = None;
     state.provider_open_started = None;
@@ -12649,6 +12757,7 @@ fn snapshot_from_state(state: &AppRuntimeState) -> AppSnapshot {
     AppSnapshot {
         revision: SNAPSHOT_REVISION.fetch_add(1, Ordering::Relaxed),
         session_generation: state.session_generation,
+        ready_vote: AppRuntime::current_ready_phase(state).into(),
         screen: state.screen.clone(),
         room: RoomSnapshot {
             active: AppRuntime::has_live_room(state),
@@ -15371,6 +15480,9 @@ mod tests {
         std::fs::write(&path, b"movie").expect("write");
         {
             let mut state = runtime.lock();
+            // Mirror the production host entry: the selected complete local file
+            // is known. Metadata by itself must never fabricate buffer evidence.
+            state.local_media_path = Some(path.to_string_lossy().into_owned());
             state.media = Some(crate::media::manifest::MediaManifest {
                 media_id: "m".to_string(),
                 filename: "movie.mkv".to_string(),
@@ -15452,15 +15564,16 @@ mod tests {
     }
 
     #[test]
-    fn coordinator_update_mirrors_peer_media_readiness() {
+    fn coordinator_update_mirrors_host_readiness_to_guest_only() {
         use crate::network::quic::{EventEnvelope, ServerEvent as QuicServerEvent};
         let runtime = AppRuntime::new();
         {
             let mut state = runtime.lock();
+            state.local_participant.role = "Guest".into();
             state.peers.upsert(super::ParticipantSnapshot {
-                id: "guest-id".to_string(),
-                display_name: "Guest".to_string(),
-                role: "Guest".to_string(),
+                id: "host-id".to_string(),
+                display_name: "Host".to_string(),
+                role: "Host".to_string(),
                 connected: true,
                 media_ready: false,
                 camera_enabled: true,
@@ -15489,11 +15602,34 @@ mod tests {
         let peer = snapshot
             .participants
             .iter()
-            .find(|p| p.role == "GUEST")
-            .expect("guest participant");
+            .find(|p| p.role == "HOST")
+            .expect("host participant");
         assert!(
             peer.media_ready,
-            "CoordinatorStateUpdate must mirror the peer's genuine readiness"
+            "guest must mirror the host’s genuine readiness"
+        );
+        {
+            let mut state = runtime.lock();
+            state.local_participant.role = "Host".into();
+            state.peers.sole_mut().unwrap().media_ready = false;
+            state.sync_coordinator.lock().unwrap().retract_readiness();
+        }
+        let mut echo = envelope.clone();
+        echo.sender = runtime.lock().local_participant.id.clone();
+        echo.seq = 2;
+        AppRuntime::apply_peer_event(&runtime.inner, &echo, echo.event.clone());
+        assert!(
+            !runtime.lock().peers.sole_mut().unwrap().media_ready,
+            "delayed aggregate echo must not bless a retracted seat"
+        );
+        assert!(
+            !runtime
+                .lock()
+                .sync_coordinator
+                .lock()
+                .unwrap()
+                .guest_ready
+                .player_ready
         );
     }
 
@@ -15712,6 +15848,45 @@ mod tests {
         });
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m36_paused_stationary_buffer_updates_in_poll_loop() {
+        let runtime = AppRuntime::new_without_emitter();
+        let mut p = ScriptedPlayer::new(1200, 60000, Default::default(), Default::default());
+        p.snapshot.state = crate::media::player::PlayerState::Paused;
+        p.snapshot.buffered_ahead_ms = Some(180);
+        let p = Arc::new(std::sync::Mutex::new(p));
+        {
+            let mut s = runtime.lock();
+            s.player = Some(p.clone());
+        }
+        runtime.spawn_player_event_loop();
+        let wait = |expected| {
+            let app = runtime.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(4), async {
+                    loop {
+                        let s = app.snapshot();
+                        if s.player.position_ms == 1200
+                            && s.player.buffered_ahead_ms == Some(expected)
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        };
+        wait(180).await;
+        p.lock().unwrap().snapshot.buffered_ahead_ms = Some(6320);
+        wait(6320).await;
+        assert_eq!(runtime.snapshot().player.state, "PAUSED");
+        eprintln!("M36A stationary decoder: 1200ms, headroom 180 -> 6320ms; remains PAUSED");
+        if let Some(task) = runtime.lock().player_event_task.take() {
+            task.abort();
+        };
+    }
     /// AUD-01 regression — **drives the real player event loop.**
     ///
     /// A guest whose local playhead is running in step with the canonical

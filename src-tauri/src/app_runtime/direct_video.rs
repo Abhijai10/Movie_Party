@@ -19,6 +19,7 @@ pub(super) struct DirectRoom {
     label: Option<String>,
     ticket: u64,
     checking: bool,
+    pub(super) complete_local: bool,
 }
 
 impl DirectRoom {
@@ -29,11 +30,8 @@ impl DirectRoom {
             label: None,
             ticket: 0,
             checking: false,
+            complete_local: false,
         }
-    }
-
-    pub(super) fn checking(&self) -> bool {
-        self.checking
     }
 
     pub(super) fn vote(&self) -> Option<DirectIdentity> {
@@ -60,6 +58,7 @@ impl DirectRoom {
 pub(super) struct PreparedDirect {
     pub(super) identity: DirectIdentity,
     label: String,
+    complete_local: bool,
     player: Arc<Mutex<dyn LocalPlayer + Send + Sync>>,
 }
 
@@ -89,6 +88,7 @@ impl PreparedDirect {
             .as_mut()
             .expect("caller installs the direct room first");
         room.actual = Some(self.identity);
+        room.complete_local = self.complete_local;
         room.label = Some(self.label);
         room.checking = false;
         state.local_participant.media_ready = true;
@@ -140,6 +140,7 @@ async fn prepare(
             }
             Ok(PreparedDirect {
                 label: media.source_label().to_owned(),
+                complete_local: media.completely_cached(),
                 identity,
                 player: Arc::new(Mutex::new(player)),
             })
@@ -195,9 +196,23 @@ impl AppRuntime {
         url: String,
         destination: Destination,
     ) -> Result<AppSnapshot, String> {
-        let (room_gen, ticket, expected, position) = {
+        self.supply_direct_prepared(url, destination, prepare).await
+    }
+    async fn supply_direct_prepared<F, Fut>(
+        &self,
+        url: String,
+        destination: Destination,
+        prepare: F,
+    ) -> Result<AppSnapshot, String>
+    where
+        F: FnOnce(String, Destination, Option<(String, u64, u64)>) -> Fut,
+        Fut: std::future::Future<Output = Result<PreparedDirect, String>>,
+    {
+        let (room_gen, ticket, expected, position, intent, committed) = {
             let mut state = self.lock();
             if !Self::has_live_room(&state)
+                || state.pending_operation_id.is_some()
+                || state.commit_scheduled_for.is_some()
                 || matches!(
                     state.room_state,
                     RoomState::Playing | RoomState::Pausing | RoomState::Seeking
@@ -219,7 +234,14 @@ impl AppRuntime {
             let ticket = direct.ticket;
             let expected = direct.expected.clone();
             self.inner.emit(snapshot_from_state(&state));
-            (generation, ticket, expected, position)
+            (
+                generation,
+                ticket,
+                expected,
+                position,
+                PlaybackIntentScope::capture(&state),
+                state.last_committed_operation_id.clone(),
+            )
         };
         let prepared = prepare(
             url,
@@ -243,13 +265,18 @@ impl AppRuntime {
             {
                 return Err(DirectError::Superseded.to_string());
             }
+            let superseded = !intent.owns(&state)
+                || state.pending_operation_id.is_some()
+                || state.commit_scheduled_for.is_some()
+                || state.last_committed_operation_id != committed
+                || state.sync.position_ms != position;
             let playing = matches!(
                 state.room_state,
                 RoomState::Playing | RoomState::Pausing | RoomState::Seeking
             );
             let direct = state.direct_video.as_mut().expect("current direct room");
             direct.checking = false;
-            if playing {
+            if superseded || playing {
                 self.inner.emit(snapshot_from_state(&state));
                 return Err(DirectError::Superseded.to_string());
             }
@@ -359,6 +386,58 @@ mod tests {
         verify_direct_room(Origin::WEBM.to_vec()).await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m36_quic_current_roster_two_three_four() {
+        let f = FixtureDirectory::new();
+        let host = f.runtime("host");
+        host.set_party_uplink_bps(Some(200_000_000));
+        let file = f.0.join("local.mp4");
+        std::fs::write(&file, Origin::CLIP).unwrap();
+        let room = host
+            .create_local_party_at(Some(file.to_string_lossy().into_owned()), false, None)
+            .await
+            .unwrap();
+        let invite = room.room.invite_code.unwrap();
+        let mut guests = vec![];
+        for n in 1..=3 {
+            let g = f.runtime(&format!("g{n}"));
+            g.join_party(invite.clone()).await.unwrap();
+            let c = g.lock().client.clone().unwrap();
+            let b = {
+                let s = host.lock();
+                quic::ReadinessBallot {
+                    revision: c.reserve_ready_revision(),
+                    room: s.credentials.as_ref().unwrap().room_id.clone(),
+                    source: AppRuntime::ballot_source(&s).unwrap(),
+                    ready: true,
+                    adapter_ready: true,
+                    buffer_ms: Some(200),
+                    complete_tail: false,
+                    direct: None,
+                }
+            };
+            assert!(c.send_scoped_ready(&b).await.unwrap());
+            assert_eq!(AppRuntime::roster_evidence(&host.lock()).0.len(), 1);
+            let yes = quic::ReadinessBallot {
+                revision: c.reserve_ready_revision(),
+                buffer_ms: Some(6350),
+                ..b.clone()
+            };
+            assert!(c.send_scoped_ready(&yes).await.unwrap());
+            assert!(AppRuntime::roster_evidence(&host.lock()).0.is_empty());
+            assert_eq!(host.lock().peers.connected_count(), n);
+            eprintln!(
+                "M36A authenticated roster: host + {n}; slow=200ms ready=6350ms; canonical={}ms",
+                host.snapshot().sync.position_ms
+            );
+            guests.push(g);
+        }
+        for g in &guests {
+            g.leave_party();
+        }
+        host.leave_party();
+    }
+
     async fn verify_direct_room(input: Vec<u8>) {
         let _loopback_guard = crate::app_runtime::tests::loopback_env_lock().lock().await;
         let fixture = FixtureDirectory::new();
@@ -445,18 +524,105 @@ mod tests {
         let host_generation = host.snapshot().session_generation;
         let guest_generation = guest.snapshot().session_generation;
 
-        host.set_ready();
+        // The receipt of the first delivery may be lost. Send the same logical
+        // ballot on a fresh QUIC stream, then prove it cannot undo a later retreat.
+        let scope = {
+            let s = guest.lock();
+            AppRuntime::ballot_source(&s).unwrap()
+        };
+        let retry = quic::ReadinessBallot {
+            room: guest.lock().credentials.as_ref().unwrap().room_id.clone(),
+            source: scope.clone(),
+            revision: client.reserve_ready_revision(),
+            ready: true,
+            adapter_ready: true,
+            complete_tail: false,
+            buffer_ms: Some(200),
+            direct: Some(expected.clone()),
+        };
+        assert!(client.send_scoped_ready(&retry).await.unwrap()); // discard first receipt
+        assert!(client.send_scoped_ready(&retry).await.unwrap());
+        assert_eq!(
+            host.lock().peers.iter().next().unwrap().buffer_ahead_ms,
+            200
+        );
+        let withdrawn = quic::ReadinessBallot {
+            revision: client.reserve_ready_revision(),
+            ready: false,
+            ..retry.clone()
+        };
+        assert!(client.send_scoped_ready(&withdrawn).await.unwrap());
+        assert!(!client.send_scoped_ready(&retry).await.unwrap());
+        assert!(!host.lock().peers.iter().next().unwrap().media_ready);
         guest.set_ready();
+        guest.back_to_lobby();
+        check("ordered immediate retreat after Ready", || {
+            guest.snapshot().ready_vote == "retracted"
+                && !host.lock().peers.iter().next().unwrap().media_ready
+        })
+        .await;
+        host.set_ready();
+        // Drop the first *real accepted* QUIC receipt before the local vote is
+        // marked accepted; prove the production retry path obtains a new receipt.
+        let delivered_before = {
+            let mut s = guest.lock();
+            s.ready_delivery_test.0 = true;
+            s.ready_delivery_test.1
+        };
+        assert_eq!(guest.set_ready().ready_vote, "pending");
+        check("scoped guest receipt", || {
+            guest.snapshot().ready_vote == "accepted"
+        })
+        .await;
+        assert!(guest.lock().ready_delivery_test.1 >= delivered_before + 2);
+        eprintln!("M36A dropped first accepted readiness receipt; confirmed after a later transport attempt");
         check("sender's source vote at host", || {
             host.snapshot().participants.iter().all(|p| p.media_ready)
         })
         .await;
+        // A retraction during the host's real PREPARE must cancel an already armed deadline.
+        let cancelled = host.host_play();
+        assert!(
+            cancelled.sync.pending_operation.is_some(),
+            "{:?}",
+            cancelled.error
+        );
+        guest.back_to_lobby();
+        check("host drops the pending operation after retreat", || {
+            host.lock().pending_operation_id.is_none()
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(950)).await;
+        assert_ne!(host.snapshot().sync.room_state, "PLAYING");
+        assert_ne!(guest.snapshot().sync.room_state, "PLAYING");
+        host.set_ready();
+        guest.set_ready();
+        check("fresh intent receipt after retreat", || {
+            guest.snapshot().ready_vote == "accepted"
+                && host.snapshot().participants.iter().all(|p| p.media_ready)
+        })
+        .await;
         let play = host.host_play();
+        eprintln!("M36A direct: host/guest ready phases {}/{}; participants={} operation={:?} canonical={}ms/{:?}ms",
+            host.snapshot().ready_vote,guest.snapshot().ready_vote,host.snapshot().participants.len(),
+            play.sync.pending_operation,host.snapshot().sync.position_ms,guest.snapshot().player.position_ms);
         assert!(play.sync.pending_operation.is_some(), "{:?}", play.error);
         check("both clocks moving", || {
             host.snapshot().player.position_ms > 100 && guest.snapshot().player.position_ms > 100
         })
         .await;
+        let (play_id, play_count) = {
+            let s = host.lock();
+            (
+                s.last_committed_operation_id.clone().unwrap(),
+                s.playback_commit_seq,
+            )
+        };
+        client
+            .send_play_ready(play_id.clone(), true, 0, 0)
+            .await
+            .unwrap();
+        assert_eq!(host.lock().playback_commit_seq, play_count);
         host.send_chat_message("P1 ordinary concurrent chat".into())
             .await
             .unwrap();
@@ -488,6 +654,39 @@ mod tests {
                 && guest.snapshot().sync.room_state == "PAUSED"
         })
         .await;
+        let (pause_id, pause_count) = {
+            let s = host.lock();
+            (
+                s.last_committed_operation_id.clone().unwrap(),
+                s.playback_commit_seq,
+            )
+        };
+        client
+            .send_pause_ready(pause_id.clone(), true)
+            .await
+            .unwrap();
+        assert_eq!(host.lock().playback_commit_seq, pause_count);
+        // Place a deterministic barrier after an independent decoder completed actual
+        // preroll, before it can publish a decoder prepared against the old timeline.
+        let replacing = guest.clone();
+        let url = guest_origin.url("/redirect");
+        let dest = guest_origin.route();
+        let (prepared, ready) = tokio::sync::oneshot::channel();
+        let (finish, wait) = tokio::sync::oneshot::channel();
+        let swap = tokio::spawn(async move {
+            replacing
+                .supply_direct_prepared(url, dest, |u, d, r| async move {
+                    let candidate = prepare(u, d, r).await;
+                    let _ = prepared.send(());
+                    let _ = wait.await;
+                    candidate
+                })
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(8), ready)
+            .await
+            .unwrap()
+            .unwrap();
         host.host_seek(1_250, false);
         check("both native timelines seek", || {
             [host.snapshot(), guest.snapshot()].iter().all(|snapshot| {
@@ -497,6 +696,38 @@ mod tests {
         })
         .await;
 
+        let (seek_id, seek_count) = {
+            let s = host.lock();
+            (
+                s.last_committed_operation_id.clone().unwrap(),
+                s.playback_commit_seq,
+            )
+        };
+        client
+            .send_seek_ready(seek_id.clone(), true, 0)
+            .await
+            .unwrap();
+        assert_eq!(host.lock().playback_commit_seq, seek_count);
+        eprintln!(
+            "M36A replayed op IDs play={play_id} pause={pause_id} seek={seek_id}; no extra commit"
+        );
+        finish.send(()).unwrap();
+        assert_eq!(
+            swap.await.unwrap().unwrap_err(),
+            DirectError::Superseded.to_string()
+        );
+        assert_eq!(
+            guest.player_handle_for_test(),
+            guest_decoder,
+            "stale prepared decoder may not replace the viable one"
+        );
+        assert_eq!(guest.snapshot().session_generation, guest_generation);
+        assert!(guest
+            .snapshot()
+            .chat
+            .iter()
+            .any(|m| m.body == "P1 ordinary concurrent chat"));
+        eprintln!("M36A completed seek: host={}ms guest={}ms; held replacement discarded; viable decoder retained; OP={:?}",host.snapshot().player.position_ms,guest.snapshot().player.position_ms,host.lock().last_committed_operation_id);
         // Run the ordinary leave-time history hook on the real paused room.
         // Its reverse lookup must work for either identity version, without
         // persisting an origin URL.
@@ -512,6 +743,19 @@ mod tests {
 
         // Drop only the fixture guest's owned QUIC connection: the media
         // credential and decoder stay local and need no P2P re-download.
+        host.set_ready();
+        guest.set_ready();
+        check("both fresh votes before interrupted countdown", || {
+            guest.snapshot().ready_vote == "accepted"
+                && host.snapshot().participants.iter().all(|p| p.media_ready)
+        })
+        .await;
+        let interrupted = host.request_play_countdown();
+        assert!(
+            interrupted.sync.pending_operation.is_some(),
+            "{:?}",
+            interrupted.error
+        );
         client.close_room_transport();
         check("host observes fixture transport loss", || {
             !host.snapshot().network.connected
@@ -524,6 +768,13 @@ mod tests {
             || guest.snapshot().network.connected && host.snapshot().network.connected,
         )
         .await;
+        tokio::time::sleep(Duration::from_millis(3_150)).await;
+        assert_ne!(
+            host.snapshot().sync.room_state,
+            "PLAYING",
+            "last guest disconnected during countdown"
+        );
+        assert!(host.lock().pending_operation_id.is_none());
         let rejoined = guest.snapshot();
         assert_eq!(rejoined.session_generation, guest_generation);
         assert_eq!(host.snapshot().session_generation, host_generation);
@@ -541,7 +792,34 @@ mod tests {
             guest_decoder,
             "an expired retry does not discard a still-working decoder"
         );
+        let replacing = guest.clone();
+        let url = guest_origin.url("/redirect");
+        let dest = guest_origin.route();
+        let (prepared, ready) = tokio::sync::oneshot::channel();
+        let (finish, wait) = tokio::sync::oneshot::channel();
+        let swap = tokio::spawn(async move {
+            replacing
+                .supply_direct_prepared(url, dest, |u, d, r| async move {
+                    let candidate = prepare(u, d, r).await;
+                    let _ = prepared.send(());
+                    let _ = wait.await;
+                    candidate
+                })
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(8), ready)
+            .await
+            .unwrap()
+            .unwrap();
         guest.leave_party();
+        finish.send(()).unwrap();
+        assert_eq!(
+            swap.await.unwrap().unwrap_err(),
+            DirectError::Superseded.to_string()
+        );
+        assert!(guest.lock().player.is_none());
+        assert!(!AppRuntime::has_live_room(&guest.lock()));
+        assert_eq!(guest.snapshot().screen, "PARTY_ENDED");
         host.leave_party();
         let attempt = host
             .begin_owned_creation("0123456789abcdef0123456789abcde0")

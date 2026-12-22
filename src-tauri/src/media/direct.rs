@@ -732,6 +732,21 @@ impl DirectMedia {
         self.format
     }
 
+    /// The cache contains unique, validated, block-aligned ranges of this one immutable source.
+    /// This is evidence about real resident bytes, not an estimate of decoder headroom.
+    pub(crate) fn completely_cached(&self) -> bool {
+        if self.length == 0 || self.length > BLOCK * CACHE_BLOCKS as u64 {
+            return false;
+        }
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        (0..self.length.div_ceil(BLOCK)).all(|i| {
+            let offset = i * BLOCK;
+            let need = (self.length - offset).min(BLOCK);
+            cache
+                .iter()
+                .any(|(start, bytes)| *start == offset && bytes.len() as u64 == need)
+        })
+    }
     pub fn source_label(&self) -> &str {
         &self.source_label
     }

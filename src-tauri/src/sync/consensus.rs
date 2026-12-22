@@ -3,6 +3,7 @@ pub const V1_PARTICIPANT_COUNT: usize = 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParticipantReadiness {
     pub player_ready: bool,
+    pub adapter_confirmed: bool,
     pub buffer_ahead_ms: u64,
     pub stalled: bool,
 }
@@ -11,14 +12,27 @@ impl ParticipantReadiness {
     pub fn ready(buffer_ahead_ms: u64) -> Self {
         Self {
             player_ready: true,
+            adapter_confirmed: false,
             buffer_ahead_ms,
             stalled: false,
         }
     }
 
+    pub fn confirmed_adapter() -> Self {
+        Self {
+            adapter_confirmed: true,
+            ..Self::ready(0)
+        }
+    }
+    pub fn satisfies(self, minimum: u64) -> bool {
+        self.player_ready
+            && !self.stalled
+            && (self.adapter_confirmed || self.buffer_ahead_ms >= minimum)
+    }
     pub fn not_ready(_reason: &str) -> Self {
         Self {
             player_ready: false,
+            adapter_confirmed: false,
             buffer_ahead_ms: 0,
             stalled: false,
         }
@@ -30,11 +44,9 @@ pub fn all_participants_ready(
     guest: ParticipantReadiness,
     minimum_buffer_ms: u64,
 ) -> bool {
-    [host, guest].into_iter().all(|participant| {
-        participant.player_ready
-            && !participant.stalled
-            && participant.buffer_ahead_ms >= minimum_buffer_ms
-    })
+    [host, guest]
+        .into_iter()
+        .all(|participant| participant.satisfies(minimum_buffer_ms))
 }
 
 /// M13: the group readiness window. A member that has not reported ready within
@@ -72,11 +84,7 @@ pub fn group_readiness(
 ) -> GroupReadiness {
     let blocking: Vec<String> = members
         .iter()
-        .filter(|(_, readiness)| {
-            !readiness.player_ready
-                || readiness.stalled
-                || readiness.buffer_ahead_ms < minimum_buffer_ms
-        })
+        .filter(|(_, readiness)| !readiness.satisfies(minimum_buffer_ms))
         .map(|(name, _)| (*name).to_owned())
         .collect();
 

@@ -747,6 +747,7 @@ impl AppRuntime {
         state.playback.detach();
         state.media = None;
         state.local_readiness = crate::sync::consensus::ParticipantReadiness {
+            adapter_confirmed: false,
             player_ready: false,
             buffer_ahead_ms: 0,
             stalled: false,

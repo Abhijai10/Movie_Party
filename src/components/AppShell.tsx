@@ -1416,6 +1416,7 @@ function AppShellContent({
       <>
       <ReadyCheckView
         snapshot={snapshot}
+        onRetryReady={goReadyCheck}
         onRequestCountdown={() => {
           runSnapshotCommand(
             requestPlayCountdown,

@@ -168,3 +168,6 @@ copying provider authentication material into app storage, logs or peer traffic.
 
 See `docs/architecture/adr/` for the decisions taken to get here, including
 ADR-0006 (unified playback engine) and ADR-0005 (branch consolidation).
+
+## Readiness is scoped; the playback coordinator still owns time
+The player or provider adapter supplies media evidence. The authenticated connection sends the matching source and intent revision to the host; a current seat receives an acknowledgment, not authority over the clock. Group playback requires current eligible seats and receipts for the scheduled operation. Direct-link preparation rechecks its captured room, decoder attempt and playback operation before swapping the active decoder. See [synchronized playback correctness](M36A_PLAYBACK_CORRECTNESS.md).

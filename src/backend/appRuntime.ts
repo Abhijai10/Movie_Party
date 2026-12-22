@@ -228,6 +228,7 @@ export type PartyCapacity = {
 };
 
 export type AppSnapshot = {
+  readyVote?: string;
   /** Process-lifetime ordering stamp assigned while reading the authoritative runtime. */
   revision: number;
   /** Identifies a particular room lifecycle even when rejoining the same room. */

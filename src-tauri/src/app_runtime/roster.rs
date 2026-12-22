@@ -133,7 +133,7 @@ impl PeerRoster {
     }
 
     pub fn all_ready(&self, minimum_buffer_ms: u64) -> bool {
-        !self.members.is_empty() && self.blocking_members(minimum_buffer_ms).is_empty()
+        self.any_connected() && self.blocking_members(minimum_buffer_ms).is_empty()
     }
 
     /// Members currently stalling with too little buffered — the group's pause
@@ -222,6 +222,16 @@ mod tests {
         roster.get_mut("b").expect("bo").media_ready = true;
         roster.get_mut("b").expect("bo").buffer_ahead_ms = 5000;
         assert!(roster.all_ready(2000), "every connected member is ready");
+    }
+
+    #[test]
+    fn m36_no_connected_participant_means_no_consensus() {
+        let mut roster = PeerRoster::new();
+        roster.upsert(member("guest", "Ada", false, true, 9000));
+        assert!(
+            !roster.all_ready(5000),
+            "disconnected seats cannot make a group ready"
+        );
     }
 
     #[test]

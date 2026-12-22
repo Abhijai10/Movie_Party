@@ -202,6 +202,20 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// Public identity and a stable intent number; retries get new transport sequences.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadinessBallot {
+    pub revision: u64,
+    pub room: String,
+    pub source: String,
+    pub ready: bool,
+    pub buffer_ms: Option<u64>,
+    #[serde(default)]
+    pub complete_tail: bool,
+    pub adapter_ready: bool,
+    pub direct: Option<DirectIdentity>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload")]
 pub enum ClientRequest {
@@ -243,6 +257,11 @@ pub enum ClientRequest {
         sender: String,
         sent_mono_us: u64,
         bytes: u64,
+    },
+    ScopedReady {
+        seq: u64,
+        sender: String,
+        ballot: ReadinessBallot,
     },
     ReadyState {
         seq: u64,
@@ -413,6 +432,10 @@ pub enum ServerResponse {
         bytes: u64,
         elapsed_us: u128,
         goodput_bps: u64,
+    },
+    ScopedReadyAck {
+        revision: u64,
+        accepted: bool,
     },
     ReadyAck {
         ready: bool,
@@ -756,6 +779,12 @@ impl ServerEvent {
 
 #[derive(Debug, Clone)]
 pub enum QuicHostEvent {
+    ScopedReady {
+        sender: String,
+        seat: u64,
+        ballot: ReadinessBallot,
+        accepted: Arc<AtomicBool>,
+    },
     PeerAuthenticated {
         device_id: String,
         display_name: String,
@@ -846,6 +875,7 @@ pub struct PreparedRenditionMedia {
 pub type RenditionMediaHandle = std::sync::Arc<std::sync::Mutex<Option<PreparedRenditionMedia>>>;
 
 pub struct QuicServer {
+    require_scoped_ready: bool,
     manual_website: bool,
     direct_video: Option<DirectIdentity>,
     provider_room: Arc<Mutex<ProviderRoomAuthority>>,
@@ -901,6 +931,15 @@ pub struct MemberControl {
 }
 
 impl MemberControl {
+    pub(crate) fn owns_seat(&self, device: &str, seat: u64) -> bool {
+        self.peers
+            .seats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(device)
+            == Some(&seat)
+    }
+
     /// Remove a seated member. Frees the seat, refuses the device id for the
     /// life of the room, and closes the live connection with
     /// `MEMBER_REMOVED_CLOSE_CODE`. Returns whether the member was seated — a
@@ -959,6 +998,7 @@ impl QuicServer {
         let endpoint = Endpoint::server(server_config, bind_addr)?;
 
         Ok(Self {
+            require_scoped_ready: false,
             endpoint,
             certificate,
             credentials,
@@ -1033,6 +1073,10 @@ impl QuicServer {
 
     /// Share the host's Shared-Controls flag so request routing can grant or
     /// deny guest control requests at the transport boundary.
+    pub fn with_scoped_readiness(mut self) -> Self {
+        self.require_scoped_ready = true;
+        self
+    }
     pub fn with_provider_room(mut self, state: Arc<Mutex<ProviderRoomAuthority>>) -> Self {
         self.provider_room = state;
         self
@@ -1138,6 +1182,7 @@ impl QuicServer {
             let replay_guard = self.replay_guard.clone();
             let host_display_name = self.host_display_name.clone();
             let authorization = HostAuthorization {
+                require_scoped_ready: self.require_scoped_ready,
                 host_device_id: self.host_device_id.clone(),
                 invite_expires_at_ms: self.invite_expires_at_ms,
                 peers: self.peers.clone(),
@@ -1408,6 +1453,7 @@ impl Drop for AuthenticatedPeerGuard {
 /// drift apart as separate arguments threaded through the request handlers.
 #[derive(Debug, Clone)]
 struct HostAuthorization {
+    require_scoped_ready: bool,
     manual_website: bool,
     direct_video: Option<DirectIdentity>,
     provider_room: Arc<Mutex<ProviderRoomAuthority>>,
@@ -1431,6 +1477,7 @@ impl HostAuthorization {
     #[cfg(test)]
     fn for_tests(host_device_id: &str) -> Self {
         Self {
+            require_scoped_ready: false,
             host_device_id: host_device_id.to_owned(),
             recent_guest_chat: Default::default(),
             manual_website: false,
@@ -1793,6 +1840,29 @@ impl QuicClient {
         self.send_media_ready(ready, buffer_ahead_ms, None).await
     }
 
+    pub(crate) fn reserve_ready_revision(&self) -> u64 {
+        self.next_seq()
+    }
+    pub(crate) async fn send_scoped_ready(
+        &self,
+        ballot: &ReadinessBallot,
+    ) -> Result<bool, QuicError> {
+        match self
+            .send_control(ClientRequest::ScopedReady {
+                seq: self.next_seq(),
+                sender: self.identity.device_id.clone(),
+                ballot: ballot.clone(),
+            })
+            .await?
+        {
+            ServerResponse::ScopedReadyAck { revision, accepted }
+                if revision == ballot.revision =>
+            {
+                Ok(accepted)
+            }
+            _ => Err(QuicError::UnexpectedResponse),
+        }
+    }
     pub async fn send_media_ready(
         &self,
         ready: bool,
@@ -2483,6 +2553,13 @@ fn fire_peer_disconnected(
     event_callback: &Option<std::sync::Arc<dyn Fn(QuicHostEvent) + Send + Sync>>,
 ) {
     let session = lock_session(session);
+    if session
+        .authenticated_peer
+        .as_ref()
+        .is_some_and(|g| !g.is_current())
+    {
+        return;
+    }
     if let Some(device_id) = session.authenticated_device_id.clone() {
         if let Some(ref cb) = event_callback {
             cb(QuicHostEvent::PeerDisconnected { device_id });
@@ -2767,6 +2844,62 @@ async fn handle_request(
             }
             Err(code) => ServerResponse::AuthReject { code },
         },
+        ClientRequest::ScopedReady {
+            seq,
+            sender,
+            ballot,
+        } => match validate_authenticated_sequence(&session, &sender, seq) {
+            Err(code) => ServerResponse::AuthReject { code },
+            Ok(()) => {
+                let seat = lock_session(&session)
+                    .authenticated_peer
+                    .as_ref()
+                    .filter(|g| g.is_current())
+                    .map(|g| g.generation);
+                let provider_ready = {
+                    let room = authorization
+                        .provider_room
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    room.descriptor.selection.is_none() || room.guest_ready()
+                };
+                let valid = (!ballot.ready || provider_ready)
+                    && ballot.room == credentials.room_id
+                    && ballot.revision > 0
+                    && ballot.source.len() <= 1024
+                    && !authorization.manual_website
+                    && (!ballot.ready
+                        || authorization.direct_video.as_ref().is_none_or(|expected| {
+                            ballot
+                                .direct
+                                .as_ref()
+                                .is_some_and(|actual| expected.matches(actual))
+                        }));
+                let accepted = Arc::new(AtomicBool::new(false));
+                if valid {
+                    if let (Some(seat), Some(cb)) = (seat, event_callback.as_ref()) {
+                        cb(QuicHostEvent::ScopedReady {
+                            sender,
+                            seat,
+                            ballot: ballot.clone(),
+                            accepted: accepted.clone(),
+                        });
+                    }
+                }
+                let ok = accepted.load(Ordering::Acquire);
+                if ok {
+                    let mut con = lock_session(&session);
+                    if ballot.revision >= con.direct_video_ready_seq {
+                        con.direct_video_ready_seq = ballot.revision;
+                        con.direct_video_ready = ballot.ready;
+                    }
+                }
+                ServerResponse::ScopedReadyAck {
+                    revision: ballot.revision,
+                    accepted: ok,
+                }
+            }
+        },
         ClientRequest::ReadyState {
             seq,
             sender,
@@ -2775,31 +2908,30 @@ async fn handle_request(
             direct_video,
         } => match validate_authenticated_sequence(&session, &sender, seq) {
             Ok(()) => {
-                let mut direct_guard = None;
-                let (matches_direct, current) = if let Some(expected) = &authorization.direct_video
-                {
-                    let mut connection = lock_session(&session);
-                    let current = seq > connection.direct_video_ready_seq;
-                    if current {
-                        connection.direct_video_ready_seq = seq;
-                        connection.direct_video_ready = ready
-                            && direct_video
-                                .as_ref()
-                                .is_some_and(|actual| expected.matches(actual));
-                    }
-                    let matched = (current && connection.direct_video_ready, current);
-                    direct_guard = Some(connection);
-                    matched
-                } else {
-                    (true, true)
-                };
-                let ready = ready && !authorization.manual_website && matches_direct && {
-                    let room = authorization
-                        .provider_room
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    room.descriptor.selection.is_none() || room.guest_ready()
-                };
+                let mut connection = lock_session(&session);
+                let current = !authorization.require_scoped_ready
+                    && seq > connection.direct_video_ready_seq
+                    && connection
+                        .authenticated_peer
+                        .as_ref()
+                        .is_some_and(|g| g.is_current());
+                let matches_direct = authorization.direct_video.as_ref().is_none_or(|expected| {
+                    direct_video
+                        .as_ref()
+                        .is_some_and(|actual| expected.matches(actual))
+                });
+                if current {
+                    connection.direct_video_ready_seq = seq;
+                    connection.direct_video_ready = ready && matches_direct;
+                }
+                let ready =
+                    current && ready && !authorization.manual_website && matches_direct && {
+                        let room = authorization
+                            .provider_room
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        room.descriptor.selection.is_none() || room.guest_ready()
+                    };
                 // Readiness consensus ONLY: pressing Ready must never by-pass
                 // the distributed play protocol (PLAY_PREPARE → PLAY_READY →
                 // PLAY_COMMIT). The coordinator records guest readiness and —
@@ -2810,7 +2942,7 @@ async fn handle_request(
                     if let Ok(mut guard) = coord.lock() {
                         if ready {
                             guard.guest_ready(crate::sync::consensus::ParticipantReadiness::ready(
-                                5_000,
+                                buffer_ahead_ms,
                             ));
                         } else {
                             guard.guest_ready(
@@ -2832,7 +2964,7 @@ async fn handle_request(
                         coordinator_buffer_ahead_ms: buffer_ahead_ms,
                     });
                 }
-                drop(direct_guard);
+                drop(connection);
                 ServerResponse::ReadyAck { ready }
             }
             Err(code) => ServerResponse::AuthReject { code },
@@ -5053,6 +5185,52 @@ mod tests {
         server_task.abort();
     }
 
+    // Real QUIC streams, deliberate action ordering; no network scheduler luck.
+    #[tokio::test]
+    async fn m36_measured_vote_and_old_ready_after_retraction() {
+        use crate::sync::local::LocalSyncCoordinator;
+        let credentials = RoomCredentials::new_for_tests();
+        let coordinator = Arc::new(std::sync::Mutex::new(LocalSyncCoordinator::new()));
+        let server = QuicServer::bind(
+            loopback_bind_addr(),
+            credentials.clone(),
+            "Host".into(),
+            TEST_DEVICE_ID.into(),
+        )
+        .unwrap();
+        let addr = server.local_addr().unwrap();
+        let fingerprint = server.certificate_fingerprint();
+        let handle = tokio::spawn(server.run(Some(coordinator.clone())));
+        let (client, _) = QuicClient::connect(
+            addr,
+            fingerprint,
+            credentials,
+            test_identity(),
+            "Guest".into(),
+        )
+        .await
+        .unwrap();
+        let send = |seq, ready, ms| ClientRequest::ReadyState {
+            seq,
+            sender: client.identity.device_id.clone(),
+            ready,
+            buffer_ahead_ms: ms,
+            direct_video: None,
+        };
+        client.send_control(send(40, true, 200)).await.unwrap();
+        let observed = coordinator.lock().unwrap().guest_ready;
+        println!("requested=200ms host={}ms", observed.buffer_ahead_ms);
+        assert_eq!(observed.buffer_ahead_ms, 200, "threshold is not telemetry");
+        client.send_control(send(43, false, 0)).await.unwrap();
+        let stale = client.send_control(send(42, true, 9000)).await.unwrap();
+        assert!(
+            !coordinator.lock().unwrap().guest_ready.player_ready,
+            "late prior intent undid retreat: {stale:?}"
+        );
+        client.wait_idle().await;
+        handle.abort();
+    }
+
     /// §64 regression for the Windows `test_b` stall.
     ///
     /// The guest's `ReadyState` and `BufferStatus` are independent sends, each
@@ -5469,6 +5647,7 @@ mod tests {
         let decide = |expires_at_ms: Option<i64>| {
             let authorization = super::HostAuthorization {
                 host_device_id: TEST_DEVICE_ID.to_string(),
+                require_scoped_ready: false,
                 recent_guest_chat: Default::default(),
                 invite_expires_at_ms: expires_at_ms,
                 peers: super::AuthenticatedPeers::default(),

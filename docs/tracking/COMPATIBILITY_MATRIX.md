@@ -213,3 +213,6 @@ provider routes; earlier measurements remain historical.
 See [private engineering report](../M35B_PRIVATE_TEST_PACKAGES.md), installation guide and separate owner checklist.
 
 The [independent final acceptance](../M35_FINAL_RELEASE_ACCEPTANCE.md) distinguishes the actual browser fixture, standalone WebKit feasibility, native bundled runtime and physical platform/entitlement results. The private 0.9.10 package matrix above is not release certification.
+
+## Current synchronized-readiness protocol
+The supported positive path for this change is same-version host and guest. A current host requires the scoped readiness message; an older peer cannot certify readiness using an unscoped message. Do not interpret same-machine authenticated QUIC or bundled native MP4/WebM tests as mixed-version, real provider-account, Windows install, or physical-WAN acceptance. [Verification report](../M36A_PLAYBACK_CORRECTNESS.md).

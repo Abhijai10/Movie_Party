@@ -120,16 +120,14 @@ impl LocalSyncCoordinator {
         guest_ready: bool,
         coordinator_play_state: &str,
     ) {
-        self.host_ready = ParticipantReadiness::ready(if host_ready {
-            self.host_ready.buffer_ahead_ms
-        } else {
-            0
-        });
-        self.guest_ready = ParticipantReadiness::ready(if guest_ready {
-            self.guest_ready.buffer_ahead_ms
-        } else {
-            0
-        });
+        self.host_ready.player_ready = host_ready;
+        self.guest_ready.player_ready = guest_ready;
+        if !host_ready {
+            self.host_ready = ParticipantReadiness::not_ready("canonical");
+        }
+        if !guest_ready {
+            self.guest_ready = ParticipantReadiness::not_ready("canonical");
+        }
         let trimmed = coordinator_play_state.trim();
         let parsed = match trimmed {
             "LOBBY" => RoomState::Lobby,
@@ -205,7 +203,6 @@ impl LocalSyncCoordinator {
         self.guest_ready = ParticipantReadiness::not_ready("back-to-lobby");
         self.pending_scheduled = None;
         self.paused_by_strict_sync = false;
-        self.room_state = RoomState::Lobby;
         self.fire_coordinator_cb(RoomState::Lobby);
     }
 
