@@ -2,7 +2,7 @@ import { useState } from "react";
 import { ArrowRight } from "lucide-react";
 import { openOfficialProviderSite, type AppSnapshot } from "../backend/appRuntime";
 import { CinemaButton } from "../components/mp/CinemaButton";
-import { openManagedYoutubeFallback, setYoutubeDriver } from "./YoutubeRuntime";
+import { openManagedYoutubeFallback, setYoutubeDriver, youtubeScope } from "./YoutubeRuntime";
 import { youtubeError } from "./types";
 
 export function YoutubeSlot() {
@@ -32,6 +32,7 @@ export function YoutubePanel({
   )
     return null;
   const message = youtube.managedFallback ? null : youtubeError(youtube.error);
+  const scope = youtubeScope(snapshot);
   const room = snapshot.room.roomId;
   const preview = Boolean(youtube.previewVideoId);
   const canContinue = !preview && youtube.enabled && !message && snapshot.providerContent?.localState === "PLAYBACK_READY";
@@ -69,19 +70,20 @@ export function YoutubePanel({
         <CinemaButton
           disabled={busy}
           onClick={() => {
-            run(() => setYoutubeDriver().then(onSnapshot), "Could not restart the in-app player.");
+            if (!scope) return;
+            run(() => setYoutubeDriver(scope).then(onSnapshot), "Could not restart the in-app player.");
           }}
         >
           Use in-app YouTube player
         </CinemaButton>
       )}
-      {youtube.canOpenManagedFallback && room && selection && (
+      {youtube.canOpenManagedFallback && scope && room && selection && (
         <CinemaButton
           variant="neutral"
           disabled={busy}
           onClick={() => {
             run(
-              () => openManagedYoutubeFallback(room, selection).then(onSnapshot),
+              () => openManagedYoutubeFallback(scope).then(onSnapshot),
               "Managed Chromium could not open this video. Retry in Cinema or open YouTube separately.",
             );
           }}

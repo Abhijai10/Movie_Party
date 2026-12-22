@@ -350,3 +350,10 @@ requirement earns a status" says.
 |---|---|
 | No fabricated sparse range following data loss or shutdown | [Cache durability report](../M36B_CACHE_DURABILITY.md): original red/green, real child-process termination, per-chunk verification, repair via existing worker. |
 | Demand and group transfer progress, resource cleanup | Same report: three concurrent loopback guests, real native decoder/seek, repeated room teardown and explicit physical test limits. |
+
+## Media and communication lifecycle
+| Requirement | Local coverage / boundary |
+|---|---|
+| Same-video promotion, optional provider handoff, command deadlines/identity and bounded observations | [M36C report](../M36C_COMMUNICATION_LIFECYCLE.md), sections 1–2. Local React/Chromium, native adapter and official bridge fixture; actual third-party account playback not inferred. |
+| Exact call/peer ownership; truthful device lifecycle, Privacy and Ghost | Sections 3–4 and 6: scoped signaling, retained history, two real Chromium renderers with generated devices, room transitions and explicit reacquisition. |
+| Acknowledged chat and truthful reactions | Section 5: real authenticated loopback ACK/retry/deduplication, no authoritative offline reaction. |

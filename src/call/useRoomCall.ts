@@ -1,6 +1,6 @@
 import { optionalCallStatsInterval, usePerformancePreset } from "../app/performancePreset";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { setCameraEnabled, setMicrophoneEnabled, submitCallSignal, type AppSnapshot } from "../backend/appRuntime";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { authorizeCallCapture, observedCallConnection, setCameraEnabled, setMicrophoneEnabled, submitCallSignal, type AppSnapshot } from "../backend/appRuntime";
 import { callCapacityAdvice, callCapacityNote, partyCameraAllowed } from "./callCapacity";
 import { CALL_DEVICES_CHANGED_EVENT, readCallDevicePreferences, type CallDevicePreferences } from "./mediaDevices";
 import { startPeerMesh, type MeshSignal, type PeerCallView, type PeerMesh } from "./peerMesh";
@@ -26,6 +26,7 @@ export function useRoomCall(snapshot: AppSnapshot | null, apply: (value: AppSnap
   const owner = useRef<Lease | null>(null);
   const current = useRef({ scope, snapshot });
   const desired = useRef<Vote>(blank);
+  const published = useRef({audio:false,video:false});
   const pending = useRef(new Map<Kind, object>());
   const privacyEntry = useRef<object | null>(null);
   const cursor = useRef<{ scope: string; tail?: AppSnapshot["callSignals"][number]; processed: number }>({
@@ -36,6 +37,30 @@ export function useRoomCall(snapshot: AppSnapshot | null, apply: (value: AppSnap
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [notice, setNotice] = useState("");
   const [live, setLive] = useState(false);
+  const [capture, setCapture] = useState({scope:"", audio:false, video:false});
+  const [requestStatus, setRequestStatus] = useState({audio:false,video:false});
+  const measure = useCallback((active: Lease) => {
+    if (owner.current !== active || !active.mesh || active.controller.signal.aborted) return;
+    const tracks = active.mesh.localStream.getTracks();
+    const activeKind = (kind: Kind) => tracks.some(t => t.kind === kind && t.readyState === "live" && t.enabled);
+    const audio = activeKind("audio"), video = activeKind("video");
+    const snap=current.current.snapshot;
+    if(snap) for(const kind of ["audio","video"] as const) {
+      const measured=kind==="audio"?audio:video;
+      const wanted=desired.current.scope===active.scope && desired.current[kind==="audio"?"microphone":"camera"];
+      const enabled=measured && wanted;
+      if(published.current[kind]===enabled)continue;
+      published.current[kind]=enabled;
+      void cameraControl(kind)(enabled,snap.sessionGeneration,snap.call.captureRevision??0).then(next=>{
+        if(owner.current===active && current.current.scope===active.scope && published.current[kind]===enabled)apply(next);
+      }).catch(()=>{
+        if(owner.current!==active || current.current.scope!==active.scope)return;
+        published.current[kind]=false;
+        if(enabled){const next={...desired.current,scope:active.scope,[kind==="audio"?"microphone":"camera"]:false};desired.current=next;showVote(next);setNotice("Could not confirm the device. It was turned off.");}
+      });
+    }
+    setCapture(old => old.scope === active.scope && old.audio === audio && old.video === video ? old : {scope:active.scope,audio,video});
+  }, [apply]);
   const [retry, setRetry] = useState(0);
   const failedScope = useRef("");
   const self = snapshot?.participants[0]?.id;
@@ -51,7 +76,7 @@ export function useRoomCall(snapshot: AppSnapshot | null, apply: (value: AppSnap
   const mic = vote.scope === scope && !!scope && vote.microphone;
   const camera = vote.scope === scope && !!scope && vote.camera;
   const effectiveCamera = partyCameraAllowed({
-    localCameraEnabled: camera && !!snapshot?.call.camera.enabled,
+    localCameraEnabled: camera,
     capacityKnown: capacity != null, advice,
   });
   const tier = snapshot?.call.camera;
@@ -70,6 +95,9 @@ export function useRoomCall(snapshot: AppSnapshot | null, apply: (value: AppSnap
     setLive(false);
     setPeers(idle);
     setLocalStream(null);
+    setCapture({scope:"",audio:false,video:false});
+    setRequestStatus({audio:false,video:false});
+    published.current={audio:false,video:false};
   }
 
   function stopCapture() {
@@ -112,9 +140,13 @@ export function useRoomCall(snapshot: AppSnapshot | null, apply: (value: AppSnap
     owner.current = active;
     const isCurrent = () => !privacyEntry.current && owner.current === active && current.current.scope === scope;
     let timer: number | undefined;
+    let lastConnected: boolean | null = null;
     function captureEnded(kind: Kind) {
       if (!isCurrent()) return;
       pending.current.delete(kind);
+      setRequestStatus(old=>({...old,[kind]:false}));
+      measure(active);
+      setNotice("The device is off. Check its connection and permissions, then turn it on again.");
       publishVote({ ...desired.current, scope, [kind === "audio" ? "microphone" : "camera"]: false });
       void cameraControl(kind)(false, generation, captureRevision).then((next) => {
         if (isCurrent()) apply(next);
@@ -123,17 +155,21 @@ export function useRoomCall(snapshot: AppSnapshot | null, apply: (value: AppSnap
     void startPeerMesh({
       selfId: self, role: value.room.role === "HOST" ? "HOST" : "GUEST",
       mode: value.call.mode, microphoneEnabled: false, cameraEnabled: false, explicitDevices: true,
+      roomIdentity: value.room.roomId ?? undefined,
       preferences: readCallDevicePreferences(window.localStorage), signal: controller.signal,
       onDeviceEnded: captureEnded,
       onSignal(deviceId, signal) {
         if (!isCurrent()) return;
-        void submitCallSignal(signal, deviceId, generation).then((next) => {
+        void submitCallSignal(signal, deviceId, generation, captureRevision).then((next) => {
           if (isCurrent()) apply(next);
         }).catch(() => undefined);
       },
       onPeersChange() {
         if (isCurrent() && active.mesh) {
+          measure(active);
           const view = active.mesh.peers();
+          const connected=view.some(p=>p.state==="connected");
+          if(connected!==lastConnected) {lastConnected=connected;void observedCallConnection(connected,generation,captureRevision).then(next=>{if(isCurrent() && lastConnected===connected) apply(next);}).catch(()=>undefined);}
           setPeers(view);
           setLocalStream(active.mesh.localStream);
           if (view.some((p) => p.state === "failed"))
@@ -142,12 +178,14 @@ export function useRoomCall(snapshot: AppSnapshot | null, apply: (value: AppSnap
       },
       onLocalCaptureChange(result) {
         if (!isCurrent()) return;
+        measure(active);
         if (result.mediaErrorCode) setNotice("Camera or microphone access is off. Check system permissions and turn it on again.");
         else if (result.deviceFallback) setNotice("Device disconnected. Using the system default.");
       },
     }).then((mesh) => {
       if (!isCurrent()) { mesh.close(); return; }
       active.mesh = mesh;
+      measure(active);
       failedScope.current = "";
       setLocalStream(mesh.localStream);
       setLive(true);
@@ -165,7 +203,7 @@ export function useRoomCall(snapshot: AppSnapshot | null, apply: (value: AppSnap
       active.mesh?.close();
       if (owner.current === active) owner.current = null;
     };
-  }, [scope, self, retry, apply]);
+  }, [scope, self, retry, apply, measure]);
 
   useEffect(() => {
     if (!live || !owner.current?.mesh) return;
@@ -178,13 +216,16 @@ export function useRoomCall(snapshot: AppSnapshot | null, apply: (value: AppSnap
   useEffect(() => {
     if (!snapshot) return;
     const signals = snapshot.callSignals;
-    const identity = `${String(snapshot.sessionGeneration)}:${snapshot.room.roomId ?? ""}`;
+    const identity = `${String(snapshot.sessionGeneration)}:${snapshot.room.roomId ?? ""}:${String(snapshot.call.captureRevision ?? 0)}`;
     const before = cursor.current;
     const same = (signal: AppSnapshot["callSignals"][number]) => before.tail &&
       signal.createdHostTimeUs === before.tail.createdHostTimeUs && signal.data === before.tail.data &&
       signal.fromDeviceId === before.tail.fromDeviceId;
     const priorTail = signals[before.processed - 1];
-    const start = before.scope === identity && before.processed > 0
+    const sequence = before.scope === identity ? before.tail?.sequence : undefined;
+    const start = sequence !== undefined
+      ? signals.findIndex(signal => (signal.sequence ?? 0) > sequence)
+      : before.scope === identity && before.processed > 0
       ? (priorTail && same(priorTail)
         ? before.processed : signals.findIndex(same) + 1) : 0;
     const mesh = owner.current?.mesh;
@@ -193,8 +234,9 @@ export function useRoomCall(snapshot: AppSnapshot | null, apply: (value: AppSnap
     if (!mesh && scope) return;
     cursor.current = { scope: identity, processed: signals.length, tail: signals.at(-1) };
     if (!mesh) return;
+    if (sequence !== undefined && (signals[0]?.sequence ?? 0) > sequence + 1) mesh.resyncBindings();
     const seated = new Set(members.map((member) => member.id));
-    for (const signal of signals.slice(start)) {
+    for (const signal of start < 0 ? [] : signals.slice(start)) {
       const kind = signal.signalType;
       if (!signal.fromDeviceId || !seated.has(signal.fromDeviceId) ||
           (signal.toDeviceId && signal.toDeviceId !== self) ||
@@ -206,8 +248,8 @@ export function useRoomCall(snapshot: AppSnapshot | null, apply: (value: AppSnap
   }, [snapshot?.callSignals, scope, live, membership, self]);
 
   useEffect(() => {
-    owner.current?.mesh?.setLocalTracksEnabled(effectiveCamera, mic && !!snapshot?.call.microphone.enabled);
-  }, [scope, effectiveCamera, mic, snapshot?.call.microphone.enabled, live]);
+    owner.current?.mesh?.setLocalTracksEnabled(effectiveCamera, mic);
+  }, [scope, effectiveCamera, mic, live]);
 
   useEffect(() => {
     if (tier) void owner.current?.mesh?.applyCameraTier(tier);
@@ -238,36 +280,51 @@ export function useRoomCall(snapshot: AppSnapshot | null, apply: (value: AppSnap
   }, [live, statsIntervalMs]);
 
   function toggle(kind: Kind) {
-    if (!scope || !snapshot || privacyEntry.current || pending.current.has(kind) || current.current.scope !== scope) return;
+    if (!scope || !snapshot || privacyEntry.current || current.current.scope !== scope) return;
+    if(pending.current.has(kind)){
+      // Withdrawal before native authorization returns cannot start a late track.
+      pending.current.delete(kind);
+      setRequestStatus(old=>({...old,[kind]:false}));
+      return;
+    }
     const field = kind === "audio" ? "microphone" : "camera";
     const enabled = !desired.current[field];
     if (enabled && kind === "video" && snapshot.call.mode !== "VIDEO_VOICE") return;
     if (!owner.current) setRetry((n) => n + 1);
     const request = {};
     pending.current.set(kind, request);
+    setRequestStatus(old=>({...old,[kind]:enabled}));
     if (!enabled) {
       publishVote({ ...desired.current, scope, [field]: false });
       owner.current?.mesh?.setLocalTracksEnabled(kind === "video" ? false : effectiveCamera, kind === "audio" ? false : mic);
     }
-    void cameraControl(kind)(enabled, snapshot.sessionGeneration, snapshot.call.captureRevision ?? 0).then((next) => {
+    const generation=snapshot.sessionGeneration, revision=snapshot.call.captureRevision??0;
+    // Authorization grants an acquisition attempt, not a live-device indication.
+    // Only actual live tracks above publish the native active flag.
+    const permission=enabled?authorizeCallCapture(kind,generation,revision):cameraControl(kind)(false,generation,revision);
+    void permission.then((next) => {
       if (pending.current.get(kind) !== request || current.current.scope !== scope) return;
       // A newer unrelated room event can outrun this receipt. Apply only ordered
       // snapshots; settle this exact device intent independently of that event.
       apply(next);
-      const accepted = kind === "audio" ? next.call.microphone.enabled : next.call.camera.enabled;
+      const accepted = !next.privacyMode && (kind === "audio" ? next.call.mode!=="OFF" : next.call.mode==="VIDEO_VOICE");
       publishVote({ ...desired.current, scope, [field]: enabled && accepted });
     }).catch(() => {
       if (pending.current.get(kind) === request) setNotice("The device did not change. Please try again.");
     }).finally(() => {
-      if (pending.current.get(kind) === request) pending.current.delete(kind);
+      if (pending.current.get(kind) === request) {pending.current.delete(kind);setRequestStatus(old=>({...old,[kind]:false}));}
     });
   }
 
   return { peers: scope && live ? peers : idle, localStream: scope && live ? localStream : null,
-    notice, available: !!scope, camera, mic, toggle, suspend,
+    notice, available: !!scope,
+    camera: !!scope && capture.scope===scope && capture.video, mic: !!scope && capture.scope===scope && capture.audio,
+    pendingCamera: !!scope && (requestStatus.video || (effectiveCamera && !capture.video)),
+    pendingMic: !!scope && (requestStatus.audio || (mic && !capture.audio)),
+    toggle,suspend,
     capacityNote: capacity == null ? null : callCapacityNote(advice, capacity.measured) };
 }
 
 export type RoomCall = ReturnType<typeof useRoomCall>;
 export const idleRoomCall: RoomCall = { peers: idle, localStream: null, notice: "", available: false,
-  camera: false, mic: false, toggle: () => undefined, suspend: () => () => undefined, capacityNote: null };
+  camera: false, mic: false, pendingCamera:false, pendingMic:false, toggle: () => undefined, suspend: () => () => undefined, capacityNote: null };

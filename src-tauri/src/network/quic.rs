@@ -1170,6 +1170,7 @@ impl QuicServer {
         coordinator_handle: Option<Arc<Mutex<crate::sync::local::LocalSyncCoordinator>>>,
     ) -> Result<(), QuicError> {
         let recent_guest_chat = Arc::new(Mutex::new(crate::chat::RecentRoomChat::default()));
+        let recent_reactions = Arc::new(Mutex::new((crate::chat::RecentRoomChat::default(),crate::chat::ReactionRateLimiter::default())));
         while let Some(incoming) = self.endpoint.accept().await {
             // MP-19: bound the number of connection tasks. A tailnet peer can
             // open many connections; without a cap the accept loop grows the
@@ -1194,6 +1195,7 @@ impl QuicServer {
                 direct_video: self.direct_video.clone(),
                 provider_room: self.provider_room.clone(),
                 recent_guest_chat: recent_guest_chat.clone(),
+                recent_reactions: recent_reactions.clone(),
             };
             let event_callback = self.event_callback.clone();
             let local_media = self.local_media.clone();
@@ -1461,6 +1463,7 @@ struct HostAuthorization {
     direct_video: Option<DirectIdentity>,
     provider_room: Arc<Mutex<ProviderRoomAuthority>>,
     recent_guest_chat: Arc<Mutex<crate::chat::RecentRoomChat>>,
+    recent_reactions: Arc<Mutex<(crate::chat::RecentRoomChat,crate::chat::ReactionRateLimiter)>>,
     /// The host's own device id. A guest may never claim it: host-authored
     /// events are recognised by sender, so impersonating the host would let a
     /// guest speak with the host's authority (MP-15).
@@ -1483,6 +1486,7 @@ impl HostAuthorization {
             require_scoped_ready: false,
             host_device_id: host_device_id.to_owned(),
             recent_guest_chat: Default::default(),
+            recent_reactions: Default::default(),
             manual_website: false,
             direct_video: None,
             invite_expires_at_ms: None,
@@ -3302,18 +3306,21 @@ async fn handle_request(
                         code: error.to_string(),
                     }
                 } else {
-                    broadcast_guest_event(
-                        &event_tx,
-                        seq,
-                        &sender,
-                        &credentials.room_id,
-                        ServerEvent::Reaction {
-                            reaction_id: reaction_id.clone(),
-                            sender: guest_display_name(&session),
-                            reaction: reaction.clone(),
-                        },
-                    );
-                    ServerResponse::ReactionAccepted { reaction_id }
+                    use crate::chat::ChatAdmittance;
+                    let mut admission=authorization.recent_reactions.lock().unwrap_or_else(|p|p.into_inner());
+                    match admission.0.classify(&reaction_id,&sender,&reaction){
+                       ChatAdmittance::Conflict=>ServerResponse::ReactionRejected{reaction_id,code:"MP-CHAT-008".into()},
+                       ChatAdmittance::Duplicate=>ServerResponse::ReactionAccepted{reaction_id},
+                       ChatAdmittance::New => {
+                         if let Err(error)=admission.1.accept(&sender,monotonic_us()) {
+                           ServerResponse::ReactionRejected{reaction_id,code:error.to_string()}
+                         } else if try_broadcast_guest_event(&event_tx,seq,&sender,&credentials.room_id,ServerEvent::Reaction{
+                           reaction_id:reaction_id.clone(),sender:guest_display_name(&session),reaction:reaction.clone()}) {
+                           admission.0.remember(reaction_id.clone(),sender,reaction);
+                           ServerResponse::ReactionAccepted{reaction_id}
+                         } else {ServerResponse::ReactionRejected{reaction_id,code:"MP-CHAT-010".into()} }
+                       }
+                    }
                 }
             }
             Err(code) => ServerResponse::AuthReject { code },
@@ -5703,6 +5710,7 @@ mod tests {
                 host_device_id: TEST_DEVICE_ID.to_string(),
                 require_scoped_ready: false,
                 recent_guest_chat: Default::default(),
+                recent_reactions: Default::default(),
                 invite_expires_at_ms: expires_at_ms,
                 peers: super::AuthenticatedPeers::default(),
                 live: std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
@@ -6338,6 +6346,21 @@ mod tests {
             matches!(new_event.event, ServerEvent::ChatMessage { message_id, .. } if message_id == new_id.to_string())
         );
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn m36c_same_reaction_retry_gets_one_host_event_and_exact_receipt() {
+        let room=RoomCredentials::new_for_tests();let (tx,mut rx)=tokio::sync::broadcast::channel(32);
+        let server=bind_test_server(&room).with_event_broadcast(std::sync::Arc::new(tx));
+        let addr=server.local_addr().unwrap();let pin=server.certificate_fingerprint();
+        let task=tokio::spawn(server.run(None));let (client,_)=QuicClient::connect(addr,pin,room,test_identity(),"Movie guest".into()).await.unwrap();
+        while rx.try_recv().is_ok(){}
+        let id=uuid::Uuid::now_v7();
+        for _ in 0..2 {assert!(matches!(client.send_reaction(id,"🔥".into()).await.unwrap(),ServerResponse::ReactionAccepted{reaction_id} if reaction_id==id.to_string()));}
+        assert!(matches!(client.send_reaction(id,"😂".into()).await.unwrap(),ServerResponse::ReactionRejected{code,reaction_id} if code=="MP-CHAT-008" && reaction_id==id.to_string()));
+        let first=tokio::time::timeout(std::time::Duration::from_secs(3),rx.recv()).await.unwrap().unwrap();
+        assert!(matches!(first.event,ServerEvent::Reaction{reaction_id,..} if reaction_id==id.to_string()));
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(150),rx.recv()).await.is_err());task.abort();
     }
 
     // ── MP-14: received chat/reaction validation at the host boundary ────

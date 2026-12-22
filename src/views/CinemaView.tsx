@@ -423,11 +423,9 @@ export function CinemaView({
       (next) => {
         onSnapshot(next);
       },
-      () => {
-        // The backend drops a reaction over the rate limit; that rejection is
-        // still the "limit reached" signal (the old `if (next)` branch never
-        // fired, because a failed command resolved to null only on IPC failure).
-        setReactionWarning("Reaction limit reached");
+      (error: unknown) => {
+        const detail = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+        setReactionWarning(/rate|limit|too many/i.test(detail) ? "Reaction limit reached" : "Reaction not confirmed. Check your connection and try again.");
       },
     );
   };
@@ -466,6 +464,7 @@ export function CinemaView({
       onSeekRelative={seek}
       onTogglePlayback={togglePlayback}
       microphoneEnabled={localMicrophoneEnabled}
+      microphonePending={call.pendingMic} cameraPending={call.pendingCamera}
       onToggleMicrophone={() => { call.toggle("audio"); }}
       cameraEnabled={localCameraEnabled}
       onToggleCamera={() => { call.toggle("video"); }}

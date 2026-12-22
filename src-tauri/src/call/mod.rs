@@ -88,6 +88,7 @@ struct PeerSignalState {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CallSignalLedger {
     peers: std::collections::HashMap<String, PeerSignalState>,
+    bindings: std::collections::HashMap<String,(String,String)>,
 }
 
 impl Default for CallState {
@@ -216,13 +217,55 @@ fn upgrade(tier: CameraTier) -> CameraTier {
 impl CallSignalLedger {
     pub fn reset(&mut self) {
         self.peers.clear();
+        self.bindings.clear();
     }
 
     /// Drop one pair's state — a member removed or disconnected must not leave
     /// a half-open exchange that blocks that id's next session.
     pub fn reset_peer(&mut self, peer_key: &str) {
         self.peers.remove(peer_key);
+        self.bindings.remove(peer_key);
     }
+}
+
+/// Scoped peers validate the wire shape here, but only the live browser connection
+/// can accept SDP/ICE for its current recipient. Signaling alone never proves capture
+/// or connectivity. Legacy peers retain the existing SDP ledger.
+pub fn scoped_signal(ledger: &mut CallSignalLedger, peer: &str, room: &str, outgoing: bool, signal: &CallSignal) -> Result<bool,String> {
+    let json=serde_json::from_str::<serde_json::Value>(&signal.data).ok();
+    let Some(h)=json.as_ref().and_then(|v|v.get("__pair")) else {
+        return if ledger.bindings.contains_key(peer) {Err("MP-CALL-009 stale unbound signal".into())} else {Ok(false)};
+    };
+    let token=|s:Option<&str>|s.is_some_and(|x|!x.is_empty() && x.len()<=160);
+    let src=h.get("source").and_then(|x|x.as_str());
+    let dst=h.get("recipient").and_then(|x|x.as_str());
+    let phase=h.get("phase").and_then(|x|x.as_str()).unwrap_or("");
+    let bad=|| "MP-CALL-009 stale call binding".to_owned();
+    if signal.data.len()>65536 || room.is_empty() || h.get("room").and_then(|x|x.as_str())!=Some(room) || !token(src) {return Err(bad());}
+    if phase=="hello" {
+        if signal.signal_type!=CallSignalType::Renegotiate || dst.is_some() {return Err(bad());}
+        if outgoing {let local=src.unwrap();if ledger.bindings.get(peer).is_none_or(|x|x.0!=local) {
+            ledger.reset_peer(peer);ledger.bindings.insert(peer.to_owned(),(local.to_owned(),String::new()));
+        }}
+        return Ok(true);
+    }
+    if !token(dst) {return Err(bad());}
+    let (local,remote)=ledger.bindings.get_mut(peer).ok_or_else(bad)?;
+    if Some(local.as_str())!=if outgoing {src} else {dst} {return Err(bad());}
+    if matches!(phase,"probe"|"echo") {
+        if signal.signal_type!=CallSignalType::Renegotiate || !token(h.get("nonce").and_then(|x|x.as_str())) || signal.data.len()>2048 {return Err(bad());}
+        return Ok(true);
+    }
+    if phase!="data" {return Err(bad());}
+    if outgoing {*remote=dst.unwrap().to_owned();} else if !remote.is_empty() && Some(remote.as_str())!=src {return Err(bad());}
+    match signal.signal_type {
+        CallSignalType::Offer => validate_session_description(&signal.data,"offer")?,
+        CallSignalType::Answer => validate_session_description(&signal.data,"answer")?,
+        CallSignalType::Ice => {let candidate=validate_ice_candidate(&signal.data)?;if candidate.is_empty() || candidate.len()>16384 {return Err(bad());}}
+        CallSignalType::Renegotiate if signal.data.len()>2048 => return Err(bad()),
+        CallSignalType::Renegotiate => {}
+    }
+    Ok(true)
 }
 
 /// Validate a signal against the two-person (unaddressed) exchange. Kept for
@@ -296,6 +339,11 @@ pub fn validate_signal_for_peer(
             if data.len() > 2_048 {
                 return Err("MP-CALL-001 invalid call signal".to_string());
             }
+            // Pair discovery only confirms current endpoints; an unaddressed hello must
+            // not clear an in-flight SDP exchange. Actual renegotiation still follows.
+            if serde_json::from_str::<serde_json::Value>(data).ok().and_then(|v|
+                v.pointer("/__pair/phase").and_then(|p| p.as_str()).map(str::to_owned)
+            ).is_some_and(|p| matches!(p.as_str(),"hello"|"probe"|"echo")) { return Ok(()); }
             if ledger.offer_pending && !ledger.answer_seen {
                 ledger.offer_pending = false;
                 ledger.ice_candidates.clear();
@@ -556,6 +604,24 @@ mod tests {
             validate_signal_for_peer(&offer_signal(), &mut ledger, "device-b").is_err(),
             "the remaining pair's pending offer is untouched"
         );
+    }
+
+    #[test]
+    fn m36c_native_signals_from_retired_physical_pair_never_mutate_current_ledger(){
+        let mut ledger=CallSignalLedger::default();
+        let message=|phase:&str,from:&str,to:Option<&str>,typ|{let mut pair=serde_json::json!({"room":"scope","source":from,"phase":phase});
+            if let Some(target)=to {pair["recipient"]=target.into();}
+            CallSignal{signal_type:typ,data:serde_json::json!({"type":"offer","sdp":"v=0","__pair":pair}).to_string()}};
+        let room="scope";let peer="guest";
+        scoped_signal(&mut ledger,peer,room,true,&message("hello","first",None,CallSignalType::Renegotiate)).unwrap();
+        scoped_signal(&mut ledger,peer,room,true,&message("hello","second",None,CallSignalType::Renegotiate)).unwrap();
+        for kind in [CallSignalType::Offer,CallSignalType::Answer,CallSignalType::Ice,CallSignalType::Renegotiate] {
+            assert!(scoped_signal(&mut ledger,peer,room,false,&message("data","guest",Some("first"),kind)).is_err());
+        }
+        assert!(scoped_signal(&mut ledger,peer,"different-room",false,&message("data","guest",Some("second"),CallSignalType::Offer)).is_err());
+        assert!(scoped_signal(&mut ledger,peer,room,false,&message("data","guest",Some("second"),CallSignalType::Renegotiate)).unwrap());
+        ledger.reset_peer(peer);
+        assert!(scoped_signal(&mut ledger,peer,room,false,&message("data","guest",Some("second"),CallSignalType::Renegotiate)).is_err());
     }
 
     // ── Renegotiate marker semantics (§52) ─────────────────────

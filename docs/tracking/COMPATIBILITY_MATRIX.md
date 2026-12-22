@@ -219,3 +219,6 @@ The supported positive path for this change is same-version host and guest. A cu
 
 ## Guest cache format and transfer
 The v2 disk layout is local to each machine; the wire chunk format is unchanged. Verified local macOS loopback and native decoder evidence is recorded [here](../M36B_CACHE_DURABILITY.md). A complete old cache can migrate once by full-content verification; an old partial cache retains whole chunks inside independently verified fingerprint edges and refills all other unproven chunks. Physical media failure, multi-device WAN behavior and the Windows filesystem are not implied by this gate.
+
+## Room communications verification
+Same-version desktop endpoints have scoped signal envelopes and host reaction receipts. A bound modern peer rejects unbound stale signaling; old peers are not certified for mixed-version calls or confirmed reactions. Chromium local generated-device endpoints exercised two-way media, Privacy/rejoin and Ghost. A local iframe tested ownership/fallback; no real provider account, OS sleep, Safari, Windows or physical camera/microphone compatibility is claimed. [Detailed evidence](../M36C_COMMUNICATION_LIFECYCLE.md).

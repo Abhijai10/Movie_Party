@@ -1,10 +1,26 @@
+import { observationPump } from "./observationPump";
 import { messageDue, sameSlotBox, unobscured, type SlotBox } from "./visibility";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { AppSnapshot } from "../backend/appRuntime";
 import { acceptsMessage, contextKey, type Attachment, type PlayerEvent, type SelectionContext } from "./types";
 
-let disposeCurrent: { key: string; dispose: () => void } | null = null;
+export type YoutubeScope = { roomId: string; generation: number; videoId: string;
+  selection: SelectionContext | null; expectedLease: string | null };
+export function youtubeScope(snapshot: AppSnapshot | null): YoutubeScope | null {
+  const roomId = snapshot?.room.roomId;
+  if (!snapshot || !roomId || !snapshot.youtube) return null;
+  const selected = snapshot.providerContent?.selection;
+  const preview = snapshot.youtube.previewVideoId;
+  if (!preview && selected?.provider !== "youtube") return null;
+  const selection = !preview && selected ? { state_epoch: selected.state_epoch,
+    host_sequence: selected.host_sequence, content_revision: selected.content_revision } : null;
+  const videoId = preview ?? selected?.content_id;
+  if (!videoId) return null;
+  return { roomId, generation: snapshot.sessionGeneration, videoId,
+    selection, expectedLease: snapshot.youtube.lease };
+}
+let disposeCurrent: { key: string; logical: () => string | null; pause: () => void; restore: () => void; dispose: () => void } | null = null;
 /** Removing the owned iframe stops its media before the chosen browser opens. */
 export function stopYoutubeFrame() {
   disposeCurrent?.dispose();
@@ -23,23 +39,44 @@ function handoffYoutube(key: string, run: () => Promise<AppSnapshot>): Promise<A
     .catch(() => undefined);
   return promise;
 }
-export function setYoutubeDriver(): Promise<AppSnapshot> {
-  return handoffYoutube("embed", () => {
-    stopYoutubeFrame();
-    return invoke<AppSnapshot>("youtube_driver");
+export function setYoutubeDriver(scope: YoutubeScope): Promise<AppSnapshot> {
+  return handoffYoutube("embed:" + JSON.stringify(scope), () => invoke<AppSnapshot>("youtube_driver", { scope }));
+}
+/** Only the user's explicit control can request this handoff. Keep the current lease on rejection. */
+export function openManagedYoutubeFallback(scope: YoutubeScope): Promise<AppSnapshot> {
+  const logical = scope.selection && `${scope.roomId}:${String(scope.generation)}:${contextKey(scope.selection)}`;
+  return handoffYoutube("managed:" + JSON.stringify(scope), async () => {
+    const old = disposeCurrent;
+    if (!logical || (old && old.logical() !== logical)) throw new Error("The selected video changed. Choose playback again.");
+    old?.pause();
+    const after = await invoke<AppSnapshot>("open_managed_youtube_fallback", { scope }).catch((error: unknown) => {
+      if (old && disposeCurrent === old && old.logical() === logical) old.restore();
+      throw error;
+    });
+    if (old && disposeCurrent === old) { old.dispose(); disposeCurrent = null; }
+    return after;
   });
 }
-/** No effect/view transition calls this action; the specific user control does. */
-export function openManagedYoutubeFallback(room: string, context: SelectionContext): Promise<AppSnapshot> {
-  const { state_epoch, host_sequence, content_revision } = context;
-  const selected = { state_epoch, host_sequence, content_revision };
-  const key = `${room}:${contextKey(selected)}`;
-  return handoffYoutube(key, () => {
-    if (disposeCurrent && disposeCurrent.key !== key) {
-      return Promise.reject(new Error("The selected video changed. Choose playback again."));
-    }
-    stopYoutubeFrame();
-    return invoke<AppSnapshot>("open_managed_youtube_fallback", { context: selected });
+
+// React StrictMode may acquire, release and reacquire before the original IPC
+// completes. Share the pending request for this exact scope; stale scopes
+// never acquire or detach the next route's lease.
+type FrameRequest = { users: number; promise: Promise<Attachment>; scopeKey: string };
+const acquiring = new Map<string, FrameRequest>();
+function acquireFrame(scope: YoutubeScope): FrameRequest {
+  const scopeKey = JSON.stringify(scope);
+  const old = acquiring.get(scopeKey);
+  if (old) { old.users++; return old; }
+  const request = { users: 1, scopeKey, promise: invoke<Attachment>("youtube_attach", { scope }) };
+  acquiring.set(scopeKey, request);
+  return request;
+}
+function releaseFrame(request: FrameRequest) {
+  request.users--;
+  queueMicrotask(() => {
+    if (request.users !== 0 || acquiring.get(request.scopeKey) !== request) return;
+    acquiring.delete(request.scopeKey);
+    void request.promise.then((v) => invoke("youtube_detach", { lease: v.lease })).catch(() => undefined);
   });
 }
 
@@ -55,21 +92,22 @@ function playerKey(snapshot: AppSnapshot | null): string | null {
   const selected = snapshot?.providerContent?.selection;
   const preview = snapshot?.youtube?.previewVideoId;
   if (!snapshot?.room.roomId) return null;
-  return preview ? `${snapshot.room.roomId}:preview:${preview}`
-    : selected?.provider === "youtube" ? `${snapshot.room.roomId}:${contextKey(selected)}` : null;
+  const owner = snapshot.room.roomId+":"+String(snapshot.sessionGeneration);
+  return preview ? owner+":preview:"+preview
+    : selected?.provider === "youtube" ? owner+":"+contextKey(selected) : null;
 }
 
-type ActiveRoute = { logical: string; binding: string; preview?: string; room: string };
+type ActiveRoute = { logical: string; binding: string; preview?: string; room: string; generation:number };
 export function activePlayerRoute(snapshot: AppSnapshot | null, previous: ActiveRoute | null, ownedLease: string | null): ActiveRoute | null {
   const logical = playerKey(snapshot);
   const room = snapshot?.room.roomId;
   if (!logical || !room) return null;
   if (logical === previous?.logical) return previous;
   const selection = snapshot.providerContent?.selection;
-  const promoted = previous?.room === room && !!previous.preview &&
+  const promoted = previous?.room === room && previous.generation===snapshot.sessionGeneration && !!previous.preview &&
     selection?.provider === "youtube" && selection.content_id === previous.preview &&
     ownedLease !== null && snapshot.youtube?.lease === ownedLease;
-  return { logical, binding: promoted ? previous.binding : logical, preview: snapshot.youtube?.previewVideoId, room };
+  return { logical, binding: promoted ? previous.binding : logical, preview: snapshot.youtube?.previewVideoId, room, generation:snapshot.sessionGeneration };
 }
 
 export function YoutubeRuntime({
@@ -106,7 +144,9 @@ export function YoutubeRuntime({
   useEffect(() => {
     if (!auto) return;
     let disposed = false;
-    void setYoutubeDriver()
+    const scope = youtubeScope(current.current);
+    if (!scope) return;
+    void setYoutubeDriver(scope)
       .then((next) => {
         if (!disposed) output.current(next);
       })
@@ -125,9 +165,11 @@ export function YoutubeRuntime({
     let disposed = false,
       lease: Attachment | null = null,
       lastSeq = 0,
+      pausedForHandoff=false,
       visible = false;
     const isDisposed = () => disposed;
-    let tail: Promise<unknown> = Promise.resolve();
+    const scope = youtubeScope(current.current);
+    if (!scope) return;
     setError(null);
     setAttachment(null);
     stopYoutubeFrame();
@@ -135,6 +177,7 @@ export function YoutubeRuntime({
       if (lease && frame.current?.contentWindow)
         frame.current.contentWindow.postMessage({ ...data, lease: lease.lease }, lease.origin);
     };
+    const request = acquireFrame(scope);
     const shutdown = () => {
       if (disposed) return;
       disposed = true;
@@ -143,16 +186,14 @@ export function YoutubeRuntime({
       setAttachment(null);
       if (lease) {
         if (ownedLease.current === lease.lease) ownedLease.current = null;
-        void invoke("youtube_detach", { lease: lease.lease }).catch(() => undefined);
       }
+      releaseFrame(request);
     };
-    disposeCurrent = { key, dispose: shutdown };
-    void invoke<Attachment>("youtube_attach")
+    disposeCurrent = { key, logical: () => route.current?.logical ?? null,
+      pause: () => {pausedForHandoff=true;send({ type: "visible", visible: false });}, restore: () => {pausedForHandoff=false;send({type:"visible",visible});}, dispose: shutdown };
+    void request.promise
       .then((value) => {
-        if (disposed) {
-          void invoke("youtube_detach", { lease: value.lease }).catch(() => undefined);
-          return;
-        }
+        if (disposed) return;
         lease = value;
         ownedLease.current = lease.lease;
         const url = new URL(value.url);
@@ -164,6 +205,19 @@ export function YoutubeRuntime({
       .catch(() => {
         if (!disposed) setError("Could not load the in-app player. Retry or open YouTube separately.");
       });
+    const pump = observationPump(async (data: PlayerEvent) => {
+      if (disposed || route.current?.binding !== key) return;
+      const now = current.current;
+      const selection = now?.providerContent?.selection;
+      const pending = now?.youtube?.previewVideoId;
+      const payload: Record<string, unknown> = { ...data }; delete payload.type;
+      const next = pending
+        ? await invoke<AppSnapshot>("youtube_preflight_event", { event: payload })
+        : selection && await invoke<AppSnapshot>("youtube_event", {
+          context: { state_epoch: selection.state_epoch, host_sequence: selection.host_sequence,
+            content_revision: selection.content_revision }, event: payload });
+      if (next && !isDisposed()) output.current(next);
+    }, () => current.current?.youtube?.command?.serial ?? null);
     const receive = (event: MessageEvent) => {
       if (
         disposed ||
@@ -178,31 +232,7 @@ export function YoutubeRuntime({
       )
         return;
       lastSeq = event.data.seq;
-      const data: PlayerEvent = event.data;
-      const payload: Record<string, unknown> = { ...data };
-      delete payload.type;
-      tail = tail.catch(() => undefined).then(async () => {
-          if (disposed) return;
-          const now = current.current;
-          const selection = now?.providerContent?.selection;
-          const pending = now?.youtube?.previewVideoId;
-          if (route.current?.binding !== key) return;
-          try {
-            const next = pending
-              ? await invoke<AppSnapshot>("youtube_preflight_event", { event: payload })
-              : selection && await invoke<AppSnapshot>("youtube_event", {
-                context: {
-                  state_epoch: selection.state_epoch,
-                  host_sequence: selection.host_sequence,
-                  content_revision: selection.content_revision,
-                },
-                event: payload,
-              });
-            if (next && !isDisposed()) output.current(next);
-          } catch {
-            /* Unconfirmed metadata and superseded frames cannot advance readiness. */
-          }
-        });
+      pump.add(event.data);
     };
     window.addEventListener("message", receive);
     // Sample the slot at 10 Hz so hiding the player still pauses it promptly,
@@ -225,7 +255,7 @@ export function YoutubeRuntime({
         rect.left >= 0 &&
         rect.bottom <= innerHeight &&
         rect.right <= innerWidth &&
-        document.visibilityState === "visible" &&
+        !pausedForHandoff && document.visibilityState === "visible" &&
         node &&
         unobscured(node),
       );
@@ -264,6 +294,7 @@ export function YoutubeRuntime({
       }
     }, 100);
     return () => {
+      pump.clear();
       clearInterval(timer);
       window.removeEventListener("message", receive);
       shutdown();

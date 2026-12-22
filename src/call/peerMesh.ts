@@ -1,3 +1,5 @@
+import { pairBinding } from "./pairBinding";
+
 /**
  * M19C: the multi-peer call session.
  *
@@ -78,6 +80,8 @@ export type PeerMeshOptions = {
   signal?: AbortSignal;
   /** Reserve media lanes without opening any unrequested hardware. */
   explicitDevices?: boolean;
+  /** Production room identity used for exact physical peer ownership. */
+  roomIdentity?: string;
   onDeviceEnded?: (kind: "audio" | "video") => void;
   /** Send one signal to exactly this member. */
   onSignal: (toDeviceId: string, signal: MeshSignal) => void;
@@ -97,6 +101,7 @@ export type PeerMesh = {
   readonly localStream: MediaStream;
   readonly capture: LocalCaptureSummary;
   peers(): PeerCallView[];
+  resyncBindings(): void;
   peer(deviceId: string): PeerCallView | undefined;
   /** Add connections for new members, close the ones that left. */
   reconcile(members: PeerMember[]): void;
@@ -277,6 +282,7 @@ class PeerLink {
   stats: PeerCallStats | null = null;
 
   private readonly connection: RTCPeerConnection;
+  private readonly adoptOfferedLanes: boolean;
   private readonly localStream: MediaStream;
   private readonly sessionId: string;
   private readonly explicitMode?: CallMode;
@@ -317,7 +323,12 @@ class PeerLink {
     this.onChange = deps.onChange;
     this.remoteStream = new MediaStream();
 
-    if (deps.explicitMode && typeof this.connection.addTransceiver === "function") {
+    // Only the designated offerer reserves the m-lines. Creating empty answerer
+    // transceivers before setRemoteDescription can leave their senders unassociated
+    // (mid=null), even though ICE reports "connected" and capture tracks are live.
+    this.adoptOfferedLanes = !!deps.explicitMode && !deps.offerer &&
+      typeof this.connection.getTransceivers === "function";
+    if (!this.adoptOfferedLanes && deps.explicitMode && typeof this.connection.addTransceiver === "function") {
       for (const kind of ["audio", "video"] as const) {
         if (kind === "video" && deps.explicitMode !== "VIDEO_VOICE") continue;
         const track = this.localStream.getTracks().find((item) => item.kind === kind);
@@ -329,6 +340,7 @@ class PeerLink {
       }
     }
     for (const track of this.localStream.getTracks()) {
+      if (this.adoptOfferedLanes) break;
       if ((track.kind === "audio" || track.kind === "video") && this.sendersByKind.has(track.kind)) continue;
       const sender = this.connection.addTrack(track, this.localStream) as
         | RTCRtpSender
@@ -600,6 +612,19 @@ class PeerLink {
         if (this.isStale(generation)) {
           return;
         }
+        if (this.adoptOfferedLanes) {
+          for (const lane of this.connection.getTransceivers()) {
+            const kind = lane.receiver.track.kind;
+            if (lane.mid == null || (kind !== "audio" && kind !== "video") ||
+                (kind === "video" && this.explicitMode !== "VIDEO_VOICE")) continue;
+            // Include a sending direction in the answer while capture is off.
+            // replaceTrack(null) keeps the reserved lane silent and needs no permission.
+            lane.direction = "sendrecv";
+            this.sendersByKind.set(kind, lane.sender);
+          }
+          await this.replaceTracks(this.localStream);
+          if (this.isStale(generation)) return;
+        }
         const answer = await this.connection.createAnswer();
         await this.connection.setLocalDescription(answer);
         if (this.isStale(generation)) {
@@ -708,7 +733,7 @@ class PeerLink {
       const replacement = desired[kind];
       const sender = this.sendersByKind.get(kind);
       if (!sender) {
-        if (!replacement) {
+        if (this.adoptOfferedLanes || !replacement) {
           continue;
         }
         try {
@@ -972,7 +997,7 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
   let desiredMicrophoneEnabled = localStream
     .getAudioTracks()
     .some((track) => track.enabled);
-  const localSessionId = meshSessionId();
+  const bindings = new Map<string, ReturnType<typeof pairBinding>>();
   const links = new Map<string, PeerLink>();
   const pendingSignals = new Map<
     string,
@@ -1165,6 +1190,7 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
       // signals and negotiation identity for a removed member are dropped too.
       for (const [deviceId, link] of links) {
         if (!wanted.has(deviceId)) {
+          bindings.get(deviceId)?.close(); bindings.delete(deviceId);
           link.close();
           links.delete(deviceId);
           pendingSignals.delete(deviceId);
@@ -1179,6 +1205,7 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
         if (!connection) {
           continue;
         }
+        const id = meshSessionId();
         const link = new PeerLink({
           connection,
           deviceId,
@@ -1188,19 +1215,24 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
           ),
           localStream,
           explicitMode: explicit ? options.mode : undefined,
-          sessionId: localSessionId,
+          sessionId: id,
           peerSessions: sessionStateFor(deviceId),
           now: () => performance.now(),
-          onSignal: (signal) => { options.onSignal(deviceId, signal); },
+          onSignal: (signal) => {
+            if (options.roomIdentity) bindings.get(deviceId)?.send(signal);
+            else options.onSignal(deviceId,signal);
+          },
           onChange: notifyPeers,
         });
         links.set(deviceId, link);
-        link.start();
+        const binding = options.roomIdentity ? pairBinding(options.roomIdentity,id,meshSessionId,
+          signal => {options.onSignal(deviceId,signal);}, () => {link.start();}, signal => {link.apply(signal);}) : null;
+        if (binding) {bindings.set(deviceId,binding);binding.start();} else link.start();
         const buffered = pendingSignals.get(deviceId);
         if (buffered) {
           pendingSignals.delete(deviceId);
           for (const signal of buffered) {
-            link.apply(signal);
+            if(binding) binding.receive(signal); else link.apply(signal);
           }
         }
       }
@@ -1230,8 +1262,10 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
         pendingSignals.set(signal.fromDeviceId, queue);
         return;
       }
-      link.apply(signal);
+      const binding=bindings.get(signal.fromDeviceId);
+      if(binding)binding.receive(signal);else link.apply(signal);
     },
+    resyncBindings() { for(const b of bindings.values()) b.resync(); },
     setCameraEnabled(enabled: boolean) {
       mesh.setLocalTracksEnabled(enabled, desiredMicrophoneEnabled);
     },
@@ -1431,6 +1465,8 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
       for (const link of links.values()) {
         link.close();
       }
+      for (const binding of bindings.values()) binding.close();
+      bindings.clear();
       links.clear();
       pendingSignals.clear();
       // Local capture is released exactly once, after every connection that

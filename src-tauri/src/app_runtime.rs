@@ -615,6 +615,8 @@ pub struct ProviderSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CallSignalSnapshot {
+    #[serde(default)]
+    pub sequence: u64,
     pub signal_type: String,
     pub data: String,
     /// M19C: which member produced this signal. The frontend routes each
@@ -630,7 +632,8 @@ pub struct CallSignalSnapshot {
 /// normally seated group; the wire ledger and signal processing are unchanged.
 const CALL_SIGNAL_UI_LIMIT: usize = 256;
 
-fn remember_call_signal(history: &mut Vec<CallSignalSnapshot>, signal: CallSignalSnapshot) {
+fn remember_call_signal(history: &mut Vec<CallSignalSnapshot>, mut signal: CallSignalSnapshot) {
+    signal.sequence = history.last().map_or(1, |tail| tail.sequence.saturating_add(1));
     if history.len() == CALL_SIGNAL_UI_LIMIT {
         history.remove(0);
     }
@@ -6918,7 +6921,8 @@ impl AppRuntime {
                     if validate_received_reaction(&reaction_id, &reaction).is_err() {
                         return;
                     }
-                    let participant_id = msg_sender.clone();
+                    if state.reactions.iter().any(|r| r.id == reaction_id) { return; }
+                    let participant_id = envelope.sender.clone();
                     if let Err(_err) = state
                         .reaction_limiter
                         .accept(&participant_id, monotonic_us())
@@ -7233,13 +7237,15 @@ impl AppRuntime {
                                 signal_type: parsed_type,
                                 data: data.clone(),
                             };
-                            match validate_signal_for_peer(
+                            let room=state.credentials.as_ref().map(|c|c.room_id.clone()).unwrap_or_default();
+                            let Ok(scoped)=crate::call::scoped_signal(&mut state.call_signal_ledger,&from_device_id,&room,false,&signal) else {return;};
+                            match if scoped {Ok(())} else {validate_signal_for_peer(
                                 &signal,
                                 &mut state.call_signal_ledger,
                                 &from_device_id,
-                            ) {
+                            )} {
                                 Ok(()) => {
-                                    state.call.status = match parsed_type {
+                                    if !scoped {state.call.status = match parsed_type {
                                         CallSignalType::Answer => CallRuntimeStatus::Connected,
                                         CallSignalType::Ice if state.call.connected => {
                                             CallRuntimeStatus::Connected
@@ -7254,10 +7260,11 @@ impl AppRuntime {
                                         CallSignalType::Ice => CallRuntimeStatus::Connecting,
                                     };
                                     state.call.connected =
-                                        state.call.status == CallRuntimeStatus::Connected;
+                                        state.call.status == CallRuntimeStatus::Connected;}
                                     remember_call_signal(
                                         &mut state.call_signals,
                                         CallSignalSnapshot {
+                                            sequence: 0,
                                             signal_type,
                                             data,
                                             from_device_id,
@@ -8218,12 +8225,7 @@ impl AppRuntime {
         Ok((snapshot_from_state(state), changed))
     }
 
-    pub fn host_send_reaction(&self, reaction: String) -> Result<AppSnapshot, String> {
-        let snapshot = {
-            let mut state = self.lock();
-            if mobile::take_stale_room(&mut state) {
-                return Ok(snapshot_from_state(&state));
-            }
+    fn host_send_reaction_locked(state: &mut AppRuntimeState, reaction: String) -> Result<AppSnapshot, String> {
             let host_time_us = monotonic_us();
             let message = ReactionMessage {
                 reaction_id: Uuid::now_v7(),
@@ -8252,11 +8254,8 @@ impl AppRuntime {
                 sender,
                 reaction: message.reaction,
             };
-            Self::send_host_event(&mut state, event);
-            snapshot_from_state(&state)
-        };
-        self.inner.emit(snapshot.clone());
-        Ok(snapshot)
+            Self::send_host_event(state, event);
+            Ok(snapshot_from_state(state))
     }
 
     // NOTE (AUD-02): `host_relay_ready_state` used to live here. It was
@@ -11052,45 +11051,62 @@ impl AppRuntime {
     }
 
     pub fn send_reaction(&self, reaction: String) -> Result<AppSnapshot, String> {
-        if Self::is_host_role(&self.lock()) {
-            return self.host_send_reaction(reaction);
-        }
-        let mut state = self.lock();
-        if mobile::take_stale_room(&mut state) {
-            return Ok(snapshot_from_state(&state));
-        }
-        let host_time_us = self.host_time_us();
-        let message = ReactionMessage {
-            reaction_id: Uuid::now_v7(),
-            reaction,
+        // Mobile HTTP workers are synchronous; dispatch the same receipt-backed path.
+        tauri::async_runtime::block_on(self.send_reaction_confirmed(reaction))
+    }
+
+    pub async fn send_reaction_confirmed(&self, reaction: String) -> Result<AppSnapshot, String> {
+        let (client, generation, room, id, sender) = {
+            let mut state = self.lock();
+            if mobile::take_stale_room(&mut state) {
+                return Err("The party changed before the reaction was sent.".into());
+            }
+            if Self::is_host_role(&state) {
+                // Admission and journal update belong to the same locked room.
+                let snapshot=Self::host_send_reaction_locked(&mut state,reaction)?;
+                drop(state);
+                self.inner.emit(snapshot.clone());
+                return Ok(snapshot);
+            }
+            let client = state.client.clone().ok_or("Could not send the reaction. Reconnect to the host first.")?;
+            let room=state.credentials.as_ref().ok_or("The party is no longer connected.")?.room_id.clone();
+            let id=Uuid::now_v7();
+            validate_reaction(&ReactionMessage { reaction_id:id,reaction:reaction.clone() }).map_err(|e|e.to_string())?;
+            let sender=state.local_participant.display_name.clone();
+            // The host charges each accepted ID once. The normal receive path
+            // accounts for its authoritative echo; pre-charging here counted it twice.
+            (client,state.session_generation,room,id,sender)
         };
-        validate_reaction(&message).map_err(|error| error.to_string())?;
-        let participant_id = state.local_participant.id.clone();
-        state
-            .reaction_limiter
-            .accept(&participant_id, host_time_us)
-            .map_err(|error| error.to_string())?;
-        let sender = state.local_participant.display_name.clone();
-        let reaction_value = message.reaction.clone();
-        push_bounded(
-            &mut state.reactions,
-            ReactionSnapshot {
-                id: message.reaction_id.to_string(),
-                sender,
-                reaction: reaction_value,
-                created_host_time_us: host_time_us,
-            },
-            MAX_REACTION_HISTORY,
-        );
-        // Guest→Host transport: relay to the host for canonical broadcast.
-        if let Some(client) = state.client.clone() {
-            tokio::spawn(async move {
-                let _ = client
-                    .send_reaction(message.reaction_id, message.reaction)
-                    .await;
-            });
+        let mut confirmed=false;
+        // If the first ACK alone is lost, retry once with the same stable event ID.
+        for _ in 0..2 {
+            {
+                let state=self.lock();
+                if state.session_generation!=generation || state.client.as_ref().is_none_or(|c|!c.is_same_connection(&client)) {
+                    return Err("The party changed before the reaction was confirmed.".into());
+                }
+            }
+            match tokio::time::timeout(Duration::from_secs(2),client.send_reaction(id,reaction.clone())).await {
+                Ok(Ok(quic::ServerResponse::ReactionAccepted{reaction_id})) if reaction_id==id.to_string()=>{confirmed=true;break;},
+                Ok(Ok(quic::ServerResponse::ReactionRejected{code,..})) if code.contains("004")=>return Err("Reaction limit reached".into()),
+                Ok(Ok(_))=>return Err("The host did not accept this reaction.".into()),
+                _=>continue
+            }
         }
-        Ok(snapshot_from_state(&state))
+        let mut state=self.lock();
+        if state.session_generation!=generation || state.credentials.as_ref().is_none_or(|r|r.room_id!=room) ||
+            state.client.as_ref().is_none_or(|live| !live.is_same_connection(&client)) {
+            return Err("The party changed before the reaction was confirmed.".into());
+        }
+        let echoed=state.reactions.iter().any(|event| event.id==id.to_string() && event.sender==sender && event.reaction==reaction);
+        if !confirmed && !echoed{return Err("The host didn't confirm this reaction in time.".into());}
+        if !echoed {
+            push_bounded(&mut state.reactions,ReactionSnapshot{id:id.to_string(),sender,reaction,created_host_time_us:self.host_time_us()},MAX_REACTION_HISTORY);
+        }
+        let next = snapshot_from_state(&state);
+        drop(state);
+        self.inner.emit(next.clone());
+        Ok(next)
     }
 
     /// Report local buffer starvation/recovery to the room.
@@ -11345,6 +11361,29 @@ impl AppRuntime {
         to_device_id: Option<String>,
         session_generation: Option<u64>,
     ) -> Result<AppSnapshot, String> {
+        self.submit_call_signal_for_scope(signal, to_device_id, session_generation, None)
+    }
+
+    pub fn authorize_call_capture(&self,kind:&str,generation:u64,revision:u64)->Result<AppSnapshot,String>{
+        let state=self.lock();Self::check_call_generation(&state,Some(generation))?;Self::check_capture_revision(&state,Some(revision))?;
+        if !Self::has_live_room(&state) || state.privacy_mode || state.call.mode==CallMode::Off ||
+            !matches!(kind,"audio"|"video") || (kind=="video" && state.call.mode!=CallMode::VideoVoice) {return Err("MP-CALL-009 capture unavailable".into());}
+        Ok(snapshot_from_state(&state))
+    }
+
+    pub fn observed_call_connection(&self, generation:u64, revision:u64, connected:bool) -> Result<AppSnapshot,String> {
+        let mut state=self.lock();
+        Self::check_call_generation(&state,Some(generation))?;
+        Self::check_capture_revision(&state,Some(revision))?;
+        if state.privacy_mode || state.call.mode==CallMode::Off {return Err("MP-CALL-009 call unavailable".into());}
+        state.call.connected=connected;
+        state.call.status=if connected {CallRuntimeStatus::Connected} else {CallRuntimeStatus::Connecting};
+        apply_movie_ducking(&mut state);
+        Ok(snapshot_from_state(&state))
+    }
+
+    pub fn submit_call_signal_for_scope(&self, signal: CallSignal, to_device_id: Option<String>,
+        session_generation: Option<u64>, capture_revision: Option<u64>) -> Result<AppSnapshot,String> {
         let signal_type_str = format!("{:?}", signal.signal_type).to_ascii_uppercase();
         let data = signal.data.clone();
         // M19C: every signal belongs to exactly one pair. Resolve the pair
@@ -11353,17 +11392,17 @@ impl AppRuntime {
         // instead of being guessed onto one member's connection.
         let mut state = self.lock();
         Self::check_call_generation(&state, session_generation)?;
+        Self::check_capture_revision(&state, capture_revision)?;
         let (pair_id, wire_target) = Self::resolve_call_pair(&state, to_device_id.as_deref())?;
         if state.call.mode == CallMode::Off || state.privacy_mode {
             state.call.status = CallRuntimeStatus::Unavailable;
             state.call.connected = false;
             return Err("MP-CALL-009 call unavailable".to_string());
         }
-        validate_signal_for_peer(
-            &signal,
-            &mut state.call_signal_ledger,
-            pair_id.as_deref().unwrap_or(""),
-        )?;
+        let room=state.credentials.as_ref().map(|c|c.room_id.clone()).unwrap_or_default();
+        let scoped=crate::call::scoped_signal(&mut state.call_signal_ledger,pair_id.as_deref().unwrap_or(""),&room,true,&signal)?;
+        if !scoped {
+        validate_signal_for_peer(&signal,&mut state.call_signal_ledger,pair_id.as_deref().unwrap_or(""))?;
         state.call.status = match signal.signal_type {
             CallSignalType::Answer => CallRuntimeStatus::Connected,
             CallSignalType::Ice if state.call.connected => CallRuntimeStatus::Connected,
@@ -11376,11 +11415,12 @@ impl AppRuntime {
             }
             CallSignalType::Ice => CallRuntimeStatus::Connecting,
         };
-        state.call.connected = state.call.status == CallRuntimeStatus::Connected;
+        state.call.connected = state.call.status == CallRuntimeStatus::Connected; }
         let from_device_id = state.local_participant.id.clone();
         remember_call_signal(
             &mut state.call_signals,
             CallSignalSnapshot {
+                sequence: 0,
                 signal_type: signal_type_str.clone(),
                 data: data.clone(),
                 from_device_id,
@@ -13224,6 +13264,28 @@ fn apply_recovery_to_state(state: &mut AppRuntimeState, event: FailureEvent, pla
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn m36c_room_call_history_rollover_and_stale_capture_submission() {
+        let r=AppRuntime::new_without_emitter();
+        let old=r.snapshot(); r.set_call_mode(crate::call::CallMode::Off); r.set_call_mode(crate::call::CallMode::VideoVoice);
+        let result=r.submit_call_signal_for_scope(CallSignal{signal_type:CallSignalType::Ice,data:"{}".into()},None,Some(old.session_generation),Some(old.call.capture_revision));
+        assert!(result.unwrap_err().contains("changed"));
+        let mut history=Vec::new();
+        for n in 0..512 {super::remember_call_signal(&mut history,super::CallSignalSnapshot{sequence:0,signal_type:"ICE".into(),data:"same".into(),from_device_id:"same".into(),to_device_id:None,created_host_time_us:n%2});}
+        assert_eq!(history.len(),256);assert_eq!(history[0].sequence,257);assert_eq!(history.last().unwrap().sequence,512);
+    }
+
+    #[test]
+    fn m36c_guest_offline_reaction_never_enters_confirmed_timeline() {
+        let r = super::AppRuntime::new();
+        {
+            let mut state = r.lock();
+            state.local_participant.role = "Guest".into();
+            state.credentials = Some(crate::network::quic::RoomCredentials::generate());
+        }
+        assert!(r.send_reaction("🔥".into()).is_err());
+        assert!(r.snapshot().reactions.is_empty());
+    }
     use super::{
         adaptive_preload_deadline, player_state_wire_name, project_host_mono_to_wall_ms,
         reconnect_failure, should_notify_preload_wait, sync_room_snapshot, AppRuntime, AppSnapshot,

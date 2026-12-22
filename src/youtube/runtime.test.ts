@@ -11,18 +11,18 @@ it("serializes player handoff and coalesces StrictMode duplicate requests", asyn
       finish = resolve;
     }),
   );
-  const first = setYoutubeDriver(),
-    duplicate = setYoutubeDriver();
+  const scope = { roomId: "local-room", generation: 5, videoId: "abcdefghijk", selection, expectedLease: "lease-a" };
+  const first = setYoutubeDriver(scope),
+    duplicate = setYoutubeDriver(scope);
   expect(duplicate).toBe(first);
-  expect(ipc).toHaveBeenCalledExactlyOnceWith("youtube_driver");
-  await expect(openManagedYoutubeFallback("local-room", selection)).rejects.toThrow("handoff");
+  expect(ipc).toHaveBeenCalledExactlyOnceWith("youtube_driver", { scope });
+  await expect(openManagedYoutubeFallback(scope)).rejects.toThrow("handoff");
   const snapshot = { screen: "LOBBY" } as AppSnapshot;
   finish?.(snapshot);
   await expect(first).resolves.toBe(snapshot);
   ipc.mockResolvedValueOnce(snapshot);
-  const renderedSelection = { ...selection, title: "Public fixture", canonical_url: "https://www.youtube.com/watch?v=abcdefghijk" };
-  await openManagedYoutubeFallback("local-room", renderedSelection);
-  expect(ipc).toHaveBeenLastCalledWith("open_managed_youtube_fallback", { context: selection });
+  await openManagedYoutubeFallback(scope);
+  expect(ipc).toHaveBeenLastCalledWith("open_managed_youtube_fallback", { scope });
   stopYoutubeFrame();
 });
 

@@ -17,6 +17,7 @@ fn signal(sequence: u64) -> CallSignalSnapshot {
         }
     };
     CallSignalSnapshot {
+        sequence: 0,
         signal_type: ["OFFER", "ANSWER", "ICE"][(sequence % 3) as usize].into(),
         data: data.into(),
         from_device_id: format!("synthetic-peer-{}", sequence % 3),

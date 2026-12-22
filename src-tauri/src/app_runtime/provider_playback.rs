@@ -975,6 +975,7 @@ impl AppRuntime {
             let outcome = match outcome {
                 Outcome::Applied => CommandOutcome::Applied,
                 Outcome::TimedOut => CommandOutcome::TimedOut,
+                Outcome::Cancelled => CommandOutcome::Cancelled,
                 _ => CommandOutcome::Rejected,
             };
             if !state.playback.finish_receipt(receipt.adapter, outcome) {

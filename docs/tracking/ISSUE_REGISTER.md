@@ -485,3 +485,6 @@ See [M31B report](../M31B_REPORT.md).
 
 ## M36B local transfer and cache findings
 A same-path, same-length host file replacement could send new bytes using the former movie ID. The authenticated host now verifies the actual source identity before either a named manifest or a packet, and a guest must explicitly reselect any replacement. A missing or truncated data file could inherit a complete bitmap, corrupt chunks could reach playback, and two contexts could write the same physical file. [Recovery evidence and limits](../M36B_CACHE_DURABILITY.md) record the data-before-marker contract, direct repros, authenticated repair and resource measurements.
+
+## Playback and social lifecycle findings
+Confirmed before repairs: failed managed-player startup invalidated the still-viable in-app lease; expired, lost and hidden-player commands could be replayed or left unsettled; offline guest reactions looked confirmed. Real generated media also demonstrated that an apparently connected call could be one-way when the answerer attached capture to unnegotiated senders. The [lifecycle report](../M36C_COMMUNICATION_LIFECYCLE.md) records the fixes, observed RTP/decode and outstanding external checks. No physical two-device or provider-account sign-off.

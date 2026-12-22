@@ -16,7 +16,15 @@
   if (!/^[A-Za-z0-9_-]{11}$/.test(video || "") || !lease || !allowedParents.includes(parentOrigin))
     return;
   const targetParent = parentOrigin === "null" ? "*" : parentOrigin;
-  let lastResult = null;
+  let lastResult = null, active = null;
+  // Exactly one command owns this physical lease. The terminal receipt is
+  // retained for replay until superseded by the next unique command.
+  const settle = (command, outcome) => {
+    if (!command) return;
+    lastResult = { serial: command.serial, command_id: command.command_id, outcome };
+    if (active === command) active = null;
+    post();
+  };
   let player,
     stopped = false,
     visible = false,
@@ -43,6 +51,7 @@
           type: "movieparty-youtube",
           lease,
           seq: ++seq,
+          observedAtMs: Date.now(),
           videoId: id,
           player: {
             position_ms: Math.max(0, Math.round(position * 1000)),
@@ -97,7 +106,10 @@
       const wasVisible = visible;
       visible = command.visible === true;
       if (wasVisible && !visible) {
-        execution++;
+        if (!active || active.action !== "PAUSE") {
+          execution++;
+          if (active) settle(active, "CANCELLED");
+        }
         try {
           player?.pauseVideo();
         } catch {
@@ -109,7 +121,8 @@
     if (
       command.type !== "command" ||
       !Number.isSafeInteger(command.serial) ||
-      command.serial <= serial ||
+      typeof command.command_id !== "string" || !command.command_id ||
+      command.serial < serial ||
       !player
     )
       return;
@@ -119,13 +132,20 @@
       command.target_ms < 0
     )
       return;
+    if (command.serial === serial) {
+      if (lastResult?.command_id === command.command_id && lastResult.serial === serial) post();
+      return;
+    }
+    if (active) settle(active, "CANCELLED");
     serial = command.serial;
+    active = command;
+    lastResult = null;
     const own = ++execution;
     blocked = false;
     let outcome = "REJECTED";
     try {
-      if (command.action === "PLAY" && Date.now() > command.expires_at_ms) {
-        post({ result: { serial: command.serial, outcome: "TIMED_OUT" } });
+      if (!Number.isFinite(command.expires_at_ms) || Date.now() > command.expires_at_ms) {
+        settle(command, "TIMED_OUT");
         return;
       }
       if (command.action === "PLAY" && !visible) throw new Error("not visible");
@@ -150,6 +170,12 @@
         let stable = 0;
         for (let n = 0; n < 30 && !stopped && own === execution; n++) {
           await wait();
+          if (stopped || own !== execution) return;
+          if (Date.now() > command.expires_at_ms) {
+            if (command.action === "PLAY") player.pauseVideo();
+            outcome = "TIMED_OUT";
+            break;
+          }
           if (blocked) {
             outcome = "GESTURE_REQUIRED";
             break;
@@ -180,8 +206,7 @@
       outcome = blocked ? "GESTURE_REQUIRED" : "REJECTED";
     }
     if (own === execution) {
-      lastResult = { serial: command.serial, outcome };
-      post();
+      settle(command, outcome);
     }
   });
   const timer = setInterval(() => post(), 300);

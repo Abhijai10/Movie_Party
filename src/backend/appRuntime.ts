@@ -321,6 +321,7 @@ export type AppSnapshot = {
     };
   };
   callSignals: Array<{
+    sequence?: number;
     signalType: string;
     data: string;
     /** M19C: the member that produced it; SDP is applied only to this pair. */
@@ -1210,16 +1211,23 @@ export async function setCallMode(mode: CallMode): Promise<AppSnapshot> {
   return invokeSnapshot("set_call_mode", { mode });
 }
 
+export async function authorizeCallCapture(kind:"audio"|"video",sessionGeneration:number,captureRevision:number){
+  return invokeSnapshot("authorize_call_capture",{kind,sessionGeneration,captureRevision});
+}
+export async function observedCallConnection(connected:boolean, sessionGeneration:number, captureRevision:number) {
+  return invokeSnapshot("observed_call_connection",{connected,sessionGeneration,captureRevision});
+}
+
 export async function submitCallSignal(
   signal: {
     signalType: "OFFER" | "ANSWER" | "ICE" | "RENEGOTIATE";
     data: string;
   },
-  toDeviceId?: string,
-  sessionGeneration?: number,
+  toDeviceId: string,
+  sessionGeneration: number,
+  captureRevision: number,
 ): Promise<AppSnapshot> {
-  return invokeSnapshot("submit_call_signal", { signal, toDeviceId: toDeviceId ?? null,
-    ...(sessionGeneration === undefined ? {} : { sessionGeneration }) });
+  return invokeSnapshot("submit_call_signal", { signal, toDeviceId, sessionGeneration, captureRevision });
 }
 
 export async function setMicrophoneEnabled(enabled: boolean, sessionGeneration: number, captureRevision: number): Promise<AppSnapshot> {

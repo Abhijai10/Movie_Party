@@ -210,6 +210,8 @@ pub fn run() {
             set_call_mode,
             set_call_ducking,
             submit_call_signal,
+            observed_call_connection,
+            authorize_call_capture,
             set_microphone_enabled,
             set_camera_enabled,
             set_privacy_mode,
@@ -870,11 +872,11 @@ async fn send_chat_message(
 }
 
 #[tauri::command]
-fn send_reaction(
+async fn send_reaction(
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
     reaction: String,
 ) -> Result<app_runtime::AppSnapshot, String> {
-    runtime.send_reaction(reaction)
+    runtime.send_reaction_confirmed(reaction).await
 }
 
 #[tauri::command]
@@ -933,13 +935,22 @@ fn set_call_ducking(
 }
 
 #[tauri::command]
+fn authorize_call_capture(runtime:tauri::State<'_,app_runtime::AppRuntime>,kind:String,session_generation:u64,capture_revision:u64)->Result<app_runtime::AppSnapshot,String>{
+    runtime.authorize_call_capture(&kind,session_generation,capture_revision)
+}
+#[tauri::command]
+fn observed_call_connection(runtime:tauri::State<'_,app_runtime::AppRuntime>,session_generation:u64,capture_revision:u64,connected:bool)->Result<app_runtime::AppSnapshot,String>{
+    runtime.observed_call_connection(session_generation,capture_revision,connected)
+}
+#[tauri::command]
 fn submit_call_signal(
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
     signal: call::CallSignal,
     to_device_id: Option<String>,
-    session_generation: Option<u64>,
+    session_generation: u64,
+    capture_revision: u64,
 ) -> Result<app_runtime::AppSnapshot, String> {
-    runtime.submit_call_signal_for_session(signal, to_device_id, session_generation)
+    runtime.submit_call_signal_for_scope(signal, to_device_id, Some(session_generation), Some(capture_revision))
 }
 
 #[tauri::command]
@@ -1343,6 +1354,7 @@ fn navigate_provider_title(
 
 #[tauri::command]
 async fn youtube_driver(
+    scope: app_runtime::youtube::YoutubeScope,
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
@@ -1354,7 +1366,7 @@ async fn youtube_driver(
     tauri::async_runtime::spawn_blocking(move || {
         let operations = app.state::<ChromeOperations>();
         let _operation = operations.0.lock().unwrap_or_else(|e| e.into_inner());
-        runtime.youtube_driver()
+        runtime.youtube_driver_for(&scope)
     })
     .await
     .map_err(|_| "Player handoff failed".to_string())?
@@ -1364,22 +1376,25 @@ async fn youtube_driver(
 async fn open_managed_youtube_fallback(
     window: tauri::WebviewWindow,
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
-    context: providers::selection::SelectionContext,
+    scope: app_runtime::youtube::YoutubeScope,
 ) -> Result<app_runtime::AppSnapshot, String> {
     if window.label() != "main" {
         return Err("Only the main Movie Party window can open the optional browser.".into());
     }
     let runtime = runtime.inner().clone();
     // The configured room launcher already serializes process creation.
-    tauri::async_runtime::spawn_blocking(move || runtime.open_managed_youtube_fallback(&context))
+    tauri::async_runtime::spawn_blocking(move || runtime.managed_youtube_for(&scope))
         .await
         .map_err(|_| "Could not open the optional browser.".to_string())?
 }
 #[tauri::command]
 fn youtube_attach(
+    scope: app_runtime::youtube::YoutubeScope,
+    window: tauri::WebviewWindow,
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
 ) -> Result<app_runtime::youtube::EmbedAttachment, String> {
-    runtime.youtube_attach()
+    if window.label() != "main" { return Err("Only the main window can attach the YouTube player.".into()); }
+    runtime.youtube_attach_for(&scope)
 }
 #[tauri::command]
 fn youtube_detach(

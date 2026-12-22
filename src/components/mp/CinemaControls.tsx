@@ -45,6 +45,8 @@ type CinemaControlsProps = {
    */
   playbackDisabled: boolean;
   microphoneEnabled: boolean;
+  microphonePending?: boolean;
+  cameraPending?: boolean;
   onToggleMicrophone: () => void;
   cameraEnabled: boolean;
   onToggleCamera: () => void;
@@ -73,6 +75,7 @@ export function CinemaControls({
   onTogglePlayback,
   playbackDisabled,
   microphoneEnabled,
+  microphonePending=false,cameraPending=false,
   onToggleMicrophone,
   cameraEnabled,
   onToggleCamera,
@@ -201,7 +204,7 @@ export function CinemaControls({
               <>
                 <IconBtn
                   onClick={onToggleMicrophone}
-                  label={microphoneEnabled ? "Mute microphone" : "Unmute microphone"}
+                  label={microphonePending ? "Starting microphone…" : microphoneEnabled ? "Mute microphone" : "Unmute microphone"}
                   testId="cinema-mic-btn"
                 >
                   {microphoneEnabled ? (
@@ -212,7 +215,7 @@ export function CinemaControls({
                 </IconBtn>
                 <IconBtn
                   onClick={onToggleCamera}
-                  label={cameraEnabled ? "Turn camera off" : "Turn camera on"}
+                  label={cameraPending ? "Starting camera…" : cameraEnabled ? "Turn camera off" : "Turn camera on"}
                   testId="cinema-camera-btn"
                 >
                   {cameraEnabled ? (

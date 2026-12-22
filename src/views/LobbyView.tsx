@@ -423,12 +423,12 @@ export function LobbyView({
                 Call
               </button>
               <button type="button" disabled={!call.available} onClick={() => { call.toggle("audio"); }}
-                aria-pressed={call.mic}>
-                {call.mic ? "Mute microphone" : "Start voice"}
+                aria-pressed={call.mic} aria-busy={call.pendingMic}>
+                {call.pendingMic ? "Starting microphone…" : call.mic ? "Mute microphone" : "Start voice"}
               </button>
               <button type="button" disabled={!call.available || snapshot.call.mode !== "VIDEO_VOICE"}
-                onClick={() => { call.toggle("video"); }} aria-pressed={call.camera}>
-                {call.camera ? "Camera off" : "Camera on"}
+                onClick={() => { call.toggle("video"); }} aria-pressed={call.camera} aria-busy={call.pendingCamera}>
+                {call.pendingCamera ? "Starting camera…" : call.camera ? "Camera off" : "Camera on"}
               </button>
             </div>
             {!call.available && <p className="mp-text-secondary">Call controls are available when another member joins.</p>}

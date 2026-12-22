@@ -26,14 +26,15 @@ describe("M19C — the group call is wired, not just available", () => {
     expect(HOOK).toContain("!seated.has(signal.fromDeviceId)");
     expect(HOOK).toContain("signal.toDeviceId !== self");
     expect(HOOK).toContain("mesh.applySignal(");
-    expect(HOOK).toContain("submitCallSignal(signal, deviceId, generation)");
+    expect(HOOK).toContain("submitCallSignal(signal, deviceId, generation, captureRevision)");
     expect(MESH).toContain("onSignal: (toDeviceId: string, signal: MeshSignal) => void");
   });
 
   it("settles explicit device intent without letting a newer unrelated snapshot discard its receipt", () => {
     expect(HOOK).toContain("pending.current.get(kind) !== request || current.current.scope !== scope");
     expect(HOOK).not.toContain("|| !apply(next)");
-    expect(HOOK).toMatch(/apply\(next\);\s*const accepted = kind === "audio"/);
+    expect(HOOK).toContain("authorizeCallCapture(kind,generation,revision)");
+    expect(HOOK).toMatch(/apply\(next\);\s*const accepted = !next\.privacyMode/);
   });
 
   it("shares one capture across every connection", () => {
@@ -57,7 +58,8 @@ describe("M19C — the group call is wired, not just available", () => {
     expect(HOOK).toContain("controller.abort()");
     expect(MODES).toContain('mode === "privacy" && entering ? suspend()');
     expect(MODES).toContain("restoreListener?.()");
-    expect(HOOK).toContain("privacyEntry.current || pending.current.has(kind)");
+    expect(HOOK).toContain("privacyEntry.current || current.current.scope !== scope");
+    expect(HOOK).toMatch(/if\s*\(pending\.current\.has\(kind\)\)\s*\{[\s\S]{0,180}pending\.current\.delete\(kind\)/);
     expect(HOOK).toContain("snapshot.call.captureRevision ?? 0");
     expect(MESH).toContain('"MP-CALL-013"');
     expect(MESH).toContain("iceRestartAttempted");

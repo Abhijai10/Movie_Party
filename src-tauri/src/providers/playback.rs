@@ -23,6 +23,7 @@ impl Action {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Outcome {
     Applied,
+    Cancelled,
     GestureRequired,
     Rejected,
     TimedOut,

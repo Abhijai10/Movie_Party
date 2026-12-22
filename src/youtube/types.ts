@@ -5,6 +5,7 @@ export type SelectionContext = {
 };
 export type YoutubeCommand = {
   serial: number;
+  command_id: string;
   context: SelectionContext;
   operation_id: string | null;
   action: "PLAY" | "PAUSE" | "SEEK";
@@ -29,6 +30,7 @@ export type PlayerEvent = {
   type: "movieparty-youtube";
   lease: string;
   seq: number;
+  observedAtMs?: number;
   videoId: string | null;
   player: {
     position_ms: number;
@@ -44,7 +46,8 @@ export type PlayerEvent = {
   error?: number;
   result?: {
     serial: number;
-    outcome: "APPLIED" | "REJECTED" | "GESTURE_REQUIRED" | "TIMED_OUT";
+    command_id: string;
+    outcome: "APPLIED" | "REJECTED" | "GESTURE_REQUIRED" | "TIMED_OUT" | "CANCELLED";
   } | null;
 };
 export function contextKey(context: SelectionContext): string {

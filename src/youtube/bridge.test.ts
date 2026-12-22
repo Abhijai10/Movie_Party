@@ -82,8 +82,11 @@ function harness() {
   });
   window.onYouTubeIframeAPIReady?.();
   events.onReady?.();
-  const send = (data: object, origin = "http://localhost:1420", sender: unknown = parent) =>
-    listeners.message?.({ source: sender, origin, data: { lease: "lease", ...data } });
+  const send = (data: object, origin = "http://localhost:1420", sender: unknown = parent) => {
+    const cmd = data as {type?: string; serial?: number};
+    const defaults = cmd.type === "command" ? {command_id: "fixture-" + String(cmd.serial), expires_at_ms: Date.now() + 5000} : {};
+    return listeners.message?.({ source: sender, origin, data: { lease: "lease", ...defaults, ...data } });
+  };
   return {
     messages,
     api,
@@ -108,6 +111,32 @@ describe("official YouTube bridge", () => {
     const a = { left: 0, right: 480, top: 0, bottom: 270 };
     expect(intersects(a, { left: 480, right: 700, top: 0, bottom: 200 })).toBe(false);
     expect(intersects(a, { left: 450, right: 700, top: 0, bottom: 200 })).toBe(true);
+  });
+  it("M36C replays a terminal timeout after a lost IPC receipt without applying the player command", () => {
+    vi.useFakeTimers();
+    const h = harness();
+    const cmd = { type: "command", serial: 3, generation: 1, operation_id: "seed-3", action: "PLAY", target_ms: 1000, expires_at_ms: Date.now() - 1 };
+    h.send({ type: "visible", visible: true });
+    void h.send(cmd); h.messages.splice(0);
+    void h.send(cmd);
+    expect(h.messages.at(-1)?.result).toMatchObject({ serial: 3, outcome: "TIMED_OUT" });
+    expect(h.api.playVideo).not.toHaveBeenCalled();
+  });
+  it("M36C refuses a seek after renderer/sleep deadline rather than moving a recovered player", () => {
+    vi.useFakeTimers(); const h = harness();
+    h.send({ type: "visible", visible: true });
+    void h.send({ type: "command", serial: 4, generation: 1, operation_id: "seed-4", action: "SEEK", target_ms: 55800, expires_at_ms: Date.now() - 5000 });
+    expect(h.api.seekTo).not.toHaveBeenCalled();
+    expect(h.messages.at(-1)?.result).toMatchObject({ serial: 4, outcome: "TIMED_OUT" });
+  });
+  it("M36C visibility interruption settles rather than silently losing the pending command", async () => {
+    vi.useFakeTimers(); const h = harness();
+    h.send({ type: "visible", visible: true });
+    void h.send({ type: "command", serial: 5, generation: 1, operation_id: "seed-5", action: "PLAY", target_ms: 1000, expires_at_ms: Date.now() + 5000 });
+    h.send({ type: "visible", visible: false });
+    await vi.advanceTimersByTimeAsync(350);
+    expect(h.messages.at(-1)?.result).toMatchObject({ serial: 5, outcome: "CANCELLED" });
+    expect(h.api.playVideo).toHaveBeenCalledTimes(1);
   });
   it("a rejected seek never reports success", async () => {
     vi.useFakeTimers();

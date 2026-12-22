@@ -174,3 +174,6 @@ The player or provider adapter supplies media evidence. The authenticated connec
 
 ## Guest movie cache persistence
 The Local Perfect receiver stores a versioned, source-bound sparse cache. The OS lease, payload/digest/availability ordering, verified-on-read chunks, non-replacing stage promotion, legacy migration and existing demand-driven repair are described in [the cache durability contract](M36B_CACHE_DURABILITY.md). This does not add a downloader or modify the playback clock.
+
+## Scoped playback and call ownership
+A YouTube preview may retain a physical iframe across promotion while its logical selection changes. Driver changes, native attachments, commands and acknowledgments remain scoped to the initiating room and lease. The existing WebRTC mesh binds each pair to an exact physical connection, negotiates lanes before capture, and reports a device active only after an actual track arrives. The watch clock remains independent of the call. [Design, tests and limits](M36C_COMMUNICATION_LIFECYCLE.md).
