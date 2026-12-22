@@ -878,6 +878,8 @@ struct AppRuntimeState {
     ready_source: Option<String>,
     #[cfg(test)]
     ready_delivery_test: (bool, u64),
+    #[cfg(test)]
+    prepare_delivery_gate: Option<std::sync::Arc<tokio::sync::Notify>>,
     ballots: HashMap<String, (u64, quic::ReadinessBallot)>,
     play_votes: (String, std::collections::BTreeSet<String>),
     room_state: RoomState,
@@ -1603,6 +1605,8 @@ impl AppRuntime {
                     ready_source: None,
                     #[cfg(test)]
                     ready_delivery_test: (false, 0),
+                    #[cfg(test)]
+                    prepare_delivery_gate: None,
                     ballots: Default::default(),
                     play_votes: Default::default(),
                     recommendations: Vec::new(),
@@ -6219,7 +6223,10 @@ impl AppRuntime {
             // repopulate cleared history, even when rejoining the same room ID.
             // All production event listeners stamp the generation; None is
             // reserved for direct unit-test fixtures without a transport.
-            if is_chat
+            let bound_to_session = is_chat || matches!(&event,
+                QuicServerEvent::BufferLow { .. } | QuicServerEvent::BufferRecovered { .. }
+                | QuicServerEvent::CoordinatorStateUpdate { .. });
+            if bound_to_session
                 && origin_generation.is_some_and(|generation| {
                     generation != state.session_generation
                         || !Self::has_live_room(&state)
@@ -6326,7 +6333,11 @@ impl AppRuntime {
                         let generation = state.session_generation;
                         let revision = state.ready_revision;
                         let scope = Self::ballot_source(&state);
+                        #[cfg(test)]
+                        let delayed_ready = state.prepare_delivery_gate.take();
                         tokio::spawn(async move {
+                            #[cfg(test)]
+                            if let Some(gate) = delayed_ready { gate.notified().await; }
                             // An authoritative PREPARE can overtake the UDP stream carrying our acknowledgement.
                             // Never vote from stale state, or block a network callback waiting for its own lock.
                             let end = tokio::time::Instant::now() + Duration::from_secs(7);
@@ -6672,6 +6683,7 @@ impl AppRuntime {
                     if Self::selected_provider(&state).is_some() {
                         Self::invalidate_provider_content(&mut state);
                     }
+                    Self::pause_native_for_starvation(&mut state);
                     let buffering_role = if sender == &state.local_participant.id {
                         if Self::is_host_role(&state) {
                             PeerRole::Host
@@ -6765,6 +6777,10 @@ impl AppRuntime {
                     // echo could overwrite a newer scoped retraction or room operation.
                     if Self::is_host_role(&state) {
                         return;
+                    }
+                    if coordinator_play_state == "BUFFERING" {
+                        Self::pause_native_for_starvation(&mut state);
+                        state.sync.strict_sync_paused = true;
                     }
                     state
                         .sync_coordinator
@@ -8040,6 +8056,7 @@ impl AppRuntime {
             if !current(&state) {
                 return snapshot_from_state(&state);
             }
+            Self::pause_native_for_starvation(&mut state);
             let _ = state
                 .sync_coordinator
                 .lock()
@@ -9116,6 +9133,20 @@ impl AppRuntime {
             return;
         }
         Self::dispatch_player_command(state, crate::playback::contract::PlaybackCommand::Play);
+    }
+
+    /// Buffering is a strict room pause, not just a badge. Use the existing
+    /// playback owner; a delayed commit or recovered headroom must not start
+    /// either decoder before a fresh distributed Play operation.
+    fn pause_native_for_starvation(state: &mut AppRuntimeState) {
+        Self::cancel_pending_play(state);
+        if state.player.is_none() || Self::provider_browser_is_media(state) {
+            return;
+        }
+        Self::sync_player_snapshot(state);
+        if matches!(state.player_snapshot.state.as_str(), "PLAYING" | "BUFFERING" | "SEEKING") {
+            Self::dispatch_player_pause(state);
+        }
     }
 
     /// M3: Dispatch a pause command to the live player instance, if present.
@@ -15849,6 +15880,65 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m36_stationary_headroom_from_new_real_cache_bytes() {
+        struct OwnedFixture(std::path::PathBuf);
+        impl Drop for OwnedFixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = OwnedFixture(scratch_cache_root("m36-stationary-cache"));
+        let n = crate::media::manifest::DEFAULT_CHUNK_SIZE_BYTES as usize;
+        let original = dir.0.join("fixture.mp4");
+        std::fs::write(&original, vec![7u8; 2 * n]).unwrap();
+        let manifest = crate::media::manifest::build_manifest(&original).unwrap();
+        let mut cache = crate::media::cache::SparseCache::open(&dir.0, manifest.clone()).unwrap();
+        cache.write_chunk(0, &vec![7u8; n]).unwrap();
+        let cache = Arc::new(tokio::sync::Mutex::new(cache));
+        let runtime = AppRuntime::new_without_emitter();
+        let mut player = ScriptedPlayer::new(1200, 12000, Default::default(), Default::default());
+        player.snapshot.state = crate::media::player::PlayerState::Paused;
+        player.snapshot.buffered_ahead_ms = None;
+        {
+            let mut s = runtime.lock();
+            s.player = Some(Arc::new(std::sync::Mutex::new(player)));
+            s.media = Some(manifest);
+            s.guest_cache = Some(cache.clone());
+        }
+        runtime.spawn_player_event_loop();
+        let observe = |expected: u64| {
+            let app = runtime.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        let s = app.snapshot();
+                        if s.player.state == "PAUSED"
+                            && s.player.position_ms == 1200
+                            && s.buffer.guest_buffer_ahead_ms.abs_diff(expected) <= 1
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        };
+        observe(4800).await;
+        cache.lock().await.write_chunk(1, &vec![7u8; n]).unwrap();
+        observe(10800).await;
+        assert_eq!(
+            runtime.snapshot().player.buffered_ahead_ms,
+            None,
+            "decoder itself advertises no invented headroom"
+        );
+        eprintln!("M36A verified cache: 1 to 2 contiguous MiB, 4800 to 10800ms estimated at unchanged 1200ms paused position");
+        if let Some(task) = runtime.lock().player_event_task.take() {
+            task.abort();
+        };
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn m36_paused_stationary_buffer_updates_in_poll_loop() {
         let runtime = AppRuntime::new_without_emitter();
         let mut p = ScriptedPlayer::new(1200, 60000, Default::default(), Default::default());
@@ -17968,6 +18058,15 @@ mod scheduling_tests {
                 .expect("coordinator")
                 .record_peer_seq(100);
         }
+        let stale_buffer = ServerEvent::BufferLow { position_ms: 444, buffer_ahead_ms: 7 };
+        let mut stale_delivery = delivery.clone();
+        stale_delivery.event = stale_buffer.clone();
+        stale_delivery.seq = 400;
+        let prior = runtime.snapshot();
+        AppRuntime::apply_peer_event_from_session(&inner, &stale_delivery, stale_buffer, Some(19));
+        assert_eq!(runtime.snapshot().sync.room_state, prior.sync.room_state,
+            "an old transport cannot put the replacement room into strict buffering");
+        assert_eq!(runtime.snapshot().buffer.guest_buffer_ahead_ms, prior.buffer.guest_buffer_ahead_ms);
         AppRuntime::apply_peer_event_from_session(&inner, &delivery, event.clone(), Some(19));
         assert!(
             runtime.snapshot().chat.is_empty(),

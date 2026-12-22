@@ -42,4 +42,38 @@ Full operation receipts from final native fixtures:
 | MP4 | `01a29e27-ced5-7e50-a3b0-dbc2c5fa47ff` | `01a29e27-d2f8-7af2-a59c-49cdbe87ef47` | `01a29e27-d80b-7a91-9d19-8c64d4dad663` |
 | WebM | `01a29e28-01bd-7992-9b9e-4316d1015229` | `01a29e28-0606-70d3-8a0b-3628e38b216d` | `01a29e28-0abe-7e52-b514-eda76c061799` |
 
-**Verdict:** GO for independent review of this local playback slice. No public-release, mixed-version, physical sleep, real-provider subscription, WAN or product-wide certification. The specified connection-interruption case was exercised instead of sleeping the owner’s live Mac. Further numbered work was not started.
+**Initial checkpoint verdict (superseded by stricter follow-up below):** GO for independent review of this local playback slice. No public-release, mixed-version, physical sleep, real-provider subscription, WAN or product-wide certification. The specified connection-interruption case was exercised instead of sleeping the owner’s live Mac. Further numbered work was not started.
+
+### Independent review follow-up: prove actual pause, not just room state
+
+The first checkpoint verified that the coordinator entered buffering, not that both independent libmpv clocks actually stopped. The follow-up ran the production guest buffer-report entry point during playback. With 190 ms and a starvation signal, both MP4 and WebM timed out waiting for a physical decoder pause (`did not observe both actual decoders pause after guest starvation`). These were synthetic media clips in real native players on one Mac; no external media or accounts were involved.
+
+The fix sends strict-buffer pauses through the existing RoomPlayback/native adapter, handles the current host’s buffering-state notification without dispatching twice, and cancels a Play that has not yet committed. Recovery must leave both positions stationary; only a new host Play operation advances the movie. A queued report belonging to a departed session cannot pause its replacement.
+
+
+#### Final follow-up evidence (supersedes earlier source-only cases)
+
+Automated verdict: the M36A correctness slice passed locally at this follow-up tree. This is not a public release or independent product sign-off.
+
+- **Route readiness:** a real authenticated host/guest exchange accepted and retracted local-file, negotiated generic-link and selected YouTube adapter votes. Changing generic generation invalidated the old selection; a later stale ballot was rejected. Before the selected-content acknowledgement the host explicitly refused Ready; after it, the new request was accepted. Direct MP4/WebM exercises use genuine native decoders. Generic/official source metadata and observed browser capabilities are controlled adapter fixtures, not evidence of licensed playback. Manual web pages never become synchronized routes.
+- **Lost/delayed/duplicate intents:** cancelled an uncompleted application request on its own actual QUIC stream; no host vote was recorded. The next stream delivered the unchanged intent. The host idempotently accepted equal retries and rejected an older Ready delivered after a newer withdrawal. Dropping the first accepted receipt triggered an actual production retry, not a fabricated acceptance. This tests application-level cancellation/response loss, not network packet-loss statistics.
+- **PREPARE and roster:** the guest received a real in-flight Play Prepare before withdrawing. Releasing its delayed answer did not commit playback. Real 2/3/4-member rooms blocked on 200 ms and admitted 6,350 ms; the fourth seat was removed through the host action, and replay from that seat could not restore its vote. Closing the last fixture guest connection interrupted a real three-second countdown; automatic reconnect did not resurrect the operation. No physical sleep or public-network test was claimed.
+- **Stationary headroom:** the actual poll loop consumed deterministic decoder telemetry (180→6,320 ms) at unchanged position 1,200 ms, and separately computed about 4,800→10,800 ms from real contiguous sparse file writes of 1→2 MiB while paused, when the decoder reported no buffer duration. The second value is an estimate from bytes and duration, not direct decoder telemetry.
+- **Replacement ownership:** separately controlled competing request, lobby retreat, completed Play, completed Play/Pause round-trip, real prerolled source vs completed seek, and prerolled completion after leave. Wrong task did not publish; old player handles remained valid. Chat and call signaling continued; this does not claim a physical video call.
+- **Clock and replay evidence:** both genuine players were already moving; a guest starvation report at 190 ms led to actual pause. Reporting 6,250 ms recovered to Ready Check; positions remained unchanged for another 350 ms until fresh Play. Independently replayed the original Play/Pause/Seek host COMMIT payloads in reverse order as well as duplicate guest replies. No new commit or unwanted movement.
+
+**MP4**
+
+- M36A actual strict pause/recovery: reported 200ms and 190→6250ms headroom; held decoder positions (266, 266); both advanced only after new host play
+- M36A guest consumed all three exact committed host payloads, sent in reverse order; unchanged commit counter 4 and position 1250ms
+- M36A replayed op IDs play=01a29e3a-5c80-7292-a6ed-4a99fc84b72e pause=01a29e3a-65c0-7a62-b350-744b3d7480ae seek=01a29e3a-6adc-7bc3-a31c-7bbde3075e82; no extra commit
+- M36A completed seek: host=1250ms guest=1250ms; held replacement discarded; viable decoder retained; OP=Some("01a29e3a-6adc-7bc3-a31c-7bbde3075e82")
+
+**WebM**
+
+- M36A actual strict pause/recovery: reported 199ms and 190→6250ms headroom; held decoder positions (300, 300); both advanced only after new host play
+- M36A guest consumed all three exact committed host payloads, sent in reverse order; unchanged commit counter 4 and position 1300ms
+- M36A replayed op IDs play=01a29e3a-c33a-7592-b313-1094fb86acdb pause=01a29e3a-ccd3-7521-8ada-c42ce925bd5e seek=01a29e3a-d1bb-7780-920e-60a0be63ab61; no extra commit
+- M36A completed seek: host=1250ms guest=1300ms; held replacement discarded; viable decoder retained; OP=Some("01a29e3a-d1bb-7780-920e-60a0be63ab61")
+
+Command: `cargo +1.98.0 test --locked --offline -j1 -p movie-party --lib --no-run`; then the resulting binary using `--test-threads=1 --nocapture` with these filters: `m36_` (6), `p1_real_party` (1), `direct_webm_party` (1), `buffer_recovery_reports_real_percent` (1), `play_commit_after` (2), `back_to_lobby` (2), `sync::local::tests` (6), `m31a_chat_rejects_old_room_generation` (1). Final focused run: **20 passed / 0 failed**. These counts overlap the earlier checkpoint; they are not added to obtain a larger unique test count. No M36B, installer rebuild, remote push, public release or hosted CI.

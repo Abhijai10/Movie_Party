@@ -480,4 +480,5 @@ See [M31B report](../M31B_REPORT.md).
 | MP-222 | Mac packaging blocker | Hosted RC #9 archive creation failed. The known-good private Mac bundle also used isolated X11-disabled FFmpeg and removed the placeholder before sealing, distinct from the ordinary recipe. | ZIP path fixed and strict byte-identical result verified locally; clean hosted dependency/placeholder checks and rerun remain open. [Final acceptance](../M35_FINAL_RELEASE_ACCEPTANCE.md). |
 
 ## M36A audit follow-up (current, local scope)
+- Native starvation follow-up: the room could say buffering without stopping the actual libmpv playback. Reproduced with independent MP4 and WebM players during a guest-reported stall. See the linked M36A follow-up receipt for the exact current verification state.
 - Nominal buffer reported as an observation, disconnected-only roster accepted, stale readiness responses and direct decoder operation ownership: [dispositions and exact tests](../M36A_PLAYBACK_CORRECTNESS.md). Physical multi-device acceptance and mixed-version interoperability are not inferred from same-machine tests.

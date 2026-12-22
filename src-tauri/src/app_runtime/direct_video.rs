@@ -432,10 +432,219 @@ mod tests {
             );
             guests.push(g);
         }
+        let last = guests.last().unwrap();
+        let removed_id = last.lock().local_participant.id.clone();
+        let removed_client = last.lock().client.clone().unwrap();
+        let expired_ballot = host.lock().ballots.get(&removed_id).unwrap().1.clone();
+        host.remove_party_member(removed_id.clone()).unwrap();
+        assert_eq!(host.lock().peers.connected_count(), 2);
+        let delivered = tokio::time::timeout(
+            Duration::from_secs(2),
+            removed_client.send_scoped_ready(&expired_ballot),
+        )
+        .await;
+        assert!(!matches!(delivered, Ok(Ok(true))));
+        assert!(!host.lock().ballots.contains_key(&removed_id));
+        assert!(AppRuntime::roster_evidence(&host.lock()).0.is_empty());
         for g in &guests {
             g.leave_party();
         }
         host.leave_party();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m36_scoped_ready_and_retreat_across_route_adapters() {
+        use crate::providers::generic::MediaCapabilities;
+        use crate::providers::generic_source::{GenericSourceDescriptor, SourceFacts};
+        use crate::providers::selection::{ContentEvidence, ContentLoadingState};
+        use crate::providers::sync::ProviderReadiness;
+        let _serial = crate::app_runtime::tests::loopback_env_lock().lock().await;
+        let f = FixtureDirectory::new();
+        let host = f.runtime("route-host");
+        let guest = f.runtime("route-guest");
+        let file = f.0.join("route.mp4");
+        std::fs::write(&file, Origin::CLIP).unwrap();
+        let created = host
+            .create_local_party_at(Some(file.to_string_lossy().into_owned()), false, None)
+            .await
+            .unwrap();
+        let room = created.room.room_id.unwrap();
+        guest
+            .join_party(created.room.invite_code.unwrap())
+            .await
+            .unwrap();
+        let client = guest.lock().client.clone().unwrap();
+        // Give the guest its own legitimate local copy. No remote service or
+        // origin is contacted by the non-native adapter observations below.
+        {
+            let mut g = guest.lock();
+            let h = host.lock();
+            g.media = h.media.clone();
+            g.local_media_path = Some(file.to_string_lossy().into_owned());
+            AppRuntime::open_host_source(&mut g, &file, 0).unwrap();
+        }
+        async fn cycle(host: &AppRuntime, guest: &AppRuntime, tag: &str) {
+            assert_eq!(guest.set_ready().ready_vote, "pending", "{tag}");
+            check(tag, || {
+                guest.snapshot().ready_vote == "accepted"
+                    && host.lock().peers.iter().next().unwrap().media_ready
+            })
+            .await;
+            let accepted_scope = guest.lock().ready_source.clone().unwrap();
+            assert_eq!(guest.back_to_lobby().ready_vote, "retracting", "{tag}");
+            check(tag, || {
+                guest.snapshot().ready_vote == "retracted"
+                    && !host.lock().peers.iter().next().unwrap().media_ready
+            })
+            .await;
+            eprintln!(
+                "M36A {tag}: scoped pending→accepted, retracting→retracted; scope={accepted_scope}"
+            );
+        }
+        cycle(&host, &guest, "local").await;
+        let facts = SourceFacts {
+            url: "https://cinema.example/media/42".into(),
+            title: Some("Synthetic feature".into()),
+            canonical: Some("https://cinema.example/media/42".into()),
+            media_path: Some("/media/42.mp4".into()),
+            duration_ms: Some(90000),
+            live: false,
+            generation: 1,
+        };
+        let generic = GenericSourceDescriptor::new(
+            &room,
+            &facts,
+            MediaCapabilities {
+                position: true,
+                duration_finite: true,
+                seekable: true,
+                play_pause: true,
+                set_rate: true,
+                buffered: true,
+                ended: true,
+                errors: true,
+            },
+            false,
+        )
+        .unwrap();
+        for app in [&host, &guest] {
+            let mut s = app.lock();
+            s.generic_media.source = Some(generic.clone());
+            s.provider.url = Some(facts.url.clone());
+            s.provider.mode = "GENERIC_LINK".into();
+            s.provider.readiness = ProviderReadiness::PlaybackReady;
+        }
+        cycle(&host, &guest, "negotiated generic").await;
+        // Changing only the negotiated generation invalidates yesterday's
+        // accepted intent even when both pages point to the same URL.
+        assert_eq!(guest.set_ready().ready_vote, "pending");
+        check("generic current vote", || {
+            guest.snapshot().ready_vote == "accepted"
+        })
+        .await;
+        let old_scope = guest.lock().ready_source.clone().unwrap();
+        for app in [&host, &guest] {
+            app.lock().generic_media.source.as_mut().unwrap().generation += 1;
+        }
+        assert_eq!(guest.snapshot().ready_vote, "invalidated");
+        assert!(!AppRuntime::roster_evidence(&host.lock()).0.is_empty());
+        let old = quic::ReadinessBallot {
+            room: room.clone(),
+            source: old_scope,
+            revision: client.reserve_ready_revision(),
+            ready: true,
+            adapter_ready: true,
+            buffer_ms: None,
+            complete_tail: false,
+            direct: None,
+        };
+        assert!(!client.send_scoped_ready(&old).await.unwrap());
+        cycle(&host, &guest, "new generic generation").await;
+        let evidence = ContentEvidence {
+            title: "Fixture".into(),
+            duration_ms: 90000,
+            player_content_id: Some("abcdefghijk".into()),
+        };
+        let new_descriptor = {
+            let s = host.lock();
+            let mut authority = s.provider_room.lock().unwrap();
+            authority
+                .publish(
+                    &room,
+                    &crate::providers::content::parse_content(
+                        "youtube",
+                        "https://www.youtube.com/watch?v=abcdefghijk",
+                    )
+                    .unwrap(),
+                    evidence.clone(),
+                )
+                .unwrap();
+            authority.descriptor.clone()
+        };
+        let ack = {
+            let mut s = guest.lock();
+            s.guest_provider.apply(new_descriptor, &room).unwrap();
+            s.provider.mode = "PROVIDER_SYNC".into();
+            s.provider.provider_id = Some("youtube".into());
+            s.provider.readiness = ProviderReadiness::PlaybackReady;
+            s.guest_provider
+                .observe(ContentLoadingState::PlaybackReady, Some(evidence))
+                .unwrap()
+        };
+        // Observer is ready locally, but server has not seen the content ACK.
+        assert_eq!(guest.set_ready().ready_vote, "pending");
+        check("explicit host rejection in the same route", || {
+            guest.snapshot().ready_vote == "rejected"
+        })
+        .await;
+        assert!(client.acknowledge_provider(ack).await.unwrap());
+        cycle(&host, &guest, "official selected provider / YouTube").await;
+        guest.leave_party();
+        host.leave_party();
+    }
+
+    // Hold only preparation's delivery, without allocating extra libmpv contexts
+    // on the owner's laptop. A wrong acceptance returns a distinct sentinel;
+    // the separate seek/leave barriers below use fully prerolled real decoders.
+    async fn hold_guard(
+        app: &AppRuntime,
+    ) -> (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<Result<AppSnapshot, String>>,
+    ) {
+        let app = app.clone();
+        let (started, wait_start) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            app.supply_direct_prepared(
+                "unused://fixture".into(),
+                Destination::default(),
+                move |_, _, _| async move {
+                    let _ = started.send(());
+                    let _ = held.await;
+                    Err("candidate delivery reached without supersession".into())
+                },
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), wait_start)
+            .await
+            .unwrap()
+            .unwrap();
+        (release, task)
+    }
+
+    async fn assert_superseded(
+        held: (
+            tokio::sync::oneshot::Sender<()>,
+            tokio::task::JoinHandle<Result<AppSnapshot, String>>,
+        ),
+    ) {
+        held.0.send(()).unwrap();
+        assert_eq!(
+            held.1.await.unwrap().unwrap_err(),
+            DirectError::Superseded.to_string()
+        );
     }
 
     async fn verify_direct_room(input: Vec<u8>) {
@@ -540,7 +749,15 @@ mod tests {
             buffer_ms: Some(200),
             direct: Some(expected.clone()),
         };
-        assert!(client.send_scoped_ready(&retry).await.unwrap()); // discard first receipt
+        client.cancel_unsent_ready_stream().await.unwrap();
+        assert!(
+            !host
+                .lock()
+                .ballots
+                .contains_key(&guest.lock().local_participant.id),
+            "cancelled QUIC stream did not deliver the first Ready request"
+        );
+        assert!(client.send_scoped_ready(&retry).await.unwrap()); // retry the unchanged intent; discard first receipt
         assert!(client.send_scoped_ready(&retry).await.unwrap());
         assert_eq!(
             host.lock().peers.iter().next().unwrap().buffer_ahead_ms,
@@ -580,14 +797,49 @@ mod tests {
             host.snapshot().participants.iter().all(|p| p.media_ready)
         })
         .await;
+        let lobby_race = hold_guard(&guest).await;
+        let second = guest.supply_direct_prepared("unused://second".into(), Destination::default(), |_,_,_| async {
+            panic!("a competing candidate must be rejected before starting a second preparation");
+        }).await.unwrap_err();
+        assert_eq!(second, DirectError::Superseded.to_string());
+        assert!(
+            guest.snapshot().direct_video.unwrap().checking,
+            "second request did not clear the first request's ownership"
+        );
+        guest.back_to_lobby();
+        assert_superseded(lobby_race).await;
+        assert_eq!(guest.player_handle_for_test(), guest_decoder);
+        check("isolated lobby-race retraction delivered", || {
+            guest.snapshot().ready_vote == "retracted"
+        })
+        .await;
+        host.set_ready();
+        guest.set_ready();
+        check("new ready after independent lobby race", || {
+            guest.snapshot().ready_vote == "accepted"
+                && host.snapshot().participants.iter().all(|p| p.media_ready)
+        })
+        .await;
         // A retraction during the host's real PREPARE must cancel an already armed deadline.
+        let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+        guest.lock().prepare_delivery_gate = Some(gate.clone());
         let cancelled = host.host_play();
         assert!(
             cancelled.sync.pending_operation.is_some(),
             "{:?}",
             cancelled.error
         );
+        check(
+            "guest received actual Play Prepare before withdrawing",
+            || {
+                let s = guest.lock();
+                s.pending_operation_kind.as_deref() == Some("PLAY")
+                    && s.prepare_delivery_gate.is_none()
+            },
+        )
+        .await;
         guest.back_to_lobby();
+        gate.notify_one();
         check("host drops the pending operation after retreat", || {
             host.lock().pending_operation_id.is_none()
         })
@@ -602,6 +854,10 @@ mod tests {
                 && host.snapshot().participants.iter().all(|p| p.media_ready)
         })
         .await;
+        let host_decoder_before_play = host.player_handle_for_test();
+        let mut actual_commits = host.lock().host_event_tx.as_ref().unwrap().subscribe();
+        let held_host_play = hold_guard(&host).await;
+        let held_guest_roundtrip = hold_guard(&guest).await;
         let play = host.host_play();
         eprintln!("M36A direct: host/guest ready phases {}/{}; participants={} operation={:?} canonical={}ms/{:?}ms",
             host.snapshot().ready_vote,guest.snapshot().ready_vote,host.snapshot().participants.len(),
@@ -611,6 +867,8 @@ mod tests {
             host.snapshot().player.position_ms > 100 && guest.snapshot().player.position_ms > 100
         })
         .await;
+        assert_superseded(held_host_play).await;
+        assert_eq!(host.player_handle_for_test(), host_decoder_before_play);
         let (play_id, play_count) = {
             let s = host.lock();
             (
@@ -648,12 +906,55 @@ mod tests {
                     .any(|signal| signal.signal_type == "OFFER")
         })
         .await;
+        // Drive the same guest buffer-report entry used by the native poller.
+        // An enum that says BUFFERING is not proof: inspect both independent players.
+        let stalled_at = guest.snapshot().player.position_ms;
+        guest.report_buffer_status(stalled_at, 190, true);
+        check("both actual decoders pause after guest starvation", || {
+            host.snapshot().player.state == "PAUSED"
+                && guest.snapshot().player.state == "PAUSED"
+                && host.snapshot().sync.strict_sync_paused
+        })
+        .await;
+        guest.report_buffer_status(stalled_at, 6250, false);
+        check("host observes actual recovery", || {
+            host.snapshot().sync.room_state == "READYCHECK"
+        })
+        .await;
+        let held = (
+            host.snapshot().player.position_ms,
+            guest.snapshot().player.position_ms,
+        );
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert_eq!(
+            held,
+            (
+                host.snapshot().player.position_ms,
+                guest.snapshot().player.position_ms
+            ),
+            "recovery alone must not move either decoder"
+        );
+        let restarted = host.host_play();
+        assert!(
+            restarted.sync.pending_operation.is_some(),
+            "{:?}",
+            restarted.error
+        );
+        check("explicit host resume after strict-buffer recovery", || {
+            host.snapshot().player.position_ms > held.0 + 50
+                && guest.snapshot().player.position_ms > held.1 + 50
+        })
+        .await;
+        eprintln!("M36A actual strict pause/recovery: reported {stalled_at}ms and 190→6250ms headroom; held decoder positions {held:?}; both advanced only after new host play");
         host.host_pause();
         check("authoritative pause on both", || {
             host.snapshot().sync.room_state == "PAUSED"
                 && guest.snapshot().sync.room_state == "PAUSED"
         })
         .await;
+        assert_superseded(held_guest_roundtrip).await;
+        assert_eq!(guest.player_handle_for_test(), guest_decoder);
+        eprintln!("M36A held-candidate ownership: competing request refused, lobby retreat superseded, completed play superseded, completed play/pause roundtrip superseded");
         let (pause_id, pause_count) = {
             let s = host.lock();
             (
@@ -708,6 +1009,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(host.lock().playback_commit_seq, seek_count);
+        // Replay the actual host COMMIT payloads as well as the guest replies.
+        // A later envelope sequence is legitimate; the operation IDs are old.
+        let before_replay = guest.lock().playback_commit_seq;
+        let before_position = guest.snapshot().player.position_ms;
+        let mut saved = Vec::new();
+        while let Ok(frame) = actual_commits.try_recv() {
+            let wanted = match &frame.event {
+                QuicServerEvent::PlayCommit { operation_id, .. } => operation_id == &play_id,
+                QuicServerEvent::PauseCommit { operation_id, .. } => operation_id == &pause_id,
+                QuicServerEvent::SeekCommit { operation_id, .. } => operation_id == &seek_id,
+                _ => false,
+            };
+            if wanted { saved.push(frame.event); }
+        }
+        assert_eq!(saved.len(), 3, "captured all three original canonical commits");
+        let replay_watermark = {
+            let mut h = host.lock();
+            for event in saved.into_iter().rev() { AppRuntime::send_host_event(&mut h, event); }
+            let seq = h.sync_coordinator.lock().unwrap().coordinator_event_seq;
+            seq
+        };
+        check("real guest consumed reordered host commit replays", ||
+            guest.lock().sync_coordinator.lock().unwrap().last_peer_seq_received() >= replay_watermark
+        ).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(guest.lock().playback_commit_seq, before_replay);
+        assert_eq!(guest.snapshot().player.position_ms, before_position);
+        assert_eq!(guest.snapshot().sync.room_state, "PAUSED");
+        eprintln!("M36A guest consumed all three exact committed host payloads, sent in reverse order; unchanged commit counter {before_replay} and position {before_position}ms");
         eprintln!(
             "M36A replayed op IDs play={play_id} pause={pause_id} seek={seek_id}; no extra commit"
         );

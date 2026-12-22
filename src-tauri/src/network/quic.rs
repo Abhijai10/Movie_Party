@@ -1840,6 +1840,16 @@ impl QuicClient {
         self.send_media_ready(ready, buffer_ahead_ms, None).await
     }
 
+    /// Real lost-request fixture: the sender cancelled its newly opened stream
+    /// before the complete Ready intent reached the host. The connection stays up.
+    #[cfg(test)]
+    pub(crate) async fn cancel_unsent_ready_stream(&self) -> Result<(), QuicError> {
+        let (mut send, mut recv) = self.connection.open_bi().await?;
+        send.reset(0u32.into()).map_err(|_| QuicError::ClosedStream)?;
+        let _ = recv.stop(0u32.into());
+        Ok(())
+    }
+
     pub(crate) fn reserve_ready_revision(&self) -> u64 {
         self.next_seq()
     }
