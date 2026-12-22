@@ -482,3 +482,6 @@ See [M31B report](../M31B_REPORT.md).
 ## M36A audit follow-up (current, local scope)
 - Native starvation follow-up: the room could say buffering without stopping the actual libmpv playback. Reproduced with independent MP4 and WebM players during a guest-reported stall. See the linked M36A follow-up receipt for the exact current verification state.
 - Nominal buffer reported as an observation, disconnected-only roster accepted, stale readiness responses and direct decoder operation ownership: [dispositions and exact tests](../M36A_PLAYBACK_CORRECTNESS.md). Physical multi-device acceptance and mixed-version interoperability are not inferred from same-machine tests.
+
+## M36B local transfer and cache findings
+A same-path, same-length host file replacement could send new bytes using the former movie ID. The authenticated host now verifies the actual source identity before either a named manifest or a packet, and a guest must explicitly reselect any replacement. A missing or truncated data file could inherit a complete bitmap, corrupt chunks could reach playback, and two contexts could write the same physical file. [Recovery evidence and limits](../M36B_CACHE_DURABILITY.md) record the data-before-marker contract, direct repros, authenticated repair and resource measurements.

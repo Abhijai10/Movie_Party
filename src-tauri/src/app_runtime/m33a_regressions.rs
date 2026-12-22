@@ -219,6 +219,95 @@ async fn m33a_source_launch_failure_and_both_cancel_windows_leave_no_room() {
     r.leave_party();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m36b_real_worker_caps_unavailable_host_and_resumes_on_new_connection() {
+    use tokio::io::AsyncReadExt;
+    let _network = super::tests::loopback_env_lock().lock().await;
+    let _loopback = Loopback::start();
+    let dir = Scratch::new();
+    let path = dir.file("owner-fixture.mp4", 77, 3);
+    let host = runtime(&dir.0, "host");
+    let guest = runtime(&dir.0, "guest");
+    let created = host
+        .create_local_party(Some(path.to_string_lossy().into_owned()), false)
+        .await
+        .unwrap();
+    let invite = room::parse_invite(&created.room.invite_code.unwrap()).unwrap();
+    let connect = || {
+        QuicClient::connect(
+            room::invite_socket_addr(&invite).unwrap(),
+            invite.server_certificate_fingerprint.clone(),
+            room::invite_to_credentials(&invite),
+            guest.inner.identity(),
+            "Fixture participant".to_string(),
+        )
+    };
+    let (old, _) = connect().await.unwrap();
+    guest.inject_client_for_test(old.clone());
+    let m = guest.guest_fetch_media().await.unwrap().media.unwrap();
+    let (addr, route) = {
+        let s = guest.lock();
+        let range = s.range_server_handle.as_ref().unwrap();
+        let url = url::Url::parse(&range.media_url).unwrap();
+        (
+            range.addr,
+            format!("{}?{}", url.path(), url.query().unwrap()),
+        )
+    };
+    let hidden = dir.0.join("temporarily-offline.mp4");
+    std::fs::rename(&path, &hidden).unwrap();
+    let ask = || {
+        let route = route.clone();
+        async move {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let offset = crate::media::manifest::DEFAULT_CHUNK_SIZE_BYTES;
+            s.write_all(format!("GET {route} HTTP/1.1\r\nHost: localhost\r\nRange: bytes={offset}-{offset}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            let mut reply = Vec::new();
+            s.read_to_end(&mut reply).await.unwrap();
+            reply
+        }
+    };
+    let first = tokio::spawn(ask());
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if guest.snapshot().error.as_deref() == Some(TRANSFER_HOST_UNAVAILABLE) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("bounded attempts must report the disconnected host");
+    assert_eq!(guest.lock().media_chunk_fetch_attempts, 4);
+    std::fs::rename(&hidden, &path).unwrap();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(
+        guest.lock().media_chunk_fetch_attempts,
+        4,
+        "an exhausted transport must not fetch again"
+    );
+    old.wait_idle().await;
+    let (new, _) = connect().await.unwrap();
+    guest.inject_client_for_test(new);
+    let reply = tokio::time::timeout(Duration::from_secs(10), ask())
+        .await
+        .unwrap();
+    assert!(reply.starts_with(b"HTTP/1.1 206"));
+    assert_eq!(*reply.last().unwrap(), 77);
+    assert_eq!(guest.lock().media_chunk_fetch_attempts, 5);
+    assert_ne!(
+        guest.snapshot().error.as_deref(),
+        Some(TRANSFER_HOST_UNAVAILABLE)
+    );
+    assert_eq!(
+        guest.snapshot().media.as_ref().unwrap().media_id,
+        m.media_id
+    );
+    let _ = first.await;
+    guest.leave_party();
+    host.leave_party();
+}
+
 #[tokio::test]
 async fn m33a_mid_transfer_role_switch_retires_the_exact_old_worker() {
     let _network = super::tests::loopback_env_lock().lock().await;
@@ -407,24 +496,35 @@ async fn m33a_play_waits_for_exact_rendition_proof_and_readiness_in_either_order
     let dir = Scratch::new();
     for (index, ack_first, cancel) in [(0, false, false), (1, true, false), (2, false, true)] {
         let r = runtime(&dir.0, &format!("deferred-{index}"));
-        r.create_local_party(None, false).await.unwrap();
-        let guest_id = "queued-play-guest";
-        {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/movie_party_test_320x240.mp4"
+        );
+        let host = r
+            .create_local_party(Some(path.to_owned()), false)
+            .await
+            .unwrap();
+        let invite = room::parse_invite(&host.room.invite_code.unwrap()).unwrap();
+        let peer = DeviceIdentity::new_ephemeral();
+        let guest_id_owned = peer.device_id.clone();
+        let guest_id = guest_id_owned.as_str();
+        let (wire, _) = QuicClient::connect(
+            room::invite_socket_addr(&invite).unwrap(),
+            invite.server_certificate_fingerprint.clone(),
+            room::invite_to_credentials(&invite),
+            peer,
+            "Fixture participant".into(),
+        )
+        .await
+        .unwrap();
+        wait_for(|| r.lock().peers.get(guest_id).is_some_and(|p| p.connected)).await;
+        let media_id = {
             let mut s = r.lock();
             s.room_state = RoomState::Paused;
             s.sync_coordinator.lock().unwrap().room_state = RoomState::Paused;
-            s.peers.upsert(ParticipantSnapshot {
-                id: guest_id.into(),
-                display_name: "Guest".into(),
-                role: "GUEST".into(),
-                connected: true,
-                media_ready: false,
-                camera_enabled: false,
-                microphone_enabled: false,
-                buffer_ahead_ms: 0,
-            });
-        }
-        r.arm_rendition_commit("committed", "verified-media", 500, false);
+            s.media.as_ref().unwrap().media_id.clone()
+        };
+        r.arm_rendition_commit("committed", &media_id, 500, false);
         r.host_play();
         assert!(
             r.lock()
@@ -434,7 +534,7 @@ async fn m33a_play_waits_for_exact_rendition_proof_and_readiness_in_either_order
                 .resume_requested
         );
         assert!(r.lock().pending_operation_id.is_none());
-        r.record_rendition_commit_ack(guest_id, "old-switch", "verified-media");
+        r.record_rendition_commit_ack(guest_id, "old-switch", &media_id);
         r.record_rendition_commit_ack(guest_id, "committed", "old-file");
         assert!(r.pending_commit_for_device(guest_id).is_some());
         if cancel {
@@ -447,23 +547,49 @@ async fn m33a_play_waits_for_exact_rendition_proof_and_readiness_in_either_order
                     .resume_requested
             );
         }
-        let ready = || {
-            r.apply_host_event(QuicHostEvent::GuestReadyState {
-                broadcaster_device_id: guest_id.into(),
-                coordinator_play_state: "PAUSED".into(),
-                coordinator_ready: true,
-                coordinator_buffer_ahead_ms: 8_000,
-            });
+        // Legacy UI readiness is not an authenticated vote for this rendition.
+        r.apply_host_event(QuicHostEvent::GuestReadyState {
+            broadcaster_device_id: guest_id.into(),
+            coordinator_play_state: "PAUSED".into(),
+            coordinator_ready: true,
+            coordinator_buffer_ahead_ms: 8_000,
+        });
+        let source = AppRuntime::ballot_source(&r.lock()).unwrap();
+        let room_id = r.lock().credentials.as_ref().unwrap().room_id.clone();
+        let scope = quic::ReadinessBallot {
+            revision: wire.reserve_ready_revision(),
+            room: room_id,
+            source,
+            ready: true,
+            buffer_ms: Some(8_000),
+            complete_tail: false,
+            adapter_ready: true,
+            direct: None,
         };
-        let ack = || r.record_rendition_commit_ack(guest_id, "committed", "verified-media");
+        let mut stale = scope.clone();
+        stale.source.push_str("/old");
+        assert!(
+            !wire.send_scoped_ready(&stale).await.unwrap(),
+            "stale source cannot satisfy the gate"
+        );
         if ack_first {
-            ack();
-            assert!(r.lock().pending_operation_id.is_none());
-            ready();
+            wire.report_rendition_commit_ack("committed", &media_id)
+                .await
+                .unwrap();
+            assert!(
+                r.lock().pending_operation_id.is_none(),
+                "explicit proof without a current vote cannot start Play"
+            );
+            assert!(wire.send_scoped_ready(&scope).await.unwrap());
         } else {
-            ready();
-            assert!(r.lock().pending_operation_id.is_none());
-            ack();
+            assert!(wire.send_scoped_ready(&scope).await.unwrap());
+            assert!(
+                r.lock().pending_operation_id.is_none(),
+                "scoped vote without proof cannot start Play"
+            );
+            wire.report_rendition_commit_ack("committed", &media_id)
+                .await
+                .unwrap();
         }
         {
             let s = r.lock();
@@ -474,6 +600,7 @@ async fn m33a_play_waits_for_exact_rendition_proof_and_readiness_in_either_order
             assert!(s.rendition_commit.is_none());
             assert!(!s.last_rendition_commit.as_ref().unwrap().resume_requested);
         }
+        wire.wait_idle().await;
         r.leave_party();
     }
 }

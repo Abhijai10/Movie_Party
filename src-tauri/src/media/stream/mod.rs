@@ -112,7 +112,7 @@ pub fn prioritize_range(manifest: &MediaManifest, range: RangeRequest) -> Vec<Ch
 }
 
 pub fn respond_from_cache(
-    cache: &SparseCache,
+    cache: &mut SparseCache,
     manifest: &MediaManifest,
     route: &LocalMediaRoute,
     supplied_token: &str,
@@ -191,7 +191,7 @@ mod tests {
         let mut cache = SparseCache::open(&root, manifest.clone()).expect("cache");
 
         let pending = respond_from_cache(
-            &cache,
+            &mut cache,
             &manifest,
             &route,
             "token",
@@ -202,7 +202,7 @@ mod tests {
 
         cache.write_chunk(0, b"abcd").expect("write");
         let available = respond_from_cache(
-            &cache,
+            &mut cache,
             &manifest,
             &route,
             "token",

@@ -191,6 +191,309 @@ async fn uncached_http_range_triggers_real_quic_fetch_and_serves() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m36b_replaced_host_movie_never_returns_new_bytes_under_old_media_id() {
+    let _guard = env_lock().lock().await;
+    std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", "1");
+    let path = temp_media(192_000);
+    let host = common::isolated_runtime();
+    let s = host
+        .create_local_party(Some(path.to_string_lossy().into_owned()), false)
+        .await
+        .unwrap();
+    let (invite, addr) = invite_details(&s.room.invite_code.unwrap());
+    let (client, _) = QuicClient::connect(
+        addr,
+        invite.server_certificate_fingerprint.clone(),
+        invite_to_credentials(&invite),
+        DeviceIdentity::new_ephemeral(),
+        "Fixture participant".into(),
+    )
+    .await
+    .unwrap();
+    let first = client.fetch_local_media_manifest().await.unwrap();
+    let p = client
+        .fetch_local_media_chunk(&first.media_id, 0)
+        .await
+        .unwrap();
+    assert_eq!(p.payload.len(), 192_000);
+    // The owner replaces the original with a different, same-size movie in place.
+    // An ordinary delayed receiver still holds the former manifest.
+    std::fs::write(&path, vec![43u8; 192_000]).unwrap();
+    let missing_chunk = client.fetch_local_media_chunk(&first.media_id, 0).await;
+    assert!(
+        missing_chunk.is_err(),
+        "the host labelled replacement bytes with the old movie ID"
+    );
+    assert!(client
+        .fetch_local_media_manifest_for(Some(&first.media_id))
+        .await
+        .is_err());
+    let next = client.fetch_local_media_manifest().await.unwrap();
+    assert_ne!(next.media_id, first.media_id);
+    let p = client
+        .fetch_local_media_chunk(&next.media_id, 0)
+        .await
+        .unwrap();
+    validate_chunk_packet(&next, &p).unwrap();
+    assert_eq!(p.payload, vec![43u8; 192_000]);
+    client.wait_idle().await;
+    host.leave_party();
+    std::fs::remove_file(path).unwrap();
+    std::env::remove_var("MOVIE_PARTY_DEV_LOOPBACK");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m36b_three_concurrent_guests_random_ranges_one_slow_all_make_progress() {
+    use std::time::{Duration, Instant};
+    let _guard = env_lock().lock().await;
+    std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", "1");
+    let path = temp_media(5 * 1_048_576 + 173);
+    let source = std::sync::Arc::new(std::fs::read(&path).unwrap());
+    let host = common::isolated_runtime();
+    host.set_party_uplink_bps(Some(80_000_000));
+    let s = host
+        .create_local_party(Some(path.to_string_lossy().into_owned()), false)
+        .await
+        .unwrap();
+    let (invite, addr) = invite_details(&s.room.invite_code.unwrap());
+    let mut clients = Vec::new();
+    for n in 0..3 {
+        let (client, _) = QuicClient::connect(
+            addr,
+            invite.server_certificate_fingerprint.clone(),
+            invite_to_credentials(&invite),
+            DeviceIdentity::new_ephemeral(),
+            format!("Fixture guest {n}"),
+        )
+        .await
+        .unwrap();
+        clients.push(client);
+    }
+    let gate = Arc::new(tokio::sync::Barrier::new(3));
+    let mut jobs = Vec::new();
+    for (n, client) in clients.into_iter().enumerate() {
+        let (g, src) = (gate.clone(), source.clone());
+        jobs.push(tokio::spawn(async move {
+            let m = client.fetch_local_media_manifest().await.unwrap();
+            g.wait().await;
+            let began = Instant::now();
+            let mut delivered = 0u64;
+            let mut max_wait = Duration::ZERO;
+            // A reproducible non-sequential seek trace, including the short final chunk.
+            for j in [5, 1, 4, 0, 3, 2, 1, 5, 0, 4, 2, 3] {
+                if n == 2 {
+                    tokio::time::sleep(Duration::from_millis(65)).await;
+                }
+                let index = (j + n as u64) % m.chunk_count;
+                let t = Instant::now();
+                let packet = tokio::time::timeout(
+                    Duration::from_secs(6),
+                    client.fetch_local_media_chunk(&m.media_id, index),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                validate_chunk_packet(&m, &packet).unwrap();
+                let start = (index * m.chunk_size) as usize;
+                let end = (start + m.chunk_size as usize).min(src.len());
+                assert_eq!(packet.payload.as_slice(), &src[start..end]);
+                delivered += packet.payload.len() as u64;
+                max_wait = max_wait.max(t.elapsed());
+            }
+            (n, delivered, began.elapsed(), max_wait)
+        }));
+    }
+    for job in jobs {
+        let (n, got, t, w) = tokio::time::timeout(Duration::from_secs(30), job)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(got >= 10 * 1_048_576);
+        eprintln!(
+            "M36B guest={n} valid_bytes={got} elapsed_ms={} longest_request_ms={}",
+            t.as_millis(),
+            w.as_millis()
+        );
+    }
+    host.leave_party();
+    std::fs::remove_file(path).unwrap();
+    std::env::remove_var("MOVIE_PARTY_DEV_LOOPBACK");
+}
+
+/// Explicit resource soak; keep ordinary unit CI quick. Run the exact named
+/// fixture with --ignored. No player windows, credentials, network peers or
+/// large allocations: this serves the existing 4 MiB bounded range path.
+#[cfg(target_os = "macos")]
+#[ignore = "60 second real-time loopback range resource soak"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m36b_sixty_second_range_soak_tracks_memory_handles_and_growth() {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{Duration, Instant};
+    let root = std::env::temp_dir().join(format!("m36b-soak-{}", uuid::Uuid::now_v7()));
+    let path = temp_media(6 * 1_048_576 + 123);
+    let m = movie_party_lib::media::manifest::build_manifest(&path).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let mut c = SparseCache::open(&root, m.clone()).unwrap();
+    for (i, chunk) in bytes.chunks(m.chunk_size as usize).enumerate() {
+        c.write_chunk(i as u64, chunk).unwrap();
+    }
+    let p = c.data_path();
+    let physical = || std::fs::metadata(&p).unwrap().blocks() * 512;
+    let baseline = physical();
+    let server = start_range_server(RangeServerConfig {
+        manifest: m.clone(),
+        cache: Arc::new(Mutex::new(c)),
+        session_token: "soak".into(),
+        chunk_wake: Arc::new(movie_party_lib::media::stream::range_server::ChunkWake::new()),
+        demand: ChunkDemandHandle::new(),
+        wait_timeout_ms: 1000,
+        connection_timeout_ms: 2000,
+        max_response_bytes: 128 * 1024,
+    })
+    .await
+    .unwrap();
+    let sample = || {
+        let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) }, 0);
+        (
+            std::fs::read_dir("/dev/fd").unwrap().count(),
+            u.ru_maxrss as u64,
+            physical(),
+        )
+    };
+    let (addr, route) = (server.addr, format!("/media/{}?token=soak", m.media_id));
+    let mut reads = 0u64;
+    let mut samples = Vec::new();
+    let mut idx = 3u64;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(60) {
+        idx = idx.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let offset = idx % (m.file_size - 32_768);
+        let request = format!("bytes={offset}-{}", offset + 32_767);
+        let route = route.clone();
+        let (h, body) = tokio::task::spawn_blocking(move || http_get_range(addr, &route, &request))
+            .await
+            .unwrap();
+        assert!(h.contains("206 Partial Content"));
+        assert_eq!(
+            body.as_slice(),
+            &bytes[offset as usize..offset as usize + 32_768]
+        );
+        reads += 1;
+        if start.elapsed().as_secs() / 10 >= samples.len() as u64 {
+            samples.push(sample());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    samples.push(sample());
+    assert!(reads > 200);
+    assert!(samples.iter().all(|v| v.2 == baseline));
+    assert!(samples.last().unwrap().0 <= samples[1].0 + 4);
+    assert!(
+        samples.last().unwrap().1 <= samples[1].1 + 32 * 1024 * 1024,
+        "rss grew continuously: {samples:?}"
+    );
+    eprintln!("M36B real range soak elapsed={}s requests={reads} bytes={} snapshots (fds, max_rss_B, sparse_alloc_B)={samples:?}",
+        start.elapsed().as_secs(),reads*32768);
+    server.shutdown();
+    drop(server);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while tokio::net::TcpStream::connect(addr).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("listener released");
+    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m36b_rejoin_cycles_release_os_descriptors_range_workers_and_cache_writers() {
+    use std::time::Duration;
+    let _guard = env_lock().lock().await;
+    std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", "1");
+    let root = std::env::temp_dir().join(format!("m36b-rejoin-{}", uuid::Uuid::now_v7()));
+    let path = temp_media(1_200_000);
+    let host = common::isolated_runtime();
+    let s = host
+        .create_local_party(Some(path.to_string_lossy().into_owned()), false)
+        .await
+        .unwrap();
+    let (invite, addr) = invite_details(&s.room.invite_code.unwrap());
+    let identity = DeviceIdentity::new_ephemeral();
+    let mut counts = Vec::new();
+    let mut cache_sizes = Vec::new();
+    for _ in 0..8 {
+        let guest = common::isolated_runtime();
+        guest.init_cache_root_for_test(root.clone());
+        let (client, _) = QuicClient::connect(
+            addr,
+            invite.server_certificate_fingerprint.clone(),
+            invite_to_credentials(&invite),
+            identity.clone(),
+            "Fixture returner".into(),
+        )
+        .await
+        .unwrap();
+        guest.inject_client_for_test(client);
+        let s = guest.guest_fetch_media().await.unwrap();
+        let m = s.media.unwrap();
+        let owned = guest.debug_session_owned();
+        assert!(
+            owned.cache_owned
+                && owned.range_server_owned
+                && owned.transfer_worker_owned
+                && owned.player_owned
+        );
+        guest.leave_party();
+        let done = guest.debug_session_owned();
+        assert!(
+            !done.cache_owned
+                && !done.range_server_owned
+                && !done.transfer_worker_owned
+                && !done.player_event_worker_owned
+                && !done.player_owned
+        );
+        assert!(guest.client_for_test().is_none());
+        drop(guest);
+        // OS listener cleanup and aborts may complete after synchronous leave.
+        let mut reacquired = false;
+        for _ in 0..50 {
+            if SparseCache::open(&root, m.clone()).is_ok() {
+                reacquired = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(reacquired, "previous room still owns its writer");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        let dir = root.join(&m.media_id);
+        cache_sizes.push(
+            std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().metadata().unwrap().len())
+                .sum::<u64>(),
+        );
+        #[cfg(target_os = "macos")]
+        counts.push(std::fs::read_dir("/dev/fd").unwrap().count() as i64);
+        #[cfg(not(target_os = "macos"))]
+        counts.push(0i64);
+    }
+    assert!(cache_sizes.iter().all(|&size| size == cache_sizes[0]));
+    assert!(
+        counts.last().unwrap() <= &(counts[1] + 4),
+        "FD growth across repeated leave/rejoin: {counts:?}"
+    );
+    eprintln!("M36B eight full guest joins/leaves: descriptors={counts:?}, logical_cache_bytes={cache_sizes:?}");
+    host.leave_party();
+    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_file(path).unwrap();
+    std::env::remove_var("MOVIE_PARTY_DEV_LOOPBACK");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cache_write_contention_eventually_persists_chunk() {
     let _guard = env_lock().lock().await;
     std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", "1");
@@ -290,7 +593,7 @@ async fn cache_write_contention_eventually_persists_chunk() {
     // Verify the chunk was eventually persisted despite the contention.
     let mut available = false;
     for _ in 0..20 {
-        let c = cache_arc.lock().await;
+        let mut c = cache_arc.lock().await;
         if c.chunk_map().is_available(0) {
             let read = c
                 .read_range(0, manifest.chunk_size.min(manifest.file_size))

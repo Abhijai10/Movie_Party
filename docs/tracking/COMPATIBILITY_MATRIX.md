@@ -216,3 +216,6 @@ The [independent final acceptance](../M35_FINAL_RELEASE_ACCEPTANCE.md) distingui
 
 ## Current synchronized-readiness protocol
 The supported positive path for this change is same-version host and guest. A current host requires the scoped readiness message; an older peer cannot certify readiness using an unscoped message. Do not interpret same-machine authenticated QUIC or bundled native MP4/WebM tests as mixed-version, real provider-account, Windows install, or physical-WAN acceptance. [Verification report](../M36A_PLAYBACK_CORRECTNESS.md).
+
+## Guest cache format and transfer
+The v2 disk layout is local to each machine; the wire chunk format is unchanged. Verified local macOS loopback and native decoder evidence is recorded [here](../M36B_CACHE_DURABILITY.md). A complete old cache can migrate once by full-content verification; an old partial cache retains whole chunks inside independently verified fingerprint edges and refills all other unproven chunks. Physical media failure, multi-device WAN behavior and the Windows filesystem are not implied by this gate.

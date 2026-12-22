@@ -40,7 +40,44 @@ const RESPONSE_CAP_BYTES: u64 = 16 * 1024;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bundled_libmpv_plays_a_film_through_bounded_range_responses() {
-    let (lib_path, fixture) = common::require_runtime_and_fixture();
+    exercise_decoder(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m36b_decoder_recovers_corrupt_cache_after_real_process_exit_and_seeks() {
+    exercise_decoder(true).await;
+}
+
+#[test]
+fn m36b_fixture_writer_process() {
+    let Some(root) = std::env::var_os("MOVIE_PARTY_M36B_RANGE_CHILD") else {
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    assert!(
+        root.parent() == Some(std::env::temp_dir().as_path())
+            && root
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("m36b-native-")
+    );
+    let fixture = common::require_fixture();
+    let manifest = build_manifest(&fixture).unwrap();
+    let mut cache = SparseCache::open(&root, manifest.clone()).unwrap();
+    let bytes = std::fs::read(fixture).unwrap();
+    for (i, chunk) in bytes.chunks(manifest.chunk_size as usize).enumerate() {
+        cache.write_chunk(i as u64, chunk).unwrap();
+    }
+    std::process::exit(86); // only this fixture subprocess; deliberately no Drop/close
+}
+
+async fn exercise_decoder(after_fault: bool) {
+    let fixture = common::require_fixture();
+    let lib_path = std::env::var_os("MOVIE_PARTY_LIBMPV_PATH")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(common::require_libmpv);
+    assert!(lib_path.is_file(), "missing native runtime");
     let manifest = build_manifest(&fixture).expect("manifest");
     assert!(
         manifest.file_size > RESPONSE_CAP_BYTES * 2,
@@ -48,25 +85,98 @@ async fn bundled_libmpv_plays_a_film_through_bounded_range_responses() {
         manifest.file_size
     );
 
-    // A cache that is already complete, so this test is about serving and
-    // playback, not about transfer.
-    let root = std::env::temp_dir().join(uuid::Uuid::now_v7().to_string());
+    let root = std::env::temp_dir().join(format!("m36b-native-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&root).expect("temp dir");
-    let mut cache = SparseCache::open(&root, manifest.clone()).expect("cache");
     let file = std::fs::read(&fixture).expect("read fixture");
-    for index in 0..manifest.chunk_count {
-        let start = (index * manifest.chunk_size) as usize;
-        let end = (((index + 1) * manifest.chunk_size).min(manifest.file_size)) as usize;
-        cache.write_chunk(index, &file[start..end]).expect("chunk");
+    if after_fault {
+        use std::io::{Seek, SeekFrom, Write};
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "m36b_fixture_writer_process"])
+            .env("MOVIE_PARTY_M36B_RANGE_CHILD", &root)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(86));
+        let mut part = std::fs::OpenOptions::new()
+            .write(true)
+            .open(root.join(&manifest.media_id).join("data.part"))
+            .unwrap();
+        part.seek(SeekFrom::End(-1)).unwrap();
+        part.write_all(&[file[file.len() - 1] ^ 0xff]).unwrap();
+        part.sync_all().unwrap();
+    }
+    let mut cache = SparseCache::open(&root, manifest.clone()).expect("cache");
+    if !after_fault {
+        for (i, chunk) in file.chunks(manifest.chunk_size as usize).enumerate() {
+            cache.write_chunk(i as u64, chunk).expect("chunk");
+        }
     }
     let cache = Arc::new(tokio::sync::Mutex::new(cache));
+    let demand = ChunkDemandHandle::new();
+    let wake = Arc::new(ChunkWake::new());
+    let repair = if after_fault {
+        // Use a real authenticated loopback sender and a real receiver. Only
+        // the test control plane wires a deterministic one-shot repair; payload
+        // framing, transport, verification, cache and local range IO are real.
+        std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", "1");
+        let host = common::isolated_runtime();
+        let snap = host
+            .create_local_party(Some(fixture.to_string_lossy().into_owned()), false)
+            .await
+            .unwrap();
+        let invite = movie_party_lib::room::parse_invite(&snap.room.invite_code.unwrap()).unwrap();
+        let (client, _) = movie_party_lib::network::quic::QuicClient::connect(
+            movie_party_lib::room::invite_socket_addr(&invite).unwrap(),
+            invite.server_certificate_fingerprint.clone(),
+            movie_party_lib::room::invite_to_credentials(&invite),
+            movie_party_lib::identity::DeviceIdentity::new_ephemeral(),
+            "Fixture participant".into(),
+        )
+        .await
+        .unwrap();
+        let (d, w, c, m) = (
+            demand.clone(),
+            wake.clone(),
+            cache.clone(),
+            manifest.clone(),
+        );
+        Some((
+            host,
+            tokio::spawn(async move {
+                let req = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        if let Some(req) = d.pop_next() {
+                            break req;
+                        }
+                        d.notified().await;
+                    }
+                })
+                .await
+                .expect("decoder requested repair");
+                assert_eq!(req.index, m.chunk_count - 1);
+                let packet = client
+                    .fetch_local_media_chunk(&m.media_id, req.index)
+                    .await
+                    .unwrap();
+                movie_party_lib::media::transfer::validate_chunk_packet(&m, &packet).unwrap();
+                c.lock()
+                    .await
+                    .write_chunk(req.index, &packet.payload)
+                    .unwrap();
+                d.finish_fetch(req.index);
+                w.notify();
+                packet.payload.len()
+            }),
+        ))
+    } else {
+        None
+    };
 
     let server = start_range_server(RangeServerConfig {
         manifest: manifest.clone(),
-        cache,
+        cache: cache.clone(),
         session_token: "range-playback".to_string(),
-        chunk_wake: Arc::new(ChunkWake::new()),
-        demand: ChunkDemandHandle::new(),
+        chunk_wake: wake,
+        demand,
         wait_timeout_ms: 2_000,
         connection_timeout_ms: 5_000,
         max_response_bytes: RESPONSE_CAP_BYTES,
@@ -210,19 +320,34 @@ async fn bundled_libmpv_plays_a_film_through_bounded_range_responses() {
     assert_eq!(unsafe { mpv_command(handle, args.as_ptr()) }, 0, "seek");
 
     let seek_deadline = Instant::now() + Duration::from_secs(6);
-    loop {
-        unsafe { mpv_wait_event(handle, 0.1) };
+    let seek_position = loop {
+        unsafe { mpv_wait_event(handle, 0.01) };
         let position = property("time-pos").unwrap_or(0.0);
-        if (position - duration / 2.0).abs() < 2.0 {
-            break;
+        if (position - duration / 2.0).abs() < 0.35 && position > advanced + 0.3 {
+            break position;
         }
         assert!(
             Instant::now() < seek_deadline,
             "seek to {:.2}s never took effect (time-pos={position})",
             duration / 2.0
         );
+    };
+    eprintln!("M36B decoder after_fault={after_fault} duration={duration:.3}s advanced={advanced:.3}s seek={seek_position:.3}s");
+    if let Some((host, worker)) = repair {
+        let n = worker.await.unwrap();
+        assert_eq!(
+            cache
+                .lock()
+                .await
+                .read_range(0, manifest.file_size)
+                .unwrap()
+                .as_deref(),
+            Some(file.as_slice())
+        );
+        eprintln!("M36B validated QUIC repair bytes={n}, decoder consumed verified ranges only");
+        host.leave_party();
+        std::env::remove_var("MOVIE_PARTY_DEV_LOOPBACK");
     }
-
     unsafe { mpv_terminate_destroy(handle) };
     std::mem::forget(lib);
     server.shutdown();

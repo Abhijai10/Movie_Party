@@ -171,3 +171,6 @@ ADR-0006 (unified playback engine) and ADR-0005 (branch consolidation).
 
 ## Readiness is scoped; the playback coordinator still owns time
 The player or provider adapter supplies media evidence. The authenticated connection sends the matching source and intent revision to the host; a current seat receives an acknowledgment, not authority over the clock. Group playback requires current eligible seats and receipts for the scheduled operation. Direct-link preparation rechecks its captured room, decoder attempt and playback operation before swapping the active decoder. See [synchronized playback correctness](M36A_PLAYBACK_CORRECTNESS.md).
+
+## Guest movie cache persistence
+The Local Perfect receiver stores a versioned, source-bound sparse cache. The OS lease, payload/digest/availability ordering, verified-on-read chunks, non-replacing stage promotion, legacy migration and existing demand-driven repair are described in [the cache durability contract](M36B_CACHE_DURABILITY.md). This does not add a downloader or modify the playback clock.

@@ -1,3 +1,4 @@
+mod persist;
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
@@ -6,7 +7,7 @@ use std::{
 
 use crate::media::manifest::MediaManifest;
 
-pub const CACHE_METADATA_FILE: &str = "metadata.cbor";
+pub const CACHE_METADATA_FILE: &str = persist::HEADER;
 pub const CACHE_DATA_FILE: &str = "data.part";
 pub const CACHE_CHUNK_MAP_FILE: &str = "chunk-map.bin";
 
@@ -59,16 +60,9 @@ impl ChunkMap {
             .collect()
     }
 
-    fn to_bytes(&self) -> Vec<u8> {
-        self.chunks
-            .iter()
-            .map(|available| u8::from(*available))
-            .collect()
-    }
-
     fn from_bytes(bytes: Vec<u8>) -> Self {
         Self {
-            chunks: bytes.into_iter().map(|value| value != 0).collect(),
+            chunks: bytes.into_iter().map(|value| value == 1).collect(),
         }
     }
 }
@@ -81,12 +75,17 @@ pub struct SparseCache {
     /// Running total of available bytes, maintained on write so
     /// [`SparseCache::bytes_available`] is O(1) instead of O(chunk_count).
     available_bytes: u64,
-    /// A write changed the in-memory map since the last full rewrite.
-    map_dirty: bool,
+    lease: File,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum CacheError {
+    #[error("MP-MEDIA-002 this cache is already open; close its other session and retry")]
+    InUse,
+    #[error("MP-MEDIA-002 unrecognized cache identity or unsupported file geometry")]
+    Geometry,
+    #[error("MP-MEDIA-002 cache read exceeds the bounded range limit")]
+    RangeTooLarge,
     #[error("MP-MEDIA-002 chunk index out of range")]
     ChunkOutOfRange,
     #[error("MP-MEDIA-002 chunk length is invalid")]
@@ -97,114 +96,129 @@ pub enum CacheError {
 
 impl SparseCache {
     pub fn open(root: impl AsRef<Path>, manifest: MediaManifest) -> Result<Self, CacheError> {
-        let root = root.as_ref().join(&manifest.media_id);
-        fs::create_dir_all(&root)?;
-        let data_path = root.join(CACHE_DATA_FILE);
-        let data = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .read(true)
-            .open(&data_path)?;
-        data.set_len(manifest.file_size)?;
-
-        let chunk_map = match read_chunk_map(&root) {
-            Ok(map) if map.chunks.len() == manifest.chunk_count as usize => map,
-            _ => {
-                // A full-length zero map lets each write persist one byte at
-                // its own offset instead of rewriting the whole bitmap.
-                fs::write(
-                    root.join(CACHE_CHUNK_MAP_FILE),
-                    vec![0u8; manifest.chunk_count as usize],
-                )?;
-                ChunkMap::new(manifest.chunk_count)
-            }
-        };
+        let (root, lease, chunk_map) = persist::open(root.as_ref(), &manifest)?;
         let available_bytes = chunk_map.bytes_available(&manifest);
-
         Ok(Self {
             root,
             manifest,
             chunk_map,
             available_bytes,
-            map_dirty: false,
+            lease,
         })
     }
-
-    /// Publish a new staged cache to its permanent media slot. Reserve that
-    /// slot exclusively; never replace cache files another owner created.
-    /// The caller holds the cache mutex throughout this same-volume move.
+    /// Move the entire private generation atomically without overwriting an
+    /// existing target. On failure the old generation stays usable; neither
+    /// filesystem can observe a half-published permanent movie.
     pub(crate) fn publish_to(&mut self, permanent_root: &Path) -> Result<(), CacheError> {
+        persist::assert_owner(&self.root, &self.lease)?;
         let target = permanent_root.join(&self.manifest.media_id);
-        fs::create_dir(&target)?;
-        let mut moved_data = false;
-        let result = (|| {
-            fs::rename(
-                self.root.join(CACHE_DATA_FILE),
-                target.join(CACHE_DATA_FILE),
-            )?;
-            moved_data = true;
-            fs::rename(
-                self.root.join(CACHE_CHUNK_MAP_FILE),
-                target.join(CACHE_CHUNK_MAP_FILE),
-            )
-        })();
-        if let Err(error) = result {
-            if moved_data {
-                let _ = fs::rename(
-                    target.join(CACHE_DATA_FILE),
-                    self.root.join(CACHE_DATA_FILE),
-                );
-            }
-            let _ = fs::remove_dir(&target);
-            return Err(error.into());
-        }
+        let staging_parent = self.root.parent().ok_or(CacheError::Geometry)?.to_owned();
+        persist::publish_no_replace(&self.root, &target)?;
         self.root = target;
+        persist::sync_parent(permanent_root)?;
+        persist::sync_parent(&staging_parent)?;
         Ok(())
     }
-
+    fn revoke(&mut self, index: u64) -> Result<(), CacheError> {
+        if let Some(bit) = self.chunk_map.chunks.get_mut(index as usize) {
+            if *bit {
+                *bit = false;
+                self.available_bytes -= chunk_len(&self.manifest, index);
+            }
+        }
+        persist::slot(&self.root, CACHE_CHUNK_MAP_FILE, index, &[0])?;
+        Ok(())
+    }
     pub fn write_chunk(&mut self, index: u64, bytes: &[u8]) -> Result<(), CacheError> {
         if index >= self.manifest.chunk_count {
             return Err(CacheError::ChunkOutOfRange);
         }
-
-        let expected = chunk_len(&self.manifest, index);
-        if bytes.len() as u64 != expected {
+        let n = chunk_len(&self.manifest, index);
+        if bytes.len() as u64 != n {
             return Err(CacheError::InvalidChunkLength);
         }
-
-        let mut data = OpenOptions::new()
-            .write(true)
-            .open(self.root.join(CACHE_DATA_FILE))?;
-        data.seek(SeekFrom::Start(index * self.manifest.chunk_size))?;
-        data.write_all(bytes)?;
+        persist::assert_owner(&self.root, &self.lease)?;
+        if self.chunk_map.is_available(index) {
+            // Never change bytes behind a durable marker, even for a retry.
+            if self
+                .read_range(index * self.manifest.chunk_size, n)?
+                .as_deref()
+                == Some(bytes)
+            {
+                return Ok(());
+            }
+            self.revoke(index)?;
+        }
+        let digest = blake3::hash(bytes);
+        persist::slot(
+            &self.root,
+            CACHE_DATA_FILE,
+            index * self.manifest.chunk_size,
+            bytes,
+        )?;
+        #[cfg(test)]
+        fault_tests::interrupt(&self.root, "data")?;
+        persist::slot(&self.root, persist::SUMS, index * 32, digest.as_bytes())?;
+        #[cfg(test)]
+        fault_tests::interrupt(&self.root, "digest")?;
+        persist::slot(&self.root, CACHE_CHUNK_MAP_FILE, index, &[1])?;
+        #[cfg(test)]
+        fault_tests::interrupt(&self.root, "marker")?;
         if self.chunk_map.mark_available(index)? {
-            self.available_bytes += expected;
-            self.persist_chunk_index(index)?;
-            self.map_dirty = true;
+            self.available_bytes += n;
         }
         Ok(())
     }
-
-    pub fn read_range(&self, start: u64, len: u64) -> Result<Option<Vec<u8>>, CacheError> {
-        if len == 0 {
+    /// Verify the exact bytes returned, including their entire chunk. No
+    /// stat/mtime shortcut can authorize bytes from an externally edited file.
+    /// Invalid chunks are revoked so the existing range-demand worker repairs
+    /// them. A storage I/O failure returns no payload.
+    pub fn read_range(&mut self, start: u64, len: u64) -> Result<Option<Vec<u8>>, CacheError> {
+        if len == 0 || start >= self.manifest.file_size {
             return Ok(Some(Vec::new()));
         }
-
         let end = start.saturating_add(len).min(self.manifest.file_size);
-        let first_chunk = start / self.manifest.chunk_size;
-        let last_chunk = (end - 1) / self.manifest.chunk_size;
-        for index in first_chunk..=last_chunk {
-            if !self.chunk_map.is_available(index) {
+        if end - start > 16 * 1024 * 1024 {
+            return Err(CacheError::RangeTooLarge);
+        }
+        persist::assert_owner(&self.root, &self.lease)?;
+        let first = start / self.manifest.chunk_size;
+        let last = (end - 1) / self.manifest.chunk_size;
+        if !(first..=last).all(|i| self.chunk_map.is_available(i)) {
+            return Ok(None);
+        }
+        let path = self.data_path();
+        persist::plain(&path)?;
+        let sums = self.root.join(persist::SUMS);
+        persist::plain(&sums)?;
+        let mut file = File::open(path)?;
+        let mut digests = File::open(sums)?;
+        file.seek(SeekFrom::Start(first * self.manifest.chunk_size))?;
+        digests.seek(SeekFrom::Start(first * 32))?;
+        let mut out = Vec::with_capacity((end - start) as usize);
+        let mut chunk = vec![0; self.manifest.chunk_size as usize];
+        for i in first..=last {
+            let off = i * self.manifest.chunk_size;
+            let n = chunk_len(&self.manifest, i);
+            let data = &mut chunk[..n as usize];
+            let mut expected = [0; 32];
+            let got = file
+                .read_exact(data)
+                .and_then(|_| digests.read_exact(&mut expected));
+            let bad = match got {
+                Ok(()) => blake3::hash(data).as_bytes() != &expected,
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => true,
+                Err(e) => return Err(e.into()),
+            };
+            if bad {
+                self.revoke(i)?;
                 return Ok(None);
             }
+            out.extend_from_slice(
+                &data[start.saturating_sub(off) as usize..(end - off).min(n) as usize],
+            );
         }
-
-        let mut data = File::open(self.root.join(CACHE_DATA_FILE))?;
-        data.seek(SeekFrom::Start(start))?;
-        let mut bytes = vec![0; (end - start) as usize];
-        data.read_exact(&mut bytes)?;
-        Ok(Some(bytes))
+        Ok(Some(out))
     }
 
     pub fn bytes_available(&self) -> u64 {
@@ -252,34 +266,83 @@ impl SparseCache {
     pub fn data_path(&self) -> PathBuf {
         self.root.join(CACHE_DATA_FILE)
     }
-
-    fn persist_chunk_map(&self) -> Result<(), CacheError> {
-        fs::write(
-            self.root.join(CACHE_CHUNK_MAP_FILE),
-            self.chunk_map.to_bytes(),
-        )?;
-        Ok(())
-    }
-    /// Write the one byte this chunk owns, so the on-disk map matches the
-    /// in-memory map after every chunk without rewriting the whole bitmap.
-    fn persist_chunk_index(&self, index: u64) -> Result<(), CacheError> {
-        let mut map = OpenOptions::new()
-            .write(true)
-            .open(self.root.join(CACHE_CHUNK_MAP_FILE))?;
-        map.seek(SeekFrom::Start(index))?;
-        map.write_all(&[1])?;
-        Ok(())
-    }
 }
 
-impl Drop for SparseCache {
-    /// Rewrite the map once when the cache goes away, so a torn or short byte
-    /// write cannot leave a resume point that claims unwritten data.
-    fn drop(&mut self) {
-        if self.map_dirty {
-            let _ = self.persist_chunk_map();
-        }
+/// Retention and the active writer must not own the same physical path
+/// independently. A lease is kept open across the destructive operation.
+pub(crate) fn retention_lease(dir: &Path) -> Result<File, CacheError> {
+    if !fs::symlink_metadata(dir)?.is_dir() {
+        return Err(CacheError::Geometry);
     }
+    persist::acquire(dir)
+}
+
+/// Export only a complete file matching the registered source identity.
+/// Stream once into an exclusive temporary sibling, then publish without
+/// replacing an existing destination. Never expose a partial export.
+pub(crate) fn export_verified(
+    dir: &Path,
+    destination: &Path,
+    expected_size: u64,
+    expected_hash: &str,
+) -> Result<PathBuf, String> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    let _lease = retention_lease(dir).map_err(|e| e.to_string())?;
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if destination.file_name().is_none() || destination.try_exists().map_err(|e| e.to_string())? {
+        return Err("Choose a new file name; an existing destination is never overwritten.".into());
+    }
+    let data = dir.join(CACHE_DATA_FILE);
+    if persist::plain(&data)
+        .map_err(|e| e.to_string())?
+        .is_none_or(|v| v.len() != expected_size)
+    {
+        return Err("The cached movie is incomplete. Reopen it while the host is available, then retry Save As.".into());
+    }
+    let tmp = parent.join(format!(".movie-party-export-{}.part", uuid::Uuid::now_v7()));
+    let mut out = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp)
+        .map_err(|e| e.to_string())?;
+    let result = (|| -> Result<(), String> {
+        let mut data = File::open(&data).map_err(|e| e.to_string())?;
+        let mut buf = vec![0; 1 << 20];
+        let mut full = blake3::Hasher::new();
+        let mut total = 0u64;
+        loop {
+            let n = data.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+            if total > expected_size {
+                return Err(
+                    "The cached movie changed during export. Retry when the transfer has finished."
+                        .into(),
+                );
+            }
+            full.update(&buf[..n]);
+            out.write_all(&buf[..n])
+                .map_err(|e| format!("Check destination storage before retrying: {e}"))?;
+        }
+        if total != expected_size
+            || URL_SAFE_NO_PAD.encode(full.finalize().as_bytes()) != expected_hash
+        {
+            return Err("The cached movie is incomplete or damaged. Reopen it with the host connected before exporting.".into());
+        }
+        out.sync_all().map_err(|e| e.to_string())?;
+        drop(out);
+        persist::publish_no_replace(&tmp, destination).map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.map(|()| destination.to_owned())
 }
 
 pub fn chunk_len(manifest: &MediaManifest, index: u64) -> u64 {
@@ -288,10 +351,8 @@ pub fn chunk_len(manifest: &MediaManifest, index: u64) -> u64 {
     remaining.min(manifest.chunk_size)
 }
 
-fn read_chunk_map(root: &Path) -> Result<ChunkMap, CacheError> {
-    let bytes = fs::read(root.join(CACHE_CHUNK_MAP_FILE))?;
-    Ok(ChunkMap::from_bytes(bytes))
-}
+#[cfg(test)]
+mod fault_tests;
 
 #[cfg(test)]
 mod tests {
@@ -318,6 +379,7 @@ mod tests {
         );
         assert_eq!(cache.read_range(0, 8).expect("range"), None);
 
+        drop(cache);
         let resumed = SparseCache::open(&root, manifest).expect("resume");
         assert!(resumed.chunk_map().is_available(1));
         assert_eq!(resumed.missing_chunks(), vec![0, 2]);
@@ -342,6 +404,7 @@ mod tests {
             // Rewriting an available chunk must not inflate the O(1) total.
             cache.write_chunk(0, b"aaaa").expect("rewrite 0");
             assert_eq!(cache.bytes_available(), 12);
+            drop(cache);
             let reopened = SparseCache::open(&root, manifest.clone()).expect("reopen");
             assert_eq!(reopened.bytes_available(), 12);
         }
@@ -443,6 +506,22 @@ mod tests {
             .expect("range available");
         assert_eq!(&bytes[..10], &[0xAB; 10]);
         assert_eq!(&bytes[10..], &[0xCD; 10]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let m = fs::metadata(cache.data_path()).unwrap();
+            let physical = m.blocks() * 512;
+            assert!(
+                physical < 16 * 1024 * 1024,
+                "fixture must remain genuinely sparse"
+            );
+            eprintln!(
+                "M36B sparse logical={} allocated={} written={}",
+                m.len(),
+                physical,
+                cache.bytes_available()
+            );
+        }
 
         fs::remove_dir_all(&root).expect("cleanup");
     }

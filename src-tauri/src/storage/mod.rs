@@ -77,6 +77,8 @@ pub fn apply_retention_decision(
     match decision {
         RetentionDecision::Remove => {
             if media_cache_dir.exists() {
+                let _lease = crate::media::cache::retention_lease(media_cache_dir)
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
                 fs::remove_dir_all(media_cache_dir)?;
             }
             Ok(None)

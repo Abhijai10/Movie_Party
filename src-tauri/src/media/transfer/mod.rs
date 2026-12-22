@@ -1,6 +1,6 @@
 use std::{
     cmp::Ordering,
-    collections::{BinaryHeap, HashSet},
+    collections::{BinaryHeap, HashMap, HashSet},
     io::Read,
     sync::Arc,
 };
@@ -148,7 +148,7 @@ struct ChunkDemandInner {
 struct ChunkDemandQueue {
     heap: BinaryHeap<QueuedChunk>,
     in_flight: HashSet<u64>,
-    queued: HashSet<u64>,
+    queued: HashMap<u64, ChunkPriority>,
 }
 
 impl ChunkDemandHandle {
@@ -168,9 +168,30 @@ impl ChunkDemandHandle {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        if queue.in_flight.contains(&index) || !queue.queued.insert(index) {
+        const MAX_PENDING: usize = 1024;
+        if queue.in_flight.contains(&index) {
             return;
         }
+        if queue.queued.get(&index).is_some_and(|old| *old <= priority) {
+            return;
+        }
+        if queue.queued.contains_key(&index) {
+            // A seek must promote an already-queued background fetch.
+            queue.heap.retain(|item| item.0.index != index);
+        } else if queue.queued.len() >= MAX_PENDING {
+            let Some(evict) = queue
+                .queued
+                .iter()
+                .filter(|(_, p)| **p > priority)
+                .max_by_key(|(i, p)| (**p, **i))
+                .map(|(i, _)| *i)
+            else {
+                return;
+            };
+            queue.queued.remove(&evict);
+            queue.heap.retain(|item| item.0.index != evict);
+        }
+        queue.queued.insert(index, priority);
         queue
             .heap
             .push(QueuedChunk(ChunkRequest { index, priority }));
@@ -371,7 +392,7 @@ pub enum SourceIntegrity {
 /// are contiguous, at bounded cost. The manifest's `full_hash` covers the
 /// whole film for the complete check, which [`verify_source_complete`] does.
 pub fn verify_source_transfer(
-    cache: &SparseCache,
+    cache: &mut SparseCache,
     manifest: &MediaManifest,
 ) -> Result<SourceIntegrity, TransferError> {
     let edge = manifest.file_size.min(FINGERPRINT_EDGE_BYTES);
@@ -493,10 +514,10 @@ mod tests {
     #[test]
     fn verifies_transferred_bytes_against_the_manifest_hashes() {
         let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
-        let (cache, manifest, _media) = cache_for(&payload, &payload);
+        let (mut cache, manifest, _media) = cache_for(&payload, &payload);
 
         assert_eq!(
-            verify_source_transfer(&cache, &manifest).expect("integrity"),
+            verify_source_transfer(&mut cache, &manifest).expect("integrity"),
             SourceIntegrity::Verified
         );
         verify_source_complete(&cache.data_path(), &manifest.full_hash).expect("complete hash");
@@ -508,10 +529,10 @@ mod tests {
         // the hashes recorded when the movie was prepared.
         let original: Vec<u8> = vec![0x11; 4096];
         let replacement: Vec<u8> = vec![0x22; 4096];
-        let (cache, manifest, _media) = cache_for(&original, &replacement);
+        let (mut cache, manifest, _media) = cache_for(&original, &replacement);
 
         assert!(matches!(
-            verify_source_transfer(&cache, &manifest),
+            verify_source_transfer(&mut cache, &manifest),
             Err(TransferError::SourceChanged)
         ));
         assert!(matches!(
@@ -537,7 +558,7 @@ mod tests {
             .expect("chunk 0");
 
         assert_eq!(
-            verify_source_transfer(&cache, &manifest).expect("integrity"),
+            verify_source_transfer(&mut cache, &manifest).expect("integrity"),
             SourceIntegrity::NotYetContiguous
         );
     }
@@ -673,6 +694,20 @@ mod tests {
 
         assert_eq!(progress.bytes_total, 8);
         assert_eq!(progress.fraction(), 0.5);
+    }
+
+    #[test]
+    fn m36b_demand_upgrades_and_bounds_random_seeks() {
+        let d = super::ChunkDemandHandle::new();
+        for i in 0..1500 {
+            d.request(i, ChunkPriority::Background);
+        }
+        assert_eq!(d.len(), 1024);
+        d.request(999, ChunkPriority::Critical);
+        assert_eq!(d.pop_next().unwrap().index, 999);
+        d.request(1400, ChunkPriority::Critical);
+        assert_eq!(d.pop_next().unwrap().index, 1400);
+        assert!(d.len() <= 1024);
     }
 
     #[test]

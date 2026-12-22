@@ -344,3 +344,9 @@ requirement earns a status" says.
 |---|---|
 | Readiness and retraction across current source and seat | [Synchronized playback correctness](../M36A_PLAYBACK_CORRECTNESS.md) separates user intent, adapter observation, measured headroom and host receipt. |
 | Never commit a superseded decoder or a stale countdown | The same report traces real two-decoder loopback tests, stalled preparation, live membership and the separate physical acceptance limit. |
+
+## Current M36B implementation evidence
+| Requirement | Evidence / limits |
+|---|---|
+| No fabricated sparse range following data loss or shutdown | [Cache durability report](../M36B_CACHE_DURABILITY.md): original red/green, real child-process termination, per-chunk verification, repair via existing worker. |
+| Demand and group transfer progress, resource cleanup | Same report: three concurrent loopback guests, real native decoder/seek, repeated room teardown and explicit physical test limits. |

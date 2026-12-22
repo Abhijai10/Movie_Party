@@ -116,7 +116,7 @@ pub async fn run_loopback_local_perfect_with_player<P: LocalPlayer>(
         manifest.file_size,
     )?;
     let startup = respond_from_cache(
-        &cache,
+        &mut cache,
         &manifest,
         &route,
         &route.session_token,
@@ -214,9 +214,11 @@ pub async fn run_loopback_local_perfect_with_player<P: LocalPlayer>(
     )
     .await?;
     let resumed_manifest = reconnect_client.fetch_local_media_manifest().await?;
-    let resumed_cache = SparseCache::open(cache_root, resumed_manifest.clone())?;
+    let before_reconnect = cache.bytes_available();
+    drop(cache);
+    let mut cache = SparseCache::open(cache_root, resumed_manifest.clone())?;
     let reconnect_restored_session = resumed_manifest.media_id == manifest.media_id
-        && resumed_cache.bytes_available() == cache.bytes_available();
+        && cache.bytes_available() == before_reconnect;
 
     // 10. Transfer remaining chunks
     for index in cache.missing_chunks() {
@@ -227,6 +229,7 @@ pub async fn run_loopback_local_perfect_with_player<P: LocalPlayer>(
         cache.write_chunk(u64::from(packet.chunk_index), &packet.payload)?;
     }
     let total_bytes_transferred = cache.bytes_available();
+    drop(cache);
 
     // 11. Retention: Remove
     let prompt = prompt_for_media(&manifest.media_id, &manifest.filename);

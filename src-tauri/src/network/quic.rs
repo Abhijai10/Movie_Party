@@ -27,10 +27,13 @@ use uuid::Uuid;
 
 use crate::chat::{validate_received_chat_message, validate_received_reaction};
 use crate::identity::{verify_auth_request_signature, DeviceIdentity};
+#[path = "served_source.rs"]
+mod served_source;
 use crate::protocol::{
     SequenceTracker, ENVELOPE_V_MAJOR, ENVELOPE_V_MINOR, MAX_CONTROL_MESSAGE_BYTES,
 };
 use crate::sync::clock::ClockSample;
+use served_source::{bound_served_manifest, FileStamp, ServedManifest};
 
 pub const QUIC_TRANSPORT_NAME: &str = "quic";
 pub const MOVIE_PARTY_ALPN: &[&[u8]] = &[b"movieparty-v1"];
@@ -2044,7 +2047,11 @@ impl QuicClient {
             })
             .await?;
         match response {
-            ServerResponse::ManifestResponse { manifest } => Ok(manifest),
+            ServerResponse::ManifestResponse { manifest }
+                if media_id.is_none_or(|id| id == manifest.media_id) =>
+            {
+                Ok(manifest)
+            }
             ServerResponse::MediaError { .. } => Err(QuicError::UnexpectedResponse),
             _ => Err(QuicError::UnexpectedResponse),
         }
@@ -2087,8 +2094,12 @@ impl QuicClient {
         payload.extend_from_slice(&magic);
         payload.append(&mut rest);
         if &magic == crate::media::transfer::CHUNK_MAGIC {
-            return crate::media::transfer::decode_chunk_stream(&payload)
-                .map_err(|_| QuicError::UnexpectedResponse);
+            let packet = crate::media::transfer::decode_chunk_stream(&payload)
+                .map_err(|_| QuicError::UnexpectedResponse)?;
+            if packet.media_id != media_id || u64::from(packet.chunk_index) != chunk_index {
+                return Err(QuicError::UnexpectedResponse);
+            }
+            return Ok(packet);
         }
         let response: ServerResponse =
             serde_json::from_slice(&payload).map_err(|_| QuicError::UnexpectedResponse)?;
@@ -2543,6 +2554,10 @@ struct ConnectionSession {
     guest_clock_rtt_p95_us: u64,
     guest_clock_sample_count: u64,
     guest_clock_quality: String,
+    // Only the two current source classes (original / prepared). A replacement
+    // never inherits the former source's name just because a path still exists.
+    served_manifests: std::collections::VecDeque<ServedManifest>,
+    manifest_inspection_gate: Arc<tokio::sync::Mutex<()>>,
     /// MP-18: holds the authenticated-peer slot for this connection. Dropping
     /// it releases the slot, which is the backstop behind the explicit release
     /// at connection teardown.
@@ -2633,10 +2648,9 @@ fn uplink_sample_bps(bytes: u64, elapsed: Duration) -> Option<u64> {
 /// Resolve which file a media request means (M20B).
 ///
 /// A request that names the rendition the room is deciding on reads the
-/// prepared file; anything else reads the file the host is serving, exactly
-/// as before. The named path never falls back silently: if the id does not
-/// match the prepared rendition the active file answers, and the guest's own
-/// manifest check refuses the mismatch.
+/// prepared file; otherwise the current original is a candidate. The caller
+/// verifies its actual manifest against the requested identity before either
+/// returning a manifest or sending any chunk. Resolution alone is not proof.
 fn resolve_served_media(
     local_media: &std::sync::Arc<std::sync::Mutex<Option<String>>>,
     rendition_media: &RenditionMediaHandle,
@@ -3445,9 +3459,12 @@ async fn handle_request(
             Ok(()) => {
                 match resolve_served_media(&_local_media, &_rendition_media, requested.as_deref()) {
                     Ok(media_path) => {
-                        let path = std::path::Path::new(&media_path);
-                        match crate::media::manifest::build_manifest(path) {
-                            Ok(manifest) => ServerResponse::ManifestResponse { manifest },
+                        match bound_served_manifest(&session, media_path, requested.as_deref())
+                            .await
+                        {
+                            Ok(source) => ServerResponse::ManifestResponse {
+                                manifest: source.manifest,
+                            },
                             Err(e) => ServerResponse::MediaError {
                                 code: "MP-MEDIA-001".to_string(),
                                 message: format!("manifest build failed: {e}"),
@@ -3481,8 +3498,16 @@ async fn handle_request(
                     resolve_served_media(&_local_media, &_rendition_media, Some(media_id.as_str()))
                         .ok();
                 if let (Some(media_path), Some(index)) = (served, index) {
-                    let path = std::path::Path::new(&media_path);
-                    match read_chunk_from_file(path, chunk_index) {
+                    let packet =
+                        match bound_served_manifest(&session, media_path, Some(&media_id)).await {
+                            Ok(source) => read_bound_chunk(
+                                std::path::Path::new(&source.path),
+                                chunk_index,
+                                Some(&source.stamp),
+                            ),
+                            Err(e) => Err(e),
+                        };
+                    match packet {
                         Ok((hash, payload)) => {
                             let packet = crate::media::transfer::ChunkPacket {
                                 media_id: media_id.clone(),
@@ -3916,16 +3941,30 @@ pub fn instant_for_host_mono(host_mono_us: u64, offset_to_host_us: i64) -> std::
 
 /// M3: Read a single chunk from the host's local media file.
 /// Returns (blake3_hash, raw_bytes).
+#[cfg(test)]
 fn read_chunk_from_file(
     path: &std::path::Path,
     chunk_index: u64,
+) -> std::io::Result<(String, Vec<u8>)> {
+    read_bound_chunk(path, chunk_index, None)
+}
+fn read_bound_chunk(
+    path: &std::path::Path,
+    chunk_index: u64,
+    expected: Option<&FileStamp>,
 ) -> Result<(String, Vec<u8>), std::io::Error> {
     use std::io::{Read, Seek, SeekFrom};
 
     const CHUNK_SIZE: u64 = 1_048_576; // 1 MiB
 
     let mut file = std::fs::File::open(path)?;
-    let file_size = file.metadata()?.len();
+    let opened = FileStamp::of(&file.metadata()?);
+    if expected.is_some_and(|stamp| stamp != &opened) {
+        return Err(std::io::Error::other(
+            "host movie changed; refresh its source",
+        ));
+    }
+    let file_size = opened.len;
     // `chunk_index` is peer-controlled and unbounded; a plain `*` overflowed
     // (a panic in a debug build, a silently wrapped offset in release).
     let offset = chunk_index.checked_mul(CHUNK_SIZE).ok_or_else(|| {
@@ -3941,6 +3980,11 @@ fn read_chunk_from_file(
     let mut buf = vec![0u8; len];
     file.seek(SeekFrom::Start(offset))?;
     file.read_exact(&mut buf)?;
+    if FileStamp::of(&file.metadata()?) != opened {
+        return Err(std::io::Error::other(
+            "host movie changed while reading; retry the source",
+        ));
+    }
     let hash =
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(blake3::hash(&buf).as_bytes());
     Ok((hash, buf))
@@ -7013,15 +7057,16 @@ mod provider_handshake_tests {
             .expect("active chunk");
         assert_eq!(active_chunk.media_id, original.media_id);
 
-        // Abort: the offer is withdrawn. A late named request now gets the
-        // original manifest, and the guest's check refuses it, so nobody can
-        // end up on a rendition the room never committed.
+        // Withdrawn renditions do not relabel the original. A consumer must
+        // explicitly reselect the canonical source and validate its own ID.
         *rendition_handle.lock().unwrap() = None;
-        let late = client
-            .fetch_local_media_manifest_for(Some(&rendition.media_id))
-            .await
-            .expect("late manifest");
+        assert!(client.fetch_local_media_manifest_for(Some(&rendition.media_id)).await.is_err());
+        assert!(client.fetch_local_media_chunk(&rendition.media_id, 0).await.is_err());
+        let late = client.fetch_local_media_manifest().await.expect("explicitly reselect active original");
         assert_eq!(late.media_id, original.media_id);
+        let original_again = client.fetch_local_media_chunk(&late.media_id,0).await.expect("reselected bytes");
+        assert_eq!(original_again.payload, active_chunk.payload); // genuinely the original movie
+
         let refused = crate::playback::rendition::verify_guest_rendition(
             crate::playback::rendition::GuestSwitchCheck {
                 announced: &crate::playback::rendition::RenditionAnnouncement {

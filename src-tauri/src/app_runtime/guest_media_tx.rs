@@ -94,22 +94,125 @@ pub(super) struct GuestTransferPhase {
 
 /// Isolated scratch parent for a source without an existing cached file.
 /// It is never a permanent cache key and is removed on refusal/cancellation.
-pub(super) struct GuestStageCache(PathBuf);
+pub(super) struct GuestStageCache(PathBuf, std::fs::File);
 impl GuestStageCache {
+    const MARKER: &'static str = ".movie-party-owned-stage-v2";
+    pub(super) fn reap(root: &Path) -> std::io::Result<()> {
+        let entries = match std::fs::read_dir(root) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(suffix) = name.to_str().and_then(|n| n.strip_prefix(".guest-stage-")) else {
+                continue;
+            };
+            if uuid::Uuid::parse_str(suffix).is_err() || !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            let marker = path.join(Self::MARKER);
+            if !std::fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            let Ok(lease) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(marker)
+            else {
+                continue;
+            };
+            // Never touch a live stage (including a different app process), a
+            // user directory, unmarked legacy scratch, or a permanent media slot.
+            if lease.try_lock().is_ok() {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        }
+        Ok(())
+    }
     pub(super) fn create(root: &Path) -> std::io::Result<Self> {
         std::fs::create_dir_all(root)?;
-        let path = root.join(format!(".guest-stage-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir(&path)?;
-        Ok(Self(path))
+        let unique = uuid::Uuid::now_v7();
+        // Do not expose a scavengeable name until its marker is already locked.
+        let init = root.join(format!(".new-guest-stage-{unique}"));
+        std::fs::create_dir(&init)?;
+        let build = (|| {
+            let f = std::fs::OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(init.join(Self::MARKER))?;
+            f.try_lock().map_err(std::io::Error::other)?;
+            let path = root.join(format!(".guest-stage-{unique}"));
+            std::fs::rename(&init, &path)?;
+            Ok(Self(path, f))
+        })();
+        if build.is_err() {
+            let _ = std::fs::remove_dir_all(&init);
+        }
+        build
     }
-
     pub(super) fn path(&self) -> &Path {
         &self.0
     }
 }
 impl Drop for GuestStageCache {
     fn drop(&mut self) {
+        // Keep the marker locked through removal so a concurrent startup cannot
+        // mistake our live stage for a crashed worker.
+        let _hold = &self.1;
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod crash_recovery_tests {
+    use super::GuestStageCache;
+    use std::{fs, path::PathBuf};
+    #[test]
+    fn m36b_stage_writer_child() {
+        let Some(dir) = std::env::var_os("MOVIE_PARTY_OWNED_STAGE_FIXTURE") else {
+            return;
+        };
+        let root = PathBuf::from(dir);
+        assert!(
+            root.parent() == Some(std::env::temp_dir().as_path())
+                && root
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("m36b-stages-")
+        );
+        let stage = GuestStageCache::create(&root).unwrap();
+        fs::write(stage.path().join("owned-fixture"), b"partial transfer").unwrap();
+        std::process::exit(87);
+    }
+    #[test]
+    fn m36b_abrupt_staging_exit_reaps_only_marked_abandoned_generations() {
+        let root = std::env::temp_dir().join(format!("m36b-stages-{}", uuid::Uuid::now_v7()));
+        let active = GuestStageCache::create(&root).unwrap();
+        let unknown = root.join(format!(".guest-stage-{}", uuid::Uuid::now_v7()));
+        fs::create_dir(&unknown).unwrap();
+        let permanent = root.join("real-media");
+        fs::create_dir(&permanent).unwrap();
+        for _ in 0..4 {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app_runtime::guest_media_tx::crash_recovery_tests::m36b_stage_writer_child",
+                ])
+                .env("MOVIE_PARTY_OWNED_STAGE_FIXTURE", &root)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(87));
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 4);
+            GuestStageCache::reap(&root).unwrap();
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 3);
+            assert!(active.path().is_dir() && unknown.is_dir() && permanent.is_dir());
+        }
+        drop(active);
+        fs::remove_dir_all(root).unwrap();
     }
 }
 

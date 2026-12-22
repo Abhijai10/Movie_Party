@@ -486,7 +486,6 @@ fn wait_for_range(
     lifetime: &RangeLifetime,
 ) -> RangeServe {
     let deadline = Instant::now() + Duration::from_millis(wait_timeout_ms);
-    let mut demand_enqueued = false;
     loop {
         // Capture the notification generation before the cache observation.
         // A write or shutdown between that observation and sleeping must not
@@ -496,16 +495,15 @@ fn wait_for_range(
             return RangeServe::Unavailable;
         }
         let result = {
-            let g = cache.blocking_lock();
+            let mut g = cache.blocking_lock();
             g.read_range(start, len)
         };
         match result {
             Ok(Some(bytes)) => return RangeServe::Available(bytes),
             Ok(None) => {
-                if !demand_enqueued {
-                    enqueue_missing_chunks(cache, manifest, start, len, demand);
-                    demand_enqueued = true;
-                }
+                // A subsequent verified read can discover another corrupt chunk.
+                // Existing demand deduplication prevents duplicate concurrent downloads.
+                enqueue_missing_chunks(cache, manifest, start, len, demand);
                 let now = Instant::now();
                 if now >= deadline {
                     let partial = read_available_portion(cache, manifest, start, len);
@@ -578,7 +576,7 @@ fn read_available_portion(
         let avail_end = end.min(chunk_end);
         if avail_end > avail_start {
             let read_len = avail_end - avail_start;
-            let g = cache.blocking_lock();
+            let mut g = cache.blocking_lock();
             match g.read_range(avail_start, read_len) {
                 Ok(Some(bytes)) => result.extend_from_slice(&bytes),
                 // The first unavailable chunk breaks the contiguous prefix.

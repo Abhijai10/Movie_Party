@@ -863,6 +863,8 @@ struct AppRuntimeState {
     creation_before_publish: Option<guest_media_tx::RuntimeCheckpoint>,
     #[cfg(test)]
     transfer_before_write: Option<guest_media_tx::RuntimeCheckpoint>,
+    #[cfg(test)]
+    media_chunk_fetch_attempts: u32,
     screen: String,
     credentials: Option<RoomCredentials>,
     /// M30A follow-up test seam: what this runtime forced
@@ -1593,6 +1595,8 @@ impl AppRuntime {
                     creation_before_publish: None,
                     #[cfg(test)]
                     transfer_before_write: None,
+                    #[cfg(test)]
+                    media_chunk_fetch_attempts: 0,
                     screen: "HOME".to_string(),
                     credentials: None,
                     #[cfg(any(test, debug_assertions))]
@@ -3954,17 +3958,21 @@ impl AppRuntime {
     /// Retention "Save As": export the completed cached media to a chosen
     /// destination safely. Never deletes or overwrites the host source.
     pub fn retention_save_as(&self, media_id: &str, destination: &Path) -> Result<PathBuf, String> {
-        let root = self.cache_root()?;
         let dir = self.cache_dir_for(media_id)?;
-        let data_file = dir.join(crate::media::cache::CACHE_DATA_FILE);
-        let saved = crate::storage::apply_retention_decision(
-            &root,
+        let entry = self
+            .list_cached_media()?
+            .into_iter()
+            .find(|e| e.media_id == media_id)
+            .ok_or_else(|| {
+                "MP-MEDIA-002 Cached movie is not registered. Reopen it before exporting."
+                    .to_string()
+            })?;
+        let saved = crate::media::cache::export_verified(
             &dir,
-            &data_file,
-            crate::storage::RetentionDecision::SaveAs,
-            Some(destination),
+            destination,
+            entry.file_size,
+            &entry.full_hash,
         )
-        .map(|saved| saved.unwrap_or_else(|| destination.to_path_buf()))
         .map_err(|e| format!("MP-MEDIA-002 {e}"))?;
         self.clear_retention_prompt(media_id);
         Ok(saved)
@@ -11708,6 +11716,9 @@ impl AppRuntime {
             .source_id
             .as_ref()
             .is_some_and(|source| source != &manifest.media_id);
+        GuestStageCache::reap(&cache_root).map_err(|error| {
+            format!("MP-MEDIA-002 cache drive unavailable; reconnect it and retry: {error}")
+        })?;
         let stage_cache =
             if current_cache.is_none() && !cache_root.join(&manifest.media_id).is_dir() {
                 Some(
@@ -11805,6 +11816,8 @@ impl AppRuntime {
                     }
                 };
                 let mut write_failures: u32 = 0;
+                let mut network_failures = 0u32;
+                let mut last_connection: Option<QuicClient> = None;
                 let mut full_transfer_verified = false;
                 // Edge hashes are re-checked only for chunks that can change
                 // them; see `chunk_touches_source_edges`.
@@ -11838,14 +11851,41 @@ impl AppRuntime {
                     }
                     let Some(client) = client_opt else {
                         demand_worker.finish_fetch(request.index);
-                        break;
+                        demand_worker.request(request.index, request.priority);
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        continue;
                     };
-                    let started = Instant::now();
-                    match client
-                        .fetch_local_media_chunk(&manifest_worker.media_id, request.index)
-                        .await
+                    if last_connection
+                        .as_ref()
+                        .is_none_or(|last| !client.is_same_connection(last))
                     {
-                        Ok(packet) => {
+                        network_failures = 0;
+                        last_connection = Some(client.clone());
+                    }
+                    // Once a transport has failed its bounded attempts, wait for an
+                    // actual replacement, rather than hammering a permanently unavailable host.
+                    if network_failures >= 4 {
+                        demand_worker.finish_fetch(request.index);
+                        demand_worker.request(request.index, request.priority);
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        continue;
+                    }
+                    let started = Instant::now();
+                    #[cfg(test)]
+                    {
+                        inner.lock().media_chunk_fetch_attempts += 1;
+                    }
+                    let response = tokio::time::timeout(
+                        Duration::from_secs(20),
+                        client.fetch_local_media_chunk(&manifest_worker.media_id, request.index),
+                    )
+                    .await;
+                    match response
+                        .ok()
+                        .and_then(Result::ok)
+                        .filter(|p| validate_chunk_packet(&manifest_worker, p).is_ok())
+                    {
+                        Some(packet) => {
                             #[cfg(test)]
                             {
                                 let checkpoint = inner.lock().transfer_before_write.take();
@@ -11857,20 +11897,39 @@ impl AppRuntime {
                                 demand_worker.finish_fetch(request.index);
                                 break;
                             }
-                            if validate_chunk_packet(&manifest_worker, &packet).is_err() {
+                            if !inner
+                                .lock()
+                                .client
+                                .as_ref()
+                                .is_some_and(|active| client.is_same_connection(active))
+                            {
                                 demand_worker.finish_fetch(request.index);
+                                demand_worker.request(request.index, request.priority);
                                 continue;
                             }
+                            network_failures = 0;
                             // Clone the cache Arc without holding the
                             // AppRuntime state lock, then await the cache
                             // lock properly (no try_lock, no deadlock).
                             let cache = &worker_cache;
                             let write_result = {
                                 let mut c = cache.lock().await;
-                                if !owns(&inner.lock()) {
+                                let state = inner.lock();
+                                if !owns(&state) {
                                     demand_worker.finish_fetch(request.index);
                                     break;
                                 }
+                                if !state
+                                    .client
+                                    .as_ref()
+                                    .is_some_and(|active| client.is_same_connection(active))
+                                {
+                                    drop(state);
+                                    demand_worker.finish_fetch(request.index);
+                                    demand_worker.request(request.index, request.priority);
+                                    continue;
+                                }
+                                drop(state);
                                 c.write_chunk(u64::from(packet.chunk_index), &packet.payload)
                                     .map(|()| c.bytes_available())
                             };
@@ -11901,8 +11960,8 @@ impl AppRuntime {
                                             u64::from(packet.chunk_index),
                                         );
                                     let integrity = if touches_edges || !edges_verified {
-                                        let c = cache.lock().await;
-                                        verify_source_transfer(&c, &manifest_worker)
+                                        let mut c = cache.lock().await;
+                                        verify_source_transfer(&mut c, &manifest_worker)
                                     } else {
                                         Ok(crate::media::transfer::SourceIntegrity::Verified)
                                     };
@@ -12003,6 +12062,10 @@ impl AppRuntime {
                                         let goodput_bps =
                                             packet.payload.len() as u64 * 8 * 1_000 / elapsed_ms;
                                         state.network.goodput_bps = goodput_bps;
+                                        if state.error.as_deref() == Some(TRANSFER_HOST_UNAVAILABLE)
+                                        {
+                                            state.error = None;
+                                        }
                                         state.transfer = Some(transfer_progress(
                                             &manifest_worker,
                                             bytes_available,
@@ -12055,7 +12118,7 @@ impl AppRuntime {
                                             plan,
                                         );
                                         state.error = Some(format!(
-                                            "MP-MEDIA-002 could not store the movie on this device: {error}"
+                                            "MP-MEDIA-002 could not store the movie. Free space or reconnect the cache drive, then retry: {error}"
                                         ));
                                         let out = snapshot_from_state(&state);
                                         drop(state);
@@ -12069,14 +12132,27 @@ impl AppRuntime {
                             }
                             demand_worker.finish_fetch(request.index);
                         }
-                        Err(_) => {
+                        None => {
+                            network_failures += 1;
                             demand_worker.finish_fetch(request.index);
-                            // Preserve the verified sparse cache and retry the
-                            // same demand after transport recovery. The
-                            // reconnect worker replaces `state.client`; this
-                            // worker never restarts the whole movie download.
-                            demand_worker.request(request.index, ChunkPriority::Critical);
-                            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                            demand_worker.request(request.index, request.priority);
+                            if network_failures >= 4
+                                && worker_phase.published.load(Ordering::Acquire)
+                            {
+                                let snap = {
+                                    let mut state = inner.lock();
+                                    if !owns(&state) {
+                                        break;
+                                    }
+                                    state.error = Some(TRANSFER_HOST_UNAVAILABLE.into());
+                                    snapshot_from_state(&state)
+                                };
+                                inner.emit(snap);
+                            }
+                            tokio::time::sleep(Duration::from_millis(
+                                250u64 << network_failures.min(3),
+                            ))
+                            .await;
                             continue;
                         }
                     }
@@ -12997,6 +13073,8 @@ fn write_retry_delay(consecutive_failures: u32) -> Option<std::time::Duration> {
     let step = u64::from(consecutive_failures.clamp(1, 4));
     Some(std::time::Duration::from_millis(250 * step))
 }
+
+const TRANSFER_HOST_UNAVAILABLE:&str="MP-NET-003 Movie transfer paused; verified data is safe. Reconnect both devices and confirm the host still has the movie, then retry.";
 
 #[cfg(test)]
 mod write_retry_tests {
