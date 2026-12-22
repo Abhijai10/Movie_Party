@@ -222,7 +222,7 @@ export function HomeView({
         <StatusIndicator state="sync" label="Strict Sync" className="home-header-status" />
       </header>
 
-      <main className="home-main relative z-10 max-w-[1300px] w-full mx-auto px-12 py-10 grid grid-cols-12 gap-10 items-start flex-1">
+      <main className="home-main relative z-10 max-w-[1300px] w-full mx-auto px-12 py-10 grid grid-cols-12 gap-10 items-center flex-1">
         <m.section
           initial={{ opacity: 0, y: 24 }}
           animate={{ opacity: 1, y: 0 }}

@@ -88,14 +88,6 @@ export function cinemaShortcut(key: string, playback: boolean, social: boolean) 
 }
 
 const privacyNoticeMs = 2_600;
-/**
- * The floating call/chat tile must never cover the control dock's final
- * action row (Leave / play / chat buttons at the bottom of the screen).
- * The dock occupies ~112px (progress + buttons + paddings); 132px adds
- * the dock's breathing room so a dropped tile always lands above it.
- */
-const CINEMA_DOCK_RESERVED_BOTTOM_PX = 132;
-
 export function CinemaView({
   snapshot,
   onSnapshot,
@@ -560,6 +552,17 @@ export function CinemaView({
           {roomModes}
         </div>
       </header>
+        {!isSocialHiddenMode && <CallTile
+          peerName={focusedCallMember?.displayName ?? peerName}
+          remoteConnected={
+            focusedCallPeer ? focusedCallPeer.state === "connected" : (peer?.connected ?? false)
+          }
+          remoteStream={focusedCallPeer ? focusedCallPeer.stream : null}
+          localStream={callLocalStream}
+          session={callTileSession}
+          onSessionChange={onCallTileSessionChange}
+          callMode={callMode}
+        />}
       {youtube && (
         <div className="youtube-stage">
           {snapshot.youtube?.enabled && <YoutubeSlot />}
@@ -610,19 +613,6 @@ export function CinemaView({
           )}
           {snapshot.player.errorMessage && <p className="player-error" role="status">{snapshot.player.errorMessage}</p>}
         </div>
-        {!isSocialHiddenMode && <CallTile
-          peerName={focusedCallMember?.displayName ?? peerName}
-          remoteConnected={
-            focusedCallPeer ? focusedCallPeer.state === "connected" : (peer?.connected ?? false)
-          }
-          remoteStream={focusedCallPeer ? focusedCallPeer.stream : null}
-          localStream={callLocalStream}
-          session={callTileSession}
-          onSessionChange={onCallTileSessionChange}
-          callMode={callMode}
-          reservedBottomPx={CINEMA_DOCK_RESERVED_BOTTOM_PX}
-          reservedTopPx={youtube ? 0 : 68}
-        />}
         {!isSocialHiddenMode && callPeers.length > 1 ? (
           <GroupCallStrip
             members={groupCallMembers}

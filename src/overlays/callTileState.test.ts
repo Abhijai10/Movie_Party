@@ -4,6 +4,7 @@ import {
   CAMERA_CARD_DEFAULT_PX,
   VOICE_CARD_DEFAULT_HEIGHT_PX,
   clampCallTilePosition,
+  parkCallTile,
   clampCameraCardHeight,
   clampCameraCardSize,
   closeCallTileLocally,
@@ -32,6 +33,21 @@ describe("call tile state", () => {
     expect(
       clampCallTilePosition({ x: -40, y: 900 }, { width: 800, height: 600 }, { width: 260, height: 220 }),
     ).toEqual({ x: 12, y: 368 });
+  });
+
+  it("parks at the top between status and actions without leaving the viewport", () => {
+    const view = { width: 1024, height: 700 }, tile = { width: 184, height: 150 };
+    const status = { left: 12, right: 105, top: 10, bottom: 50 };
+    const actions = { left: 700, right: 1012, top: 10, bottom: 50 };
+    const dock = { left: 0, right: 1024, top: 590, bottom: 700 };
+    const boxes = [status, actions, dock];
+    expect(parkCallTile({ x: 320, y: -100 }, view, tile, boxes)).toEqual({ x: 320, y: 12 });
+    expect(parkCallTile({ x: 850, y: 12 }, view, tile, boxes)).toEqual({ x: 828, y: 56 });
+    expect(parkCallTile({ x: 230, y: 685 }, view, tile, boxes)).toEqual({ x: 230, y: 434 });
+    const player = { left: 8, right: 650, top: 85, bottom: 570 };
+    const beside = parkCallTile({ x: 600, y: 220 }, view, tile, [...boxes, player]);
+    expect(beside.x).toBe(656);
+    expect(beside.y).toBe(220);
   });
 
   it("derives peer presentation only from remote state", () => {

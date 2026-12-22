@@ -192,6 +192,42 @@ export function clampCallTilePosition(
   };
 }
 
+/** Nearest usable parking spot in viewport coordinates. Protect only occupied
+ * chrome, not the empty horizontal space between status and room actions. */
+export type TileObstacle = { left: number; right: number; top: number; bottom: number };
+export function parkCallTile(
+  desired: CallTilePosition,
+  viewport: { width: number; height: number },
+  tile: { width: number; height: number },
+  obstacles: readonly TileObstacle[],
+  reservedBottom = 0,
+  reservedTop = 0,
+): CallTilePosition {
+  const clamp = (p: CallTilePosition) => clampCallTilePosition(p, viewport, tile, reservedBottom, reservedTop);
+  const point = clamp(desired);
+  const boxes = obstacles.filter(b => b.right > b.left && b.bottom > b.top)
+    .map(b => ({ left: b.left - 6, right: b.right + 6, top: b.top - 6, bottom: b.bottom + 6 }));
+  function overlap({ x, y }: CallTilePosition) {
+    return boxes.reduce((sum, b) => sum +
+      Math.max(0, Math.min(x + tile.width, b.right) - Math.max(x, b.left)) *
+      Math.max(0, Math.min(y + tile.height, b.bottom) - Math.max(y, b.top)), 0);
+  }
+  if (!overlap(point)) return point;
+  let best = point, cost = Infinity, distance = Infinity;
+  // Touching any left/right/top/bottom boundary can be the nearest legal
+  // solution; include intersections for adjoining or wrapped control groups.
+  const xs = [point.x, tileMargin, viewport.width - tile.width - tileMargin, ...boxes.flatMap(b => [b.left - tile.width, b.right])];
+  const ys = [point.y, tileMargin, viewport.height - tile.height - tileMargin, ...boxes.flatMap(b => [b.top - tile.height, b.bottom])];
+  for (const x of xs) for (const y of ys) {
+    const p = clamp({ x, y }), area = overlap(p);
+    const d = (p.x - point.x) ** 2 + (p.y - point.y) ** 2;
+    if (area < cost || (area === cost && d < distance)) {
+      best = p; cost = area; distance = d;
+    }
+  }
+  return best;
+}
+
 export function receivesLiveTrack(stream: MediaStream | null, kind: "audio" | "video"): boolean {
   const tracks = kind === "video" ? stream?.getVideoTracks() : stream?.getAudioTracks();
   return tracks?.some((track) => track.readyState === "live" && !track.muted) ?? false;

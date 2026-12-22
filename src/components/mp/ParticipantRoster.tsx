@@ -262,21 +262,25 @@ export function ParticipantRoster({
                 }`}
                 data-testid={`roster-state-${row.id}`}
               >
+                <span className="participant-status-unit inline-flex items-center gap-1">
                 {row.tone === "offline" ? (
                   <WifiOff className="h-3 w-3" strokeWidth={1.8} aria-hidden="true" />
                 ) : (
                   <StateDot tone={row.tone} />
                 )}
                 {row.label}
+                </span>
                 {row.canControl ? (
                   <>
                     <span className="mx-1 mp-text-muted">·</span>
+                    <span className="participant-status-unit inline-flex items-center gap-1">
                     <ShieldCheck
                       className="h-3 w-3 mp-text-muted"
                       strokeWidth={1.8}
                       aria-hidden="true"
                     />
                     <span className="mp-text-muted">Can control playback</span>
+                    </span>
                   </>
                 ) : null}
               </p>

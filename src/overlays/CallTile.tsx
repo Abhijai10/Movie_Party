@@ -2,7 +2,7 @@ import { Maximize2, MicOff, Minus, Video } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import {
   canInitiateDragFrom,
-  clampCallTilePosition,
+  parkCallTile,
   clampCameraCardSize,
   clampCameraCardHeight,
   saveCallTilePosition,
@@ -120,17 +120,18 @@ export function CallTile({
   }, [localStream, hasLocalVideo]);
 
   const clampPosition = useCallback(
-    (x: number, y: number) => {
-      const rect = tileRef.current?.getBoundingClientRect();
-      return clampCallTilePosition(
+    (x: number, y: number, size?: { width: number; height: number }) => {
+      const element = tileRef.current;
+      const rect = element?.getBoundingClientRect();
+      const shell = element?.closest(".cinema-shell");
+      const obstacles = Array.from(shell?.querySelectorAll(
+        ".cinema-room-status:not(:empty), .cinema-topbar-actions, .cinema-dock, .youtube-player-slot",
+      ) ?? [], el => el.getBoundingClientRect());
+      return parkCallTile(
         { x, y },
-        {
-          width: typeof window === "undefined" ? 1280 : window.innerWidth,
-          height: typeof window === "undefined" ? 720 : window.innerHeight,
-        },
-        { width: rect?.width ?? 260, height: rect?.height ?? 220 },
-        reservedBottomPx,
-        reservedTopPx,
+        { width: window.innerWidth, height: window.innerHeight },
+        size ?? { width: rect?.width ?? 184, height: rect?.height ?? 150 },
+        obstacles, reservedBottomPx, reservedTopPx,
       );
     },
     [reservedBottomPx, reservedTopPx],
@@ -152,12 +153,17 @@ export function CallTile({
       }
     };
 
-    if (reservedTopPx) handleResize();
+    handleResize();
+    const shell = tileRef.current?.closest(".cinema-shell");
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(handleResize) : null;
+    if (shell) for (const el of shell.querySelectorAll(".cinema-topbar, .cinema-topbar-actions, .cinema-dock, .youtube-player-slot"))
+      observer?.observe(el);
     window.addEventListener("resize", handleResize);
     return () => {
+      observer?.disconnect();
       window.removeEventListener("resize", handleResize);
     };
-  }, [clampPosition, placement, reservedTopPx, session, updateSession]);
+  }, [clampPosition, placement, session, updateSession]);
 
   useEffect(() => {
     document.body.classList.toggle("call-tile-dragging", isDragging);
@@ -260,9 +266,7 @@ export function CallTile({
             updateSession({
               sizePx,
               heightPx,
-              position: clampCallTilePosition(session.position,
-                { width: window.innerWidth, height: window.innerHeight },
-                { width: sizePx, height: heightPx }, reservedBottomPx, reservedTopPx),
+              position: clampPosition(session.position.x, session.position.y, { width: sizePx, height: heightPx }),
             });
           }}
           onPointerDown={(event) => {
@@ -287,16 +291,7 @@ export function CallTile({
               updateSession({
                 sizePx,
                 heightPx,
-                position: clampCallTilePosition(
-                  session.position,
-                  {
-                    width: typeof window === "undefined" ? 1280 : window.innerWidth,
-                    height: typeof window === "undefined" ? 720 : window.innerHeight,
-                  },
-                  { width: sizePx, height: heightPx },
-                  reservedBottomPx,
-                  reservedTopPx,
-                ),
+                position: clampPosition(session.position.x, session.position.y, { width: sizePx, height: heightPx }),
               });
             };
             const onUp = () => {

@@ -6147,12 +6147,6 @@ input[type="range"].mp-range::-webkit-slider-thumb {
 .youtube-cinema .youtube-hidden-frame {
   display: none;
 }
-.youtube-cinema .camera-card {
-  width: 260px !important;
-  max-width: 100%;
-  left: 12px !important;
-  right: auto !important;
-}
 .youtube-controls {
   grid-column: 1 / -1;
   position: relative;
@@ -8944,7 +8938,7 @@ input[type="range"].mp-range::-webkit-slider-thumb {
 .home-nav-chip:focus-visible { outline: 2px solid var(--mp-accent); outline-offset: 2px; }
 .home-header-status { gap: .35rem; white-space: nowrap; }
 .home-header-status > span:last-child { font-size: .64rem; letter-spacing: .07em; }
-.home-artwork { height: clamp(470px, 78vh, 600px); }
+.home-artwork { height: 600px; }
 .home-cover-monogram {
   position: absolute; bottom: .5rem; right: .8rem; color: var(--mp-film-type); opacity: .16;
   font-family: var(--qi-font-display); font-size: 7rem; line-height: .9; pointer-events: none; user-select: none;
@@ -8978,9 +8972,25 @@ input[type="range"].mp-range::-webkit-slider-thumb {
 .cinema-topbar-actions button { white-space: nowrap; }
 .cinema-topbar .room-mode-controls button,
 .cinema-roster > button { min-height: 36px; font-size: .75rem; letter-spacing: normal; text-transform: none; }
-.cinema-roster { position: relative; }
+.cinema-roster { position: static; }
 .cinema-roster > button { border-radius: .6rem; padding-inline: .65rem; }
-.cinema-roster-popover { position: absolute; z-index: 2; right: 0; top: calc(100% + .5rem); }
+.cinema-roster-popover {
+  position: absolute; z-index: 2; right: 0; top: calc(100% + .5rem);
+  width: min(24rem, 100%); max-height: min(65dvh, 32rem); overflow-y: auto;
+  overscroll-behavior: contain; pointer-events: auto; border-radius: 1rem;
+}
+.cinema-roster-popover > section { width: 100%; }
+.cinema-roster-popover .mp-participant-row {
+  display: grid; grid-template-columns: 2.3rem minmax(0,1fr); align-items: center;
+  gap: .45rem .7rem; padding: .7rem; border-radius: .75rem;
+}
+.cinema-roster-popover .mp-participant-row > :first-child { width: 2.3rem; height: 2.3rem; }
+.cinema-roster-popover .mp-participant-row > button { grid-column: 2; justify-self: start; }
+.cinema-roster-popover .mp-participant-row [data-testid^="roster-state-"] {
+  font-size: .76rem; letter-spacing: normal; line-height: 1.4;
+}
+.cinema-roster-popover .participant-status-unit { display: inline-flex; align-items: center; gap: .3rem; }
+
 .cinema-shell:not(.youtube-cinema) .presentation-overlay,
 .cinema-shell:not(.youtube-cinema) .reconnect-overlay { top: 4.3rem; }
 .movie-frame .player-error {
@@ -9034,7 +9044,7 @@ input[type="range"].mp-range::-webkit-slider-thumb {
 .youtube-lobby-panel .mp-button { min-height: 36px; }
 .cinema-shell.youtube-cinema { grid-template-rows: auto minmax(0, 1fr) 108px; }
 .youtube-cinema .cinema-topbar { position: relative; inset: auto; grid-column: 1 / -1; }
-.youtube-cinema .camera-card { width: 184px !important; }
+.cinema-shell > .camera-card { position: fixed; right: auto; bottom: auto; }
 .youtube-stage .youtube-player-slot { height: min(calc(100vh - 230px), calc((100vw - 364px) * .5625)); }
 @media (max-width: 900px) {
   .cinema-shell.youtube-cinema { height: auto; min-height: 100vh; grid-template-rows: auto; }
