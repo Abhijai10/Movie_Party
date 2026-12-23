@@ -1,3 +1,4 @@
+import { sectionEyebrowClass } from "./classTokens";
 import { useEffect, useState } from "react";
 import { Check, Copy, QrCode, X } from "lucide-react";
 import { inviteQrSvg } from "../../backend/appRuntime";
@@ -176,7 +177,7 @@ export function InviteCard({
       data-testid="invite-card"
     >
       <div className="flex items-center justify-between">
-        <span className="text-[11px] tracking-[0.28em] uppercase mp-text-muted">{label}</span>
+        <span className={sectionEyebrowClass}>{label}</span>
         <button
           type="button"
           onClick={() => {

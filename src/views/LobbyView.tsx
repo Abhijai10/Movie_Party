@@ -1,3 +1,4 @@
+import { sectionEyebrowClass, backLinkClass } from "../components/mp/classTokens";
 import { DirectVideoLink } from "../components/mp/DirectVideoLink";
 import { idleRoomCall, type RoomCall } from "../call/useRoomCall";
 import { YoutubeSlot, YoutubePanel } from "../youtube/YoutubePanel";
@@ -171,7 +172,7 @@ export function LobbyView({
         <button
           type="button"
           onClick={onBack}
-          className="flex items-center gap-2 mp-text-secondary hover:mp-text-fg transition text-sm tracking-wider"
+          className={backLinkClass}
           data-testid="lobby-back-btn"
         >
           <ArrowLeft className="w-4 h-4" strokeWidth={1.6} /> Leave lobby
@@ -282,7 +283,7 @@ export function LobbyView({
           className="lobby-controls flex min-w-0 flex-col gap-6"
         >
           <div>
-            <span className="text-[11px] tracking-[0.28em] uppercase mp-text-muted">
+            <span className={sectionEyebrowClass}>
               People in room
             </span>
             <div className="mt-4">

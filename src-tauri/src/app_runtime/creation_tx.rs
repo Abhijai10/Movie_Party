@@ -7,23 +7,51 @@ const CANCEL_HISTORY: usize = 64;
 pub(super) const CREATE_CANCELLED: &str = "MP-ROOM-019 Room creation was superseded or cancelled.";
 
 #[derive(Clone)]
-pub(crate) struct OwnedPartyCreation(String);
+pub(crate) struct OwnedPartyCreation(String, Arc<std::sync::atomic::AtomicBool>);
+
+impl OwnedPartyCreation {
+    fn new(id: String) -> Self {
+        Self(id, Arc::new(std::sync::atomic::AtomicBool::new(false)))
+    }
+    pub(super) fn cancellation(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        self.1.clone()
+    }
+}
 
 #[derive(Default)]
 pub(super) struct RoomCreationState {
-    active: Option<(String, u64)>,
+    active: Option<(OwnedPartyCreation, u64)>,
     cancelled: VecDeque<String>,
 }
 
 impl RoomCreationState {
     pub(super) fn matches(&self, attempt: &OwnedPartyCreation, generation: u64) -> bool {
+        self.active.as_ref().is_some_and(|(current, owner)| {
+            current.0 == attempt.0 && Arc::ptr_eq(&current.1, &attempt.1) && *owner == generation
+        })
+    }
+
+    fn matches_id(&self, id: &str, generation: u64) -> bool {
         self.active
             .as_ref()
-            .is_some_and(|(id, owner)| id == &attempt.0 && *owner == generation)
+            .is_some_and(|(current, owner)| current.0 == id && *owner == generation)
     }
 
     pub(super) fn move_generation(&mut self, attempt: &OwnedPartyCreation, generation: u64) {
-        self.active = Some((attempt.0.clone(), generation));
+        if let Some((previous, _)) = &self.active {
+            if !Arc::ptr_eq(&previous.1, &attempt.1) {
+                previous.1.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        self.active = Some((attempt.clone(), generation));
+    }
+}
+
+impl Drop for RoomCreationState {
+    fn drop(&mut self) {
+        if let Some((active, _)) = self.active.take() {
+            active.1.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -80,7 +108,7 @@ impl AppRuntime {
         if Self::has_live_room(&state) {
             return Err("MP-ROOM-019 Finish the active room before creating another.".into());
         }
-        let attempt = OwnedPartyCreation(id.to_owned());
+        let attempt = OwnedPartyCreation::new(id.to_owned());
         let generation = state.session_generation;
         state.room_creation.move_generation(&attempt, generation);
         Ok(attempt)
@@ -168,10 +196,7 @@ impl AppRuntime {
 
     pub(crate) fn complete_owned_creation(&self, id: &str) -> Result<AppSnapshot, String> {
         let state = self.lock();
-        let attempt = OwnedPartyCreation(id.to_string());
-        if !state
-            .room_creation
-            .matches(&attempt, state.session_generation)
+        if !state.room_creation.matches_id(id, state.session_generation)
             || !Self::has_live_room(&state)
         {
             return Err(CREATE_CANCELLED.into());
@@ -198,14 +223,12 @@ impl AppRuntime {
                     state.room_creation.cancelled.pop_front();
                 }
             }
-            let attempt = OwnedPartyCreation(id.to_string());
-            if !state
-                .room_creation
-                .matches(&attempt, state.session_generation)
-            {
+            if !state.room_creation.matches_id(id, state.session_generation) {
                 return;
             }
-            state.room_creation.active = None;
+            if let Some((active, _)) = state.room_creation.active.take() {
+                active.1.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             state
                 .credentials
                 .as_ref()
@@ -219,5 +242,30 @@ impl AppRuntime {
                 self.inner.emit(snapshot);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod m37a_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn m37a_replacing_creation_owner_cancels_only_old_probe_even_if_id_repeated() {
+        let mut state = RoomCreationState::default();
+        let first = OwnedPartyCreation::new("same".into());
+        let second = OwnedPartyCreation::new("same".into());
+        state.move_generation(&first, 1);
+        assert!(state.matches(&first, 1));
+        state.move_generation(&second, 1);
+        assert!(first.cancellation().load(Ordering::Relaxed));
+        assert!(!state.matches(&first, 1));
+        assert!(state.matches(&second, 1));
+        assert!(!second.cancellation().load(Ordering::Relaxed));
+        state.move_generation(&second, 2);
+        assert!(!second.cancellation().load(Ordering::Relaxed));
+        assert!(state.matches(&second, 2));
+        drop(state);
+        assert!(second.cancellation().load(Ordering::Relaxed));
     }
 }

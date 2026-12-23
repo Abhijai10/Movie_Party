@@ -1,3 +1,4 @@
+import { backLinkClass } from "../components/mp/classTokens";
 import { useEffect, useMemo, useState } from "react";
 import { m } from "framer-motion";
 import { ArrowLeft, CalendarClock, FolderOpen, TriangleAlert } from "lucide-react";
@@ -349,7 +350,7 @@ export function ScheduleView({
         <button
           type="button"
           onClick={onBack}
-          className="flex items-center gap-2 mp-text-secondary hover:mp-text-fg transition text-sm tracking-wider"
+          className={backLinkClass}
           data-testid="schedule-back-btn"
         >
           <ArrowLeft className="w-4 h-4" strokeWidth={1.6} /> Back
@@ -376,7 +377,7 @@ export function ScheduleView({
             <div className="rounded-2xl border mp-border-rule mp-bg-wash p-5">
               <div className="grid grid-cols-2 gap-5">
                 <label className="block">
-                  <span className="text-xs tracking-[0.18em] uppercase mp-text-muted">Date</span>
+                  <span className={scheduleEyebrowClass}>Date</span>
                   <input
                     type="date"
                     value={dateValue}
@@ -389,7 +390,7 @@ export function ScheduleView({
                   />
                 </label>
                 <label className="block">
-                  <span className="text-xs tracking-[0.18em] uppercase mp-text-muted">Time</span>
+                  <span className={scheduleEyebrowClass}>Time</span>
                   <input
                     type="time"
                     value={timeValue}
@@ -408,7 +409,7 @@ export function ScheduleView({
                 are all chosen on this screen. */}
             <div className="rounded-2xl border mp-border-rule mp-bg-wash p-5 space-y-4">
               <div>
-                <span className="text-xs tracking-[0.18em] uppercase mp-text-muted">Movie</span>
+                <span className={scheduleEyebrowClass}>Movie</span>
                 {movieSource ? (
                   <div className="mt-2.5 flex items-center justify-between gap-3 flex-wrap">
                     <p className="text-sm mp-text-fg" data-testid="schedule-movie-name">
@@ -480,7 +481,7 @@ export function ScheduleView({
 
             <div className="rounded-2xl border mp-border-rule mp-bg-wash p-5 space-y-6">
               <div>
-                <span className="text-xs tracking-[0.18em] uppercase mp-text-muted">Guest</span>
+                <span className={scheduleEyebrowClass}>Guest</span>
               {friends.length > 0 ? (
                 <div className="mt-2.5 flex flex-wrap gap-2.5" data-testid="schedule-guest-picker">
                   {friends.map((friend) => {
@@ -577,7 +578,7 @@ export function ScheduleView({
             </div>
 
             <fieldset className="rounded-2xl border mp-border-rule mp-bg-wash p-5">
-              <legend className="text-xs tracking-[0.18em] uppercase mp-text-muted">
+              <legend className={scheduleEyebrowClass}>
                 Call mode
               </legend>
               <div className="mt-3 flex flex-wrap gap-2.5">
@@ -767,3 +768,5 @@ export function ScheduleView({
     </div>
   );
 }
+
+const scheduleEyebrowClass = "text-xs tracking-[0.18em] uppercase mp-text-muted";

@@ -2,15 +2,25 @@
 //! the URL; neither libmpv, QUIC, snapshots, nor logs receive it.
 use std::{
     collections::VecDeque,
-    io::{BufRead, BufReader, Read, Write},
+    io::BufRead,
     net::IpAddr,
-    path::PathBuf,
-    process::{Child, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
 };
+
+#[cfg(any(not(target_os = "macos"), all(test, feature = "mpv")))]
+use std::io::Read;
+#[cfg(any(not(target_os = "macos"), test))]
+use std::io::{BufReader, Write};
+#[cfg(any(not(target_os = "macos"), all(test, feature = "mpv")))]
+use std::{
+    path::PathBuf,
+    process::{Child, Stdio},
+};
+#[cfg(target_os = "macos")]
+mod macos_http;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -27,8 +37,14 @@ const MAX_HEADER: usize = 32 * 1024;
 const MAX_URL: usize = 8_192;
 const REDIRECTS: usize = 3;
 const CACHE_BLOCKS: usize = 4;
+#[cfg(test)]
+static RANGE_SUBPROCESSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub const DIRECT_VERSION: u16 = 1;
 pub const DIRECT_WEBM_VERSION: u16 = 2;
+pub const DIRECT_EXACT_MP4_VERSION: u16 = 3;
+pub const DIRECT_EXACT_WEBM_VERSION: u16 = 4;
+pub const DIRECT_EXACT_CAPABILITY: u16 = 1;
+const EXACT_VERIFY_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DirectFormat {
@@ -37,10 +53,12 @@ pub(crate) enum DirectFormat {
 }
 
 impl DirectFormat {
-    fn version(self) -> u16 {
-        match self {
-            Self::Mp4 => DIRECT_VERSION,
-            Self::WebM => DIRECT_WEBM_VERSION,
+    fn version(self, exact: bool) -> u16 {
+        match (self, exact) {
+            (Self::Mp4, false) => DIRECT_VERSION,
+            (Self::WebM, false) => DIRECT_WEBM_VERSION,
+            (Self::Mp4, true) => DIRECT_EXACT_MP4_VERSION,
+            (Self::WebM, true) => DIRECT_EXACT_WEBM_VERSION,
         }
     }
 }
@@ -54,24 +72,24 @@ pub enum DirectError {
     #[error("MP-DIRECT-003 This is a website, not a direct video file. No browser was opened.")]
     Website,
     #[error(
-        "MP-DIRECT-004 HLS streams are not supported for direct parties. Use a seekable MP4 or WebM file."
+        "MP-DIRECT-004 HLS playlists, including clear on-demand and live streams, are unsupported by this direct player. Use an authorized seekable MP4 or WebM."
     )]
     Hls,
     #[error(
-        "MP-DIRECT-005 DASH streams are not supported for direct parties. Use a seekable MP4 or WebM file."
+        "MP-DIRECT-005 DASH manifests, including clear on-demand and live streams, are unsupported by this direct player. Use an authorized seekable MP4 or WebM."
     )]
     Dash,
     #[error("MP-DIRECT-006 This link expired or needs access Movie Party does not have. Paste a fresh video link you can use.")]
     Expired,
     #[error("MP-DIRECT-007 This server does not offer a stable, seekable video. Use a fixed MP4 or WebM with byte-range support.")]
     NotSeekable,
-    #[error("MP-DIRECT-008 This video could not be decoded as a supported MP4 or WebM.")]
+    #[error("MP-DIRECT-008 This video could not be decoded as a supported MP4 or WebM. Check its codec and use a clear, authorized file; protected playback is not supported.")]
     Unsupported,
     #[error("MP-DIRECT-009 This device could not fetch the video. Check the connection and retry, or paste a fresh link.")]
     Connection,
     #[error("MP-DIRECT-010 This video changed since it was checked. Check a fresh link to the same version of the movie.")]
     Changed,
-    #[error("MP-DIRECT-011 This video does not match the host’s file and timeline. Choose a link for the same version.")]
+    #[error("MP-DIRECT-011 The video is not compatible with the host’s checked bytes and timeline. Choose a link to the same version.")]
     Mismatch,
     #[error(
         "MP-DIRECT-012 Paste a new link for this room or wait for the current check to finish."
@@ -81,6 +99,12 @@ pub enum DirectError {
     Youtube,
     #[error("MP-DIRECT-014 This is a subscription provider page, not a direct media file.")]
     Provider,
+    #[error("MP-DIRECT-015 The supplied SHA-256 must be exactly 64 hexadecimal characters.")]
+    InvalidDigest,
+    #[error("MP-DIRECT-016 The complete video does not match the expected SHA-256. Choose the identical authorized file.")]
+    DigestMismatch,
+    #[error("MP-DIRECT-017 Checking the whole video exceeded the verification time limit. Use a faster link or start a sampled-compatibility room instead.")]
+    VerificationTimeout,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,14 +131,24 @@ impl DirectIdentity {
         let Ok(number) = version.parse::<u16>() else {
             return false;
         };
-        matches!(number, DIRECT_VERSION | DIRECT_WEBM_VERSION)
-            && version == number.to_string()
+        matches!(
+            number,
+            DIRECT_VERSION
+                | DIRECT_WEBM_VERSION
+                | DIRECT_EXACT_MP4_VERSION
+                | DIRECT_EXACT_WEBM_VERSION
+        ) && version == number.to_string()
             && valid_fingerprint(fingerprint)
     }
 
     pub fn valid(&self) -> bool {
-        matches!(self.version, DIRECT_VERSION | DIRECT_WEBM_VERSION)
-            && valid_fingerprint(&self.fingerprint)
+        matches!(
+            self.version,
+            DIRECT_VERSION
+                | DIRECT_WEBM_VERSION
+                | DIRECT_EXACT_MP4_VERSION
+                | DIRECT_EXACT_WEBM_VERSION
+        ) && valid_fingerprint(&self.fingerprint)
             && (16..=MAX_MEDIA_LEN).contains(&self.byte_length)
             && (1..=24 * 60 * 60 * 1_000).contains(&self.duration_ms)
     }
@@ -128,15 +162,39 @@ impl DirectIdentity {
             && self.duration_ms.abs_diff(other.duration_ms) <= 150
     }
 
+    pub fn is_exact(&self) -> bool {
+        matches!(
+            self.version,
+            DIRECT_EXACT_MP4_VERSION | DIRECT_EXACT_WEBM_VERSION
+        )
+    }
+
+    pub(crate) fn exact_digest_from_media_id(id: &str) -> Option<&str> {
+        let (version, fingerprint) = id.strip_prefix("direct-v")?.split_once(':')?;
+        (matches!(version, "3" | "4") && valid_fingerprint(fingerprint)).then_some(fingerprint)
+    }
+
     pub fn media_id(&self) -> String {
         format!("direct-v{}:{}", self.version, self.fingerprint)
     }
 }
 
 // Not serialized or Debug: carries a participant's original/redirected URL.
+#[derive(PartialEq, Eq)]
 struct PinnedTarget {
     url: Url,
     addresses: Vec<IpAddr>,
+}
+
+impl PinnedTarget {
+    fn selected_address(&self) -> Result<IpAddr, DirectError> {
+        self.addresses
+            .iter()
+            .copied()
+            .find(IpAddr::is_ipv4)
+            .or_else(|| self.addresses.first().copied())
+            .ok_or(DirectError::Connection)
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -155,7 +213,26 @@ impl Destination {
         }
     }
 
-    fn pin(self, mut url: Url) -> Result<PinnedTarget, DirectError> {
+    #[cfg(test)]
+    fn pin(self, url: Url) -> Result<PinnedTarget, DirectError> {
+        self.pin_cancellable(url, &AtomicBool::new(false))
+    }
+
+    fn pin_cancellable(
+        self,
+        url: Url,
+        cancelled: &AtomicBool,
+    ) -> Result<PinnedTarget, DirectError> {
+        self.pin_resolving(url, |name, port| {
+            resolve_with_deadline(name, port, cancelled)
+        })
+    }
+
+    fn pin_resolving(
+        self,
+        mut url: Url,
+        resolver: impl FnOnce(&str, u16) -> Result<Vec<IpAddr>, DirectError>,
+    ) -> Result<PinnedTarget, DirectError> {
         if !matches!(url.scheme(), "http" | "https")
             || !url.username().is_empty()
             || url.password().is_some()
@@ -190,7 +267,9 @@ impl Destination {
             return Err(DirectError::Restricted);
         }
         reject_known_pages(&url)?;
-        let addresses = resolve_destination_addresses(name, port);
+        let mut addresses = resolver(name, port)?;
+        addresses.sort_unstable();
+        addresses.dedup();
         if addresses.is_empty() {
             return Err(DirectError::Connection);
         }
@@ -198,6 +277,65 @@ impl Destination {
             return Err(DirectError::Restricted);
         }
         Ok(PinnedTarget { url, addresses })
+    }
+}
+
+// The platform resolver itself is not cancellation-safe. Bound waiting and
+// outstanding workers; an overdue system lookup owns no client or socket and
+// may not contact an origin after the caller retires.
+fn resolve_with_deadline(
+    name: &str,
+    port: u16,
+    cancelled: &AtomicBool,
+) -> Result<Vec<IpAddr>, DirectError> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(DirectError::Superseded);
+    }
+    if let Ok(ip) = name
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+    {
+        return Ok(vec![ip]);
+    }
+    use std::sync::{atomic::AtomicUsize, mpsc};
+    use std::time::{Duration, Instant};
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    ACTIVE
+        .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
+            (n < 2).then_some(n + 1)
+        })
+        .map_err(|_| DirectError::Connection)?;
+    struct Permit;
+    impl Drop for Permit {
+        fn drop(&mut self) {
+            ACTIVE.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    let permit = Permit;
+    let (tx, rx) = mpsc::sync_channel(1);
+    let host = name.to_owned();
+    std::thread::Builder::new()
+        .name("direct-dns".into())
+        .spawn(move || {
+            let _permit = permit;
+            let _ = tx.send(resolve_destination_addresses(&host, port));
+        })
+        .map_err(|_| DirectError::Connection)?;
+    let until = Instant::now() + Duration::from_secs(3);
+    loop {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(DirectError::Superseded);
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(DirectError::Connection);
+        }
+        match rx.recv_timeout(left.min(Duration::from_millis(40))) {
+            Ok(value) => return Ok(value),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(DirectError::Connection),
+        }
     }
 }
 
@@ -226,6 +364,7 @@ fn reject_known_pages(url: &Url) -> Result<(), DirectError> {
         "hbomax.com",
         "jiostar.com",
         "jiohotstar.com",
+        "jiocinema.com",
     ]
     .iter()
     .any(|domain| is(domain))
@@ -254,7 +393,9 @@ struct RangeResponse {
     bytes: Vec<u8>,
 }
 
+#[cfg(any(not(target_os = "macos"), all(test, feature = "mpv")))]
 struct CurlProcess(Child);
+#[cfg(any(not(target_os = "macos"), all(test, feature = "mpv")))]
 impl Drop for CurlProcess {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -262,8 +403,9 @@ impl Drop for CurlProcess {
     }
 }
 
+#[cfg(any(not(target_os = "macos"), all(test, feature = "mpv")))]
 fn system_curl() -> Result<PathBuf, DirectError> {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", test))]
     return Ok(PathBuf::from("/usr/bin/curl"));
     #[cfg(target_os = "windows")]
     {
@@ -274,16 +416,12 @@ fn system_curl() -> Result<PathBuf, DirectError> {
     Err(DirectError::Connection)
 }
 
+#[cfg(any(not(target_os = "macos"), all(test, feature = "mpv")))]
 fn cfg_quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-fn range_request(
-    target: &PinnedTarget,
-    start: u64,
-    end: u64,
-    validator: Option<&str>,
-) -> Result<RangeResponse, DirectError> {
+fn requested_bytes(start: u64, end: u64) -> Result<u64, DirectError> {
     let needed = end
         .checked_sub(start)
         .and_then(|n| n.checked_add(1))
@@ -291,6 +429,17 @@ fn range_request(
     if needed > BLOCK {
         return Err(DirectError::Invalid);
     }
+    Ok(needed)
+}
+
+#[cfg(any(not(target_os = "macos"), all(test, feature = "mpv")))]
+fn range_request(
+    target: &PinnedTarget,
+    start: u64,
+    end: u64,
+    validator: Option<&str>,
+) -> Result<RangeResponse, DirectError> {
+    let needed = requested_bytes(start, end)?;
     let mut cmd = crate::process::quiet_command(system_curl()?);
     // -q must be first: never load ~/.curlrc. No proxies, netrc, cookies,
     // persistent curl state, redirects, credentials or alternate protocols.
@@ -318,12 +467,7 @@ fn range_request(
     if let Some(Host::Domain(domain)) = target.url.host() {
         // Prefer IPv4 when that family is available, and never permit curl to
         // resolve a different destination. HTTPS still verifies hostname/SNI.
-        let ip = target
-            .addresses
-            .iter()
-            .find(|ip| ip.is_ipv4())
-            .or_else(|| target.addresses.first())
-            .ok_or(DirectError::Connection)?;
+        let ip = target.selected_address()?;
         let address = match ip {
             IpAddr::V4(ip) => ip.to_string(),
             IpAddr::V6(ip) => format!("[{ip}]"),
@@ -336,6 +480,8 @@ fn range_request(
                 .ok_or(DirectError::Invalid)?
         ));
     }
+    #[cfg(test)]
+    RANGE_SUBPROCESSES.fetch_add(1, Ordering::Relaxed);
     let mut proc = CurlProcess(
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -361,44 +507,7 @@ fn range_request(
     }
     let stdout = proc.0.stdout.take().ok_or(DirectError::Connection)?;
     let mut pipe = BufReader::new(stdout);
-    let mut header_budget = MAX_HEADER;
-    let mut result;
-    loop {
-        let line = read_header_line(&mut pipe, &mut header_budget)?;
-        let status = line
-            .split_ascii_whitespace()
-            .nth(1)
-            .and_then(|part| part.parse::<u16>().ok())
-            .filter(|code| line.starts_with("HTTP/") && (100..600).contains(code))
-            .ok_or(DirectError::Connection)?;
-        result = RangeResponse {
-            status,
-            ..Default::default()
-        };
-        loop {
-            let line = read_header_line(&mut pipe, &mut header_budget)?;
-            if line.is_empty() {
-                break;
-            }
-            let Some((name, value)) = line.split_once(':') else {
-                return Err(DirectError::Connection);
-            };
-            let slot = match name.to_ascii_lowercase().as_str() {
-                "location" => &mut result.location,
-                "content-type" => &mut result.content_type,
-                "content-range" => &mut result.content_range,
-                "etag" => &mut result.etag,
-                "content-encoding" => &mut result.content_encoding,
-                _ => continue,
-            };
-            if slot.replace(value.trim().to_owned()).is_some() {
-                return Err(DirectError::Unsupported);
-            }
-        }
-        if status >= 200 {
-            break;
-        }
-    }
+    let mut result = parse_response_headers(&mut pipe)?;
     if result.status == 206 {
         pipe.take(needed + 1)
             .read_to_end(&mut result.bytes)
@@ -427,13 +536,54 @@ fn range_request(
     Ok(result)
 }
 
+fn parse_response_headers(pipe: &mut impl BufRead) -> Result<RangeResponse, DirectError> {
+    let mut header_budget = MAX_HEADER;
+    let mut result;
+    loop {
+        let line = read_header_line(pipe, &mut header_budget)?;
+        let status = line
+            .split_ascii_whitespace()
+            .nth(1)
+            .and_then(|part| part.parse::<u16>().ok())
+            .filter(|code| line.starts_with("HTTP/") && (100..600).contains(code))
+            .ok_or(DirectError::Connection)?;
+        result = RangeResponse {
+            status,
+            ..Default::default()
+        };
+        loop {
+            let line = read_header_line(pipe, &mut header_budget)?;
+            if line.is_empty() {
+                break;
+            }
+            let Some((name, value)) = line.split_once(':') else {
+                return Err(DirectError::Connection);
+            };
+            let slot = match name.to_ascii_lowercase().as_str() {
+                "location" => &mut result.location,
+                "content-type" => &mut result.content_type,
+                "content-range" => &mut result.content_range,
+                "etag" => &mut result.etag,
+                "content-encoding" => &mut result.content_encoding,
+                _ => continue,
+            };
+            if slot.replace(value.trim().to_owned()).is_some() {
+                return Err(DirectError::Unsupported);
+            }
+        }
+        if status >= 200 {
+            break;
+        }
+    }
+    Ok(result)
+}
+
 fn read_header_line(
     source: &mut impl BufRead,
     remaining: &mut usize,
 ) -> Result<String, DirectError> {
     let mut line = Vec::new();
-    let count = source
-        .take(*remaining as u64)
+    let count = std::io::Read::take(&mut *source, *remaining as u64)
         .read_until(b'\n', &mut line)
         .map_err(|_| DirectError::Connection)?;
     if count == 0 || !line.ends_with(b"\r\n") {
@@ -444,6 +594,84 @@ fn read_header_line(
     // Header values used by P1 are ASCII; irrelevant non-UTF8 headers do not
     // carry identity, credentials or trust.
     Ok(String::from_utf8_lossy(&line).into_owned())
+}
+
+// One serial request at a time, with a private client cache per exact
+// destination. No shared connection pool across rooms, or implicit redirects.
+struct RangeSession {
+    destination: Destination,
+    target: PinnedTarget,
+    needs_refresh: bool,
+    #[cfg(target_os = "macos")]
+    client: macos_http::Client,
+}
+
+impl RangeSession {
+    fn new(
+        destination: Destination,
+        url: Url,
+        cancelled: &AtomicBool,
+    ) -> Result<Self, DirectError> {
+        Ok(Self {
+            destination,
+            target: destination.pin_cancellable(url, cancelled)?,
+            needs_refresh: false,
+            #[cfg(target_os = "macos")]
+            client: macos_http::Client::new()?,
+        })
+    }
+
+    fn refresh(&mut self, force: bool, cancelled: &AtomicBool) -> Result<(), DirectError> {
+        // Even before a library reconnects a stale socket automatically, every
+        // requested range gets a fresh all-address policy decision. A changed
+        // set or a retry retires the pool before using the new validated pin.
+        let target = self
+            .destination
+            .pin_cancellable(self.target.url.clone(), cancelled)?;
+        self.adopt_pin(target, force)?;
+        self.needs_refresh = false;
+        Ok(())
+    }
+
+    fn adopt_pin(&mut self, target: PinnedTarget, force: bool) -> Result<(), DirectError> {
+        if force || target != self.target {
+            #[cfg(target_os = "macos")]
+            {
+                self.client = macos_http::Client::new()?;
+            }
+            self.target = target;
+        }
+        Ok(())
+    }
+
+    fn request(
+        &mut self,
+        start: u64,
+        end: u64,
+        validator: Option<&str>,
+        cancelled: &AtomicBool,
+    ) -> Result<RangeResponse, DirectError> {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(DirectError::Superseded);
+        }
+        if self.needs_refresh {
+            self.refresh(false, cancelled)?;
+        }
+        self.needs_refresh = true;
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(DirectError::Superseded);
+        }
+        #[cfg(target_os = "macos")]
+        let result = self
+            .client
+            .request(&self.target, start, end, validator, cancelled);
+        #[cfg(not(target_os = "macos"))]
+        let result = range_request(&self.target, start, end, validator);
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(DirectError::Superseded);
+        }
+        result
+    }
 }
 
 fn media_type(response: &RangeResponse) -> Result<Option<DirectFormat>, DirectError> {
@@ -616,25 +844,68 @@ type RangeCache = VecDeque<(u64, Arc<[u8]>)>;
 
 pub struct DirectMedia {
     format: DirectFormat,
-    target: PinnedTarget,
+    session: Mutex<RangeSession>,
     etag: String,
     length: u64,
     fingerprint: String,
-    source_label: String,
+    exact_blocks: Option<Vec<[u8; 32]>>,
     cache: Mutex<RangeCache>,
     failure: Mutex<Option<DirectError>>,
 }
 
 impl DirectMedia {
+    #[cfg(test)]
     pub fn probe(raw: &str, route: Destination) -> Result<Arc<Self>, DirectError> {
+        Self::probe_cancellable(raw, route, None, &AtomicBool::new(false))
+    }
+
+    pub fn probe_cancellable(
+        raw: &str,
+        route: Destination,
+        expected_digest: Option<&str>,
+        cancelled: &AtomicBool,
+    ) -> Result<Arc<Self>, DirectError> {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(DirectError::Superseded);
+        }
         let mut url = parse_user_url(raw)?;
-        let (target, response) = (0..=REDIRECTS)
+        let supplied = match url.fragment() {
+            Some(part)
+                if part
+                    .get(..6)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("sha256")) =>
+            {
+                let (name, value) = part.split_once('=').ok_or(DirectError::InvalidDigest)?;
+                if !name.eq_ignore_ascii_case("sha256") {
+                    return Err(DirectError::InvalidDigest);
+                }
+                Some(value)
+            }
+            _ => None,
+        };
+        let normalize_digest = |value: &str| {
+            valid_fingerprint(value)
+                .then(|| value.to_ascii_lowercase())
+                .ok_or(DirectError::InvalidDigest)
+        };
+        let announced = supplied.map(normalize_digest).transpose()?;
+        let expected = expected_digest.map(normalize_digest).transpose()?;
+        if announced
+            .as_ref()
+            .zip(expected.as_ref())
+            .is_some_and(|(a, b)| a != b)
+        {
+            return Err(DirectError::DigestMismatch);
+        }
+        let expected = expected.or(announced);
+        url.set_fragment(None);
+        let (mut session, response) = (0..=REDIRECTS)
             .find_map(|hop| {
-                let target = match route.pin(url.clone()) {
-                    Ok(target) => target,
+                let mut session = match RangeSession::new(route, url.clone(), cancelled) {
+                    Ok(session) => session,
                     Err(error) => return Some(Err(error)),
                 };
-                let response = match range_request(&target, 0, SAMPLE - 1, None) {
+                let response = match session.request(0, SAMPLE - 1, None, cancelled) {
                     Ok(response) => response,
                     Err(error) => return Some(Err(error)),
                 };
@@ -645,17 +916,17 @@ impl DirectMedia {
                     let Some(next) = response
                         .location
                         .as_deref()
-                        .and_then(|v| target.url.join(v).ok())
+                        .and_then(|v| session.target.url.join(v).ok())
                     else {
                         return Some(Err(DirectError::Invalid));
                     };
-                    if target.url.scheme() == "https" && next.scheme() != "https" {
+                    if session.target.url.scheme() == "https" && next.scheme() != "https" {
                         return Some(Err(DirectError::Restricted));
                     }
                     url = next;
                     None
                 } else {
-                    Some(Ok((target, response)))
+                    Some(Ok((session, response)))
                 }
             })
             .ok_or(DirectError::Restricted)??;
@@ -673,54 +944,95 @@ impl DirectMedia {
             .ok_or(DirectError::NotSeekable)?
             .to_owned();
 
-        // Independently resolve successive partitions of the object, even on
-        // another URL/CDN. HTTP etags are per origin, never the cross-peer ID.
-        // Include the tail for end indexes and retain the exact MP4 v1 identity
-        // for existing rooms and saved entries. A WebM-only peer vote is v2.
-        let mut hasher = Sha256::new();
-        match format {
-            DirectFormat::Mp4 => hasher.update(b"Movie Party independent MP4 identity v1"),
-            DirectFormat::WebM => hasher.update(b"Movie Party independent WebM identity v2"),
-        }
-        hasher.update(length.to_be_bytes());
-        let windows = [
-            0,
-            length.saturating_sub(SAMPLE) / 4,
-            length.saturating_sub(SAMPLE) / 2,
-            length.saturating_sub(SAMPLE) / 4 * 3,
-            length.saturating_sub(SAMPLE),
-        ];
-        for (index, start) in windows.into_iter().enumerate() {
-            let end = (start + SAMPLE - 1).min(length - 1);
-            if index > 0 && start == windows[index - 1] {
-                continue;
+        let mut cache = RangeCache::new();
+        let (fingerprint, exact_blocks) = if let Some(expected) = expected {
+            // Explicit whole-file verification only. Never trust a digest
+            // advertised by the fetched origin itself. A bounded sequential
+            // pass uses normal validated ranges and keeps only four blocks
+            // plus 32 digest bytes per 1 MiB block (at most 1 MiB of hashes).
+            let until = std::time::Instant::now() + EXACT_VERIFY_BUDGET;
+            let mut hash = Sha256::new();
+            let mut blocks = Vec::with_capacity(length.div_ceil(BLOCK) as usize);
+            for offset in (0..length).step_by(BLOCK as usize) {
+                if cancelled.load(Ordering::Relaxed) {
+                    return Err(DirectError::Superseded);
+                }
+                if std::time::Instant::now() >= until {
+                    return Err(DirectError::VerificationTimeout);
+                }
+                let bytes = checked_range(
+                    &mut session,
+                    &etag,
+                    length,
+                    offset,
+                    (offset + BLOCK - 1).min(length - 1),
+                    cancelled,
+                )?;
+                if offset == 0 && !bytes.starts_with(&response.bytes) {
+                    return Err(DirectError::Changed);
+                }
+                hash.update(&bytes);
+                blocks.push(Sha256::digest(&bytes).into());
+                cache.push_front((offset, bytes.into()));
+                cache.truncate(CACHE_BLOCKS);
             }
-            let bytes = if start == 0 {
-                response.bytes.clone()
-            } else {
-                checked_range(&target, &etag, length, start, end)?
-            };
-            hasher.update(start.to_be_bytes());
-            hasher.update(bytes);
-        }
-        // Domain only: path/query/headers or a server-supplied title may contain
-        // access material. This label remains local and is never on the wire.
-        let source_label = target.url.host_str().unwrap_or("video link").to_owned();
+            if std::time::Instant::now() >= until {
+                return Err(DirectError::VerificationTimeout);
+            }
+            let actual = format!("{:x}", hash.finalize());
+            if actual != expected {
+                return Err(DirectError::DigestMismatch);
+            }
+            (actual, Some(blocks))
+        } else {
+            // Independently resolve successive partitions of the object, even on
+            // another URL/CDN. HTTP etags are per origin, never the cross-peer ID.
+            // Include the tail for end indexes and retain the historical sampled MP4 v1 identity
+            // for existing rooms and saved entries. A WebM-only peer vote is v2.
+            let mut hasher = Sha256::new();
+            match format {
+                DirectFormat::Mp4 => hasher.update(b"Movie Party independent MP4 identity v1"),
+                DirectFormat::WebM => hasher.update(b"Movie Party independent WebM identity v2"),
+            }
+            hasher.update(length.to_be_bytes());
+            let windows = [
+                0,
+                length.saturating_sub(SAMPLE) / 4,
+                length.saturating_sub(SAMPLE) / 2,
+                length.saturating_sub(SAMPLE) / 4 * 3,
+                length.saturating_sub(SAMPLE),
+            ];
+            for (index, start) in windows.into_iter().enumerate() {
+                let end = (start + SAMPLE - 1).min(length - 1);
+                if index > 0 && start == windows[index - 1] {
+                    continue;
+                }
+                let bytes = if start == 0 {
+                    response.bytes.clone()
+                } else {
+                    checked_range(&mut session, &etag, length, start, end, cancelled)?
+                };
+                hasher.update(start.to_be_bytes());
+                hasher.update(bytes);
+            }
+            (format!("{:x}", hasher.finalize()), None)
+        };
+        // No origin label/path/headers in room metadata or diagnostics.
         Ok(Arc::new(Self {
             format,
-            target,
+            session: Mutex::new(session),
             etag,
             length,
-            fingerprint: format!("{:x}", hasher.finalize()),
-            source_label,
-            cache: Mutex::new(VecDeque::new()),
+            fingerprint,
+            exact_blocks,
+            cache: Mutex::new(cache),
             failure: Mutex::new(None),
         }))
     }
 
     pub fn identity(&self, duration_ms: u64) -> DirectIdentity {
         DirectIdentity {
-            version: self.format.version(),
+            version: self.format.version(self.exact_blocks.is_some()),
             fingerprint: self.fingerprint.clone(),
             byte_length: self.length,
             duration_ms,
@@ -747,10 +1059,6 @@ impl DirectMedia {
                 .any(|(start, bytes)| *start == offset && bytes.len() as u64 == need)
         })
     }
-    pub fn source_label(&self) -> &str {
-        &self.source_label
-    }
-
     pub fn length(&self) -> u64 {
         self.length
     }
@@ -776,57 +1084,114 @@ impl DirectMedia {
         }
         let start = offset / BLOCK * BLOCK;
         let end = (start + BLOCK - 1).min(self.length - 1);
-        let cached = {
-            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-            cache
-                .iter()
-                .position(|(index, _)| *index == start)
-                .map(|position| {
-                    let item = cache.remove(position).expect("found cache element");
-                    let data = item.1.clone();
-                    cache.push_front(item);
-                    data
-                })
-        };
-        let data = match cached {
+        let data = match self.cached_block(start) {
             Some(data) => data,
             None => {
-                let mut result = checked_range(&self.target, &self.etag, self.length, start, end);
-                if result == Err(DirectError::Connection) && !cancelled.load(Ordering::Relaxed) {
-                    result = checked_range(&self.target, &self.etag, self.length, start, end);
-                }
-                if cancelled.load(Ordering::Relaxed) {
-                    return Err(DirectError::Superseded);
-                }
-                let bytes = match result {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        *self.failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(error);
-                        return Err(error);
+                // Bound concurrent fetches and coalesce simultaneous misses
+                // for the same block. No background prefetch or queue; a
+                // waiting demux caller can always cancel.
+                let wait = std::time::Instant::now();
+                let mut session = loop {
+                    if cancelled.load(Ordering::Relaxed) {
+                        return Err(DirectError::Superseded);
+                    }
+                    match self.session.try_lock() {
+                        Ok(session) => break session,
+                        Err(std::sync::TryLockError::Poisoned(_)) => {
+                            return Err(DirectError::Connection)
+                        }
+                        Err(std::sync::TryLockError::WouldBlock) => {
+                            if wait.elapsed() > std::time::Duration::from_secs(15) {
+                                return Err(DirectError::Connection);
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(8));
+                        }
                     }
                 };
-                let data: Arc<[u8]> = bytes.into();
-                let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-                cache.push_front((start, data.clone()));
-                cache.truncate(CACHE_BLOCKS);
-                data
+                if let Some(error) = self.failure() {
+                    return Err(error);
+                }
+                if let Some(data) = self.cached_block(start) {
+                    data
+                } else {
+                    let mut result =
+                        checked_range(&mut session, &self.etag, self.length, start, end, cancelled);
+                    if result == Err(DirectError::Connection) && !cancelled.load(Ordering::Relaxed)
+                    {
+                        // Retry only once, on a fresh pool and fully validated
+                        // DNS result. The immutable ETag/range must still match.
+                        result = session.refresh(true, cancelled).and_then(|()| {
+                            checked_range(
+                                &mut session,
+                                &self.etag,
+                                self.length,
+                                start,
+                                end,
+                                cancelled,
+                            )
+                        });
+                    }
+                    if cancelled.load(Ordering::Relaxed) {
+                        return Err(DirectError::Superseded);
+                    }
+                    let bytes = match result {
+                        Ok(bytes) => bytes,
+                        Err(DirectError::Superseded) => return Err(DirectError::Superseded),
+                        Err(error) => {
+                            *self.failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(error);
+                            return Err(error);
+                        }
+                    };
+                    if let Some(blocks) = &self.exact_blocks {
+                        let got: [u8; 32] = Sha256::digest(&bytes).into();
+                        if blocks.get((start / BLOCK) as usize) != Some(&got) {
+                            *self.failure.lock().unwrap_or_else(|p| p.into_inner()) =
+                                Some(DirectError::Changed);
+                            return Err(DirectError::Changed);
+                        }
+                    }
+                    let data: Arc<[u8]> = bytes.into();
+                    let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+                    cache.push_front((start, data.clone()));
+                    cache.truncate(CACHE_BLOCKS);
+                    data
+                }
             }
         };
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(DirectError::Superseded);
+        }
+        if let Some(error) = self.failure() {
+            return Err(error);
+        }
         let within = (offset - start) as usize;
         let visible = (data.len() - within).min(buffer.len());
         buffer[..visible].copy_from_slice(&data[within..within + visible]);
         Ok(visible)
     }
+    fn cached_block(&self, start: u64) -> Option<Arc<[u8]>> {
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache
+            .iter()
+            .position(|(index, _)| *index == start)
+            .map(|position| {
+                let item = cache.remove(position).expect("found cache element");
+                let data = item.1.clone();
+                cache.push_front(item);
+                data
+            })
+    }
 }
 
 fn checked_range(
-    target: &PinnedTarget,
+    session: &mut RangeSession,
     etag: &str,
     length: u64,
     start: u64,
     end: u64,
+    cancelled: &AtomicBool,
 ) -> Result<Vec<u8>, DirectError> {
-    let response = range_request(target, start, end, Some(etag))?;
+    let response = session.request(start, end, Some(etag), cancelled)?;
     if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
         return Err(DirectError::Changed);
     }
@@ -862,6 +1227,241 @@ mod direct_format_tests {
                 "{suffix:?}"
             );
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod m37a_transport_tests {
+    use super::*;
+    use std::{
+        io::Write,
+        net::{SocketAddr, TcpListener},
+        thread,
+        time::Duration,
+    };
+
+    #[test]
+    fn m37a_all_address_validation_and_changed_pin_retires_pool() {
+        let route = Destination::default();
+        let url = parse_user_url("https://origin.example.test/media.mp4").unwrap();
+        let v4 = "8.8.4.4".parse::<IpAddr>().unwrap();
+        let v6 = "2606:4700:4700::1111".parse::<IpAddr>().unwrap();
+        // No network is contacted: deterministic resolver outcomes
+        // stand in for DNS changing addresses between requests.
+        let initial = route
+            .pin_resolving(url.clone(), |_, _| Ok(vec![v6, v4, v4]))
+            .unwrap();
+        assert_eq!(initial.selected_address().unwrap(), v4);
+        let same = route
+            .pin_resolving(url.clone(), |_, _| Ok(vec![v4, v6]))
+            .unwrap();
+        assert!(initial == same);
+        assert_eq!(
+            route
+                .pin_resolving(url.clone(), |_, _| Ok(vec![
+                    v4,
+                    "127.0.0.1".parse().unwrap()
+                ]))
+                .err(),
+            Some(DirectError::Restricted)
+        );
+        let replace = route.pin_resolving(url, |_, _| Ok(vec![v6])).unwrap();
+        assert_eq!(replace.selected_address().unwrap(), v6);
+        let mut session = RangeSession {
+            destination: route,
+            target: initial,
+            needs_refresh: true,
+            client: macos_http::Client::new().unwrap(),
+        };
+        let first = session.client.marker();
+        session.adopt_pin(same, false).unwrap();
+        assert_eq!(session.client.marker(), first);
+        session.adopt_pin(replace, false).unwrap();
+        let second = session.client.marker();
+        assert_ne!(
+            second, first,
+            "new validated IP set must retire socket and DNS cache"
+        );
+        let target = PinnedTarget {
+            url: session.target.url.clone(),
+            addresses: session.target.addresses.clone(),
+        };
+        session.adopt_pin(target, true).unwrap();
+        assert_ne!(
+            session.client.marker(),
+            second,
+            "bounded retry must begin with a fresh handle"
+        );
+    }
+
+    fn one_response(address: &str, response: Vec<u8>) -> (SocketAddr, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind(address).unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let worker = thread::spawn(move || {
+            let until = std::time::Instant::now() + Duration::from_secs(8);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < until =>
+                    {
+                        thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(e) => panic!("owned fixture accept: {e}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut input = BufReader::new(socket.try_clone().unwrap());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if input.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let _ = socket.write_all(&response);
+        });
+        (address, worker)
+    }
+
+    fn local_client(addr: SocketAddr) -> (macos_http::Client, PinnedTarget) {
+        // Compile-only test seam constructs the vetted target itself. The
+        // production Destination gate still refuses every loopback address.
+        let target = PinnedTarget {
+            url: Url::parse(&format!(
+                "http://origin.example.test:{}/synthetic",
+                addr.port()
+            ))
+            .unwrap(),
+            addresses: vec![addr.ip()],
+        };
+        (macos_http::Client::new().unwrap(), target)
+    }
+
+    #[test]
+    fn m37a_actual_native_pinned_ipv4_and_ipv6_and_http_limits() {
+        let body = b"0123456789abcdef";
+        let response = [b"HTTP/1.1 206 Partial Content\r\nContent-Length: 16\r\nContent-Range: bytes 0-15/16\r\nETag: \"fixed\"\r\nConnection: close\r\n\r\n".as_slice(), body].concat();
+        for binding in ["127.0.0.1:0", "[::1]:0"] {
+            let (addr, server) = one_response(binding, response.clone());
+            let (mut client, target) = local_client(addr);
+            let result = client
+                .request(&target, 0, 15, None, &AtomicBool::new(false))
+                .unwrap();
+            assert_eq!(range_total(&result, 0, 15).unwrap(), 16);
+            assert_eq!(result.bytes, body);
+            server.join().unwrap();
+        }
+        let mut huge = b"HTTP/1.1 206 Partial Content\r\nX-Oversized: ".to_vec();
+        huge.extend(std::iter::repeat_n(b'x', MAX_HEADER + 1));
+        huge.extend_from_slice(b"\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx");
+        let cases = [
+            (huge, DirectError::Unsupported),
+            ([
+                b"HTTP/1.1 206 Partial Content\r\nContent-Length: 1024\r\nContent-Range: bytes 0-15/16\r\nETag: \"fixed\"\r\nConnection: close\r\n\r\n".as_slice(),
+                vec![b'x';1024].as_slice()
+            ].concat(), DirectError::Unsupported),
+            (b"HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nETag: \"one\"\r\nETag: \"two\"\r\nConnection: close\r\n\r\nx".to_vec(), DirectError::Unsupported),
+        ];
+        for (response, error) in cases {
+            let (addr, server) = one_response("127.0.0.1:0", response);
+            let (mut client, target) = local_client(addr);
+            assert_eq!(
+                client
+                    .request(&target, 0, 15, None, &AtomicBool::new(false))
+                    .err(),
+                Some(error)
+            );
+            server.join().unwrap();
+        }
+        let (addr, server) = one_response("127.0.0.1:0", [
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2048\r\nConnection: close\r\n\r\n".as_slice(),
+            vec![b'x';2048].as_slice()
+        ].concat());
+        let (mut client, target) = local_client(addr);
+        let reply = client
+            .request(&target, 0, 15, None, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(reply.bytes.len(), 512);
+        assert_eq!(normalize_status(&reply), Err(DirectError::Website));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn m37a_native_tls_refuses_untrusted_owned_certificate() {
+        // Ordinary local negative TLS verification. No system certificate or
+        // trust setting is installed/changed and no external server is read.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let cert = rcgen::generate_simple_self_signed(vec!["origin.example.test".into()]).unwrap();
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der())
+                    .into(),
+            )
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let worker = thread::spawn(move || {
+            let until = std::time::Instant::now() + Duration::from_secs(8);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < until =>
+                    {
+                        thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(e) => panic!("owned TLS fixture accept: {e}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut connection = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+            let result = connection.complete_io(&mut stream);
+            assert!(
+                result.is_err() || connection.is_handshaking(),
+                "untrusted certificate must not establish an application session"
+            );
+        });
+        let (mut client, mut target) = local_client(addr);
+        target.url.set_scheme("https").unwrap();
+        assert_eq!(
+            client
+                .request(&target, 0, 15, None, &AtomicBool::new(false))
+                .err(),
+            Some(DirectError::Connection)
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn m37a_initial_redirects_remain_explicitly_validated() {
+        // The server can suggest a URL, but production policy will reject it
+        // without dereferencing. The owned fixture permits only its one port.
+        let (addr, worker) = one_response("127.0.0.1:0", b"HTTP/1.1 302 Found\r\nLocation: file:///synthetic.mp4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec());
+        let url = format!("http://{addr}/redirect");
+        assert_eq!(
+            DirectMedia::probe(&url, Destination::fixture(addr)).err(),
+            Some(DirectError::Restricted)
+        );
+        worker.join().unwrap();
     }
 }
 
@@ -1246,3 +1846,6 @@ pub(crate) mod fixtures {
         player.close();
     }
 }
+
+#[cfg(all(test, feature = "mpv", target_os = "macos"))]
+pub(crate) mod performance;

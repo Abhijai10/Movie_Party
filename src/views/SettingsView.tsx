@@ -1,3 +1,4 @@
+import { backLinkClass } from "../components/mp/classTokens";
 import { StreamingCredits } from "./StreamingPartySetup";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppearanceChoice, PerformanceChoice } from "../components/ThemeControl";
@@ -368,7 +369,7 @@ export function SettingsView({ snapshot, onBack, onSnapshot, showPhone }: Settin
         <button
           type="button"
           onClick={onBack}
-          className="flex items-center gap-2 mp-text-secondary hover:mp-text-fg transition text-sm tracking-wider"
+          className={backLinkClass}
           data-testid="settings-back-btn"
         >
           <ArrowLeft className="w-4 h-4" strokeWidth={1.6} /> Back

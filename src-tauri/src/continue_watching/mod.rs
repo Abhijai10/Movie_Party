@@ -534,7 +534,14 @@ mod tests {
         );
         input.duration_ms = Some(600_000);
         input.position_ms = 180_000;
-        for (version, supported) in [("1", true), ("2", true), ("02", false), ("3", false)] {
+        for (version, supported) in [
+            ("1", true),
+            ("2", true),
+            ("02", false),
+            ("3", true),
+            ("4", true),
+            ("5", false),
+        ] {
             let media_id = format!("direct-v{version}:{}", "a".repeat(64));
             input.session_id = format!("media:{media_id}");
             input.media_id = Some(media_id);

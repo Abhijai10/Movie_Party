@@ -1,3 +1,4 @@
+import { sectionEyebrowClass } from "../components/mp/classTokens";
 import { useState } from "react";
 import {
   openOfficialProviderSite,
@@ -37,7 +38,7 @@ export function ProviderRoomStatus({
   };
   return (
     <section aria-label="Provider content loading" className="space-y-3 text-sm mp-text-fg">
-      <p className="text-[11px] tracking-[0.28em] uppercase mp-text-muted">
+      <p className={sectionEyebrowClass}>
         Provider content loading
       </p>
       <p role="status">

@@ -20,7 +20,9 @@ export function DirectVideoLink({ room, onSnapshot }: {
         }).finally(() => { setChecking(false); });
       }} />
     <p className="mp-text-muted text-xs mt-2">{room
-      ? "Use your own MP4 or WebM link for the same version."
+      ? room.mediaId.startsWith("direct-v3:") || room.mediaId.startsWith("direct-v4:")
+        ? "Use your own MP4 or WebM link. The entire file must match the verified SHA-256 before Ready."
+        : "Use your own MP4 or WebM link for the same version. The app compares sampled bytes and the timeline, not the whole-file hash."
       : "Video plays outside Movie Party. Match playback by hand; chat and calls stay here."}</p>
     {error && <p role="alert" className="mp-text-danger text-sm mt-2">{error}</p>}
   </section>;

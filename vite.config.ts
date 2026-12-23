@@ -32,7 +32,11 @@ export default defineConfig({
   envPrefix: ["VITE_", "TAURI_ENV_*"],
   build: {
     target: process.env.TAURI_ENV_PLATFORM === "windows" ? "chrome105" : "safari13",
-    minify: process.env.TAURI_ENV_DEBUG ? false : "esbuild",
+    // Keep the established Safari 13 / Chrome 105 targets and aggregate
+    // CI byte budget. Standard compression only, no property mangling.
+    // One worker limits build-time memory on the owner's 8 GB Mac.
+    minify: process.env.TAURI_ENV_DEBUG ? false : "terser",
+    terserOptions: { maxWorkers: 1, compress: { passes: 3 } },
     sourcemap: Boolean(process.env.TAURI_ENV_DEBUG),
   },
   test: {

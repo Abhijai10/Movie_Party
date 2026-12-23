@@ -15,5 +15,16 @@ fn main() {
         .unwrap_or_else(|| "unknown".to_owned());
     println!("cargo:rustc-env=MOVIE_PARTY_GIT_SHA={sha}");
 
+    // Use the platform's existing TLS-capable HTTP library. The typed bridge
+    // compiles only for macOS; the reviewed Windows command transport stays
+    // available until its native client is independently verified.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rerun-if-changed=src/media/direct/macos_http.c");
+        cc::Build::new()
+            .file("src/media/direct/macos_http.c")
+            .warnings(true)
+            .compile("movieparty_direct_http");
+        println!("cargo:rustc-link-lib=curl");
+    }
     tauri_build::build();
 }

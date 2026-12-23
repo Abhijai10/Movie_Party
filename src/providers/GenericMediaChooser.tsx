@@ -1,3 +1,4 @@
+import { sectionEyebrowClass } from "../components/mp/classTokens";
 import { useState } from "react";
 import {
   discoverGenericMedia,
@@ -48,7 +49,7 @@ export function GenericMediaChooser({
 
   return (
     <section aria-label="Website playback" className="space-y-3 text-sm mp-text-fg">
-      <p className="text-[11px] tracking-[0.28em] uppercase mp-text-muted">Website playback</p>
+      <p className={sectionEyebrowClass}>Website playback</p>
 
       {phase === "READY" && media?.selected ? (
         <p role="status">Using this page&apos;s player.</p>

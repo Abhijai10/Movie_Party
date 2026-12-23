@@ -9322,7 +9322,18 @@ impl AppRuntime {
                         || (old < READY_MINIMUM_BUFFER_MS)
                             != (headroom_ms < READY_MINIMUM_BUFFER_MS)
                 });
-                if position_changed || state_changed || buffer_changed {
+                // A synchronous command can publish an intermediate seek
+                // position/state after the poller observed the final frame.
+                // Comparing only against the poller's previous sample then
+                // leaves that intermediate projection indefinitely stale.
+                let direct_projection_changed = {
+                    let state = inner.lock();
+                    if !current(&state) { break; }
+                    state.direct_video.is_some()
+                        && (state.player_snapshot.position_ms != snap.position_ms
+                            || state.player_snapshot.state != player_state_wire_name(&snap.state))
+                };
+                if position_changed || state_changed || buffer_changed || direct_projection_changed {
                     last_headroom = Some(headroom_ms);
                     let mut buffering_now =
                         matches!(snap.state, crate::media::player::PlayerState::Buffering);

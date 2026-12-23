@@ -1,3 +1,4 @@
+import { sectionEyebrowClass } from "./classTokens";
 import { useRef, useState } from "react";
 import { FolderOpen, Trash2 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
@@ -80,7 +81,7 @@ export function RetentionPrompt({
       data-testid="retention-prompt"
     >
       <div className="w-full max-w-md rounded-2xl mp-bg-surface border mp-border-rule p-6">
-        <span className="text-[11px] tracking-[0.28em] uppercase mp-text-muted">
+        <span className={sectionEyebrowClass}>
           Movie Party · after the party
         </span>
         <h2 className="mt-3 font-serif-display text-2xl mp-text-fg">
@@ -109,7 +110,7 @@ export function RetentionPrompt({
             onClick={() => {
               void run(() => retentionRemove(mediaId));
             }}
-            className="flex items-center justify-between rounded-xl border mp-border-rule mp-bg-wash hover:mp-bg-hover px-4 py-3 text-left text-sm mp-text-fg transition disabled:opacity-50"
+            className={retentionChoiceClass}
             data-testid="retention-remove-btn"
           >
             <span>Remove from this device</span>
@@ -121,7 +122,7 @@ export function RetentionPrompt({
             onClick={() => {
               void run(() => retentionKeep(mediaId));
             }}
-            className="flex items-center justify-between rounded-xl border mp-border-rule mp-bg-wash hover:mp-bg-hover px-4 py-3 text-left text-sm mp-text-fg transition disabled:opacity-50"
+            className={retentionChoiceClass}
             data-testid="retention-keep-btn"
           >
             <span>Keep in Movie Party</span>
@@ -132,7 +133,7 @@ export function RetentionPrompt({
             onClick={() => {
               void saveAs();
             }}
-            className="flex items-center justify-between rounded-xl border mp-border-rule mp-bg-wash hover:mp-bg-hover px-4 py-3 text-left text-sm mp-text-fg transition disabled:opacity-50"
+            className={retentionChoiceClass}
             data-testid="retention-save-as-btn"
           >
             <span>Save As… (choose a folder)</span>
@@ -147,3 +148,5 @@ export function RetentionPrompt({
     </div>
   );
 }
+
+const retentionChoiceClass = "flex items-center justify-between rounded-xl border mp-border-rule mp-bg-wash hover:mp-bg-hover px-4 py-3 text-left text-sm mp-text-fg transition disabled:opacity-50";

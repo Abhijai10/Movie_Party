@@ -1,3 +1,4 @@
+import { sectionEyebrowClass } from "../components/mp/classTokens";
 import { idleRoomCall, type RoomCall } from "../call/useRoomCall";
 import { YoutubeSlot } from "../youtube/YoutubePanel";
 import { m } from "framer-motion";
@@ -129,7 +130,7 @@ export function ReadyCheckView({
         >
           <ArrowLeft className="w-4 h-4" strokeWidth={1.6} /> Back to lobby
         </button>
-        {roomModes ?? <span className="text-[11px] tracking-[0.28em] uppercase mp-text-muted">Final check</span>}
+        {roomModes ?? <span className={sectionEyebrowClass}>Final check</span>}
       </header>
 
       <main

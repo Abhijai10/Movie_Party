@@ -1,3 +1,4 @@
+import { fieldEyebrowClass } from "./classTokens";
 import { Copy, Users } from "lucide-react";
 import { useEffect, useState } from "react";
 import { tailnetPeers, type StoredFriend, type TailnetPeersView } from "../../backend/appRuntime";
@@ -80,7 +81,7 @@ export function PartyInviteFriends({
       >
         <div className="flex items-center gap-2">
           <Users className="w-3.5 h-3.5 mp-text-muted" />
-          <span className="text-[11px] tracking-[0.24em] uppercase mp-text-muted">Invite a friend</span>
+          <span className={fieldEyebrowClass}>Invite a friend</span>
         </div>
         <p className="mt-2 text-sm mp-text-muted">
           No saved friends yet. Copy the room link above and send it in any chat — or add a friend
@@ -98,7 +99,7 @@ export function PartyInviteFriends({
       <div className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-2">
           <Users className="w-3.5 h-3.5 mp-text-muted" />
-          <span className="text-[11px] tracking-[0.24em] uppercase mp-text-muted">Invite a friend</span>
+          <span className={fieldEyebrowClass}>Invite a friend</span>
         </div>
         <span className="text-[10px] tracking-widest uppercase mp-text-muted">
           {preview.ok ? inviteExpiryCopy(preview.expiresInMs) : "Link unavailable"}

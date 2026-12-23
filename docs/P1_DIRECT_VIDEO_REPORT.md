@@ -1,5 +1,7 @@
 # P1 (#11) — Direct video in the native Cinema
 
+> Historical P1 measurements below describe the original curl-per-range implementation. See [M37A direct streaming and current limits](M37A_DIRECT_STREAMING_REPORT.md).
+
 ## Scope and result
 
 This milestone adds **Paste video link** for permitted progressive MP4 resources

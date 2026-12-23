@@ -1,3 +1,4 @@
+import { sectionEyebrowClass, backLinkClass, fieldEyebrowClass } from "../components/mp/classTokens";
 import { m } from "framer-motion";
 import { ArrowLeft, ArrowRight, Check, ClipboardPaste, Copy } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -86,12 +87,12 @@ export function JoinPartyView({
         <button
           type="button"
           onClick={onBack}
-          className="flex items-center gap-2 mp-text-secondary hover:mp-text-fg transition text-sm tracking-wider"
+          className={backLinkClass}
           data-testid="join-back-btn"
         >
           <ArrowLeft className="w-4 h-4" strokeWidth={1.6} /> Back
         </button>
-        <span className="text-[11px] tracking-[0.28em] uppercase mp-text-muted">
+        <span className={sectionEyebrowClass}>
           Guest entrance
         </span>
       </header>
@@ -126,7 +127,7 @@ export function JoinPartyView({
           </p>
 
           <div className="mt-10 max-w-md">
-            <label className="text-[11px] tracking-[0.24em] uppercase mp-text-muted">
+            <label className={fieldEyebrowClass}>
               Movie Party invite link
             </label>
 
@@ -177,7 +178,7 @@ export function JoinPartyView({
                 data-testid="join-preview"
               >
                 <div className="flex items-center justify-between">
-                  <span className="text-[11px] tracking-[0.24em] uppercase mp-text-muted">
+                  <span className={fieldEyebrowClass}>
                     Room preview
                   </span>
                   <span className="font-mono-mp text-sm mp-text-fg" data-testid="join-preview-room">

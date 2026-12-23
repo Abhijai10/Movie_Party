@@ -16,6 +16,8 @@ mpv = ["dep:libloading"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+# Already locked for native dependencies; compile the fixed macOS libcurl bridge.
+cc = "1"
 
 [dependencies]
 tauri = { version = "2", features = ["unstable"] }

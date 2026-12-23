@@ -2472,6 +2472,7 @@ version = "0.9.12"
 dependencies = [
  "base64 0.22.1",
  "blake3",
+ "cc",
  "ed25519-dalek",
  "libc",
  "libloading 0.8.9",

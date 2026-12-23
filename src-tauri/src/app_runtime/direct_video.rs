@@ -3,6 +3,7 @@ use super::*;
 use crate::media::direct::DirectMedia;
 use crate::media::direct::{Destination, DirectError, DirectIdentity};
 use serde::Serialize;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Debug, serde::Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -16,7 +17,7 @@ pub struct DirectVideoView {
 pub(super) struct DirectRoom {
     pub(super) expected: DirectIdentity,
     actual: Option<DirectIdentity>,
-    label: Option<String>,
+    probe_cancel: Option<Arc<AtomicBool>>,
     ticket: u64,
     checking: bool,
     pub(super) complete_local: bool,
@@ -27,7 +28,7 @@ impl DirectRoom {
         Self {
             expected,
             actual: None,
-            label: None,
+            probe_cancel: None,
             ticket: 0,
             checking: false,
             complete_local: false,
@@ -43,11 +44,7 @@ impl DirectRoom {
     pub(super) fn view(&self, error: bool) -> DirectVideoView {
         DirectVideoView {
             media_id: self.expected.media_id(),
-            title: self
-                .label
-                .as_ref()
-                .map(|host| format!("Video link · {host}"))
-                .unwrap_or_else(|| "Video link".to_string()),
+            title: "Video link".to_string(),
             duration_ms: self.expected.duration_ms,
             ready: !error && self.vote().is_some(),
             checking: self.checking,
@@ -55,9 +52,16 @@ impl DirectRoom {
     }
 }
 
+impl Drop for DirectRoom {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.probe_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 pub(super) struct PreparedDirect {
     pub(super) identity: DirectIdentity,
-    label: String,
     complete_local: bool,
     player: Arc<Mutex<dyn LocalPlayer + Send + Sync>>,
 }
@@ -89,7 +93,7 @@ impl PreparedDirect {
             .expect("caller installs the direct room first");
         room.actual = Some(self.identity);
         room.complete_local = self.complete_local;
-        room.label = Some(self.label);
+        room.probe_cancel = None;
         room.checking = false;
         state.local_participant.media_ready = true;
         state.error = None;
@@ -101,6 +105,7 @@ async fn prepare(
     _url: String,
     _destination: Destination,
     _resume: Option<(String, u64, u64)>,
+    _cancel: Arc<AtomicBool>,
 ) -> Result<PreparedDirect, String> {
     #[cfg(not(feature = "mpv"))]
     return Err(DirectError::Unsupported.to_string());
@@ -114,16 +119,21 @@ async fn prepare(
             .map_err(|_| DirectError::Superseded.to_string())?;
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let media = DirectMedia::probe(&_url, _destination).inspect_err(|error| {
-                tracing::debug!(%error, "direct source metadata refused");
-                #[cfg(test)]
-                eprintln!("P1 inspect: {error}");
-            })?;
-            let player = MpvPlayer::prepare_direct(media.clone()).inspect_err(|error| {
-                tracing::debug!(%error, "direct source preroll refused");
-                #[cfg(test)]
-                eprintln!("P1 decode: {error}");
-            })?;
+            let expected = _resume
+                .as_ref()
+                .and_then(|(id, _, _)| DirectIdentity::exact_digest_from_media_id(id));
+            let media = DirectMedia::probe_cancellable(&_url, _destination, expected, &_cancel)
+                .inspect_err(|error| {
+                    tracing::debug!(%error, "direct source metadata refused");
+                    #[cfg(test)]
+                    eprintln!("P1 inspect: {error}");
+                })?;
+            let player = MpvPlayer::prepare_direct_cancellable(media.clone(), &_cancel)
+                .inspect_err(|error| {
+                    tracing::debug!(%error, "direct source preroll refused");
+                    #[cfg(test)]
+                    eprintln!("P1 decode: {error}");
+                })?;
             let identity = media.identity(player.duration().ok_or(DirectError::NotSeekable)?);
             if !identity.valid() {
                 return Err(DirectError::NotSeekable);
@@ -136,10 +146,12 @@ async fn prepare(
                 {
                     return Err(DirectError::Mismatch);
                 }
-                player.verify_direct_seek(position)?;
+                if position > 0 {
+                    player.verify_direct_seek(position)?;
+                }
             }
+            if _cancel.load(Ordering::Relaxed) { return Err(DirectError::Superseded); }
             Ok(PreparedDirect {
-                label: media.source_label().to_owned(),
                 complete_local: media.completely_cached(),
                 identity,
                 player: Arc::new(Mutex::new(player)),
@@ -173,7 +185,7 @@ impl AppRuntime {
         destination: Destination,
         resume: Option<(String, u64, u64)>,
     ) -> Result<AppSnapshot, String> {
-        let direct = prepare(url, destination, resume).await?;
+        let direct = prepare(url, destination, resume, attempt.cancellation()).await?;
         self.create_local_party_checked(
             None,
             false,
@@ -205,10 +217,10 @@ impl AppRuntime {
         prepare: F,
     ) -> Result<AppSnapshot, String>
     where
-        F: FnOnce(String, Destination, Option<(String, u64, u64)>) -> Fut,
+        F: FnOnce(String, Destination, Option<(String, u64, u64)>, Arc<AtomicBool>) -> Fut,
         Fut: std::future::Future<Output = Result<PreparedDirect, String>>,
     {
-        let (room_gen, ticket, expected, position, intent, committed) = {
+        let (room_gen, ticket, expected, position, intent, committed, cancel) = {
             let mut state = self.lock();
             if !Self::has_live_room(&state)
                 || state.pending_operation_id.is_some()
@@ -233,6 +245,8 @@ impl AppRuntime {
             direct.checking = true;
             let ticket = direct.ticket;
             let expected = direct.expected.clone();
+            let cancel = Arc::new(AtomicBool::new(false));
+            direct.probe_cancel = Some(cancel.clone());
             self.inner.emit(snapshot_from_state(&state));
             (
                 generation,
@@ -241,18 +255,18 @@ impl AppRuntime {
                 position,
                 PlaybackIntentScope::capture(&state),
                 state.last_committed_operation_id.clone(),
+                cancel,
             )
         };
         let prepared = prepare(
             url,
             destination,
-            (position > 0).then(|| {
-                (
-                    expected.media_id(),
-                    expected.duration_ms,
-                    position.min(expected.duration_ms.saturating_sub(1)),
-                )
-            }),
+            Some((
+                expected.media_id(),
+                expected.duration_ms,
+                position.min(expected.duration_ms.saturating_sub(1)),
+            )),
+            cancel,
         )
         .await;
         let (old, replacement, recovered, snap) = {
@@ -276,6 +290,7 @@ impl AppRuntime {
             );
             let direct = state.direct_video.as_mut().expect("current direct room");
             direct.checking = false;
+            direct.probe_cancel = None;
             if superseded || playing {
                 self.inner.emit(snapshot_from_state(&state));
                 return Err(DirectError::Superseded.to_string());
@@ -619,7 +634,7 @@ mod tests {
             app.supply_direct_prepared(
                 "unused://fixture".into(),
                 Destination::default(),
-                move |_, _, _| async move {
+                move |_, _, _, _| async move {
                     let _ = started.send(());
                     let _ = held.await;
                     Err("candidate delivery reached without supersession".into())
@@ -645,6 +660,63 @@ mod tests {
             held.1.await.unwrap().unwrap_err(),
             DirectError::Superseded.to_string()
         );
+    }
+
+    #[tokio::test]
+    async fn m37a_exact_room_verifies_independent_origin_without_retyping_hash() {
+        use sha2::{Digest, Sha256};
+        let _loopback_guard = crate::app_runtime::tests::loopback_env_lock().lock().await;
+        let fixture = FixtureDirectory::new();
+        let host = fixture.runtime("host");
+        let guest = fixture.runtime("guest");
+        let bytes = crate::media::direct::performance::padded_clip();
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let host_origin = Origin::start(bytes.clone(), "\"canonical-a\"", false);
+        let guest_origin = Origin::start(bytes.clone(), "\"canonical-b\"", false);
+        let mut other = bytes;
+        other[320 * 1024] ^= 1;
+        let wrong = Origin::start(other, "\"canonical-c\"", false);
+        let attempt = host
+            .begin_owned_creation("abcdabcdabcdabcdabcdabcdabcdabcd")
+            .unwrap();
+        let created = host
+            .create_direct_with_destination(
+                &attempt,
+                format!("{}#sha256={hash}", host_origin.url("/private-host-asset")),
+                host_origin.route(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(created
+            .direct_video
+            .as_ref()
+            .unwrap()
+            .media_id
+            .starts_with("direct-v3:"));
+        let invite = created.room.invite_code.clone().unwrap();
+        let joined = guest.join_party(invite).await.unwrap();
+        assert!(!joined.direct_video.as_ref().unwrap().ready);
+        assert!(!serde_json::to_string(&created)
+            .unwrap()
+            .contains("private-host-asset"));
+        let bad = guest
+            .supply_direct_with_destination(wrong.url("/different"), wrong.route())
+            .await
+            .unwrap_err();
+        assert_eq!(bad, DirectError::DigestMismatch.to_string());
+        assert!(guest.lock().player.is_none());
+        let ready = guest
+            .supply_direct_with_destination(
+                guest_origin.url("/different-independent-link"),
+                guest_origin.route(),
+            )
+            .await
+            .unwrap();
+        assert!(ready.direct_video.as_ref().unwrap().ready);
+        assert!(ready.media.is_none() && ready.transfer.is_none());
+        host.leave_party();
+        guest.leave_party();
     }
 
     async fn verify_direct_room(input: Vec<u8>) {
@@ -798,7 +870,7 @@ mod tests {
         })
         .await;
         let lobby_race = hold_guard(&guest).await;
-        let second = guest.supply_direct_prepared("unused://second".into(), Destination::default(), |_,_,_| async {
+        let second = guest.supply_direct_prepared("unused://second".into(), Destination::default(), |_,_,_,_| async {
             panic!("a competing candidate must be rejected before starting a second preparation");
         }).await.unwrap_err();
         assert_eq!(second, DirectError::Superseded.to_string());
@@ -976,8 +1048,8 @@ mod tests {
         let (finish, wait) = tokio::sync::oneshot::channel();
         let swap = tokio::spawn(async move {
             replacing
-                .supply_direct_prepared(url, dest, |u, d, r| async move {
-                    let candidate = prepare(u, d, r).await;
+                .supply_direct_prepared(url, dest, |u, d, r, cancel| async move {
+                    let candidate = prepare(u, d, r, cancel).await;
                     let _ = prepared.send(());
                     let _ = wait.await;
                     candidate
@@ -989,10 +1061,16 @@ mod tests {
             .unwrap()
             .unwrap();
         host.host_seek(1_250, false);
-        check("both native timelines seek", || {
-            [host.snapshot(), guest.snapshot()].iter().all(|snapshot| {
-                snapshot.sync.room_state == "PAUSED"
-                    && snapshot.player.position_ms.abs_diff(1_250) <= 120
+        check("both native timelines completed seek and published their paused decoded position", || {
+            [&host, &guest].iter().all(|app| {
+                let player = app.lock().player.clone().unwrap();
+                let actual = player.lock().unwrap().snapshot();
+                let projected = app.snapshot();
+                actual.state == crate::media::player::PlayerState::Paused
+                    && projected.sync.room_state == "PAUSED"
+                    && projected.player.state == "PAUSED"
+                    && actual.position_ms.abs_diff(1_250) <= 120
+                    && projected.player.position_ms == actual.position_ms
             })
         })
         .await;
@@ -1129,8 +1207,8 @@ mod tests {
         let (finish, wait) = tokio::sync::oneshot::channel();
         let swap = tokio::spawn(async move {
             replacing
-                .supply_direct_prepared(url, dest, |u, d, r| async move {
-                    let candidate = prepare(u, d, r).await;
+                .supply_direct_prepared(url, dest, |u, d, r, cancel| async move {
+                    let candidate = prepare(u, d, r, cancel).await;
                     let _ = prepared.send(());
                     let _ = wait.await;
                     candidate

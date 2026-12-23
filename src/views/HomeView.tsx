@@ -1,3 +1,4 @@
+import { sectionEyebrowClass } from "../components/mp/classTokens";
 import { m } from "framer-motion";
 import { ArrowRight, Bookmark, CalendarDays, Film, Play, Settings, Smartphone, Sparkles, Ticket, UserPlus, Users } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
@@ -342,14 +343,14 @@ export function HomeView({
           {resumeCandidates.length > 0 ? (
             <section className="mt-10" data-testid="home-resume" aria-label="Continue watching">
               <div className="flex items-baseline justify-between gap-4 mb-3">
-                <p className="text-[11px] tracking-[0.28em] uppercase mp-text-muted">
+                <p className={sectionEyebrowClass}>
                   Continue watching
                 </p>
                 {onClearResume ? (
                   <button
                     type="button"
                     onClick={onClearResume}
-                    className="text-xs tracking-wider uppercase mp-text-muted hover:mp-text-fg transition"
+                    className={homeQuietActionClass}
                     data-testid="home-resume-clear"
                   >
                     Clear all
@@ -386,7 +387,7 @@ export function HomeView({
                             onClick={() => {
                               onDismissResume(candidate.sessionId);
                             }}
-                            className="text-xs tracking-wider uppercase mp-text-muted hover:mp-text-fg transition"
+                            className={homeQuietActionClass}
                             data-testid={`resume-dismiss-${candidate.sessionId}`}
                           >
                             Not now
@@ -472,7 +473,7 @@ export function HomeView({
                               onClick={() => {
                                 onEditSchedule(schedule.scheduleId);
                               }}
-                              className="text-xs tracking-wider uppercase mp-text-muted hover:mp-text-fg transition"
+                              className={homeQuietActionClass}
                               disabled={scheduleActionBusy || upcomingState !== "ready"}
                               data-testid={`edit-schedule-${schedule.scheduleId}`}
                             >
@@ -485,7 +486,7 @@ export function HomeView({
                               onClick={() => {
                                 onDeleteSchedule(schedule.scheduleId);
                               }}
-                              className="text-xs tracking-wider uppercase mp-text-muted hover:mp-text-fg transition"
+                              className={homeQuietActionClass}
                               disabled={scheduleActionBusy || upcomingState !== "ready"}
                               data-testid={`delete-schedule-${schedule.scheduleId}`}
                             >
@@ -497,7 +498,7 @@ export function HomeView({
                             onClick={() => {
                               onCancelSchedule(schedule.scheduleId);
                             }}
-                            className="text-xs tracking-wider uppercase mp-text-muted hover:mp-text-fg transition"
+                            className={homeQuietActionClass}
                             disabled={scheduleActionBusy || upcomingState !== "ready"}
                             data-testid={`cancel-schedule-${schedule.scheduleId}`}
                           >
@@ -525,3 +526,5 @@ export function HomeView({
     </div>
   );
 }
+
+const homeQuietActionClass = "text-xs tracking-wider uppercase mp-text-muted hover:mp-text-fg transition";

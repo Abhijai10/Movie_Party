@@ -632,7 +632,18 @@ impl MpvPlayer {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn prepare_direct(source: Arc<DirectMedia>) -> Result<Self, DirectError> {
+        Self::prepare_direct_cancellable(source, &AtomicBool::new(false))
+    }
+
+    pub fn prepare_direct_cancellable(
+        source: Arc<DirectMedia>,
+        cancelled: &AtomicBool,
+    ) -> Result<Self, DirectError> {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(DirectError::Superseded);
+        }
         let mut player = Self::new();
         player.direct = Some(Box::new(DirectRegistration {
             source: source.clone(),
@@ -649,6 +660,9 @@ impl MpvPlayer {
         // discovered its actual timeline, and decoded a picture while paused.
         let deadline = Instant::now() + Duration::from_secs(12);
         loop {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(DirectError::Superseded);
+            }
             if let Some(error) = source.failure() {
                 return Err(error);
             }
@@ -691,7 +705,11 @@ impl MpvPlayer {
                 return Err(error);
             }
             frame_seen |= self.render_next_frame().is_some();
-            if frame_seen && self.snapshot().position_ms.abs_diff(position_ms) <= 150 {
+            let snapshot = self.snapshot();
+            if frame_seen
+                && snapshot.state != PlayerState::Seeking
+                && snapshot.position_ms.abs_diff(position_ms) <= 150
+            {
                 self.pause().map_err(|_| DirectError::NotSeekable)?;
                 self.first_direct_frame = true;
                 return Ok(());
@@ -1052,14 +1070,29 @@ impl LocalPlayer for MpvPlayer {
                     snap.buffered_ahead_ms = mpv_get_double(handle, fns, "demuxer-cache-duration")
                         .filter(|duration| duration.is_finite() && *duration >= 0.0)
                         .map(|duration| (duration * 1000.0) as u64);
-                    if snap.state == PlayerState::Seeking
-                        && mpv_get_flag(handle, fns, "seeking") == Some(false)
-                    {
-                        snap.state = if mpv_get_flag(handle, fns, "pause") == Some(true) {
-                            PlayerState::Paused
-                        } else {
-                            PlayerState::Playing
-                        };
+                    match mpv_get_flag(handle, fns, "seeking") {
+                        // The asynchronous native seek can still be decoding
+                        // a frame AFTER the coordinator commits Pause. Only
+                        // report actual paused/playing once mpv settles.
+                        Some(true)
+                            if matches!(
+                                snap.state,
+                                PlayerState::Ready
+                                    | PlayerState::Paused
+                                    | PlayerState::Playing
+                                    | PlayerState::Seeking
+                            ) =>
+                        {
+                            snap.state = PlayerState::Seeking
+                        }
+                        Some(false) if snap.state == PlayerState::Seeking => {
+                            snap.state = if mpv_get_flag(handle, fns, "pause") == Some(true) {
+                                PlayerState::Paused
+                            } else {
+                                PlayerState::Playing
+                            };
+                        }
+                        _ => {}
                     }
                     if snap.state != PlayerState::Completed
                         && mpv_get_flag(handle, fns, "paused-for-cache") == Some(true)

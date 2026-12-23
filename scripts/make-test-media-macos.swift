@@ -34,7 +34,7 @@
 // entire point of having it.
 //
 // Usage: swift make-test-media-macos.swift <output.mp4> [seconds] [--with-audio]
-//        [--width N] [--height N] [--fps N] [--bitrate N]
+//        [--width N] [--height N] [--fps N] [--bitrate N] [--high-detail]
 //
 // The optional size, rate and bitrate flags exist for the M21B performance
 // certification, which needs representative 1080p and 4K media and a
@@ -72,6 +72,7 @@ let positional = args.dropFirst().enumerated().filter { index, value in
 let outPath = positional.count > 0 ? positional[0] : "movie_party_test_320x240.mp4"
 let seconds = positional.count > 1 ? (Int(positional[1]) ?? 3) : 3
 let withAudio = args.contains("--with-audio")
+let highDetail = args.contains("--high-detail")
 let totalFrames = Int(frameRate) * max(seconds, 1)
 
 let url = URL(fileURLWithPath: outPath)
@@ -170,6 +171,25 @@ func makeFrame(_ index: Int) -> CVPixelBuffer? {
     let phase = Double(index) / Double(max(totalFrames, 1))
     let barX = (index * 7) % max(width - 24, 1)
 
+    if highDetail {
+        // Video-only workload entropy, generated from a fixed seed. This mode
+        // does not replace the committed low-resolution fixtures.
+        var state = UInt32(truncatingIfNeeded: index) &+ 0x9e3779b9
+        for y in 0..<height {
+            let row = pixels + y * bytesPerRow
+            for x in 0..<width {
+                state ^= state << 13
+                state ^= state >> 17
+                state ^= state << 5
+                let px = row + x * 4
+                px[0] = UInt8(truncatingIfNeeded: state)
+                px[1] = UInt8(truncatingIfNeeded: state >> 8)
+                px[2] = UInt8(truncatingIfNeeded: state >> 16)
+                px[3] = 255
+            }
+        }
+        return buffer
+    }
     for y in 0..<height {
         let row = pixels + y * bytesPerRow
         let gy = Double(y) / Double(height)

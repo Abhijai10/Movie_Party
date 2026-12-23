@@ -1,3 +1,4 @@
+import { sectionEyebrowClass, backLinkClass, fieldEyebrowClass } from "../components/mp/classTokens";
 import { AnimatePresence, m } from "framer-motion";
 import {
   AlertCircle,
@@ -22,7 +23,7 @@ import {
 import { CinemaButton } from "../components/mp/CinemaButton";
 import { SilkBackground } from "../components/mp/SilkBackground";
 import { SourceCard } from "../components/mp/SourceCard";
-import { isGenericLink } from "../providers/providerSelection";
+import { canCheckDirect, classifyPasteLink } from "../providers/pasteLink";
 import { StreamingPartySetup } from "./StreamingPartySetup";
 import {
   droppedPathErrorMessage,
@@ -74,7 +75,7 @@ const sources = [
     key: "link",
     icon: Link2,
     title: "Paste video link",
-    desc: "Play a seekable MP4 or WebM directly in Movie Party.",
+    desc: "Check a direct file, YouTube video or website route.",
   },
 ] as const;
 
@@ -169,19 +170,25 @@ export function CreatePartyView({
   const activeSource = path.trim();
   const hasSelection = Boolean(activeSource);
   const selectedMovieName = mediaFileNameFromPath(path);
+  const linkChoice = classifyPasteLink(activeSource, directResumeId != null);
+  const linkCanConfirm = canCheckDirect(linkChoice) || linkChoice.route === "youtube";
 
   const prepare = () => {
     if (!hasSelection) {
       setStatus("error");
       return;
     }
-    if (selected === "link" && !isGenericLink(activeSource)) {
+    if (selected === "link" && !linkCanConfirm) {
       setStatus("error");
       return;
     }
     setStatus("idle");
     if (selected === "link") {
-      void onCreateParty({ source: "link", url: activeSource, resumeId: directResumeId ?? undefined });
+      if (linkChoice.route === "youtube") {
+        void onCreateParty({ source: "youtube", url: activeSource });
+      } else if (canCheckDirect(linkChoice)) {
+        void onCreateParty({ source: "link", url: activeSource, resumeId: directResumeId ?? undefined });
+      }
     } else setPreparing(true);
   };
 
@@ -190,19 +197,19 @@ export function CreatePartyView({
   };
 
   return (
-    <div className="create-shell relative w-screen h-screen overflow-hidden">
+    <div className={`create-shell relative w-screen h-screen overflow-hidden ${selected === "link" ? "paste-link-shell" : ""}`}>
       <SilkBackground variant="calm" />
 
       <header className="create-header relative z-10 flex items-center justify-between px-12 pt-8">
         <button
           type="button"
           onClick={onBack}
-          className="flex items-center gap-2 mp-text-secondary hover:mp-text-fg transition text-sm tracking-wider"
+          className={backLinkClass}
           data-testid="create-back-btn"
         >
           <ArrowLeft className="w-4 h-4" strokeWidth={1.6} /> Back
         </button>
-        <span className="text-[11px] tracking-[0.28em] uppercase mp-text-muted">
+        <span className={sectionEyebrowClass}>
           Step 01 · Prepare the room
         </span>
       </header>
@@ -408,7 +415,7 @@ export function CreatePartyView({
                               }
                             });
                           }}
-                          className="inline-flex items-center gap-1.5 mp-text-secondary hover:mp-text-fg text-xs focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:mp-outline-focus"
+                          className={uploadChangeClass}
                           data-testid="upload-change-btn"
                         >
                           <Upload className="w-3 h-3" aria-hidden="true" /> Change movie
@@ -420,7 +427,7 @@ export function CreatePartyView({
                             setSourceError(null);
                             setStatus("idle");
                           }}
-                          className="inline-flex items-center gap-1.5 mp-text-secondary hover:mp-text-fg text-xs focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:mp-outline-focus"
+                          className={uploadChangeClass}
                           data-testid="upload-clear-btn"
                         >
                           <X className="w-3 h-3" aria-hidden="true" /> Clear
@@ -467,7 +474,7 @@ export function CreatePartyView({
                 className="flex-1 flex flex-col"
               >
                 <div className="rounded-2xl border mp-border-rule mp-bg-wash p-6 flex-1 flex flex-col justify-center">
-                  <label htmlFor="video-link" className="text-[11px] tracking-[0.24em] uppercase mp-text-muted">
+                  <label htmlFor="video-link" className={fieldEyebrowClass}>
                     Paste video link
                   </label>
                   <input
@@ -487,14 +494,24 @@ export function CreatePartyView({
                     data-testid="link-url-input"
                   />
                   <p className="mt-5 mp-text-muted text-xs leading-relaxed">
-                    {directResumeId ? "Paste a fresh link for the same video." :
-                      "Use an MP4 or WebM link, not a website, live stream or playlist."}
-                    {" "}Your link stays on this device.
+                    {directResumeId ? "Paste a fresh link for the same video." : "Choose a playback route."}
+                    {" "}Direct links stay on this device.
                   </p>
-                  {!directResumeId && <CinemaButton variant="ghost" size="settings" disabled={isCreating}
-                    onClick={() => void onCreateParty({ source: "manualWebsite" })}>
-                    Website room (manual playback)
-                  </CinemaButton>}
+                  <p className="mt-2 mp-text-secondary text-sm leading-relaxed" data-testid="paste-link-route" role="status">
+                    {linkChoice.hint}
+                  </p>
+                  {canCheckDirect(linkChoice) && !directResumeId && <details className="mt-2 create-advanced text-xs mp-text-muted">
+                    <summary>Optional whole-file verification</summary>
+                    <p>Default checks sampled bytes, not the full hash. Append a trusted <code>#sha256=&lt;64 hex characters&gt;</code> to verify every byte (up to two minutes).</p>
+                  </details>}
+                  {!directResumeId && (linkChoice.manualAvailable || linkChoice.route === "empty") &&
+                    <CinemaButton variant="ghost" size="settings" disabled={isCreating}
+                      onClick={() => void onCreateParty({ source: "manualWebsite" })}>
+                      Website room (manual playback)
+                    </CinemaButton>}
+                  {linkChoice.manualAvailable && <p className="mp-text-muted text-xs mt-1">
+                    Website rooms play outside the app. Open the page yourself; private links are not retained.
+                  </p>}
                 </div>
               </m.div>
             )}
@@ -561,16 +578,16 @@ export function CreatePartyView({
                 </m.div>
               ) : (
                 <div className="create-prepare-actions mt-6 flex flex-wrap items-center justify-between">
-                  <span className="text-[11px] tracking-[0.24em] uppercase mp-text-muted">
+                  <span className={fieldEyebrowClass}>
                     A room code will be generated when ready
                   </span>
                   <CinemaButton
                     onClick={prepare}
-                    disabled={!hasSelection || isCreating}
+                    disabled={!hasSelection || isCreating || (selected === "link" && !linkCanConfirm)}
                     icon={isCreating ? Loader2 : ArrowRight}
                     data-testid="prepare-cinema-btn"
                   >
-                    {selected === "link" ? (isCreating ? "Checking video…" : "Check & create room") : "Prepare Cinema"}
+                    {selected === "link" ? (isCreating ? "Checking video…" : linkChoice.route === "youtube" ? "Check YouTube & create" : "Check direct file & create") : "Prepare Cinema"}
                   </CinemaButton>
                 </div>
               )}
@@ -581,3 +598,5 @@ export function CreatePartyView({
     </div>
   );
 }
+
+const uploadChangeClass = "inline-flex items-center gap-1.5 mp-text-secondary hover:mp-text-fg text-xs focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:mp-outline-focus";

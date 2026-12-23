@@ -7561,6 +7561,21 @@ input[type="range"].mp-range::-webkit-slider-thumb {
   }
 }
 
+/* Link classification adds an explicit choice and optional digest details.
+   Allow the exact link setup to scroll at compact desktop heights, without
+   changing the existing compact local-movie or streaming-provider layout. */
+.paste-link-shell {
+  overflow-y: auto;
+}
+.paste-link-shell .create-main {
+  height: auto;
+  min-height: calc(100vh - 130px);
+  padding-bottom: 1.5rem;
+}
+.paste-link-shell .create-advanced code {
+  overflow-wrap: anywhere;
+}
+
 /* M9A — Create screen at phone width (390px reference).
    The fixed 56px headline and the 3-column source grid overflowed at 390px;
    both now scale, and the screen scrolls instead of clipping. */

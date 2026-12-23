@@ -1,4 +1,7 @@
-use crate::media::direct::{DirectIdentity, DIRECT_VERSION, DIRECT_WEBM_VERSION};
+use crate::media::direct::{
+    DirectIdentity, DIRECT_EXACT_CAPABILITY, DIRECT_EXACT_WEBM_VERSION, DIRECT_VERSION,
+    DIRECT_WEBM_VERSION,
+};
 use crate::providers::selection::{
     ProviderRoomAuthority, ProviderRoomDescriptor, ProviderSelection, SelectionAck,
     SELECTION_VERSION,
@@ -159,6 +162,8 @@ pub struct HelloPayload {
     pub direct_video_version: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct_webm_version: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_exact_version: Option<u16>,
 }
 
 impl HelloPayload {
@@ -175,6 +180,7 @@ impl HelloPayload {
             provider_selection_version: Some(SELECTION_VERSION),
             direct_video_version: Some(DIRECT_VERSION),
             direct_webm_version: cfg!(feature = "mpv").then_some(DIRECT_WEBM_VERSION),
+            direct_exact_version: cfg!(feature = "mpv").then_some(DIRECT_EXACT_CAPABILITY),
         }
     }
 }
@@ -3655,8 +3661,11 @@ fn validate_handshake(
     if authorization.direct_video.as_ref().is_some_and(|direct| {
         !direct.valid()
             || hello.direct_video_version != Some(DIRECT_VERSION)
-            || (direct.version == DIRECT_WEBM_VERSION
-                && hello.direct_webm_version != Some(DIRECT_WEBM_VERSION))
+            || (matches!(
+                direct.version,
+                DIRECT_WEBM_VERSION | DIRECT_EXACT_WEBM_VERSION
+            ) && hello.direct_webm_version != Some(DIRECT_WEBM_VERSION))
+            || (direct.is_exact() && hello.direct_exact_version != Some(DIRECT_EXACT_CAPABILITY))
     }) {
         return ServerResponse::AuthReject {
             code: "DIRECT_VIDEO_UPDATE_REQUIRED".to_string(),
@@ -6132,9 +6141,24 @@ mod tests {
             }
         );
         assert!(matches!(
-            outcome(newer, super::DIRECT_WEBM_VERSION),
+            outcome(newer.clone(), super::DIRECT_WEBM_VERSION),
             ServerResponse::AuthAccept(_)
         ));
+        use crate::media::direct::{DIRECT_EXACT_MP4_VERSION, DIRECT_EXACT_WEBM_VERSION};
+        let mut legacy = newer.clone();
+        legacy.direct_exact_version = None;
+        for version in [DIRECT_EXACT_MP4_VERSION, DIRECT_EXACT_WEBM_VERSION] {
+            assert_eq!(
+                outcome(legacy.clone(), version),
+                ServerResponse::AuthReject {
+                    code: "DIRECT_VIDEO_UPDATE_REQUIRED".into()
+                }
+            );
+            assert!(matches!(
+                outcome(newer.clone(), version),
+                ServerResponse::AuthAccept(_)
+            ));
+        }
     }
 
     // ── MP-15: device id / public key binding ────────────────────────────

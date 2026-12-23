@@ -1,5 +1,7 @@
 # Pre-packaging playback expansion
 
+> Historical M35 evidence below predates the M37A native HTTP transport and explicit exact hash mode. See [M37A direct streaming and current limits](M37A_DIRECT_STREAMING_REPORT.md).
+
 Scope: broaden legitimate in-app playback without adding a browser engine or changing existing room ownership. This is the separately requested playback pass now ordered before the original prompts 20 (test packages) and 21 (final audit). Starting local parent: `d11d961` (the verified cold-font CI fix).
 
 ## Decision by source
