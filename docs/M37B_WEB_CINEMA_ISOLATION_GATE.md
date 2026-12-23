@@ -243,3 +243,5 @@ Primary references: pinned local Wry 0.58.2 WKWebView implementation;
 [Microsoft CoreWebView2 request events](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2);
 [Microsoft WebView2 security guidance](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/security);
 [Tauri capability boundary](https://v2.tauri.app/security/capabilities/).
+
+**Deeper static native-isolation research:** [Architecture research and finite reopen gate](M37B_NATIVE_ISOLATION_ARCHITECTURE_RESEARCH.md). It adds authoritative WebKit startup, Apple platform permission, cross-process scene composition and Windows-version evidence while leaving this actual failing runtime evidence unchanged. M37B remains HOLD.
