@@ -13276,6 +13276,34 @@ mod tests {
     }
 
     #[test]
+    fn m36c_source_end_updates_native_capture_and_participant_without_reopening_devices() {
+        let runtime = AppRuntime::new_without_emitter();
+        let initial = runtime.set_call_mode(crate::call::CallMode::VideoVoice);
+        let room = Some(initial.session_generation);
+        let capture = Some(initial.call.capture_revision);
+        runtime.set_microphone_enabled_for_session(true, room, capture).unwrap();
+        runtime.set_camera_enabled_for_session(true, room, capture).unwrap();
+
+        // The renderer sends these existing commands for trusted source-end
+        // events. Each updates only its own device and the current room row.
+        let microphone_lost = runtime.set_microphone_enabled_for_session(false, room, capture).unwrap();
+        assert!(!microphone_lost.call.microphone.enabled && microphone_lost.call.camera.enabled);
+        let local = &microphone_lost.participants[0];
+        assert!(!local.microphone_enabled && local.camera_enabled);
+        let both_lost = runtime.set_camera_enabled_for_session(false, room, capture).unwrap();
+        let local = &both_lost.participants[0];
+        assert!(!both_lost.call.camera.enabled && !both_lost.call.microphone.enabled);
+        assert!(!local.camera_enabled && !local.microphone_enabled);
+
+        runtime.set_privacy_mode(true);
+        let returned = runtime.set_privacy_mode(false);
+        assert!(!returned.call.camera.enabled && !returned.call.microphone.enabled);
+        assert!(runtime.set_camera_enabled_for_session(true, room, capture).is_err());
+        let explicit = runtime.set_camera_enabled_for_session(true, room, Some(returned.call.capture_revision)).unwrap();
+        assert!(explicit.participants[0].camera_enabled && !explicit.participants[0].microphone_enabled);
+    }
+
+    #[test]
     fn m36c_guest_offline_reaction_never_enters_confirmed_timeline() {
         let r = super::AppRuntime::new();
         {

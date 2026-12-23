@@ -153,9 +153,13 @@ class FakePeerConnection {
     return this.senders;
   }
 
-  createOffer(): Promise<{ type: string; sdp: string }> {
+  nextOffer(): { type: string; sdp: string } {
     this.offers += 1;
-    return Promise.resolve({ type: "offer", sdp: `offer:${this.id}:${String(this.offers)}` });
+    return { type: "offer", sdp: `offer:${this.id}:${String(this.offers)}` };
+  }
+
+  createOffer(): Promise<{ type: string; sdp: string }> {
+    return Promise.resolve(this.nextOffer());
   }
 
   createAnswer(): Promise<{ type: string; sdp: string }> {
@@ -460,6 +464,148 @@ describe("M19C group call mesh", () => {
       peer.stream.getTracks().map((track) => track.id),
     );
     expect(new Set(streamIds).size).toBe(4);
+  });
+
+  it("M36C Privacy rejoin replaces only the authenticated peer's previous physical RTC connection", async () => {
+    const seats = [
+      { deviceId: "host", role: "HOST" },
+      { deviceId: "guest", role: "GUEST" },
+    ] as const;
+    const owners = new Map<string, PeerMesh>();
+    const sent: { from: string; to: string; s: MeshSignal }[] = [];
+    const offers: number[] = [];
+    async function open(id: "host" | "guest") {
+      const mesh = await startPeerMesh({
+        selfId: id,
+        role: id === "host" ? "HOST" : "GUEST",
+        roomIdentity: "private-room",
+        explicitDevices: true,
+        mode: "VIDEO_VOICE",
+        microphoneEnabled: false,
+        cameraEnabled: false,
+        onSignal(to, s) {
+          if (s.signalType === "OFFER")
+            offers.push(
+              (JSON.parse(s.data) as { __mp: { generation: number } }).__mp
+                .generation,
+            );
+          sent.push({ from: id, to, s });
+        },
+      });
+      owners.set(id, mesh);
+      mesh.reconcile([...seats]);
+      return mesh;
+    }
+    async function pump() {
+      for (let i = 0; i < 20; i++) {
+        await settle();
+        for (const { from, to, s } of sent.splice(0)) {
+          owners
+            .get(to)
+            ?.applySignal({
+              ...s,
+              fromDeviceId: from,
+              createdHostTimeUs: clock++,
+            });
+        }
+      }
+    }
+    const host = await open("host");
+    const originalGuest = await open("guest");
+    try {
+      await pump();
+      const firstHost = required(FakePeerConnection.instances[0], "host leg");
+      expect(host.peer("guest")?.state).toBe("connected");
+      originalGuest.close();
+      await open("guest");
+      await pump();
+      expect(firstHost.closed).toBe(true);
+      expect(offers).toEqual([0, 0]); // a fresh pair never needs a simultaneous ICE restart
+      expect(FakePeerConnection.instances).toHaveLength(4);
+      expect(
+        FakePeerConnection.instances.filter((pc) => !pc.closed),
+      ).toHaveLength(2);
+      expect(host.peer("guest")?.state).toBe("connected");
+      expect(owners.get("guest")?.peer("host")?.state).toBe("connected");
+      expect(acquireMedia).not.toHaveBeenCalled();
+    } finally {
+      for (const mesh of owners.values()) mesh.close();
+    }
+  });
+
+  it("M36C overlapping offer, opposing offer and renegotiation publish only the current exchange", async () => {
+    const outbound: MeshSignal[] = [];
+    let unblock: (() => void) | undefined;
+    const first = vi
+      .spyOn(FakePeerConnection.prototype, "createOffer")
+      .mockImplementationOnce(async function (this: FakePeerConnection) {
+        const ephemeral = this.nextOffer();
+        await new Promise<void>((resolve) => {
+          unblock = resolve;
+        });
+        return ephemeral;
+      });
+    const host = await startPeerMesh({
+      selfId: "host",
+      role: "HOST",
+      mode: "VIDEO_VOICE",
+      microphoneEnabled: false,
+      cameraEnabled: false,
+      onSignal: (_, s) => outbound.push(s),
+    });
+    try {
+      host.reconcile([{ deviceId: "guest", role: "GUEST" }]);
+      await settle();
+      const pc = required(FakePeerConnection.instances[0], "active offerer");
+      const release = required(unblock, "initial createOffer in flight");
+      const inject = (type: MeshSignal["signalType"], data: object) => {
+        host.applySignal({
+          fromDeviceId: "guest",
+          createdHostTimeUs: clock++,
+          signalType: type,
+          data: JSON.stringify(data),
+        });
+      };
+      // Same event-loop turn, while the first offer's platform promise is held.
+      // First poke invalidates the old generation; a fresh competing offer
+      // from the legitimate peer must not displace the elected room host.
+      inject("RENEGOTIATE", {
+        marker: "guest-restart",
+        generation: 1,
+        session: "guest-session",
+      });
+      inject("OFFER", {
+        type: "offer",
+        sdp: "competing-guest-offer",
+        __mp: { session: "guest-session", generation: 1 },
+      });
+      expect(outbound.filter((s) => s.signalType === "OFFER")).toHaveLength(0);
+      release();
+      await settle();
+      await settle();
+      const sends = outbound.filter((s) => s.signalType === "OFFER");
+      expect(sends).toHaveLength(1);
+      expect(
+        JSON.parse(required(sends[0], "current offer").data),
+      ).toMatchObject({
+        sdp: `offer:${pc.id}:2`,
+        __mp: { generation: 1 },
+      });
+      expect(pc.appliedDescriptions).toEqual(["local:offer"]);
+      inject("ANSWER", {
+        type: "answer",
+        sdp: "answer:guest-current",
+        __mp: { session: "guest-session", generation: 1 },
+      });
+      await settle();
+      expect(pc.signalingState).toBe("stable");
+      expect(pc.appliedDescriptions).toEqual(["local:offer", "remote:answer"]);
+      expect(host.peer("guest")?.errorCode).toBeNull();
+      expect(connectionCount()).toBe(1);
+    } finally {
+      host.close();
+      first.mockRestore();
+    }
   });
 
   it("applies a duplicate offer once", async () => {

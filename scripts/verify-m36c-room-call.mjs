@@ -33,6 +33,7 @@ try {
     ],
   });
   const context = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+  await context.grantPermissions(["microphone", "camera"], { origin });
   await context.route("**/*", (r) =>
     r
       .request()
@@ -64,6 +65,26 @@ try {
         await new Promise((r) => {
           window.releaseMedia = r;
         });
+      }
+      // For the explicit source-loss test only: a real browser-owned, synthetic
+      // MediaStreamTrack source whose producer can finish. Closing its Writable
+      // signals end-of-source to all consumers, including the track's clone.
+      // Never synthesize an "ended" event or call stop() on the consumer.
+      if (window.controlSourceLoss) {
+        const tracks = [];
+        for (const kind of ["audio", "video"]) {
+          if (!args[0]?.[kind]) continue;
+          const source = new MediaStreamTrackGenerator({ kind });
+          const writer = source.writable.getWriter();
+          const consumer = source.clone();
+          window.sourceEnds.push(async () => {
+            await writer.close();
+            writer.releaseLock();
+          });
+          tracks.push(consumer);
+        }
+        window.proofTracks.push(...tracks);
+        return new MediaStream(tracks);
       }
       const stream = await original(...args);
       window.proofTracks.push(...stream.getTracks());
@@ -133,6 +154,19 @@ try {
               const pc = window.proofPC.at(-1);
               const report = pc ? Array.from((await pc.getStats()).values()) : [];
               return {
+                connections: window.proofPC.map((p) => [
+                  p.signalingState,
+                  p.connectionState,
+                  p.iceConnectionState,
+                  p.iceGatheringState,
+                ]),
+                transport: report
+                  .filter((r) => r.type === "transport")
+                  .map((r) => [r.iceState, r.dtlsState]),
+                candidateCounts: ["local-candidate", "remote-candidate"].map(
+                  (t) => report.filter((r) => r.type === t).length,
+                ),
+
                 ready: document.querySelector("#proof")?.dataset.state,
                 audio: document.querySelector("#proof")?.dataset.audio,
                 video: document.querySelector("#proof")?.dataset.video,
@@ -177,32 +211,46 @@ try {
     await wait(p, '#proof[data-cam="true"]');
   }
   for (const p of pages) await wait(p, '#proof[data-audio="1"][data-video="1"]');
-  for (const p of pages) {
-    await p.waitForFunction(
-      async () => {
-        const report = await window.proofPC.at(-1).getStats(),
-          streams = Array.from(report.values()).filter((r) => r.type === "inbound-rtp");
-        return (
-          streams.some((r) => r.kind === "audio" && r.packetsReceived > 0) &&
-          streams.some((r) => r.kind === "video" && r.framesDecoded > 0)
+  // Poll in the Node harness, awaiting getStats(). The accepted report is the
+  // same one printed, not a second sample or an unresolved Promise predicate.
+  async function proveInbound(p, expectedTotal) {
+    const deadline = Date.now() + 16000;
+    let sample;
+    do {
+      sample = await p.evaluate(async () => {
+        const pc = window.proofPC.at(-1);
+        const inbound = Array.from((await pc.getStats()).values()).filter(
+          (r) => r.type === "inbound-rtp",
         );
-      },
-      null,
-      { timeout: 16000 },
-    );
-    console.log(
-      "Generated inbound media",
-      await p.evaluate(async () =>
-        Array.from((await window.proofPC.at(-1).getStats()).values())
-          .filter((r) => r.type === "inbound-rtp")
-          .map((r) => ({
-            kind: r.kind,
-            packets: r.packetsReceived,
-            frames: r.framesDecoded ?? null,
-          })),
-      ),
+        return {
+          total: window.proofPC.length,
+          live: window.proofPC.filter((x) => x.connectionState !== "closed").length,
+          connected: pc.connectionState === "connected",
+          audio: Math.max(
+            0,
+            ...inbound.filter((r) => r.kind === "audio").map((r) => r.packetsReceived ?? 0),
+          ),
+          video: Math.max(
+            0,
+            ...inbound.filter((r) => r.kind === "video").map((r) => r.framesDecoded ?? 0),
+          ),
+        };
+      });
+      if (
+        sample.total === expectedTotal &&
+        sample.live === 1 &&
+        sample.connected &&
+        sample.audio > 0 &&
+        sample.video > 0
+      )
+        return sample;
+      await new Promise((resolve) => setTimeout(resolve, 75));
+    } while (Date.now() < deadline);
+    assert.fail(
+      "Current physical transport did not receive two-way media: " + JSON.stringify(sample),
     );
   }
+  for (const p of pages) console.log("Initial transport received media", await proveInbound(p, 1));
   const base = await Promise.all(pages.map(stats));
   for (const s of base) {
     assert.equal(s.capture, 2);
@@ -218,6 +266,51 @@ try {
       assert.equal(s.pc, 1);
       assert.equal(s.audio, 1);
       assert.equal(s.local, base[i].local);
+    }
+    if (n === "CINEMA") {
+      const video = a.locator(".camera-card .camera-remote-video");
+      await video.waitFor({ state: "visible" });
+      const actualPosition = () =>
+        a.evaluate(() => {
+          const tile = document.querySelector(".camera-card").getBoundingClientRect();
+          const player = document.querySelector(".camera-remote-video");
+          const visibleMode = document
+            .querySelector('[data-testid="room-ghost-mode"]')
+            .getBoundingClientRect();
+          const intersects =
+            tile.left < visibleMode.right &&
+            tile.right > visibleMode.left &&
+            tile.top < visibleMode.bottom &&
+            tile.bottom > visibleMode.top;
+          return {
+            fits:
+              tile.left >= 0 &&
+              tile.top >= 0 &&
+              tile.right <= innerWidth + 1 &&
+              tile.bottom <= innerHeight + 1,
+            intersects,
+            remote: player.srcObject?.getVideoTracks()?.[0]?.id,
+            receiver: window.proofPC
+              .at(-1)
+              .getReceivers()
+              .find((r) => r.track.kind === "video")?.track.id,
+          };
+        });
+      const placement = await actualPosition();
+      assert.equal(placement.fits, true);
+      assert.equal(placement.intersects, false);
+      assert.ok(placement.remote);
+      assert.equal(placement.remote, placement.receiver);
+      const ghost = a.getByRole("button", { name: "Ghost Mode", exact: true });
+      await ghost.click();
+      await video.waitFor({ state: "detached" });
+      await a.getByRole("button", { name: "Exit Ghost Mode", exact: true }).click();
+      await video.waitFor({ state: "visible" });
+      assert.equal((await actualPosition()).remote, placement.remote);
+      assert.equal((await stats(a)).capture, base[0].capture);
+      console.log(
+        "Visible Cinema Ghost button removes and restores the exact physical receiver tile without covering the mode control or reacquiring capture",
+      );
     }
     console.log(
       "call retained:",
@@ -256,6 +349,78 @@ try {
   await wait(a, '#proof[data-pending="false"][data-native-mic="false"][data-mic="false"]');
   await a.getByRole("button", { name: "Start voice", exact: true }).click();
   await wait(a, '#proof[data-native-mic="true"][data-mic="true"]');
+  await b.getByRole("button", { name: "Mute microphone", exact: true }).click();
+  await wait(b, '#proof[data-mic="false"][data-native-mic="false"]');
+  await b.getByRole("button", { name: "Camera off", exact: true }).click();
+  await wait(b, '#proof[data-cam="false"][data-native-cam="false"]');
+  await b.evaluate(() => {
+    window.controlSourceLoss = true;
+    window.sourceEnds = [];
+  });
+  await b.getByRole("button", { name: "Start voice", exact: true }).click();
+  await wait(b, '#proof[data-mic="true"][data-native-mic="true"]');
+  await b.getByRole("button", { name: "Camera on", exact: true }).click();
+  await wait(b, '#proof[data-cam="true"][data-native-cam="true"]');
+  const beforeLoss = await stats(b);
+  const lostTracks = await b.evaluate(() => {
+    window.lostTracks = window.proofTracks.filter((track) => track.readyState === "live");
+    window.trustedEnds = [];
+    window.lostTracks.forEach((track) =>
+      track.addEventListener(
+        "ended",
+        (event) => window.trustedEnds.push({ kind: track.kind, trusted: event.isTrusted }),
+        { once: true },
+      ),
+    );
+    return window.lostTracks.map((t) => t.kind).sort();
+  });
+  assert.deepEqual(lostTracks, ["audio", "video"]);
+  await b.evaluate(async () => {
+    await Promise.all(window.sourceEnds.map((end) => end()));
+  });
+  await b.waitForFunction(() => window.trustedEnds.length === 2, null, { timeout: 7000 });
+  const ended = await b.evaluate(() => window.trustedEnds.map((e) => [e.kind, e.trusted]).sort());
+  assert.deepEqual(ended, [
+    ["audio", true],
+    ["video", true],
+  ]);
+  await wait(
+    b,
+    '#proof[data-state="connected"][data-mic="false"][data-cam="false"][data-native-mic="false"][data-native-cam="false"]',
+  );
+  await b.getByRole("button", { name: "Start voice", exact: true }).waitFor();
+  await b.getByRole("button", { name: "Camera on", exact: true }).waitFor();
+  await b.waitForFunction(() =>
+    window.proofPC
+      .at(-1)
+      .getSenders()
+      .every((s) => !s.track),
+  );
+  await b.evaluate(() => {
+    window.controlSourceLoss = false;
+  });
+  assert.equal((await stats(b)).capture, beforeLoss.capture);
+  console.log(
+    "Both synthetic producers ended: trusted events, matching control and native-intent-off states, senders empty; capture count unchanged",
+  );
+  await stage(b, "CINEMA");
+  await b.getByRole("button", { name: "Privacy Mode", exact: true }).click();
+  await wait(b, '#proof[data-state="none"]');
+  await b.getByRole("button", { name: "Exit Privacy Mode", exact: true }).click();
+  await wait(b, '#proof[data-state="connected"][data-mic="false"][data-cam="false"]');
+  assert.equal((await stats(b)).capture, beforeLoss.capture);
+  await stage(b, "LOBBY");
+  await b.getByRole("button", { name: "Camera on", exact: true }).click();
+  await wait(b, '#proof[data-native-cam="true"][data-cam="true"][data-mic="false"]');
+  // Restore other tracks only by explicit user actions, then assert that the
+  // last physical transport (not a retained receiver from an older session)
+  // delivers audio and decodes new video at BOTH renderers after repeated exits.
+  await a.getByRole("button", { name: "Camera on", exact: true }).click();
+  await b.getByRole("button", { name: "Start voice", exact: true }).click();
+  for (const p of pages) console.log("Final replacement received media", await proveInbound(p, 4));
+  console.log(
+    "Browser-generated trusted audio+video ended on synthetic source loss: UI/native intent OFF, both RTP senders detached, call alive; visible Privacy exit remained receive-only; explicit camera reacquire restored camera alone",
+  );
   assert.deepEqual(errors, []);
   console.log(
     "delayed capture during Privacy released; denial stayed off; explicit reacquire passed",

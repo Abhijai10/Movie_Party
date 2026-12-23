@@ -194,9 +194,16 @@ describe("official YouTube bridge", () => {
     expect(h.api.playVideo).not.toHaveBeenCalled();
     void h.send(cmd);
     await vi.advanceTimersByTimeAsync(300);
+    const firstReceipt = h.messages.at(-1)?.result;
+    expect(firstReceipt).toMatchObject({
+      serial: 1,
+      command_id: "fixture-1",
+      outcome: "APPLIED",
+    });
+    h.messages.splice(0); // First terminal result was lost before the IPC consumer saw it.
     void h.send(cmd);
     expect(h.api.playVideo).toHaveBeenCalledTimes(1);
-    expect(h.messages.at(-1)?.result).toMatchObject({ outcome: "APPLIED" });
+    expect(h.messages.at(-1)?.result).toEqual(firstReceipt);
   });
   it("rejects an expired synchronized play", () => {
     vi.useFakeTimers();

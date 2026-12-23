@@ -249,8 +249,8 @@ function errorName(error: unknown): string {
 }
 
 /** Marker carried inside a RENEGOTIATE payload so a repeat is idempotent. */
-function renegotiatePayload(markerId: string, generation: number, session: string): string {
-  return JSON.stringify({ marker: markerId, generation, session });
+function renegotiatePayload(markerId: string, generation: number, session: string, bindingReady: boolean): string {
+  return JSON.stringify({ marker: markerId, generation, session, ...(bindingReady ? { bindingReady: true } : {}) });
 }
 
 type LinkDeps = {
@@ -394,13 +394,16 @@ class PeerLink {
     };
   }
 
-  start(): void {
+  private bindingConfirmed = false;
+
+  start(bindingConfirmed = false): void {
+    this.bindingConfirmed = bindingConfirmed;
     if (!this.offerer && !this.explicitMode) return;
     // The marker makes a restarted peer re-offer without waiting for a stale
     // exchange to time out; the peer answers the poke with a fresh offer.
     this.onSignal({
       signalType: "RENEGOTIATE",
-      data: renegotiatePayload(this.marker(), 0, this.sessionId),
+      data: renegotiatePayload(this.marker(), 0, this.sessionId, bindingConfirmed),
     });
     if (this.offerer) this.enqueue(() => this.publishOffer(false));
   }
@@ -501,10 +504,12 @@ class PeerLink {
   private handleRenegotiate(data: string): void {
     let session: string | null = null;
     let generation: number | null = null;
+    let bindingReady = false;
     try {
       const parsed: unknown = JSON.parse(data);
       if (typeof parsed === "object" && parsed !== null) {
         const record = parsed as Record<string, unknown>;
+        bindingReady = record.bindingReady === true;
         if (typeof record.session === "string" && record.session.length > 0) {
           session = record.session;
         }
@@ -544,6 +549,11 @@ class PeerLink {
       }
       state.generation = Math.max(state.generation, generation);
     }
+    // The discovery exchange already gave each side a new physical leg. Its
+    // first data marker still selects the peer in the native room ledger,
+    // but is NOT an ICE restart request. Restarting here races the first SDP
+    // and trickled candidates with a second set of ICE credentials.
+    if (this.bindingConfirmed && bindingReady && session && generation === 0) return;
     if (this.errorCode === "MP-CALL-018" || this.errorCode === "MP-CALL-013") {
       this.failureLocked = false;
       this.errorCode = null;
@@ -1201,33 +1211,74 @@ export async function startPeerMesh(options: PeerMeshOptions): Promise<PeerMesh>
         if (links.has(deviceId)) {
           continue;
         }
-        const connection = createMoviePartyPeerConnection();
-        if (!connection) {
-          continue;
-        }
         const id = meshSessionId();
-        const link = new PeerLink({
-          connection,
-          deviceId,
-          offerer: pairOfferer(
-            { deviceId: options.selfId, role: options.role },
-            { deviceId: member.deviceId, role: member.role },
-          ),
-          localStream,
-          explicitMode: explicit ? options.mode : undefined,
-          sessionId: id,
-          peerSessions: sessionStateFor(deviceId),
-          now: () => performance.now(),
-          onSignal: (signal) => {
-            if (options.roomIdentity) bindings.get(deviceId)?.send(signal);
-            else options.onSignal(deviceId,signal);
-          },
-          onChange: notifyPeers,
-        });
+        const createLeg = (
+          connection: RTCPeerConnection,
+          sessionId: string,
+        ) => {
+          const leg: PeerLink = new PeerLink({
+            connection,
+            deviceId,
+            offerer: pairOfferer(
+              { deviceId: options.selfId, role: options.role },
+              { deviceId: member.deviceId, role: member.role },
+            ),
+            localStream,
+            explicitMode: explicit ? options.mode : undefined,
+            sessionId,
+            peerSessions: sessionStateFor(deviceId),
+            now: () => performance.now(),
+            onSignal: (signal) => {
+              if (links.get(deviceId) !== leg) return;
+              if (options.roomIdentity) bindings.get(deviceId)?.send(signal);
+              else options.onSignal(deviceId, signal);
+            },
+            onChange: notifyPeers,
+          });
+          return leg;
+        };
+        const connection = createMoviePartyPeerConnection();
+        if (!connection) continue;
+        let link = createLeg(connection, id);
         links.set(deviceId, link);
-        const binding = options.roomIdentity ? pairBinding(options.roomIdentity,id,meshSessionId,
-          signal => {options.onSignal(deviceId,signal);}, () => {link.start();}, signal => {link.apply(signal);}) : null;
-        if (binding) {bindings.set(deviceId,binding);binding.start();} else link.start();
+        let bound = false;
+        const binding = options.roomIdentity
+          ? pairBinding(
+              options.roomIdentity,
+              id,
+              meshSessionId,
+              (signal) => {
+                options.onSignal(deviceId, signal);
+              },
+              () => {
+                if (bound) {
+                  // A different physical endpoint has just answered a fresh discovery
+                  // challenge (e.g. returning from Privacy). Never reuse old ICE/DTLS
+                  // or obsolete SDP lanes with its replacement. Keep the room capture.
+                  link.close();
+                  links.delete(deviceId);
+                  retirePeerSession(deviceId);
+                  const replacementConnection = createMoviePartyPeerConnection();
+                  if (!replacementConnection) {
+                    bindings.get(deviceId)?.close();
+                    bindings.delete(deviceId);
+                    return;
+                  }
+                  link = createLeg(replacementConnection, meshSessionId());
+                  links.set(deviceId, link);
+                }
+                bound = true;
+                link.start(true);
+              },
+              (signal) => {
+                link.apply(signal);
+              },
+            )
+          : null;
+        if (binding) {
+          bindings.set(deviceId, binding);
+          binding.start();
+        } else link.start();
         const buffered = pendingSignals.get(deviceId);
         if (buffered) {
           pendingSignals.delete(deviceId);
