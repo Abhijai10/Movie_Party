@@ -82,3 +82,5 @@ installed browser test, package, hosted run or remote write is part of P2.
   YouTube example remains (also present in P1), not a Clippy failure.
 - No hosted CI, package build/install, provider access, Windows runtime,
   browser application launch, private key/profile inspection or next prompt.
+
+**M37B follow-up:** The [native isolation gate](M37B_WEB_CINEMA_ISOLATION_GATE.md) reproduced real forbidden loopback TCP contacts from popup/navigation activation even under strict candidate policies. The remote consumer route remains disabled; no M37B product acceptance is claimed. The P2 evidence above is unchanged.
