@@ -234,12 +234,19 @@ impl ChunkDemandHandle {
         self.inner.wake.notified().await;
     }
 
-    /// Number of elements currently queued (including in-flight).
+    /// Number of elements queued but not yet started.
     pub fn len(&self) -> usize {
         match self.inner.queue.lock() {
             Ok(g) => g.heap.len(),
             Err(p) => p.into_inner().heap.len(),
         }
+    }
+
+    /// True for a queued or currently fetched demanded range. In-flight
+    /// work remains pending until finish_fetch, even with an empty heap.
+    pub(crate) fn has_pending(&self) -> bool {
+        let queue=self.inner.queue.lock().unwrap_or_else(|p|p.into_inner());
+        !queue.queued.is_empty() || !queue.in_flight.is_empty()
     }
 
     pub fn is_empty(&self) -> bool {

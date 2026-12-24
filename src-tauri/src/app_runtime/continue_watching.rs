@@ -365,18 +365,20 @@ impl AppRuntime {
     /// Called from `leave_party` before playback state is reset. Failures are
     /// swallowed on purpose: leaving a party must never fail because the
     /// resume record could not be written.
-    pub(super) fn capture_interrupted_session(&self, state: &mut AppRuntimeState) {
+    pub(super) fn interrupted_session_record(&self, state: &AppRuntimeState)
+        -> Option<(Arc<MoviePartyDb>, ContinueCandidate)> {
         if state.sync.room_state != "PLAYING" && state.sync.room_state != "PAUSED" {
-            return;
+            return None;
         }
-        let Some(candidate) = interrupted_candidate(state, wall_now_ms()) else {
-            return;
-        };
-        let Some(db) = state.db.clone() else {
-            return;
-        };
-        let _ = db.upsert_continue_watching(&candidate);
-        let _ = db.prune_continue_watching(MAX_RECORDED_SESSIONS);
+        Some((state.db.clone()?, interrupted_candidate(state, wall_now_ms())?))
+    }
+
+    #[cfg(test)]
+    pub(super) fn capture_interrupted_session(&self, state: &mut AppRuntimeState) {
+        if let Some((db,candidate)) = self.interrupted_session_record(state) {
+            let _ = db.upsert_continue_watching(&candidate);
+            let _ = db.prune_continue_watching(MAX_RECORDED_SESSIONS);
+        }
     }
 }
 

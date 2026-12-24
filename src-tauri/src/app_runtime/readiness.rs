@@ -1,6 +1,31 @@
 //! M36A: one ordered intent per authenticated guest, never a second playback clock.
 use super::*;
 
+/// Short sparse-cache playback is eligible only with the exact verified
+/// complete source (not a guessed byte ratio), an actually embedded native
+/// player, and a known positive remaining timeline fully covered by the
+/// observed headroom. A partial cache, missing surface/duration, EOF or
+/// buffering/error can never use this exception to the five-second gate.
+fn complete_sparse_tail(
+    media: &MediaManifest,
+    transfer: &TransferProgress,
+    player: &PlayerSnapshot,
+    headroom_ms: u64,
+) -> bool {
+    transfer.media_id == media.media_id
+        && transfer.bytes_total == media.file_size
+        && transfer.bytes_total > 0
+        && transfer.bytes_available == transfer.bytes_total
+        && player.presentation.mode
+            == crate::media::player::presentation::PlayerPresentationMode::EmbeddedNative
+        && matches!(player.state.as_str(), "READY" | "PAUSED" | "PLAYING")
+        && player.error_message.is_none()
+        && player.duration_ms.is_some_and(|duration| {
+            let remaining = duration.saturating_sub(player.position_ms);
+            remaining > 0 && headroom_ms > 0 && headroom_ms.saturating_add(100) >= remaining
+        })
+}
+
 impl AppRuntime {
     pub(super) fn ballot_source(s: &AppRuntimeState) -> Option<String> {
         let key = if let Some(d) = &s.direct_video {
@@ -87,7 +112,16 @@ impl AppRuntime {
             return r;
         }
         if s.guest_cache.is_some() {
-            return ParticipantReadiness::ready(s.buffer.guest_buffer_ahead_ms);
+            let headroom_ms = s.buffer.guest_buffer_ahead_ms;
+            let mut observed = ParticipantReadiness::ready(headroom_ms);
+            observed.adapter_confirmed =
+                s.media
+                    .as_ref()
+                    .zip(s.transfer.as_ref())
+                    .is_some_and(|(media, transfer)| {
+                        complete_sparse_tail(media, transfer, &s.player_snapshot, headroom_ms)
+                    });
+            return observed;
         }
         if s.direct_video.is_some() {
             return ParticipantReadiness::ready(0);
@@ -324,5 +358,59 @@ impl AppRuntime {
         let mut c = s.sync_coordinator.lock().unwrap_or_else(|e| e.into_inner());
         c.retract_readiness();
         s.room_state = c.room_state;
+    }
+}
+
+#[cfg(test)]
+mod sparse_tail_tests {
+    use super::*;
+
+    #[test]
+    fn short_verified_complete_cache_tail_requires_live_matching_decoder_evidence() {
+        // Explicit synthetic inputs; the real independently decoded short
+        // source and episode transition are exercised in real_episode_end_to_end.
+        let media = MediaManifest {
+            media_id: "fixture-a".into(),
+            filename: "fixture.mp4".into(),
+            file_size: 100,
+            container: Some("mp4".into()),
+            full_hash: "fixture".into(),
+            quick_fingerprint: crate::media::manifest::QuickFingerprint {
+                file_size: 100,
+                first_hash: "fixture".into(),
+                last_hash: "fixture".into(),
+            },
+            chunk_size: 100,
+            chunk_count: 1,
+        };
+        let mut transfer = transfer_progress(&media, 100, 0, 0);
+        let mut player = PlayerSnapshot {
+            state: "PAUSED".into(),
+            duration_ms: Some(3_000),
+            presentation: PlayerPresentationStatus::embedded_native("fixture".to_string()),
+            ..PlayerSnapshot::default()
+        };
+        assert!(complete_sparse_tail(&media, &transfer, &player, 3_000));
+        assert!(!complete_sparse_tail(&media, &transfer, &player, 0));
+        assert!(!complete_sparse_tail(&media, &transfer, &player, 2_000));
+        transfer.bytes_available = 99;
+        assert!(!complete_sparse_tail(&media, &transfer, &player, 3_000));
+        transfer.bytes_available = 100;
+        transfer.media_id = "other".into();
+        assert!(!complete_sparse_tail(&media, &transfer, &player, 3_000));
+        transfer.media_id = media.media_id.clone();
+        player.presentation = PlayerPresentationStatus::native_render_host_required();
+        assert!(!complete_sparse_tail(&media, &transfer, &player, 3_000));
+        player.presentation = PlayerPresentationStatus::embedded_native("fixture");
+        for state in ["BUFFERING", "ERROR", "SEEKING", "COMPLETED"] {
+            player.state = state.into();
+            assert!(!complete_sparse_tail(&media, &transfer, &player, 3_000));
+        }
+        player.state = "PAUSED".into();
+        player.duration_ms = None;
+        assert!(!complete_sparse_tail(&media, &transfer, &player, 3_000));
+        player.duration_ms = Some(3_000);
+        player.position_ms = 3_000;
+        assert!(!complete_sparse_tail(&media, &transfer, &player, 3_000));
     }
 }

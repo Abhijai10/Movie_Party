@@ -5,9 +5,14 @@ pub(crate) mod creation_tx;
 mod direct_video;
 mod manual_website;
 mod readiness;
+mod room_lifecycle;
+mod media_owner;
+#[cfg(test)]
+mod m39_review;
 use manual_website::{SupplementalRoomSource, MODE as MANUAL_WEBSITE};
 pub mod friendship;
 mod guest_media_tx;
+mod guest_workers;
 #[cfg(test)]
 mod m33a_regressions;
 pub mod mobile;
@@ -788,6 +793,7 @@ impl PlayerSnapshot {
 
 struct RuntimeInner {
     state: Mutex<AppRuntimeState>,
+    room_event_gate: Mutex<()>,
     emitter: RwLock<Option<Arc<dyn SnapshotSink>>>,
     /// Device identity. Replaced by the persisted identity on startup
     /// (`init_db`), so the same device id + signing key is used for the
@@ -921,6 +927,7 @@ struct AppRuntimeState {
     /// M8A: the user's movie volume (0..=1), kept apart from the value
     /// actually applied so a duck never overwrites the listener's choice.
     movie_base_volume: f32,
+    pending_movie_volume: Option<f32>,
     /// M8A: whether the movie ducks while a conversation is audible.
     call_ducking_enabled: bool,
     provider: ProviderSnapshot,
@@ -967,6 +974,9 @@ struct AppRuntimeState {
     peer_social: Vec<(String, crate::social::SocialSnapshot)>,
     /// M19A: the host-authorized transition in flight, if any.
     episode_launch: Option<crate::social::episodes::EpisodeLaunch>,
+    /// Older host-self buffer events are retired with an episode's source.
+    /// The room event sequence remains monotonic across episode changes.
+    episode_hold_event_seq: u64,
     /// M19A: the file this host serves, shared with the QUIC server so an
     /// episode transition can swap it without dropping the connection.
     served_media: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
@@ -1591,6 +1601,7 @@ impl AppRuntime {
                 issued_invite: Mutex::new(None),
                 rendition_commit_gate: tokio::sync::Mutex::new(()),
                 guest_media_gate: tokio::sync::Mutex::new(()),
+                room_event_gate: Mutex::new(()),
                 state: Mutex::new(AppRuntimeState {
                     room_creation: creation_tx::RoomCreationState::default(),
                     direct_video: None,
@@ -1622,6 +1633,7 @@ impl AppRuntime {
                     episode_playlists: Vec::new(),
                     peer_social: Vec::new(),
                     episode_launch: None,
+                    episode_hold_event_seq: 0,
                     served_media: None,
                     served_rendition: None,
                     rendition_commit: None,
@@ -1696,6 +1708,7 @@ impl AppRuntime {
                     call_signals: Vec::new(),
                     call_signal_ledger: CallSignalLedger::default(),
                     movie_base_volume: 1.0,
+                    pending_movie_volume: None,
                     // On by default: a film plus a voice call in the same
                     // speaker is unpleasant, and the setting is one toggle away.
                     call_ducking_enabled: true,
@@ -2384,7 +2397,8 @@ impl AppRuntime {
     /// paused for both (strict sync, §14).
     fn spawn_chrome_crash_watcher(&self) {
         let inner = Arc::clone(&self.inner);
-        let generation = self.lock().chrome_generation;
+        let mut state=self.lock();
+        let generation=state.chrome_generation;
         let task = spawn_on_runtime(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -2424,7 +2438,6 @@ impl AppRuntime {
                 break;
             }
         });
-        let mut state = self.lock();
         if let Some(old) = state.chrome_crash_watcher_task.replace(task) {
             old.abort();
         }
@@ -2436,42 +2449,35 @@ impl AppRuntime {
     /// (reopen player + require readiness) so both sides pause (§14)
     /// instead of the room sitting in a half-broken play state.
     fn spawn_player_failure_watcher(&self) {
-        let inner = Arc::clone(&self.inner);
-        let task = tokio::spawn(async move {
-            let mut consecutive_failures: u32 = 0;
+        let inner=Arc::clone(&self.inner);
+        let mut state=self.lock();
+        let generation=state.session_generation;
+        let task=tokio::spawn(async move {
+            let mut prior:Option<media_owner::NativePlayerOwner>=None;
+            let mut consecutive=0_u8;
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                let should_fire = {
-                    let state = inner.lock();
-                    if state.player_snapshot.state != PLAYER_STATE_ERROR {
-                        consecutive_failures = 0;
-                        continue;
-                    }
-                    let media_error = state
-                        .player_snapshot
-                        .error_message
-                        .as_deref()
-                        .is_some_and(|error| error.starts_with("MP-MEDIA-001"));
-                    media_error && state.last_recovery.is_none()
-                };
-                if should_fire {
-                    consecutive_failures += 1;
-                    if consecutive_failures >= 2 {
-                        let mut state = inner.lock();
-                        let plan = recovery_plan(FailureEvent::PlayerFailure);
-                        apply_recovery_to_state(&mut state, FailureEvent::PlayerFailure, plan);
-                        let out = snapshot_from_state(&state);
-                        drop(state);
-                        inner.emit(out);
-                        break;
-                    }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let mut state=inner.lock();
+                if state.session_generation!=generation { return; }
+                if prior.as_ref().is_none_or(|owner|!owner.owns(&state)) {
+                    prior=Some(media_owner::NativePlayerOwner::capture(&state));
+                    consecutive=0;
+                }
+                let sticky=state.player_snapshot.state==PLAYER_STATE_ERROR &&
+                    state.player_snapshot.error_message.as_deref().is_some_and(|e|e.starts_with("MP-MEDIA-001"));
+                if !sticky {consecutive=0;continue;}
+                consecutive=consecutive.saturating_add(1);
+                if consecutive>=2 {
+                    let plan=recovery_plan(FailureEvent::PlayerFailure);
+                    apply_recovery_to_state(&mut state,FailureEvent::PlayerFailure,plan);
+                    let out=snapshot_from_state(&state);
+                    drop(state);
+                    inner.emit(out);
+                    return;
                 }
             }
         });
-        let mut state = self.lock();
-        if let Some(old) = state.player_failure_watcher_task.replace(task) {
-            old.abort();
-        }
+        if let Some(old)=state.player_failure_watcher_task.replace(task) { old.abort(); }
     }
 
     pub fn close_provider_session(&self) {
@@ -3144,16 +3150,10 @@ impl AppRuntime {
         incoming: Vec<WatchlistEntry>,
     ) -> Result<Vec<WatchlistEntry>, String> {
         let (db, _identity) = self.watchlist_store_and_identity()?;
-        let mut local = db
-            .list_watchlist_entries()
-            .map_err(|e| format!("MP-STORE-001 {e}"))?;
-        let before = local.clone();
-        let (merged, report) = crate::watchlist::merge_lists(&local, &incoming);
-        if report.changed > 0 {
-            self.persist_watchlist_changes(&db, &before, &merged)?;
-        }
-        local = merged;
-        Ok(local.into_iter().filter(|entry| !entry.deleted).collect())
+        let merged=db.merge_watchlist_entries(&incoming).map_err(|e|format!("MP-STORE-001 {e}"))?;
+        let expired:Vec<String>=merged.iter().filter(|e|e.deleted && wall_now_ms().saturating_sub(e.updated_at_ms)>=crate::watchlist::TOMBSTONE_RETENTION_MS).map(|e|e.entry_id.clone()).collect();
+        if !expired.is_empty() { db.delete_watchlist_entries_by_ids(&expired).map_err(|e|format!("MP-STORE-001 {e}"))?; }
+        Ok(merged.into_iter().filter(|entry|!entry.deleted).collect())
     }
 
     /// Broadcast the current list to a joining guest and merge whatever the
@@ -3243,28 +3243,19 @@ impl AppRuntime {
     }
 
     fn broadcast_watchlist(&self, entries: &[WatchlistEntry]) {
-        let mut state = self.lock();
-        state.watchlist = entries.to_vec();
-        if state.client.is_some() {
-            // Guest: push to the host, who merges and rebroadcasts.
-            let client = state.client.clone();
-            let payload: Vec<WatchlistEntry> = entries
-                .iter()
-                .filter(|entry| !entry.deleted)
-                .cloned()
-                .collect();
+        let mut state=self.lock();
+        state.watchlist=entries.iter().filter(|e|!e.deleted).cloned().collect();
+        if let Some(client)=state.client.clone() {
+            let payload=entries.to_vec();
             tokio::spawn(async move {
-                if let Some(client) = client {
-                    let _ = client.send_watchlist_sync(payload).await;
+                for chunk in payload.chunks(crate::watchlist::MAX_SYNC_ENTRIES) {
+                    if client.send_watchlist_sync(chunk.to_vec()).await.is_err() { break; }
                 }
             });
         } else {
-            Self::send_host_event(
-                &mut state,
-                QuicServerEvent::WatchlistSync {
-                    entries: entries.to_vec(),
-                },
-            );
+            for chunk in entries.chunks(crate::watchlist::MAX_SYNC_ENTRIES) {
+                Self::send_host_event(&mut state,QuicServerEvent::WatchlistSync { entries:chunk.to_vec() });
+            }
         }
     }
 
@@ -4032,6 +4023,7 @@ impl AppRuntime {
     /// instead). The transport frees the seat and refuses the device for the
     /// life of the room, so the removal is real and not cosmetic.
     pub fn remove_party_member(&self, device_id: String) -> Result<AppSnapshot, String> {
+        let _events = self.inner.room_event_guard();
         let control = {
             let state = self.lock();
             if !Self::is_host_role(&state) {
@@ -4066,6 +4058,8 @@ impl AppRuntime {
     /// ghost readiness cannot hold (or wrongly allow) the next start.
     fn forget_member(state: &mut AppRuntimeState, device_id: &str) {
         state.peers.remove(device_id);
+        state.peer_social.retain(|(owner,_)|owner!=device_id);
+        state.reaction_limiter.forget(device_id);
         state.ballots.remove(device_id);
         state.play_votes.1.remove(device_id);
         if state.peers.connected_count() == 0 {
@@ -4086,8 +4080,9 @@ impl AppRuntime {
     }
 
     pub fn return_home(&self) -> AppSnapshot {
-        let _ = self.leave_party();
+        let ended = self.leave_party();
         let mut state = self.lock();
+        if ended.session_generation != state.session_generation { return snapshot_from_state(&state); }
         state.screen = "HOME".to_string();
         state.room_state = RoomState::Created;
         state.sync = SyncSnapshot {
@@ -4192,6 +4187,7 @@ impl AppRuntime {
         // must never leave the previous host server running. Abort any
         // existing server and guest client before starting a fresh session.
         let (teardown, create_generation) = {
+            let _events = self.inner.room_event_guard();
             let mut state = self.lock();
             if owned.is_some_and(|attempt| {
                 !state
@@ -4206,111 +4202,21 @@ impl AppRuntime {
                 }
                 Self::validate_streaming_launch(&state, provider, key, url, position)?;
             }
-            if let Some(host) = state.host_session.take() {
-                host.server_handle.abort();
-            }
-            if let Some(task) = state.host_event_task.take() {
-                task.abort();
-            }
-            if let Some(task) = state.player_event_task.take() {
-                task.abort();
-            }
-            if let Some(task) = state.player_render_task.take() {
-                task.abort();
-            }
-            // M24A: a runtime that was fetching as a guest can become a host in
-            // the very next command. The old demand worker updates
-            // `state.transfer`/`state.error` without a generation check, so it
-            // must die with its session — exactly as `join_party` and
-            // `leave_party` already do.
-            if let Some(task) = state.transfer_task.take() {
-                task.abort();
-                state.old_transfer_task = Some(task);
-            }
-            if let Some(task) = state.transfer_stall_watcher_task.take() {
-                task.abort();
-            }
-            if let Some(task) = state.chrome_crash_watcher_task.take() {
-                task.abort();
-            }
-            if let Some(task) = state.player_failure_watcher_task.take() {
-                task.abort();
-            }
-            if let Some(task) = state.heartbeat_task.take() {
-                task.abort();
-            }
-            if let Some(task) = state.buffer_status_task.take() {
-                task.abort();
-            }
-            if let Some(task) = state.provider_selection_task.take() {
-                task.abort();
-            }
-            state.guest_provider = crate::providers::selection::GuestSelection::default();
-            state.youtube = youtube::YoutubeState::default();
-            state.provider_verifying = None;
-            state.provider_prepare_started = None;
-            state.provider_gesture_required = false;
-            state.provider_decision_sequence = 0;
-            state.provider_open_attempt = None;
-            if let Some(task) = state.provider_watch_task.take() {
-                task.abort();
-            }
-            if let Some(task) = state.reconnect_task.take() {
-                task.abort();
-            }
-            if let Some(task) = state.peer_event_task.take() {
-                task.abort();
-            }
-            if let Some(task) = state.calibration_task.take() {
-                task.abort();
-            }
-            state.preload_schedule_id = None;
-            if let Some(task) = state.preload_task.take() {
-                task.abort();
-            }
-            if let Some(client) = state.client.take() {
-                client.close_room_transport();
-            }
-            if let Some(range) = state.range_server_handle.take() {
-                range.shutdown();
-            }
-            state.guest_cache = None;
-            state.media = None;
-            state.transfer = None;
-            state.player_snapshot = PlayerSnapshot::default();
-            state.player_tracks = None;
-            state.chat.clear();
-            state.recent_chat.clear();
-            state.reactions.clear();
-            state.invite = None;
-            // A new room has a new audience: what the previous room's guests
-            // declared in it must not be relayed to this one.
-            state.peer_social.clear();
-            // M24A-M2: a runtime that was a guest keeps that label and
-            // roster. The frontend gates every host control on role HOST, and
-            // the runtime gates `host_play` on the internal "Host" spelling, so
-            // a wrong role makes the new host unable to start its own party.
+            // The explicit chooser's already-confirmed provider belongs to
+            // this creation, not the room being retired. Preserve only that
+            // approved pre-room preparation, never an active room's state.
+            let prepared_provider = (keep_provider_session && !Self::has_live_room(&state))
+                .then(||state.provider.clone());
+            let teardown = room_lifecycle::retire_room_resources(&mut state, false, keep_provider_session);
+            room_lifecycle::reset_room_projection(&mut state);
+            if let Some(provider)=prepared_provider { state.provider=provider; }
             state.local_participant.role = "Host".to_string();
-            state.local_participant.connected = false;
-            state.local_participant.media_ready = false;
-            state.local_participant.buffer_ahead_ms = 0;
-            state.peers.clear();
-            state.credentials = None;
-            // MP-01: a fresh room is starting — anything still sleeping
-            // towards a deadline from the previous session must abort.
             bump_session_generation(&mut state);
             if let Some(attempt) = owned {
                 let generation = state.session_generation;
                 state.room_creation.move_generation(attempt, generation);
             }
-            // MP-07: hand the blocking teardown to the caller so it runs with
-            // the lock released. In the provider flow the managed browser is
-            // the room's media and is attached immediately afterwards, so it
-            // must survive this step (see `DeferredTeardown::take`).
-            (
-                DeferredTeardown::take(&mut state, keep_provider_session),
-                state.session_generation,
-            )
+            (teardown, state.session_generation)
         };
 
         // MP-07: blocking Chrome/player teardown happens with the lock free.
@@ -4422,7 +4328,7 @@ impl AppRuntime {
 
         let runtime_for_cb = self.clone();
         let event_callback = Arc::new(move |event: QuicHostEvent| {
-            runtime_for_cb.apply_host_event(event);
+            runtime_for_cb.apply_host_event_owned(create_generation, event);
         });
 
         let (event_tx, _) = broadcast::channel::<EventEnvelope>(256);
@@ -4513,6 +4419,7 @@ impl AppRuntime {
         let coordinator_for_run = Arc::clone(&coordinator);
         let server_handle = tokio::spawn(server.run(Some(coordinator_for_run)));
 
+        let events = self.inner.room_event_guard();
         let host_event_generation = {
             let mut state = self.lock();
             if state.session_generation != create_generation
@@ -4688,11 +4595,6 @@ impl AppRuntime {
             self.spawn_player_render_loop();
         }
 
-        // A manual website room never transfers a local movie.
-        if !manual_website {
-            self.spawn_transfer_stall_watcher();
-        }
-
         // the player-failure watcher promotes a sticky
         // MP-MEDIA-001 to the PlayerFailure recovery plan.
         self.spawn_player_failure_watcher();
@@ -4759,6 +4661,7 @@ impl AppRuntime {
         }
         let snapshot = snapshot_from_state(&state);
         drop(state);
+        drop(events);
         // Owned requests expose the new snapshot through the command result;
         // cancelled frontend intents do not consume it as an unsolicited event.
         if owned.is_none() {
@@ -4786,125 +4689,12 @@ impl AppRuntime {
         // so the new room never leaks the old server/client/workers or carries
         // stale media/provider state.
         let (teardown, join_generation) = {
+            let _events = self.inner.room_event_guard();
             let mut state = self.lock();
-            if let Some(host) = state.host_session.take() {
-                host.server_handle.abort();
-            }
-            if let Some(task) = state.host_event_task.take() {
-                task.abort();
-            }
-            if let Some(task) = state.peer_event_task.take() {
-                task.abort();
-            }
-            if let Some(task) = state.calibration_task.take() {
-                task.abort();
-            }
-            if let Some(task) = state.player_event_task.take() {
-                task.abort();
-            }
-            if let Some(task) = state.player_render_task.take() {
-                task.abort();
-            }
-            if let Some(task) = state.transfer_task.take() {
-                task.abort();
-                state.old_transfer_task = Some(task);
-            }
-            if let Some(task) = state.transfer_stall_watcher_task.take() {
-                task.abort();
-            }
-            if let Some(task) = state.chrome_crash_watcher_task.take() {
-                task.abort();
-            }
-            if let Some(task) = state.player_failure_watcher_task.take() {
-                task.abort();
-            }
-            if let Some(task) = state.reconnect_task.take() {
-                task.abort();
-            }
-            if let Some(task) = state.heartbeat_task.take() {
-                task.abort();
-            }
-            if let Some(task) = state.buffer_status_task.take() {
-                task.abort();
-            }
-            if let Some(task) = state.provider_selection_task.take() {
-                task.abort();
-            }
-            state.guest_provider = crate::providers::selection::GuestSelection::default();
-            state.youtube = youtube::YoutubeState::default();
-            state.provider_verifying = None;
-            state.provider_prepare_started = None;
-            state.provider_gesture_required = false;
-            state.provider_decision_sequence = 0;
-            state.provider_open_attempt = None;
-            if let Some(task) = state.provider_watch_task.take() {
-                task.abort();
-            }
-            state.preload_schedule_id = None;
-            if let Some(task) = state.preload_task.take() {
-                task.abort();
-            }
-            if let Some(client) = state.client.take() {
-                client.close_room_transport();
-            }
-            if let Some(range) = state.range_server_handle.take() {
-                range.shutdown();
-            }
-            state.guest_cache = None;
-            state.media = None;
-            state.transfer = None;
-            state.buffer = BufferSnapshot {
-                guest_buffer_ahead_ms: 0,
-                percent: 0,
-                buffering_participant: None,
-                buffering_participants: Vec::new(),
-                buffering_participant_ids: Vec::new(),
-            };
-            state.sync = SyncSnapshot {
-                room_state: "CREATED".to_string(),
-                ..SyncSnapshot::default()
-            };
-            state.last_estimated_drift_ms = 0;
-            state.correction_count = 0;
-            state.recent_corrections.clear();
-            state.drift_controller.reset();
-            state.provider_drift = None;
-            state.provider = ProviderSnapshot {
-                mode: "LOCAL_PERFECT".to_string(),
-                provider_id: None,
-                url: None,
-                state: "Idle".to_string(),
-                readiness: crate::providers::sync::ProviderReadiness::NotStarted,
-                manual_sync: false,
-                generic_media: None,
-            };
-            state.chat.clear();
-            state.recent_chat.clear();
-            state.reactions.clear();
-            state.player_snapshot = PlayerSnapshot::default();
-            state.player_tracks = None;
-            state.call_signals.clear();
-            state.call_signal_ledger.reset();
-            // MP-01: a fresh guest session is starting — commit tasks still
-            // sleeping from the previous room must abort instead of mutating
-            // the new one.
-            state.credentials = None;
-            state.invite = None;
+            let teardown = room_lifecycle::retire_room_resources(&mut state, false, false);
+            room_lifecycle::reset_room_projection(&mut state);
             bump_session_generation(&mut state);
-            // ADV-02: and the previous session's PLAY anchor must not survive
-            // into this one. See the same clear in `leave_party`.
-            state.committed_playback = None;
-            // M2B: likewise the previous session's sync diagnostics.
-            state.last_estimated_drift_ms = 0;
-            state.correction_count = 0;
-            state.recent_corrections.clear();
-            state.drift_controller.reset();
-            state.provider_drift = None;
-            // MP-07: blocking Chrome/player teardown is deferred past the lock.
-            (
-                DeferredTeardown::take(&mut state, false),
-                state.session_generation,
-            )
+            (teardown, state.session_generation)
         };
 
         // MP-07: run the blocking teardown with the state lock released.
@@ -4958,7 +4748,8 @@ impl AppRuntime {
         {
             return Err(crate::media::direct::DirectError::Mismatch.to_string());
         }
-        {
+        let events = self.inner.room_event_guard();
+        let origin = {
             let mut state = self.lock();
             if state.session_generation != join_generation {
                 return Err(creation_tx::CREATE_CANCELLED.into());
@@ -4995,22 +4786,15 @@ impl AppRuntime {
             state.screen = "LOBBY".to_string();
             state.error = None;
             sync_room_snapshot(&mut state);
-        }
+            guest_media_tx::RoomSource::capture(&state)
+        };
 
         if let Some(descriptor) = provider_descriptor {
-            self.receive_provider_descriptor(descriptor)?;
+            self.receive_provider_descriptor_from(descriptor, Some(&origin))?;
         }
         self.spawn_provider_selection_worker();
-        // coordinator_local_id set once in create_local_party for Host; Guest uses AppRuntimeState only.
-
-        self.spawn_guest_peer_event_listener();
-
-        // M2: live clock calibration (MASTER_PRD §18): 20 CLOCK_PING probes,
-        // median offset, then refresh every 30s. The offset feeds the
-        // host-monotonic deadline conversion for scheduled commits.
-        self.spawn_clock_calibration();
-        self.spawn_guest_heartbeat();
-        self.spawn_buffer_status_worker();
+        self.start_guest_workers(&origin);
+        drop(events);
 
         // M3: Auto-fetch media for the guest after authenticated join.
         // Only trigger when the host has local media (the ManifestRequest
@@ -5052,85 +4836,32 @@ impl AppRuntime {
     /// M9B: send the local watchlist to the host (guest side), or broadcast it
     /// to guests (host side). Called after a connection is established.
     pub fn push_local_watchlist_to_host(&self) {
-        let entries = {
-            let state = self.lock();
-            match state.db.clone() {
-                Some(db) => db.list_watchlist_entries().unwrap_or_default(),
-                None => Vec::new(),
-            }
+        let (db,origin)={
+            let state=self.lock();
+            (state.db.clone(),guest_media_tx::RoomSource::capture(&state))
         };
-        let mut state = self.lock();
-        state.watchlist = entries
-            .iter()
-            .filter(|entry| !entry.deleted)
-            .cloned()
-            .collect();
-        if let Some(client) = state.client.clone() {
-            let payload: Vec<WatchlistEntry> = entries
-                .iter()
-                .filter(|entry| !entry.deleted)
-                .cloned()
-                .collect();
-            tokio::spawn(async move {
-                let _ = client.send_watchlist_sync(payload).await;
-            });
-        } else {
-            Self::send_host_event(&mut state, QuicServerEvent::WatchlistSync { entries });
-        }
-    }
-
-    /// Background guest task measuring the guest↔host clock offset with
-    /// CLOCK_PING probes. Results are sent to the host (ClockResult) and used
-    /// locally to convert host-monotonic deadlines into guest-monotonic
-    /// Instants.
-    fn spawn_clock_calibration(&self) {
-        let inner = Arc::clone(&self.inner);
-        let task = tokio::spawn(async move {
-            loop {
-                let client = inner.lock().client.clone();
-                let Some(client) = client else { break };
-                let mut samples = Vec::with_capacity(20);
-                for probe_id in 0..20u64 {
-                    let t0 = monotonic_us();
-                    match client.clock_probe(probe_id, t0).await {
-                        Ok(sample) => samples.push(sample),
-                        Err(_) => break,
-                    }
-                }
-                if samples.len() >= 4 {
-                    let estimate = clock::estimate_offset(&samples);
-                    let rtt_p95 = clock::p95_rtt_us(&samples);
-                    if let Some(estimate) = estimate {
-                        let (offset, rtt, count, quality) = (
-                            estimate.offset_to_host_us,
-                            rtt_p95.unwrap_or(estimate.rtt_us.max(0) as u64),
-                            samples.len() as u64,
-                            format!("{:?}", estimate.quality),
-                        );
-                        {
-                            let mut state = inner.lock();
-                            state.clock_offset_to_host_us = offset;
-                            state.clock_calibrated = true;
-                            state.network.rtt_ms = Some((estimate.rtt_us.max(0) as u32) / 1_000);
-                            let snapshot = snapshot_from_state(&state);
-                            inner.emit(snapshot);
-                        }
-                        let client = client.clone();
-                        tokio::spawn(async move {
-                            let _ = client.send_clock_result(offset, rtt, count, &quality).await;
-                        });
-                    }
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-            }
-        });
-        let mut state = self.lock();
-        if let Some(old) = state.calibration_task.replace(task) {
-            old.abort();
+        let Some(db)=db else { return; };
+        let entries=db.list_watchlist_entries();
+        let _events=self.inner.room_event_guard();
+        if !origin.owns(&self.lock()) { return; }
+        match entries {
+            Ok(entries)=>self.broadcast_watchlist(&entries),
+            Err(error)=>self.lock().error=Some(storage_failure_message("failed to read the watchlist",&error)),
         }
     }
 
     // M1: called by QUIC server background task when guest authenticates
+    fn apply_host_event_owned(&self, generation: u64, event: QuicHostEvent) {
+        let _events = self.inner.room_event_guard();
+        if !room_lifecycle::owns_generation(&self.lock(), generation) {
+            if let QuicHostEvent::ScopedReady { accepted, .. } = event {
+                accepted.store(false, Ordering::Release);
+            }
+            return;
+        }
+        self.apply_host_event(event);
+    }
+
     fn apply_host_event(&self, event: QuicHostEvent) {
         match event {
             QuicHostEvent::ScopedReady {
@@ -5148,6 +4879,18 @@ impl AppRuntime {
                 ..
             } => {
                 let mut state = self.lock();
+                // Live seats remain bounded by QUIC, but successive distinct
+                // visitors could otherwise leave an unlimited disconnected
+                // roster in this room. Keep reconnect identity until a new
+                // admitted seat needs that space; never evict a live seat.
+                if let Some(control)=state.member_control.as_ref() {
+                    let seated=control.seated_members();
+                    if !seated.contains(&device_id) { return; }
+                    if state.peers.get(&device_id).is_none() && state.peers.len()>=quic::MAX_GUESTS {
+                        let retired=state.peers.iter().find(|p|!seated.contains(&p.id)).map(|p|p.id.clone());
+                        if let Some(retired)=retired { Self::forget_member(&mut state,&retired); }
+                    }
+                }
                 state.peers.upsert(ParticipantSnapshot {
                     id: device_id.clone(),
                     display_name,
@@ -5703,140 +5446,6 @@ impl AppRuntime {
         Self::send_host_event(&mut self.lock(), event);
     }
 
-    fn spawn_guest_peer_event_listener(&self) {
-        let runtime = self.clone();
-        let task = tokio::spawn(async move {
-            runtime.peer_event_listener().await;
-        });
-        let mut state = self.lock();
-        if let Some(old) = state.peer_event_task.replace(task) {
-            old.abort();
-        }
-    }
-
-    fn spawn_guest_heartbeat(&self) {
-        let runtime = self.clone();
-        let task = tokio::spawn(async move {
-            let mut failures = 0_u8;
-            loop {
-                tokio::time::sleep(HEARTBEAT_INTERVAL).await;
-                let client = runtime.lock().client.clone();
-                let Some(client) = client else { break };
-                match client.heartbeat().await {
-                    Ok(()) => failures = 0,
-                    Err(_) => {
-                        failures = failures.saturating_add(1);
-                        if heartbeat_declares_liveness_failure(failures) {
-                            // Role-aware peer-loss recovery: the guest's
-                            // missed-heartbeat threshold means the HOST died;
-                            // the host's detection path means the GUEST died.
-                            // Both go through the same existing recovery
-                            // machine (peer_disconnected → RECONNECTING,
-                            // strict-sync pause, never auto-resume).
-                            let _ = Self::apply_disconnect(&runtime.inner);
-                            runtime.spawn_reconnect_worker();
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-        let mut state = self.lock();
-        if let Some(old) = state.heartbeat_task.replace(task) {
-            old.abort();
-        }
-    }
-
-    /// M4+/periodic guest BUFFER_STATUS reporter. PROTOCOL_SPEC §28
-    /// and MASTER_PRD §21 require the guest to report its buffer status every
-    /// ~500 ms while the room is Playing. This worker owns that cadence; the
-    /// transition-triggered reports in the player event loop stay unchanged.
-    ///
-    /// - Paused/Ended/Reconnecting/strict-sync-paused rooms do not spam
-    ///   reports (the guest has nothing authoritative to say there).
-    /// - Exactly one worker exists: spawning replaces (and aborts) the old
-    ///   one, so a rejoin/reconnect never duplicates it and a Leave Party
-    ///   kills it.
-    /// - Each tick reads the CURRENT client, so a replaced transport is used
-    ///   immediately; a worker from a previous room is aborted by the
-    ///   leave/join/create teardown paths and cannot publish into the new
-    ///   room.
-    fn spawn_buffer_status_worker(&self) {
-        let runtime = self.clone();
-        let task = tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(BUFFER_STATUS_INTERVAL).await;
-                let (should_report, position_ms, headroom_ms, stalled) = {
-                    let state = runtime.lock();
-                    let Some(player) = state.player.clone() else {
-                        // No player: nothing to report. Keep looping so the
-                        // same worker adopts a later player (reconnect path
-                        // re-spawns anyway).
-                        continue;
-                    };
-                    let room_playing =
-                        state.room_state == RoomState::Playing && !state.sync.strict_sync_paused;
-                    if !room_playing || state.client.is_none() {
-                        continue;
-                    }
-                    let snap = {
-                        let player = player
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        player.snapshot()
-                    };
-                    (
-                        true,
-                        snap.position_ms,
-                        snap.buffered_ahead_ms.unwrap_or(0),
-                        matches!(snap.state, crate::media::player::PlayerState::Buffering),
-                    )
-                };
-                if !should_report {
-                    continue;
-                }
-                // report_buffer_status picks up the CURRENT client under its
-                // own lock and relays over QUIC (guest path).
-                runtime.report_buffer_status(position_ms, headroom_ms, stalled);
-                // every observation tick also re-evaluates the
-                // camera ladder with the fresh buffer/goodput inputs
-                // (movie-first degradation, PRD §41).
-                runtime.evaluate_camera_ladder();
-            }
-        });
-        let mut state = self.lock();
-        if let Some(old) = state.buffer_status_task.replace(task) {
-            old.abort();
-        }
-    }
-
-    // M2: Guest background task — receives host-originated ServerEvent messages
-    async fn peer_event_listener(&self) {
-        loop {
-            let (client, generation) = {
-                let state = self.inner.lock();
-                (state.client.clone(), state.session_generation)
-            };
-            let Some(client) = client else { break };
-
-            match client.listen_for_server_event().await {
-                Ok(envelope) => {
-                    Self::apply_peer_event_from_session(
-                        &self.inner,
-                        &envelope,
-                        envelope.event.clone(),
-                        Some(generation),
-                    );
-                }
-                Err(_) => {
-                    let _ = Self::apply_disconnect(&self.inner);
-                    self.spawn_reconnect_worker();
-                    break;
-                }
-            }
-        }
-    }
-
     fn spawn_reconnect_worker(&self) {
         // MP-049: the guard and the handle store must share one lock. Checked
         // across separate locks, two callers could both observe "no worker"
@@ -5855,31 +5464,37 @@ impl AppRuntime {
         #[cfg(test)]
         tests::RECONNECT_WORKERS_SPAWNED.fetch_add(1, Ordering::SeqCst);
         let runtime = self.clone();
+        let owner = guest_media_tx::RoomSource::capture(&state);
         let task = tokio::spawn(async move {
             // A short retry gets transient path changes quickly; later attempts
             // back off and stop rather than silently retrying forever.
             const BACKOFF_MS: [u64; 6] = [250, 750, 1_500, 3_000, 5_000, 8_000];
             for delay_ms in BACKOFF_MS {
                 tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-                match runtime.reconnect_guest_transport().await {
+                if !owner.owns(&runtime.lock()) { break; }
+                match runtime.reconnect_guest_transport(&owner).await {
                     Ok(()) => break,
                     Err(ReconnectFailure::Terminal(message)) => {
                         let mut state = runtime.lock();
-                        state.error = Some(message);
-                        state.network.path = "Reconnect rejected".to_string();
+                        if owner.owns(&state) {
+                            state.error = Some(message);
+                            state.network.path = "Reconnect rejected".to_string();
+                        }
                         break;
                     }
                     Err(ReconnectFailure::Retryable) => continue,
                 }
             }
-            runtime.lock().reconnect_task = None;
+            let mut state = runtime.lock();
+            if owner.same_room(&state) { state.reconnect_task = None; }
         });
         state.reconnect_task = Some(task);
     }
 
-    async fn reconnect_guest_transport(&self) -> Result<(), ReconnectFailure> {
+    async fn reconnect_guest_transport(&self, owner: &guest_media_tx::RoomSource) -> Result<(), ReconnectFailure> {
         let (invite, identity, display_name, origin) = {
             let state = self.lock();
+            if !owner.owns(&state) { return Err(ReconnectFailure::Retryable); }
             (
                 state.invite.clone().ok_or_else(|| {
                     ReconnectFailure::Terminal(
@@ -5947,11 +5562,14 @@ impl AppRuntime {
             .await
             .map_err(reconnect_failure)?;
         let reconnected = {
+            let _events = self.inner.room_event_guard();
             let mut state = self.lock();
             if !origin.owns(&state) {
                 return Err(ReconnectFailure::Retryable);
             }
-            state.client = Some(client);
+            if let Some(previous) = state.client.replace(client) {
+                previous.close_room_transport();
+            }
             // A new authenticated seat must receive a new receipt. Re-establish only a
             // previously confirmed intent for the same validated direct descriptor.
             if direct_vote.is_some() && Self::current_ready_phase(&state) == "accepted" {
@@ -5992,14 +5610,12 @@ impl AppRuntime {
                 .reconcile_guest_canonical_media_from(reconnected.clone())
                 .await;
         }
+        let _events = self.inner.room_event_guard();
         if !reconnected.owns(&self.lock()) {
             return Err(ReconnectFailure::Retryable);
         }
         self.spawn_provider_selection_worker();
-        self.spawn_guest_peer_event_listener();
-        self.spawn_clock_calibration();
-        self.spawn_guest_heartbeat();
-        self.spawn_buffer_status_worker();
+        self.start_guest_workers(&reconnected);
         self.inner.emit(self.snapshot());
         Ok(())
     }
@@ -6015,6 +5631,7 @@ impl AppRuntime {
                 member.connected = false;
                 member.media_ready = false;
             }
+            state.call_signal_ledger.reset_peer(device_id);
             state.ballots.remove(device_id);
             state.play_votes.1.remove(device_id);
             let remaining = state.peers.connected_count();
@@ -6148,6 +5765,25 @@ impl AppRuntime {
         event: QuicServerEvent,
         origin_generation: Option<u64>,
     ) {
+        Self::apply_peer_event_owned(inner, envelope, event, origin_generation, None);
+    }
+
+    fn apply_peer_event_owned(
+        inner: &Arc<RuntimeInner>,
+        envelope: &EventEnvelope,
+        event: QuicServerEvent,
+        origin_generation: Option<u64>,
+        transport: Option<&guest_media_tx::RoomSource>,
+    ) {
+        let _events = origin_generation.map(|_| inner.room_event_guard());
+        if origin_generation.is_some_and(|generation| {
+            let state = inner.lock();
+            !room_lifecycle::owns_generation(&state, generation)
+                || transport.is_some_and(|owner| !owner.owns(&state))
+                || state.credentials.as_ref().is_none_or(|room| room.room_id != envelope.room_id)
+        }) {
+            return;
+        }
         let event = match event {
             QuicServerEvent::ProviderPlayback { context, event } => {
                 let state = inner.lock();
@@ -6218,7 +5854,8 @@ impl AppRuntime {
                     selection: Some(selection.clone()),
                     manual_sync: *manual_sync,
                 };
-                if let Err(error) = runtime.receive_provider_descriptor(descriptor) {
+                let origin=guest_media_tx::RoomSource::capture(&runtime.lock());
+                if let Err(error) = runtime.receive_provider_descriptor_from(descriptor,Some(&origin)) {
                     runtime.provider_selection_error(error);
                 }
             }
@@ -6235,22 +5872,6 @@ impl AppRuntime {
             // repopulate cleared history, even when rejoining the same room ID.
             // All production event listeners stamp the generation; None is
             // reserved for direct unit-test fixtures without a transport.
-            let bound_to_session = is_chat || matches!(&event,
-                QuicServerEvent::BufferLow { .. } | QuicServerEvent::BufferRecovered { .. }
-                | QuicServerEvent::CoordinatorStateUpdate { .. });
-            if bound_to_session
-                && origin_generation.is_some_and(|generation| {
-                    generation != state.session_generation
-                        || !Self::has_live_room(&state)
-                        || state
-                            .credentials
-                            .as_ref()
-                            .is_none_or(|room| room.room_id != envelope.room_id)
-                })
-            {
-                return;
-            }
-
             // §10: an event envelope from another room must
             // never be applied, even though the QUIC layer already checked
             // the version and room presence. Host-side local broadcasts
@@ -6307,6 +5928,16 @@ impl AppRuntime {
             // sender device id, so sender == local id on both sides.
             let is_self = sender == &state.local_participant.id;
             if is_self {
+                // The freeze sent immediately before an episode source is
+                // retired is for the other seats. Its late self-echo (and
+                // earlier host-self buffer callbacks) cannot pause/recover
+                // the newly staged decoder.
+                if Self::is_host_role(&state)
+                    && seq <= state.episode_hold_event_seq
+                    && matches!(&event, QuicServerEvent::BufferLow { .. } | QuicServerEvent::BufferRecovered { .. })
+                {
+                    return;
+                }
                 match &event {
                     QuicServerEvent::PlayPrepare { .. }
                     | QuicServerEvent::PlayCommit { .. }
@@ -6873,16 +6504,14 @@ impl AppRuntime {
                     if !from_host {
                         return;
                     }
-                    state.screen = "PARTY_ENDED".to_string();
-                    state.room_state = RoomState::Ended;
-                    state.network.connected = false;
-                    state.network.path = "Party ended by the host".to_string();
-                    state.peers.mark_all_disconnected();
-                    state.error = Some(format!("{host_display_name} ended the party. {reason}"));
-                    sync_room_snapshot(&mut state);
-                    let snapshot = snapshot_from_state(&state);
+                    let runtime = Self::from_inner(inner);
+                    let retirement = room_lifecycle::EndedRoom::capture(
+                        &runtime, &mut state, false,
+                        Some(format!("{host_display_name} ended the party. {reason}")),
+                    );
                     drop(state);
-                    inner.emit(snapshot);
+                    drop(_events);
+                    inner.emit(retirement.finish(&runtime));
                     return;
                 }
                 QuicServerEvent::ChatMessage {
@@ -6945,33 +6574,27 @@ impl AppRuntime {
                     }
                 }
                 QuicServerEvent::WatchlistSync { entries } => {
-                    // M9B: merge a peer's list under last-writer-wins. The host
-                    // is the rebroadcast point so every guest converges on the
-                    // same list; a guest only applies what it receives.
-                    let Some(db) = state.db.clone() else {
-                        return;
-                    };
-                    let local = db.list_watchlist_entries().unwrap_or_default();
-                    let (merged, _report) = crate::watchlist::merge_lists(&local, &entries);
-                    for entry in &merged {
-                        if !local.iter().any(|previous| previous == entry) {
-                            let _ = db.upsert_watchlist_entry(entry);
+                    let Some(db)=state.db.clone() else { return; };
+                    let origin=guest_media_tx::RoomSource::capture(&state);
+                    drop(state);
+                    let merged=db.merge_watchlist_entries(&entries);
+                    let mut state=inner.lock();
+                    if !origin.owns(&state) { return; }
+                    let merged=match merged {
+                        Ok(entries)=>entries,
+                        Err(error)=>{
+                            state.error=Some(storage_failure_message("failed to merge the watchlist",&error));
+                            let snapshot=snapshot_from_state(&state);
+                            drop(state);
+                            inner.emit(snapshot);
+                            return;
                         }
-                    }
-                    state.watchlist = merged
-                        .iter()
-                        .filter(|entry| !entry.deleted)
-                        .cloned()
-                        .collect();
-                    let is_host = Self::is_host_role(&state);
-                    // Only rebroadcast what a peer sent us: rebroadcasting our
-                    // own broadcast would loop.
-                    let from_peer = envelope.sender != state.local_participant.id;
-                    if is_host && from_peer {
-                        Self::send_host_event(
-                            &mut state,
-                            QuicServerEvent::WatchlistSync { entries: merged },
-                        );
+                    };
+                    state.watchlist=merged.iter().filter(|e|!e.deleted).cloned().collect();
+                    if Self::is_host_role(&state) && envelope.sender!=state.local_participant.id {
+                        for chunk in merged.chunks(crate::watchlist::MAX_SYNC_ENTRIES) {
+                            Self::send_host_event(&mut state,QuicServerEvent::WatchlistSync { entries:chunk.to_vec() });
+                        }
                     }
                     return;
                 }
@@ -6997,7 +6620,12 @@ impl AppRuntime {
                     // all: a read that fails is not an empty collection, and a
                     // write that fails is not a merge. Neither is mirrored or
                     // relayed as if it had happened.
-                    let merged = match Self::merge_social_into_storage(&db, &snapshot) {
+                    let origin = guest_media_tx::RoomSource::capture(&state);
+                    drop(state);
+                    let merged = Self::merge_social_into_storage(&db, &snapshot);
+                    let mut state = inner.lock();
+                    if !origin.owns(&state) { return; }
+                    let merged = match merged {
                         Ok(merged) => merged,
                         Err(message) => {
                             state.error = Some(message.clone());
@@ -7107,9 +6735,10 @@ impl AppRuntime {
                         // guest already holds, so it belongs on its own task.
                         // A caller with no reactor (a unit test driving events
                         // directly) simply records the launch and moves on.
-                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        let owner = social::EpisodeTransitionOwner::current(&runtime.lock());
+                        if let (Ok(handle), Some(owner)) = (tokio::runtime::Handle::try_current(), owner) {
                             handle.spawn(async move {
-                                runtime.follow_host_episode_transition().await;
+                                runtime.follow_host_episode_transition_for(owner).await;
                             });
                         }
                     } else {
@@ -8533,6 +8162,8 @@ impl AppRuntime {
     /// and the leave/end teardown paths abort it with the room.
     fn spawn_provider_watch_worker(&self) {
         let runtime = self.clone();
+        let mut state=self.lock();
+        let generation=state.session_generation;
         let task = spawn_on_runtime(async move {
             loop {
                 tokio::time::sleep(PROVIDER_WATCH_INTERVAL).await;
@@ -8540,6 +8171,7 @@ impl AppRuntime {
                 // here. Selected documents have their own identity-aware observer.
                 let context = {
                     let mut state = runtime.lock();
+                    if state.session_generation!=generation { return; }
                     let target = Self::provider_poll_target(&state);
                     if state.room_state != RoomState::Playing
                         || state.sync.strict_sync_paused
@@ -8664,7 +8296,6 @@ impl AppRuntime {
                 }
             }
         });
-        let mut state = self.lock();
         if let Some(old) = state.provider_watch_task.replace(task) {
             old.abort();
         }
@@ -9270,6 +8901,8 @@ impl AppRuntime {
             }
             return;
         };
+        apply_movie_ducking(&mut owner);
+        owner.pending_movie_volume = Some(owner.player_snapshot.volume);
         let generation = owner.session_generation;
         let task = tokio::spawn(async move {
             let current = |state: &AppRuntimeState| {
@@ -9282,16 +8915,22 @@ impl AppRuntime {
             let mut last_position: u64 = 0;
             let mut last_state_name = String::new();
             let mut last_headroom = None;
+            let mut last_eligible = None;
             let mut was_buffering = false;
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                if !current(&inner.lock()) {
-                    break;
-                }
+                let pending_volume = {
+                    let mut state = inner.lock();
+                    if !current(&state) { break; }
+                    state.pending_movie_volume.take()
+                };
                 let (snap, presentation) = {
-                    let player = player_arc
+                    let mut player = player_arc
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some(target) = pending_volume {
+                        let _ = player.set_volume(target);
+                    }
                     (player.snapshot(), player.presentation_status())
                 };
                 let (cache, manifest) = {
@@ -9301,20 +8940,10 @@ impl AppRuntime {
                     }
                     (state.guest_cache.clone(), state.media.clone())
                 };
-                let cache_headroom_ms = match (cache, manifest, snap.duration_ms) {
-                    (Some(cache), Some(manifest), Some(duration_ms)) if duration_ms > 0 => {
-                        let byte_offset = (snap.position_ms as u128 * manifest.file_size as u128
-                            / duration_ms as u128) as u64;
-                        let cache = cache.lock().await;
-                        let contiguous = cache.contiguous_bytes_from(byte_offset);
-                        ((contiguous as u128 * duration_ms as u128) / manifest.file_size as u128)
-                            as u64
-                    }
-                    _ => 0,
-                };
+                let headroom_ms =
+                    media_owner::observed_buffer_ahead_ms(&snap, cache, manifest).await;
                 let position_changed = snap.position_ms != last_position;
                 let state_changed = format!("{:?}", snap.state) != last_state_name;
-                let headroom_ms = snap.buffered_ahead_ms.unwrap_or(cache_headroom_ms);
                 let threshold_changed = last_headroom.is_some_and(|old: u64| {
                     (old < READY_MINIMUM_BUFFER_MS) != (headroom_ms < READY_MINIMUM_BUFFER_MS)
                 });
@@ -9334,7 +8963,7 @@ impl AppRuntime {
                         && (state.player_snapshot.position_ms != snap.position_ms
                             || state.player_snapshot.state != player_state_wire_name(&snap.state))
                 };
-                if position_changed || state_changed || buffer_changed || direct_projection_changed {
+                if position_changed || state_changed || buffer_changed || direct_projection_changed || pending_volume.is_some() {
                     last_headroom = Some(headroom_ms);
                     let mut buffering_now =
                         matches!(snap.state, crate::media::player::PlayerState::Buffering);
@@ -9426,7 +9055,15 @@ impl AppRuntime {
                         was_buffering = false;
                         buffer_transition = Some((snap.position_ms, headroom_ms, false));
                     }
-                    if threshold_changed
+                    // A short verified tail becomes eligible below the
+                    // nominal five-second threshold. Refresh an existing vote
+                    // on that eligibility change too, not merely 5s crossings.
+                    let eligible = Self::readiness_evidence(&state)
+                        .satisfies(READY_MINIMUM_BUFFER_MS);
+                    let eligibility_changed =
+                        last_eligible.is_some_and(|old| old != eligible);
+                    last_eligible = Some(eligible);
+                    if (threshold_changed || eligibility_changed)
                         && Self::current_ready_phase(&state) == "accepted"
                         && !Self::is_host_role(&state)
                     {
@@ -9611,6 +9248,7 @@ impl AppRuntime {
                         crate::media::player::native_surface::display_frame(
                             surface, width, height, stride, data,
                         );
+                        tokio::task::yield_now().await;
                     }
                     None => {
                         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -9626,57 +9264,37 @@ impl AppRuntime {
     /// M8: Spawn a background watcher that monitors transfer progress and
     /// automatically fires `TransferInterrupted` when no bytes are received
     /// for 30 seconds during an active transfer.
-    fn spawn_transfer_stall_watcher(&self) {
-        let inner = Arc::clone(&self.inner);
-        let session_generation = self.lock().session_generation;
-        let task = tokio::spawn(async move {
-            const STALL_THRESHOLD_SECS: u64 = 30;
-            let mut last_bytes: u64 = 0;
-            let mut last_change = tokio::time::Instant::now();
+    fn spawn_transfer_stall_watcher(
+        &self,
+        cache:&Arc<tokio::sync::Mutex<crate::media::cache::SparseCache>>,
+        demand:crate::media::transfer::ChunkDemandHandle,
+    ) {
+        let inner=Arc::clone(&self.inner);
+        let mut state=self.lock();
+        if !state.guest_cache.as_ref().is_some_and(|c|Arc::ptr_eq(c,cache)) { return; }
+        let generation=state.session_generation;
+        let cache=cache.clone();
+        let task=tokio::spawn(async move {
+            let mut stall=guest_workers::DemandStallClock::default();
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                let current_bytes = {
-                    let state = inner.lock();
-                    if state.session_generation != session_generation {
-                        return;
-                    }
-                    state
-                        .transfer
-                        .as_ref()
-                        .map(|t| t.bytes_available)
-                        .unwrap_or(0)
-                };
-                if current_bytes == 0 {
-                    // No active transfer — reset and keep watching
-                    last_bytes = 0;
-                    last_change = tokio::time::Instant::now();
-                    continue;
-                }
-                if current_bytes != last_bytes {
-                    last_bytes = current_bytes;
-                    last_change = tokio::time::Instant::now();
-                } else if last_change.elapsed()
-                    >= std::time::Duration::from_secs(STALL_THRESHOLD_SECS)
-                {
-                    // Transfer has stalled — fire automatic failure event
-                    let mut state = inner.lock();
-                    if state.session_generation != session_generation {
-                        return;
-                    }
-                    let plan = recovery_plan(FailureEvent::TransferInterrupted);
-                    apply_recovery_to_state(&mut state, FailureEvent::TransferInterrupted, plan);
-                    let out = snapshot_from_state(&state);
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let pending=demand.has_pending();
+                let mut state=inner.lock();
+                if state.session_generation!=generation || !state.guest_cache.as_ref().is_some_and(|c|Arc::ptr_eq(c,&cache)) { return; }
+                let transfer=state.transfer.as_ref();
+                let short_of_playback=state.player_snapshot.state=="BUFFERING" ||
+                    (state.room_state==RoomState::Playing && state.buffer.guest_buffer_ahead_ms<READY_MINIMUM_BUFFER_MS);
+                let active=pending && short_of_playback && transfer.is_some_and(|p|p.bytes_available<p.bytes_total);
+                if stall.sample(active,transfer.map(|p|p.bytes_available).unwrap_or(0),Instant::now()) {
+                    let plan=recovery_plan(FailureEvent::TransferInterrupted);
+                    apply_recovery_to_state(&mut state,FailureEvent::TransferInterrupted,plan);
+                    let out=snapshot_from_state(&state);
                     drop(state);
                     inner.emit(out);
-                    // Reset so we don't spam events
-                    last_change = tokio::time::Instant::now();
                 }
             }
         });
-        let mut state = self.lock();
-        if let Some(old) = state.transfer_stall_watcher_task.replace(task) {
-            old.abort();
-        }
+        if let Some(old)=state.transfer_stall_watcher_task.replace(task) { old.abort(); }
     }
 
     pub fn set_ready(&self) -> AppSnapshot {
@@ -9899,61 +9517,6 @@ impl AppRuntime {
         self.lock().player.is_some()
     }
 
-    /// The trusted inputs the M15 advanced surfaces run on (M20B).
-    ///
-    /// Everything here comes from the authoritative runtime — the same values
-    /// the UI renders — so a command parameter can never claim to be the host,
-    /// to be playing, or to be a different source. Unmeasured values stay
-    /// `None`; no surface may substitute a default for them.
-    pub fn advanced_context(&self) -> AdvancedContext {
-        let snapshot = self.snapshot();
-        let (session_generation, media_id, media_fingerprint, media_size, media_path) = {
-            let state = self.lock();
-            (
-                state.session_generation,
-                state.media.as_ref().map(|media| media.media_id.clone()),
-                state.media.as_ref().map(|media| media.full_hash.clone()),
-                state.media.as_ref().map(|media| media.file_size),
-                state.local_media_path.clone(),
-            )
-        };
-        let player = self.lock().player.clone();
-        let (source_height, dropped_frames) = match player {
-            Some(player) => match player.lock() {
-                Ok(guard) => (guard.video_height(), guard.dropped_frames()),
-                Err(_) => (None, None),
-            },
-            None => (None, None),
-        };
-        let goodput_bps = snapshot
-            .transfer
-            .as_ref()
-            .map(|transfer| transfer.goodput_bps)
-            .unwrap_or(0);
-        AdvancedContext {
-            is_host: snapshot.room.role.eq_ignore_ascii_case("host"),
-            adapter: snapshot.playback.adapter,
-            lifecycle: snapshot.playback.lifecycle,
-            playing: snapshot.playback.lifecycle == playback::PlaybackLifecycle::Playing,
-            room_state: snapshot.room.state.clone(),
-            room_id: snapshot.room.room_id.clone(),
-            session_generation,
-            media_id,
-            media_fingerprint,
-            media_size,
-            media_path,
-            source_height,
-            provider_backed: snapshot.provider.mode != "LOCAL_PERFECT",
-            transfer_active: snapshot.transfer.is_some(),
-            goodput_bps,
-            buffer_ahead_ms: snapshot
-                .transfer
-                .as_ref()
-                .map(|transfer| transfer.buffer_ahead_ms),
-            dropped_frames,
-        }
-    }
-
     /// M20B follow-up: take one reading of the live pipeline if one is due.
     ///
     /// Called from the player's own 200 ms poll, so measurements exist as long
@@ -9974,10 +9537,9 @@ impl AppRuntime {
         if !due {
             return;
         }
-        let Some(reading) = self.quality_reading() else {
-            return;
-        };
+        let Some((owner,reading)) = self.quality_reading_owned() else { return; };
         let mut state = self.lock();
+        if !owner.owns(&state) { return; }
         while state.quality_samples.len() >= MAX_QUEUED_QUALITY_SAMPLES {
             state.quality_samples.pop_front();
         }
@@ -9998,29 +9560,7 @@ impl AppRuntime {
     /// accepted from the frontend. Returns `None` when no media is loaded, so
     /// an idle room never counts as measured evidence.
     pub fn quality_reading(&self) -> Option<LiveQualityReading> {
-        use std::sync::OnceLock;
-        use std::time::Instant;
-        static START: OnceLock<Instant> = OnceLock::new();
-        let start = START.get_or_init(Instant::now);
-
-        let context = self.advanced_context();
-        context.source_height?;
-        let (delivered_bitrate_bps, drift_ms) = {
-            let state = self.lock();
-            (
-                movie_bitrate_estimate_bps(&state),
-                state.last_estimated_drift_ms,
-            )
-        };
-        Some(LiveQualityReading {
-            delivered_bitrate_bps,
-            available_goodput_bps: context.goodput_bps,
-            decode_cpu_percent: crate::media::quality::process_cpu_percent(),
-            cumulative_dropped_frames: context.dropped_frames,
-            buffered_ahead_ms: context.buffer_ahead_ms.unwrap_or(0),
-            drift_ms,
-            at_ms: start.elapsed().as_millis() as u64,
-        })
+        self.quality_reading_owned().map(|(_,reading)| reading)
     }
 
     /// M20B follow-up: who the room-wide prepare must hear from.
@@ -10471,117 +10011,6 @@ impl AppRuntime {
         })
     }
 
-    /// M16: what the loaded movie offers, as libmpv reports it. Read from the
-    /// live handle so the picker can never offer a track the player does not
-    /// have, and so `subtitlesActive` comes from the real selection.
-    pub fn playback_tracks(&self) -> Result<crate::media::player::PlayerTracks, String> {
-        let player = self.lock().player.clone();
-        let Some(player) = player else {
-            return Err("The local player is not running yet.".to_string());
-        };
-        let mut guard = player
-            .lock()
-            .map_err(|_| "The local player is unavailable.".to_string())?;
-        let tracks = guard.tracks().map_err(|error| error.to_string())?;
-        drop(guard);
-        self.lock().player_tracks = Some(tracks.clone());
-        Ok(tracks)
-    }
-
-    /// M17A: load a subtitle file the user picked, on this device only.
-    ///
-    /// The path is validated before it reaches libmpv: a URL, a directory, an
-    /// unsupported container or an oversized file is refused with its own
-    /// message instead of being handed to the player. `select` makes the new
-    /// track current; without it the file is added but playback stays as it was.
-    pub fn add_external_subtitle(
-        &self,
-        path: &std::path::Path,
-        select: bool,
-    ) -> Result<crate::media::player::PlayerTracks, String> {
-        crate::media::player::tracks::validate_external_subtitle(path)
-            .map_err(|error| error.to_string())?;
-        if !self.has_live_player() {
-            return Err("MP-MEDIA-012 start the movie before loading a subtitle file".to_string());
-        }
-        let player = self.lock().player.clone();
-        let Some(player) = player else {
-            return Err("MP-MEDIA-012 start the movie before loading a subtitle file".to_string());
-        };
-        {
-            let mut guard = player
-                .lock()
-                .map_err(|_| "The local player is unavailable.".to_string())?;
-            guard
-                .add_subtitle_file(path, select)
-                .map_err(|error| error.to_string())?;
-        }
-        // Read back from libmpv: a file it accepted but could not parse must
-        // not be reported as a selectable track.
-        self.playback_tracks()
-    }
-
-    /// M16: choose an audio or subtitle track on this device only. Track choice
-    /// is never synchronised: it does not enter the room's playback commits.
-    pub fn select_playback_track(
-        &self,
-        kind: crate::media::player::TrackKind,
-        id: Option<i64>,
-    ) -> Result<crate::media::player::PlayerTracks, String> {
-        let tracks = self.playback_tracks()?;
-        if !tracks.allows(kind, id) {
-            return Err(format!(
-                "MP-MEDIA-010 track {id:?} is not in the current track list"
-            ));
-        }
-        self.apply_player_properties(&crate::media::player::tracks::selection_properties(
-            kind, id,
-        ))?;
-        // Re-read rather than assume: libmpv is the authority on what is
-        // selected, and a refused selection must not be reported as applied.
-        self.playback_tracks()
-    }
-
-    /// M16: push presentation properties (subtitle style) onto the live player
-    /// so the picture changes, not just the stored preference.
-    pub fn apply_player_properties(&self, properties: &[(String, String)]) -> Result<(), String> {
-        let player = self.lock().player.clone();
-        let Some(player) = player else {
-            return Err("The local player is not running yet.".to_string());
-        };
-        let mut guard = player
-            .lock()
-            .map_err(|_| "The local player is unavailable.".to_string())?;
-        guard
-            .set_properties(properties)
-            .map_err(|error| error.to_string())
-    }
-
-    /// Set subtitle properties and read the same names back from the player.
-    ///
-    /// The returned pairs are the player's effective values. A property the
-    /// backend did not keep is reported with an empty value rather than echoed
-    /// from the request (M20B).
-    pub fn apply_player_properties_verified(
-        &self,
-        properties: &[(String, String)],
-    ) -> Result<Vec<(String, String)>, String> {
-        let player = self.lock().player.clone();
-        let Some(player) = player else {
-            return Err("The local player is not running yet.".to_string());
-        };
-        let mut guard = player
-            .lock()
-            .map_err(|_| "The local player is unavailable.".to_string())?;
-        guard
-            .set_properties(properties)
-            .map_err(|error| error.to_string())?;
-        Ok(properties
-            .iter()
-            .map(|(name, _)| (name.clone(), guard.property_text(name).unwrap_or_default()))
-            .collect())
-    }
-
     pub fn pause_playback(&self) -> AppSnapshot {
         if Self::is_host_role(&self.lock()) {
             return self.host_pause();
@@ -10699,6 +10128,7 @@ impl AppRuntime {
         &self,
         expected_room: Option<(&str, u64)>,
     ) -> Result<AppSnapshot, String> {
+        let events = self.inner.room_event_guard();
         let mut state = self.lock();
         if let Some((room_id, generation)) = expected_room {
             if state.session_generation != generation
@@ -10713,13 +10143,6 @@ impl AppRuntime {
                 );
             }
         }
-        // M9B: an interrupted movie is recorded before teardown resets the
-        // position, so Home can offer to continue it.
-        self.capture_interrupted_session(&mut state);
-        // M3B: the room's playback runtime dies with the room. Any late provider
-        // answer is then stale (generation moved on) instead of driving a
-        // replacement room.
-        state.playback.detach();
         // M13: a host ending the party tells the guests on purpose. The event is
         // broadcast before teardown, and the server is aborted after a short
         // grace period so the forwarders can flush it to every connection —
@@ -10737,191 +10160,10 @@ impl AppRuntime {
             );
             closed_by_host = true;
         }
-        if let Some(host) = state.host_session.take() {
-            if closed_by_host {
-                let handle = host.server_handle;
-                spawn_on_runtime(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                    handle.abort();
-                });
-            } else {
-                host.server_handle.abort();
-            }
-        }
-        if let Some(task) = state.peer_event_task.take() {
-            task.abort();
-        }
-        if let Some(task) = state.host_event_task.take() {
-            task.abort();
-        }
-        if let Some(task) = state.calibration_task.take() {
-            task.abort();
-        }
-        if let Some(task) = state.player_event_task.take() {
-            task.abort();
-        }
-        if let Some(task) = state.player_render_task.take() {
-            task.abort();
-        }
-        if let Some(task) = state.transfer_task.take() {
-            task.abort();
-            state.old_transfer_task = Some(task);
-        }
-        if let Some(task) = state.transfer_stall_watcher_task.take() {
-            task.abort();
-        }
-        if let Some(task) = state.chrome_crash_watcher_task.take() {
-            task.abort();
-        }
-        if let Some(task) = state.player_failure_watcher_task.take() {
-            task.abort();
-        }
-        if let Some(task) = state.reconnect_task.take() {
-            task.abort();
-        }
-        if let Some(task) = state.heartbeat_task.take() {
-            task.abort();
-        }
-        if let Some(task) = state.buffer_status_task.take() {
-            task.abort();
-        }
-        if let Some(task) = state.provider_selection_task.take() {
-            task.abort();
-        }
-        state.guest_provider = crate::providers::selection::GuestSelection::default();
-        state.youtube = youtube::YoutubeState::default();
-        state.provider_verifying = None;
-        state.provider_prepare_started = None;
-        state.provider_gesture_required = false;
-        state.provider_decision_sequence = 0;
-        state.provider_room = Arc::new(Mutex::new(
-            crate::providers::selection::ProviderRoomAuthority::default(),
-        ));
-        state.provider_open_attempt = None;
-        if let Some(task) = state.provider_watch_task.take() {
-            task.abort();
-        }
-        state.preload_schedule_id = None;
-        if let Some(task) = state.preload_task.take() {
-            task.abort();
-        }
-        if let Some(client) = state.client.take() {
-            client.close_room_transport();
-        }
-        if let Some(range) = state.range_server_handle.take() {
-            range.shutdown();
-        }
-        // MP-07: the Chrome session and the live player are moved out of the
-        // state here and torn down only *after* the lock is released (see the
-        // tail of this function) — closing them performs a CDP round-trip and
-        // a libmpv teardown that can block for seconds, and doing that under
-        // the global lock freezes every other task that needs the room.
-        let teardown = DeferredTeardown::take(&mut state, false);
-        // §52: a GUEST who received the movie over Local Perfect gets the
-        // retention question (keep / remove / save-as) — never silent
-        // deletion, never silent keeping. The HOST keeps its own source
-        // file and owes no prompt.
-        // state.media (the manifest) still holds the party's identity at
-        // this point; the cache_entries row was registered at guest join.
-        if state.guest_cache.is_some() {
-            if let Some(manifest) = state.media.clone() {
-                let role = state.local_participant.role.clone();
-                if role == "Guest" {
-                    if let Some(entry) = state
-                        .db
-                        .as_ref()
-                        .and_then(|db| db.list_cache_entries().ok())
-                        .and_then(|entries| {
-                            entries
-                                .iter()
-                                .find(|cached| cached.media_id == manifest.media_id)
-                                .cloned()
-                        })
-                    {
-                        state.retention_prompt = Some(entry);
-                    }
-                }
-            }
-        }
-        state.guest_cache = None;
-        state.media = None;
-        state.transfer = None;
-        state.buffer = BufferSnapshot {
-            guest_buffer_ahead_ms: 0,
-            percent: 0,
-            buffering_participant: None,
-            buffering_participants: Vec::new(),
-            buffering_participant_ids: Vec::new(),
-        };
-        state.sync = SyncSnapshot {
-            room_state: "ENDED".to_string(),
-            ..SyncSnapshot::default()
-        };
-        // M2B: the next movie starts with fresh sync diagnostics — a stale
-        // drift estimate or correction ring must not leak into it.
-        state.last_estimated_drift_ms = 0;
-        state.correction_count = 0;
-        state.recent_corrections.clear();
-        state.drift_controller.reset();
-        state.provider_drift = None;
-        state.provider = ProviderSnapshot {
-            mode: "LOCAL_PERFECT".to_string(),
-            provider_id: None,
-            url: None,
-            state: "Idle".to_string(),
-            readiness: crate::providers::sync::ProviderReadiness::NotStarted,
-            manual_sync: false,
-            generic_media: None,
-        };
-        state.chat.clear();
-        state.recent_chat.clear();
-        state.reactions.clear();
-        state.player_snapshot = PlayerSnapshot::default();
-        state.player_tracks = None;
-        state.call.status = CallRuntimeStatus::Ended;
-        state.call.connected = false;
-        state.call.camera = CameraState::disabled();
-        state.call.microphone.enabled = false;
-        // Leaving ends the conversation: the movie comes back to full volume.
-        apply_movie_ducking(&mut state);
-        state.call_signals.clear();
-        state.call_signal_ledger.reset();
-        state.local_participant.camera_enabled = false;
-        state.local_participant.microphone_enabled = false;
-        state.invite = None;
-        state.host_session = None;
-        state.client = None;
-        state.host_event_tx = None;
-        // M25A: a commit record belongs to the room that armed it. Retaining it
-        // would let a retry after teardown resurrect a dead switch.
-        state.rendition_commit = None;
-        state.screen = "PARTY_ENDED".to_string();
-        state.room_state = RoomState::Ended;
-        state.network.connected = false;
-        state.local_participant.role = "Host".to_string();
-        state.peers.clear();
-        state.error = None;
-        state.pending_operation_id = None;
-        state.pending_operation_kind = None;
-        state.commit_scheduled_for = None;
-        // ADV-02: the PLAY anchor belongs to the session that set it. Leaving it
-        // behind makes the next session's projection readable from a stale
-        // deadline, which is ADV-01 with an hours-sized multiplier instead of an
-        // uptime-sized one. The normal ordering hides it (the host sends
-        // PlayCommit before the coordinator's PLAYING, so the anchor is
-        // refreshed first) — but "hidden by ordering" is not a guarantee.
-        state.committed_playback = None;
-        state.pending_guest_request_id = None;
-        // MP-01: the session is over. Bump the lifecycle identity so every
-        // commit task still sleeping towards its deadline can see that the
-        // room it was scheduled for is gone and refuse to mutate it.
-        bump_session_generation(&mut state);
-        sync_room_snapshot(&mut state);
-        let snapshot = snapshot_from_state(&state);
-        // MP-07: release the global state lock BEFORE the blocking teardown.
+        let retirement = room_lifecycle::EndedRoom::capture(self, &mut state, closed_by_host, None);
         drop(state);
-        teardown.run();
-        Ok(snapshot)
+        drop(events);
+        Ok(retirement.finish(self))
     }
 
     pub fn handle_failure_event(&self, event: FailureEvent) -> AppSnapshot {
@@ -11541,8 +10783,8 @@ impl AppRuntime {
 
     /// M8A: turn movie-volume ducking on or off.
     ///
-    /// Store the preference and apply it at once, so toggling it mid-film is
-    /// audible immediately rather than on the next state change.
+    /// Store the preference and coalesce it for the current decoder poll,
+    /// independently of room and call signaling locks.
     pub fn set_call_ducking(&self, enabled: bool) -> AppSnapshot {
         let mut state = self.lock();
         state.call_ducking_enabled = enabled;
@@ -12339,6 +11581,13 @@ impl AppRuntime {
                 });
             (cache.bytes_available(), headroom)
         };
+        if stage_cache.is_some() && cache.complete() {
+            let data=cache.data_path();
+            let digest=manifest.full_hash.clone();
+            tokio::task::spawn_blocking(move || crate::media::transfer::verify_source_complete(&data,&digest))
+                .await.map_err(|_|"MP-MEDIA-005 verification did not complete".to_string())?
+                .map_err(|error|format!("MP-MEDIA-005 rejected cached source: {error}"))?;
+        }
         let retired_player = {
             let mut state = self.lock();
             if !claim.still_preparing(&state) {
@@ -12348,13 +11597,6 @@ impl AppRuntime {
                 return Err("MP-RENDITION-007 the Cinema view changed while opening the movie. Retry from the current view.".into());
             }
             if stage_cache.is_some() {
-                if cache.complete() {
-                    crate::media::transfer::verify_source_complete(
-                        &cache.data_path(),
-                        &manifest.full_hash,
-                    )
-                    .map_err(|error| format!("MP-MEDIA-005 rejected cached source: {error}"))?;
-                }
                 cache.publish_to(&cache_root).map_err(|error| {
                     format!("MP-MEDIA-002 could not publish the prepared cache: {error}")
                 })?;
@@ -12414,6 +11656,16 @@ impl AppRuntime {
             // Download progress is adapter evidence. It is not a user Ready vote.
             let retired = state.player.replace(player.0.clone());
             state.playback.install_native(player.0.clone());
+            // For an authenticated committed rendition, the exact prepared
+            // offer has passed decoder preflight and now owns the published
+            // native player. Publish its source binding in this same
+            // transaction so a concurrent Ready never votes for the right
+            // media with the wrong (old/missing) switch ID. Sending the
+            // host's separate commit acknowledgement still happens only
+            // through the existing scoped post-publication path.
+            if let Some(offer) = rendition {
+                Self::record_applied_switch_locked(&mut state, &manifest.media_id, &offer.switch_id);
+            }
             state.transfer_task = transfer_task.0.take();
             phase.published.store(true, Ordering::Release);
             phase.activation.notify_one();
@@ -12449,9 +11701,12 @@ impl AppRuntime {
         if preload && manifest.chunk_count > 1 {
             demand.request(1, ChunkPriority::ImmediateFuture);
         }
-        self.spawn_transfer_stall_watcher();
+        let _events=self.inner.room_event_guard();
+        if !claim.owns(&self.lock()) { return Err(Self::stale_transfer_session_error()); }
+        self.spawn_transfer_stall_watcher(&cache_arc,demand);
         self.spawn_player_event_loop();
         self.spawn_player_render_loop();
+        self.spawn_player_failure_watcher();
         let state = self.lock();
         if !claim.owns(&state) {
             return Err(Self::stale_transfer_session_error());
@@ -12469,6 +11724,14 @@ impl AppRuntime {
         self.lock().client.clone()
     }
 
+    /// Protocol fixture evidence: compare the actual source key bound to
+    /// host/guest readiness, without registering a new IPC or release path.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn ready_source_key_for_test(&self) -> Option<String> {
+        Self::ballot_source(&self.lock())
+    }
+
     /// Test-only identity of the live player handle, so a reconnect can prove
     /// it reconciled in place instead of replacing/reloading the player.
     #[doc(hidden)]
@@ -12477,6 +11740,56 @@ impl AppRuntime {
             .player
             .as_ref()
             .map(|player| Arc::as_ptr(player) as *const () as usize)
+    }
+
+    /// Deterministic protocol-test player injection. The M2 transport suite
+    /// intentionally uses non-media fixture bytes and does not render. Its
+    /// positive readiness/seek checks must have an explicit decoder double
+    /// rather than race a synthetic report against the real poller.
+    /// Never callable from IPC; compiled out of signed/release builds.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn install_buffered_protocol_fixture_for_test(
+        &self,
+        player: Arc<Mutex<dyn LocalPlayer + Send + Sync>>,
+    ) -> Result<(), String> {
+        let observed = PlayerSnapshot::from_player(
+            &*player.lock().unwrap_or_else(|p| p.into_inner()),
+        );
+        let retired = {
+            let mut state = self.lock();
+            if !crate::network::tailscale::dev_loopback_enabled()
+                || Self::is_host_role(&state)
+                || state.native_surface_handle.is_some()
+                || state.guest_cache.is_none()
+                || state.media.is_none()
+                || state.player.is_none()
+                || state.direct_video.is_some()
+                || observed.error_message.is_some()
+                || observed.buffered_ahead_ms.is_none()
+            {
+                return Err("A prepared headless loopback-only guest fixture is required".into());
+            }
+            for task in [
+                state.player_event_task.take(),
+                state.player_render_task.take(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                task.abort();
+            }
+            let retired = state.player.replace(player.clone());
+            state.playback.install_native(player);
+            state.player_snapshot = observed;
+            retired
+        };
+        if let Some(retired) = retired {
+            retired.lock().unwrap_or_else(|p| p.into_inner()).close();
+        }
+        self.spawn_player_event_loop();
+        self.spawn_player_failure_watcher();
+        Ok(())
     }
 
     /// Test-only hook to drive the missed-heartbeat disconnect path (the
@@ -12847,12 +12160,12 @@ fn apply_movie_ducking(state: &mut AppRuntimeState) {
     };
 
     let target = crate::call::ducking::effective_movie_volume(state.movie_base_volume, active);
-    if let Some(player) = state.player.as_ref() {
-        if let Ok(mut player) = player.lock() {
-            // A volume write that fails (player torn down mid-film) must not
-            // fail the call state change that asked for it.
-            let _ = player.set_volume(target);
-        }
+    // One coalesced target, consumed by the already-owned decoder poll.
+    // A busy decoder must never hold up microphone, call signaling or chat.
+    if supported && (state.player_snapshot.volume != target || state.pending_movie_volume.is_some()) {
+        state.pending_movie_volume = Some(target);
+    } else if !supported {
+        state.pending_movie_volume = None;
     }
     state.player_snapshot.volume = target;
 }
@@ -12998,51 +12311,7 @@ fn snapshot_from_state(state: &AppRuntimeState) -> AppSnapshot {
         build_sha: option_env!("MOVIE_PARTY_GIT_SHA")
             .unwrap_or("unknown")
             .to_string(),
-        playback: {
-            let view = state
-                .playback
-                .view(
-                    state.player_snapshot.playback_rate,
-                    state.player_snapshot.position_ms,
-                    state.player_snapshot.duration_ms,
-                )
-                .unwrap_or_else(|| {
-                    use playback::contract::PlaybackLifecycle;
-                    let lifecycle = match state.room_state {
-                        RoomState::Created | RoomState::WaitingForGuest | RoomState::Lobby => {
-                            PlaybackLifecycle::Idle
-                        }
-                        RoomState::Preparing | RoomState::ReadyCheck => {
-                            PlaybackLifecycle::Preparing
-                        }
-                        RoomState::Reconnecting => PlaybackLifecycle::Disconnected,
-                        RoomState::Ended => PlaybackLifecycle::Ended,
-                        RoomState::Error => PlaybackLifecycle::Failed,
-                        _ => PlaybackLifecycle::Loading,
-                    };
-                    playback::PlaybackView::unattached(
-                        playback::adapter_for_runtime(
-                            &state.provider.mode,
-                            state.provider.provider_id.as_deref(),
-                        ),
-                        lifecycle,
-                        state
-                            .media
-                            .as_ref()
-                            .map(|manifest| playback::MediaId::new(manifest.media_id.clone())),
-                        state.error.clone(),
-                    )
-                });
-            match state.generic_media.capability_set() {
-                Some(capabilities)
-                    if state.provider.mode == "GENERIC_LINK"
-                        && state.playback.has_active_adapter() =>
-                {
-                    view.with_observed_capabilities(capabilities)
-                }
-                _ => view,
-            }
-        },
+        playback: media_owner::playback_view(state),
         pending_guest_schedule: state.pending_guest_schedule.clone(),
         retention_prompt: state
             .retention_prompt
@@ -13842,7 +13111,11 @@ mod tests {
     #[tokio::test]
     async fn heartbeat_worker_is_replaced_not_duplicated() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        let runtime = AppRuntime::new();
+        let _loopback = super::m39_review::Loopback::start();
+        let host = AppRuntime::new_without_emitter();
+        let runtime = AppRuntime::new_without_emitter();
+        let invite = host.create_local_party(None,false).await.unwrap().room.invite_code.unwrap();
+        runtime.join_party(invite).await.unwrap();
         let old_aborted = Arc::new(AtomicBool::new(false));
         let old_started = Arc::new(AtomicBool::new(false));
         let old = tokio::spawn({
@@ -13864,7 +13137,7 @@ mod tests {
         });
         {
             let mut state = runtime.lock();
-            state.heartbeat_task = Some(old);
+            if let Some(previous)=state.heartbeat_task.replace(old) { previous.abort(); }
         }
         // Ensure the old worker actually started before it is replaced;
         // aborting a never-polled task never runs its body or Drop.
@@ -13876,7 +13149,8 @@ mod tests {
         }
         assert!(old_started.load(Ordering::SeqCst), "old worker must start");
         // Second spawn replaces (aborts) the first.
-        runtime.spawn_guest_heartbeat();
+        let owner=super::guest_media_tx::RoomSource::capture(&runtime.lock());
+        runtime.start_guest_workers(&owner);
         let mut aborted = false;
         for _ in 0..50 {
             if old_aborted.load(Ordering::SeqCst) {
@@ -13894,6 +13168,7 @@ mod tests {
             "new heartbeat worker must be present"
         );
         runtime.leave_party();
+        host.leave_party();
     }
 
     #[test]
@@ -14016,7 +13291,11 @@ mod tests {
     #[tokio::test]
     async fn buffer_status_worker_is_replaced_not_duplicated() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        let runtime = AppRuntime::new();
+        let _loopback = super::m39_review::Loopback::start();
+        let host = AppRuntime::new_without_emitter();
+        let runtime = AppRuntime::new_without_emitter();
+        let invite = host.create_local_party(None,false).await.unwrap().room.invite_code.unwrap();
+        runtime.join_party(invite).await.unwrap();
         let old_aborted = Arc::new(AtomicBool::new(false));
         let old_started = Arc::new(AtomicBool::new(false));
         let old = tokio::spawn({
@@ -14038,7 +13317,7 @@ mod tests {
         });
         {
             let mut state = runtime.lock();
-            state.buffer_status_task = Some(old);
+            if let Some(previous)=state.buffer_status_task.replace(old) { previous.abort(); }
         }
         for _ in 0..50 {
             if old_started.load(Ordering::SeqCst) {
@@ -14048,7 +13327,8 @@ mod tests {
         }
         assert!(old_started.load(Ordering::SeqCst), "old worker must start");
 
-        runtime.spawn_buffer_status_worker();
+        let owner=super::guest_media_tx::RoomSource::capture(&runtime.lock());
+        runtime.start_guest_workers(&owner);
 
         let mut aborted = false;
         for _ in 0..50 {
@@ -14067,6 +13347,7 @@ mod tests {
             "new buffer-status worker must be present"
         );
         runtime.leave_party();
+        host.leave_party();
         assert!(
             runtime.lock().buffer_status_task.is_none(),
             "Leave Party must cancel the buffer-status worker"
@@ -15578,7 +14859,7 @@ mod tests {
         );
         assert_eq!(
             snapshot.error.as_deref(),
-            Some("MP-MEDIA-001 media is not ready for playback")
+            Some("Media is not ready for playback. Wait for it to open, then try Ready again.")
         );
     }
 
@@ -15601,7 +14882,7 @@ mod tests {
         );
         assert_eq!(
             snapshot.error.as_deref(),
-            Some("MP-MEDIA-001 media is not ready for playback")
+            Some("Media is not ready for playback. Wait for it to open, then try Ready again.")
         );
     }
 
@@ -16652,13 +15933,23 @@ mod tests {
     /// ended is exactly the case where the missing guard would let the play
     /// protocol run. If readiness were left unset, the readiness gate would
     /// refuse the play and the test would pass without proving anything.
-    fn ended_host_runtime() -> AppRuntime {
+    fn ready_aud16_runtime(ended: bool) -> AppRuntime {
         use crate::sync::consensus::ParticipantReadiness;
+        use crate::media::{manifest::build_manifest,player::LocalPlayer};
 
         let runtime = AppRuntime::new();
         {
             let mut state = runtime.lock();
             state.local_participant.role = "Host".to_string();
+            let path=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/movie_party_test_320x240.mp4");
+            state.media=Some(build_manifest(&path).unwrap());
+            state.local_media_path=Some(path.to_string_lossy().into_owned());
+            let mut player=crate::media::player::LibMpvPlayer::with_availability(true);
+            player.open(&path).unwrap();
+            state.player_snapshot=PlayerSnapshot::from_player(&player);
+            let player:Arc<std::sync::Mutex<dyn LocalPlayer+Send+Sync>>=Arc::new(std::sync::Mutex::new(player));
+            state.player=Some(player.clone());
+            state.playback.install_native(player);
             let coord_room_state = {
                 let mut coord = state
                     .sync_coordinator
@@ -16666,7 +15957,8 @@ mod tests {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 coord.host_ready(ParticipantReadiness::ready(5_000));
                 coord.guest_ready(ParticipantReadiness::ready(5_000));
-                coord.ended();
+                coord.update_readiness_consensus(5_000);
+                if ended { coord.ended(); }
                 coord.room_state
             };
             state.room_state = coord_room_state;
@@ -16674,6 +15966,8 @@ mod tests {
         }
         runtime
     }
+
+    fn ended_host_runtime() -> AppRuntime { ready_aud16_runtime(true) }
 
     /// AUD-16 regression — a play request must not restart an ended room.
     ///
@@ -16735,25 +16029,7 @@ mod tests {
     /// an operation.
     #[test]
     fn negative_control_host_play_still_starts_a_room_that_has_not_ended() {
-        use crate::sync::consensus::ParticipantReadiness;
-
-        let runtime = AppRuntime::new();
-        {
-            let mut state = runtime.lock();
-            state.local_participant.role = "Host".to_string();
-            let coord_room_state = {
-                let mut coord = state
-                    .sync_coordinator
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                coord.host_ready(ParticipantReadiness::ready(5_000));
-                coord.guest_ready(ParticipantReadiness::ready(5_000));
-                coord.update_readiness_consensus(5_000);
-                coord.room_state
-            };
-            state.room_state = coord_room_state;
-            sync_room_snapshot(&mut state);
-        }
+        let runtime=ready_aud16_runtime(false);
         assert_ne!(
             runtime.lock().room_state,
             RoomState::Ended,
@@ -17234,6 +16510,7 @@ mod tests {
                     source_kind: "local".to_string(),
                     duration_ms: None,
                     fingerprint: None,
+                    canonical_media: None,
                 },
                 from_episode_id: Some("e1".to_string()),
                 announced_at_ms: 1,
@@ -21128,6 +20405,42 @@ mod m13_group_runtime {
         .expect("playlist")
     }
 
+    #[test]
+    fn m39_native_eof_can_stage_next_episode_but_paused_unready_room_cannot() {
+        use crate::social::episodes::EpisodeTransition;
+        for ended in [false, true] {
+            let playlist = two_episode_playlist();
+            let (runtime, playlist_id, first) = host_with_playlist(playlist);
+            {
+                let mut state = runtime.lock();
+                state.current_episode = Some(social::EpisodeCursor {
+                    playlist_id: playlist_id.clone(),
+                    episode_id: first.clone(),
+                    ordinal: 1,
+                });
+                state.room_state = if ended { RoomState::Ended } else { RoomState::Paused };
+                state.player_snapshot.state = if ended { "COMPLETED" } else { "PAUSED" }.into();
+                state.local_readiness = ParticipantReadiness::not_ready("no old headroom");
+                state.local_participant.media_ready = false;
+                state.peers.upsert(ParticipantSnapshot {
+                    id: "fixture-seat".into(), display_name: "Fixture guest".into(),
+                    role: "GUEST".into(), connected: true, media_ready: false,
+                    camera_enabled: false, microphone_enabled: false, buffer_ahead_ms: 0,
+                });
+            }
+            let transition = runtime.advance_episode(&playlist_id, Some(&first)).unwrap();
+            assert_eq!(matches!(transition, EpisodeTransition::Advance { ordinal: 2, .. }), ended);
+            let state = runtime.lock();
+            if ended {
+                assert_eq!(state.current_episode.as_ref().unwrap().ordinal, 2);
+                assert!(state.media.is_none() && !state.local_participant.media_ready);
+                assert!(!state.peers.get("fixture-seat").unwrap().media_ready);
+            } else {
+                assert_eq!(state.current_episode.as_ref().unwrap().ordinal, 1);
+            }
+        }
+    }
+
     /// M19A: choosing an episode is not watching it. The watched flag moves
     /// only when the room is actually playing the announced transition.
     #[test]
@@ -21245,6 +20558,7 @@ mod m13_group_runtime {
             duration_ms: Some(1_000),
             // The host announces a file this device does not hold.
             fingerprint: Some("ab12cd34ef56ab12".into()),
+            canonical_media: None,
         };
         let envelope = guest_envelope(
             "host-device",
@@ -21299,6 +20613,7 @@ mod m13_group_runtime {
             source_kind: "localFile".into(),
             duration_ms: Some(1_000),
             fingerprint: Some("ab12cd34ef56ab12".into()),
+            canonical_media: None,
         };
         let envelope = guest_envelope(
             "host-device",

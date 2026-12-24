@@ -87,3 +87,26 @@ fn m34a_call_snapshot_keeps_recent_room_signals_in_order() {
         .windows(2)
         .all(|pair| pair[0].created_host_time_us + 1 == pair[1].created_host_time_us));
 }
+
+/// Same-process comparison against the exact expensive operation that the
+/// old advanced_context executed on every read. No wall-clock correctness
+/// gate or fabricated provider/account measurements.
+#[test]
+#[ignore = "comparative local runtime timing, not a CI duration assertion"]
+fn m39_advanced_context_profile() {
+    let runtime=make_probe(480);
+    const N: usize=2000;
+    let mut clone_cost=Vec::new();
+    let mut context_cost=Vec::new();
+    for _ in 0..5 {
+        let start=Instant::now();
+        for _ in 0..N {std::hint::black_box(runtime.snapshot());}
+        clone_cost.push(start.elapsed().as_micros());
+        let start=Instant::now();
+        for _ in 0..N {std::hint::black_box(runtime.advanced_context());}
+        context_cost.push(start.elapsed().as_micros());
+    }
+    clone_cost.sort_unstable(); context_cost.sort_unstable();
+    println!("M39 full-snapshot component of old context vs new coherent context, median µs/{N}: {} vs {}",clone_cost[2],context_cost[2]);
+    assert_eq!(runtime.snapshot().call_signals.len(),CALL_SIGNAL_UI_LIMIT);
+}

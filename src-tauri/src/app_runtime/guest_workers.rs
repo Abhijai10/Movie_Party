@@ -1,0 +1,228 @@
+//! Exactly one set of guest workers per authenticated room transport.
+//! Their owner is captured at installation, not on the next timer tick.
+//! Old replies, including failures, cannot be delivered into a new room or
+//! into a new authenticated connection for the same invitation.
+use super::guest_media_tx::RoomSource;
+use super::*;
+
+impl AppRuntime {
+    pub(super) fn start_guest_workers(&self, expected: &RoomSource) {
+        let mut state = self.lock();
+        if !expected.owns(&state) || Self::is_host_role(&state) {
+            return;
+        }
+        let Some(client) = expected.client.clone() else {
+            return;
+        };
+        let owner = expected.clone();
+        let runtime = self.clone();
+        let listener_client = client.clone();
+        let listener = tokio::spawn(async move {
+            loop {
+                if !owner.owns(&runtime.lock()) {
+                    break;
+                }
+                match listener_client.listen_for_server_event().await {
+                    Ok(envelope) => Self::apply_peer_event_owned(
+                        &runtime.inner,
+                        &envelope,
+                        envelope.event.clone(),
+                        Some(owner.generation()),
+                        Some(&owner),
+                    ),
+                    Err(_) => {
+                        runtime.guest_transport_failed(&owner);
+                        break;
+                    }
+                }
+            }
+        });
+        let runtime = self.clone();
+        let owner = expected.clone();
+        let clock_client = client.clone();
+        let calibration = tokio::spawn(async move {
+            loop {
+                if !owner.owns(&runtime.lock()) {
+                    break;
+                }
+                let mut samples = Vec::with_capacity(20);
+                for probe_id in 0..20u64 {
+                    if !owner.owns(&runtime.lock()) {
+                        return;
+                    }
+                    match tokio::time::timeout(
+                        Duration::from_secs(2),
+                        clock_client.clock_probe(probe_id, monotonic_us()),
+                    )
+                    .await
+                    {
+                        Ok(Ok(sample)) => samples.push(sample),
+                        _ => break,
+                    }
+                }
+                if samples.len() >= 4 {
+                    if let Some(estimate) = clock::estimate_offset(&samples) {
+                        let rtt =
+                            clock::p95_rtt_us(&samples).unwrap_or(estimate.rtt_us.max(0) as u64);
+                        let snapshot = {
+                            let mut state = runtime.lock();
+                            if !owner.owns(&state) {
+                                return;
+                            }
+                            state.clock_offset_to_host_us = estimate.offset_to_host_us;
+                            state.clock_calibrated = true;
+                            state.network.rtt_ms = Some((estimate.rtt_us.max(0) as u32) / 1_000);
+                            snapshot_from_state(&state)
+                        };
+                        runtime.inner.emit(snapshot);
+                        // One bounded request in this task, not an independent
+                        // unowned send. It can only use the captured transport.
+                        let quality = format!("{:?}", estimate.quality);
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            clock_client.send_clock_result(
+                                estimate.offset_to_host_us,
+                                rtt,
+                                samples.len() as u64,
+                                &quality,
+                            ),
+                        )
+                        .await;
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+        let runtime = self.clone();
+        let owner = expected.clone();
+        let heartbeat_client = client.clone();
+        let heartbeat = tokio::spawn(async move {
+            let mut failures = 0_u8;
+            let mut cadence = tokio::time::interval_at(
+                tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
+                HEARTBEAT_INTERVAL,
+            );
+            cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                cadence.tick().await;
+                if !owner.owns(&runtime.lock()) {
+                    break;
+                }
+                match tokio::time::timeout(HEARTBEAT_INTERVAL, heartbeat_client.heartbeat()).await {
+                    Ok(Ok(())) => failures = 0,
+                    _ => {
+                        failures = failures.saturating_add(1);
+                        if heartbeat_declares_liveness_failure(failures) {
+                            runtime.guest_transport_failed(&owner);
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let runtime = self.clone();
+        let owner = expected.clone();
+        let buffer = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(BUFFER_STATUS_INTERVAL).await;
+                let (player, cache, manifest) = {
+                    let state = runtime.lock();
+                    if !owner.owns(&state) {
+                        break;
+                    }
+                    if state.room_state != RoomState::Playing || state.sync.strict_sync_paused {
+                        continue;
+                    }
+                    (
+                        media_owner::NativePlayerOwner::capture(&state),
+                        state.guest_cache.clone(),
+                        state.media.clone(),
+                    )
+                };
+                // Never wait for the decoder while holding the room lock.
+                // If busy, the next tick can obtain the fresh sample.
+                let Some(snap) = player
+                    .player
+                    .as_ref()
+                    .and_then(|p| p.try_lock().ok())
+                    .map(|p| p.snapshot())
+                else {
+                    continue;
+                };
+                let headroom = media_owner::observed_buffer_ahead_ms(&snap, cache, manifest).await;
+                let stalled = matches!(snap.state, PlayerState::Buffering);
+                {
+                    let mut state = runtime.lock();
+                    if !owner.owns(&state) {
+                        break;
+                    }
+                    if !player.owns(&state)
+                        || state.room_state != RoomState::Playing
+                        || state.sync.strict_sync_paused
+                    {
+                        continue;
+                    }
+                    state.buffer.percent = Self::transfer_percent(&state);
+                    state.buffer.guest_buffer_ahead_ms = headroom;
+                    state.buffer.buffering_participant =
+                        stalled.then(|| state.local_participant.display_name.clone());
+                    evaluate_camera_ladder_locked(&mut state);
+                }
+                // Serial rather than spawning a potentially unlimited backlog
+                // of status RPCs. No following tick starts until this resolves.
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    client.send_buffer_status(snap.position_ms, headroom, stalled),
+                )
+                .await;
+            }
+        });
+        let state = &mut *state;
+        for (slot, task) in [
+            (&mut state.peer_event_task, listener),
+            (&mut state.calibration_task, calibration),
+            (&mut state.heartbeat_task, heartbeat),
+            (&mut state.buffer_status_task, buffer),
+        ] {
+            if let Some(old) = slot.replace(task) {
+                old.abort();
+            }
+        }
+    }
+
+    fn guest_transport_failed(&self, owner: &RoomSource) {
+        let _events = self.inner.room_event_guard();
+        if !owner.owns(&self.lock()) {
+            return;
+        }
+        let _ = Self::apply_disconnect(&self.inner);
+        self.spawn_reconnect_worker();
+    }
+}
+
+/// Silence from an idle demand cache is normal. Only an incomplete source
+/// with actual outstanding demand and a playback shortage can be stalled.
+#[derive(Default)]
+pub(super) struct DemandStallClock(Option<(u64, Instant)>);
+impl DemandStallClock {
+    pub(super) fn sample(&mut self, active: bool, bytes: u64, now: Instant) -> bool {
+        if !active {
+            self.0 = None;
+            return false;
+        }
+        match self.0 {
+            Some((last, since))
+                if last == bytes
+                    && now.saturating_duration_since(since) >= Duration::from_secs(30) =>
+            {
+                self.0 = Some((bytes, now));
+                true
+            }
+            Some((last, _)) if last == bytes => false,
+            _ => {
+                self.0 = Some((bytes, now));
+                false
+            }
+        }
+    }
+}

@@ -6,6 +6,65 @@
 mod common;
 
 use movie_party_lib::app_runtime::AppRuntime;
+use movie_party_lib::media::player::{LocalPlayer, PlayerError, PlayerSnapshot, PlayerState};
+use std::sync::{Arc, Mutex};
+
+// This suite verifies authenticated transport/room protocol, not decode of
+// the deliberately non-media dummy byte source. Use explicit stable decoder
+// evidence for positive buffer/seek controls; real decoder acceptance is
+// independently covered by real_* and two_person_acceptance targets.
+struct BufferedProtocolPlayer(PlayerSnapshot);
+impl BufferedProtocolPlayer {
+    fn new() -> Self {
+        Self(PlayerSnapshot {
+            state: PlayerState::Ready,
+            duration_ms: Some(180_000),
+            buffered_ahead_ms: Some(8_000),
+            ..PlayerSnapshot::default()
+        })
+    }
+}
+impl LocalPlayer for BufferedProtocolPlayer {
+    fn open(&mut self, _: &std::path::Path) -> Result<(), PlayerError> {
+        *self = Self::new();
+        Ok(())
+    }
+    fn play(&mut self) -> Result<(), PlayerError> {
+        self.0.state = PlayerState::Playing;
+        Ok(())
+    }
+    fn pause(&mut self) -> Result<(), PlayerError> {
+        self.0.state = PlayerState::Paused;
+        Ok(())
+    }
+    fn seek(&mut self, position_ms: u64) -> Result<(), PlayerError> {
+        self.0.position_ms = position_ms;
+        Ok(())
+    }
+    fn set_volume(&mut self, volume: f32) -> Result<(), PlayerError> {
+        self.0.volume = volume;
+        Ok(())
+    }
+    fn set_playback_rate(&mut self, rate: f32) -> Result<(), PlayerError> {
+        self.0.playback_rate = rate;
+        Ok(())
+    }
+    fn snapshot(&self) -> PlayerSnapshot {
+        self.0.clone()
+    }
+    fn duration(&self) -> Option<u64> {
+        self.0.duration_ms
+    }
+    fn buffered_ahead_ms(&self) -> Option<u64> {
+        self.0.buffered_ahead_ms
+    }
+    fn error_message(&self) -> Option<String> {
+        self.0.error_message.clone()
+    }
+    fn close(&mut self) {
+        self.0 = PlayerSnapshot::default();
+    }
+}
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 
@@ -47,7 +106,7 @@ async fn poll_host(
             return snap;
         }
         if std::time::Instant::now() - start > deadline {
-            panic!("host predicate not satisfied within {:?}", deadline);
+            panic!("host predicate not satisfied within {:?}; room={}, position={}, vote={}, strict_pause={}, buffer={:?}, error={:?}, player={} at {}, pending={:?}", deadline, snap.room.state, snap.sync.position_ms, snap.ready_vote, snap.sync.strict_sync_paused, snap.buffer, snap.error, snap.player.state, snap.player.position_ms, snap.sync.pending_operation.as_ref().map(|p|&p.kind));
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
@@ -68,7 +127,7 @@ async fn poll_guest(
             return snap;
         }
         if std::time::Instant::now() - start > deadline {
-            panic!("guest predicate not satisfied within {:?}", deadline);
+            panic!("guest predicate not satisfied within {:?}; room={}, position={}, vote={}, strict_pause={}, buffer={:?}, error={:?}, player={} at {}, pending={:?}", deadline, snap.room.state, snap.sync.position_ms, snap.ready_vote, snap.sync.strict_sync_paused, snap.buffer, snap.error, snap.player.state, snap.player.position_ms, snap.sync.pending_operation.as_ref().map(|p|&p.kind));
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
@@ -128,6 +187,11 @@ async fn ready_both(host: &AppRuntime, guest: &AppRuntime) {
             .any(|p| p.role == "GUEST" && p.media_ready)
     })
     .await;
+    guest
+        .install_buffered_protocol_fixture_for_test(Arc::new(Mutex::new(
+            BufferedProtocolPlayer::new(),
+        )))
+        .expect("prepared loopback fixture gets a deterministic headless decoder");
     guest.report_buffer_status(0, 8_000, false);
     guest.set_ready();
     host.set_ready();
@@ -159,14 +223,10 @@ async fn test_a_ready_reaches_host() {
     })
     .await;
 
-    // Guest marks ready
-    guest.set_ready();
-    let _ = host.set_ready();
-    // READY_CHECK consensus lands once the guest's ReadyState round-trips
-    let _ = poll_host(&host, std::time::Duration::from_secs(30), |s| {
-        s.room.state == "READYCHECK"
-    })
-    .await;
+    // Readiness is evidence-bound: use the same actual media/buffer
+    // prerequisite as the other strict-sync integration cases. A fixed
+    // invite-settle delay alone cannot establish that the guest has prepared.
+    ready_both(&host, &guest).await;
 
     // Readiness consensus must NOT auto-commit playback: both sides stay at
     // READYCHECK until the host runs the distributed play protocol.
@@ -619,10 +679,24 @@ async fn test_j_invalid_inputs_rejected() {
     assert!(result.is_err(), "empty chat must be rejected");
 
     // Reaction rate limiter: rapid-fire same reaction many times
-    let reaction = "👍";
+    assert!(guest.send_reaction_confirmed("👍".into()).await.is_err());
+    let reaction = movie_party_lib::chat::allowed_reactions()[0];
+    let mut accepted = 0;
     for _i in 0..20 {
-        let _ = guest.send_reaction(reaction.to_string());
+        // Desktop IPC is receipt-backed and async. The synchronous wrapper
+        // belongs to dedicated phone HTTP threads, not a Tokio test worker.
+        if guest
+            .send_reaction_confirmed(reaction.to_string())
+            .await
+            .is_ok()
+        {
+            accepted += 1;
+        }
     }
+    assert!(
+        accepted > 0 && accepted < 20,
+        "admit a real reaction and reject excess: {accepted}"
+    );
     let snap = guest.snapshot();
     let count = snap
         .reactions

@@ -127,6 +127,49 @@ mod macos {
         }
     }
 
+    /// This is a real decoder/rendition test, not the headless protocol
+    /// double. Wait for the currently published decoder's genuine eligible
+    /// headroom, and the authenticated Ready receipt, before clicking Play.
+    async fn ready_real_guest(host: &AppRuntime, guest: &AppRuntime, phase: &str) {
+        let media_id = host.snapshot().media.expect("host current media").media_id;
+        wait_until(guest, phase, |s| {
+            let headroom = s.player.buffered_ahead_ms
+                .unwrap_or(s.buffer.guest_buffer_ahead_ms);
+            let complete = s.transfer.as_ref().is_some_and(|t| {
+                t.media_id == media_id && t.bytes_total > 0 && t.bytes_available == t.bytes_total
+            });
+            let complete_tail = complete && s.player.duration_ms.is_some_and(|d| {
+                let remaining = d.saturating_sub(s.player.position_ms);
+                remaining > 0 && headroom > 0 && headroom.saturating_add(100) >= remaining
+            });
+            s.media.as_ref().is_some_and(|m| m.media_id == media_id)
+                && s.player.presentation.mode == movie_party_lib::media::player::presentation::PlayerPresentationMode::EmbeddedNative
+                && matches!(s.player.state.as_str(), "READY" | "PAUSED" | "PLAYING")
+                && s.player.error_message.is_none()
+                && (headroom >= 5_000 || complete_tail)
+        }).await;
+        let expected_source = host.ready_source_key_for_test();
+        let observed_source = guest.ready_source_key_for_test();
+        assert!(
+            expected_source.is_some(),
+            "{phase}: the host published an exact source key"
+        );
+        assert_eq!(observed_source, expected_source, "{phase}: host and guest must publish the same exact media + switch source key before Ready");
+        guest.set_ready();
+        wait_until(
+            guest,
+            &format!("{phase}: guest's current Ready receipt"),
+            |s| s.ready_vote == "accepted",
+        )
+        .await;
+        wait_until(host, "host received current genuine guest vote", |s| {
+            s.participants
+                .iter()
+                .any(|p| p.role == "GUEST" && p.connected && p.media_ready)
+        })
+        .await;
+    }
+
     async fn wait_for_position(runtime: &AppRuntime, from_ms: u64, who: &str) {
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
@@ -253,9 +296,7 @@ target/tmp/m28a-verify/media/source_640x480_12s.mp4 \
         .await;
 
         wait_until(&guest, "guest fetched media", |s| s.media.is_some()).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        guest.report_buffer_status(0, 8_000, false);
-        guest.set_ready();
+        ready_real_guest(&host, &guest, "original actual guest headroom").await;
         host.set_ready();
         wait_until(&host, "readiness consensus", |s| {
             s.room.state == "READYCHECK"
@@ -395,8 +436,7 @@ target/tmp/m28a-verify/media/source_640x480_12s.mp4 \
             s.player.state == "PAUSED"
         })
         .await;
-        guest.report_buffer_status(0, 8_000, false);
-        guest.set_ready();
+        ready_real_guest(&host, &guest, "rendition actual guest headroom").await;
         host.set_ready();
         host.host_play();
         wait_until(&host, "host resumed", |s| s.room.state == "PLAYING").await;
@@ -479,14 +519,7 @@ target/tmp/m28a-verify/media/source_640x480_12s.mp4 \
             host_reconnected.room.state, "PLAYING",
             "host must wait for fresh consensus after reconnect"
         );
-        guest.report_buffer_status(0, 8_000, false);
-        guest.set_ready();
-        wait_until(&host, "host received guest ready after reconnect", |s| {
-            s.participants
-                .iter()
-                .any(|p| p.role == "GUEST" && p.connected && p.media_ready)
-        })
-        .await;
+        ready_real_guest(&host, &guest, "reconnected actual guest headroom").await;
         host.set_ready();
         host.host_play();
         wait_until(&host, "host played after reconnect", |s| {

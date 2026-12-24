@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     sync_room_snapshot, wall_now_ms, AppRuntime, AppRuntimeState, AppSnapshot, QuicServerEvent,
+    READY_MINIMUM_BUFFER_MS,
 };
 use crate::media::manifest::MediaManifest;
 use crate::social::{
@@ -51,7 +52,7 @@ pub(crate) struct EpisodeTransitionOwner {
 }
 
 impl EpisodeTransitionOwner {
-    fn current(state: &AppRuntimeState) -> Option<Self> {
+    pub(super) fn current(state: &AppRuntimeState) -> Option<Self> {
         Some(Self {
             room_generation: state.session_generation,
             transition_id: state.episode_launch.as_ref()?.transition_id.clone(),
@@ -503,7 +504,19 @@ impl AppRuntime {
                 .iter()
                 .filter(|participant| participant.connected)
                 .all(|participant| participant.media_ready);
-            (active, local_ready && peers_ready)
+            // The finished episode has deliberately consumed its buffer;
+            // it cannot prove readiness for a different file. A genuine
+            // native EOF on this exact current episode authorizes staging
+            // the next source, not playback of it. Retirement clears every
+            // old vote; host_begin_transition_playback still requires fresh
+            // actual readiness on the new identity.
+            let stage_after_eof = state.room_state == RoomState::Ended
+                && state.player_snapshot.state == "COMPLETED"
+                && state.current_episode.as_ref().is_some_and(|cursor| {
+                    cursor.playlist_id == playlist_id
+                        && current_episode_id == Some(cursor.episode_id.as_str())
+                });
+            (active, stage_after_eof || (local_ready && peers_ready))
         };
 
         // M19A: the playlist is the host's authority. A guest that asks for an
@@ -558,23 +571,9 @@ impl AppRuntime {
             if !self.end_session_for_episode_transition(&owner) {
                 return Err(EPISODE_OVERTAKEN.into());
             }
-            {
-                let mut state = self.lock();
-                if !owner.owns(&state) {
-                    return Err(EPISODE_OVERTAKEN.into());
-                }
-                Self::send_host_event(
-                    &mut state,
-                    QuicServerEvent::EpisodeAdvance {
-                        playlist_id: playlist_id.to_string(),
-                        episode_id: episode_id.clone(),
-                        ordinal: *ordinal,
-                        from_episode_id: from_episode_id.clone(),
-                        source: Some(identity),
-                        transition_id: Some(transition_id),
-                    },
-                );
-            }
+            // Host loading may hash/open asynchronously. Publish the
+            // announcement only when its exact manifest is served (below),
+            // not while the previous file still answers unqualified requests.
             // Nothing is marked watched here: an episode that was only chosen
             // is not an episode that was played. `mark_episode_played` does
             // that once the room is actually playing it.
@@ -636,9 +635,9 @@ impl AppRuntime {
         state.episode_launch = Some(crate::social::episodes::EpisodeLaunch {
             transition_id,
             playlist_id: playlist_id.to_string(),
-            identity: local
-                .as_ref()
-                .map(|episode| episode.source_identity())
+            identity: source
+                .cloned()
+                .or_else(|| local.as_ref().map(|episode| episode.source_identity()))
                 .unwrap_or_else(|| crate::social::episodes::EpisodeSourceIdentity {
                     episode_id: episode_id.to_string(),
                     ordinal,
@@ -646,6 +645,7 @@ impl AppRuntime {
                     source_kind: String::new(),
                     duration_ms: None,
                     fingerprint: None,
+                    canonical_media: None,
                 }),
             from_episode_id: state
                 .current_episode
@@ -661,6 +661,10 @@ impl AppRuntime {
             episode_id: episode_id.to_string(),
             ordinal,
         });
+        // An older staged fetch loses ownership at acceptance, not only when
+        // the newly scheduled async follow happens to run.
+        state.guest_media_epoch = state.guest_media_epoch.wrapping_add(1);
+        state.rendition_prepare_epoch = state.rendition_prepare_epoch.wrapping_add(1);
         (state.current_episode.clone(), verdict)
     }
 
@@ -722,6 +726,34 @@ impl AppRuntime {
         if !owner.owns(&state) {
             return false;
         }
+        // The same authenticated room remains alive. First freeze peers
+        // while the next source is staged, and stop serving the retired
+        // original/rendition immediately. Old requests cannot get a new
+        // movie mislabeled as the previous one.
+        if Self::is_host_role(&state) {
+            if state.room_state == RoomState::Playing {
+                let position_ms = state.sync.position_ms;
+                Self::send_host_event(
+                    &mut state,
+                    QuicServerEvent::BufferLow {
+                        position_ms,
+                        buffer_ahead_ms: 0,
+                    },
+                );
+            }
+            let retired_seq = state
+                .sync_coordinator
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .coordinator_event_seq;
+            state.episode_hold_event_seq = retired_seq;
+            if let Some(handle) = state.served_media.as_ref() {
+                *handle.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            if let Some(handle) = state.served_rendition.as_ref() {
+                *handle.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
         if let Some(task) = state.transfer_task.take() {
             task.abort();
             state.old_transfer_task = Some(task);
@@ -729,7 +761,14 @@ impl AppRuntime {
         if let Some(task) = state.player_event_task.take() {
             task.abort();
         }
-        if let Some(task) = state.player_render_task.take() {
+        for task in [
+            state.player_render_task.take(),
+            state.player_failure_watcher_task.take(),
+            state.transfer_stall_watcher_task.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             task.abort();
         }
         if let Some(range) = state.range_server_handle.take() {
@@ -746,13 +785,38 @@ impl AppRuntime {
         // the new player once it exists.
         state.playback.detach();
         state.media = None;
-        state.local_readiness = crate::sync::consensus::ParticipantReadiness {
-            adapter_confirmed: false,
-            player_ready: false,
-            buffer_ahead_ms: 0,
-            stalled: false,
-        };
+        state.local_media_path = None;
+        state.transfer = None;
+        state.buffer = AppSnapshot::default().buffer;
+        state.player_snapshot = super::PlayerSnapshot::default();
+        state.local_readiness =
+            crate::sync::consensus::ParticipantReadiness::not_ready("next episode");
         state.local_participant.media_ready = false;
+        state.local_participant.buffer_ahead_ms = 0;
+        for peer in state.peers.iter_mut() {
+            peer.media_ready = false;
+            peer.buffer_ahead_ms = 0;
+        }
+        state.ready_phase = "idle";
+        state.ready_source = None;
+        // Keep the transport's Ready sequence monotonic in the same room.
+        state.ballots.clear();
+        state.play_votes = Default::default();
+        state.guest_media_epoch = state.guest_media_epoch.wrapping_add(1);
+        state.rendition_prepare_epoch = state.rendition_prepare_epoch.wrapping_add(1);
+        state.guest_source_recovery_required = false;
+        state.prepared_rendition = None;
+        state.active_rendition_offer = None;
+        state.applied_rendition_switches = None;
+        state.last_rendition_commit = None;
+        state.rendition_commit = None;
+        if let Some(switch) = state.rendition_switch.as_ref() {
+            *switch.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        state.rendition_benefit_guard = Default::default();
+        state.applied_quality_tier = crate::media::quality::QualityTier::Original;
+        state.quality_samples.clear();
+        state.last_quality_sample_at = None;
         // The finished media ended the room (`Ended` is terminal), so the new
         // episode opens a fresh session instead of inheriting the old one's
         // state — otherwise the room would stay Ended with a new announcement
@@ -900,9 +964,24 @@ impl AppRuntime {
                 *handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.clone());
             }
             state.local_media_path = Some(path);
+            let binding = crate::social::episodes::EpisodeMediaBinding::from_manifest(&manifest);
             state.media = Some(manifest);
-            if let Some(launch) = state.episode_launch.as_mut() {
+            let event = state.episode_launch.as_mut().map(|launch| {
                 launch.phase = crate::social::episodes::LaunchPhase::Loading;
+                launch.identity.canonical_media = Some(binding);
+                QuicServerEvent::EpisodeAdvance {
+                    playlist_id: launch.playlist_id.clone(),
+                    episode_id: launch.identity.episode_id.clone(),
+                    ordinal: launch.identity.ordinal,
+                    from_episode_id: launch.from_episode_id.clone(),
+                    source: Some(launch.identity.clone()),
+                    transition_id: Some(launch.transition_id.clone()),
+                }
+            });
+            if let Some(event) = event {
+                // The exact manifest and live player have committed before
+                // announcing the new source. Guest requests are named.
+                Self::send_host_event(&mut state, event);
             }
             sync_room_snapshot(&mut state);
         }
@@ -910,6 +989,7 @@ impl AppRuntime {
         // Retirement cancelled both workers. The new source needs its own
         // render worker even when Cinema retained the same native view.
         self.spawn_player_render_loop();
+        self.spawn_player_failure_watcher();
         Ok(owner)
     }
 
@@ -964,22 +1044,15 @@ impl AppRuntime {
                         // this vote `all_ready` can never be true after a
                         // transition reset the session — the room would wait
                         // for a person to press Start.
-                        let genuinely_ready = Self::local_media_genuinely_ready(&state);
-                        if genuinely_ready {
-                            state.local_readiness =
-                                crate::sync::consensus::ParticipantReadiness::ready(5_000);
-                        }
+                        let observed = Self::readiness_evidence(&state);
+                        state.local_readiness = observed;
                         let mut coordinator = state
                             .sync_coordinator
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if genuinely_ready {
-                            coordinator.host_ready(
-                                crate::sync::consensus::ParticipantReadiness::ready(5_000),
-                            );
-                            coordinator.update_readiness_consensus(5_000);
-                        }
-                        coordinator.all_ready(5_000)
+                        coordinator.host_ready(observed);
+                        coordinator.update_readiness_consensus(READY_MINIMUM_BUFFER_MS);
+                        coordinator.all_ready(READY_MINIMUM_BUFFER_MS)
                     };
                     if ready {
                         self.host_begin_transition_playback_for(&owner);
@@ -1001,14 +1074,48 @@ impl AppRuntime {
     /// aborts the old worker, closes the old player, fetches the manifest the
     /// host now serves and opens it — so an episode change is the same path as
     /// joining, not a second implementation of it.
-    pub async fn follow_host_episode_transition(&self) {
-        let Some(owner) = EpisodeTransitionOwner::current(&self.lock()) else {
-            return;
+    pub(super) async fn follow_host_episode_transition_for(&self, owner: EpisodeTransitionOwner) {
+        let binding = {
+            let state = self.lock();
+            if !owner.owns(&state) {
+                return;
+            }
+            state
+                .episode_launch
+                .as_ref()
+                .and_then(|launch| launch.identity.canonical_media.clone())
         };
         if !self.end_session_for_episode_transition(&owner) {
             return;
         }
-        match self.guest_prepare_media(true, 0).await {
+        let result = async {
+            let binding = binding.ok_or(
+                "The host did not announce an exact episode source. Update both devices before following this transition."
+            )?;
+            if !crate::media::manifest::is_safe_media_id(&binding.media_id) {
+                return Err("The announced episode media identity is invalid.".to_string());
+            }
+            let (claim, client) = {
+                let mut state = self.lock();
+                if !owner.owns(&state) {
+                    return Err(EPISODE_OVERTAKEN.to_string());
+                }
+                let claim = super::guest_media_tx::GuestMediaClaim::begin(&mut state, false);
+                let client = claim.origin.client.clone().ok_or("The host is disconnected.")?;
+                (claim, client)
+            };
+            let manifest = tokio::time::timeout(
+                std::time::Duration::from_secs(12),
+                client.fetch_local_media_manifest_for(Some(&binding.media_id)),
+            ).await
+                .map_err(|_| "The exact episode manifest did not arrive.".to_string())?
+                .map_err(|e| e.to_string())?;
+            if !binding.matches(&manifest) {
+                return Err("The host's served episode does not match its announced manifest.".into());
+            }
+            self.guest_prepare_media_claimed(claim, true, 0, Some(manifest), None).await
+        }.await;
+        match result {
             Ok(_) => {
                 // Readiness comes from the current loaded player, not a
                 // sticky error or a result from a superseded transition.
@@ -1227,10 +1334,15 @@ impl AppRuntime {
     /// Called when a room connection comes up: merge what the peer already has
     /// (offline edits made before connecting) and send ours back.
     pub fn push_local_social_to_host(&self) {
+        let origin = super::guest_media_tx::RoomSource::capture(&self.lock());
         // Bring the mirror up to date first: a device that never opened the
         // Discover screen still shares what it recorded offline.
         if let Ok(db) = self.social_db() {
             let _ = self.rebuild_social(&db);
+        }
+        let _events = self.inner.room_event_guard();
+        if !origin.owns(&self.lock()) {
+            return;
         }
         let snapshot = self.social_snapshot_for_peers();
         let client = { self.lock().client.clone() };
@@ -1303,6 +1415,74 @@ mod a1_lifecycle_closeout {
         state.episode_playlists = vec![playlist];
         state.episode_launch = Some(launch);
         (playlist_id, episode)
+    }
+
+    #[tokio::test]
+    async fn m39_legacy_episode_without_canonical_binding_holds_without_requesting_media() {
+        let dir = Scratch::new();
+        let file = dir.file("legacy-episode.mp4", 21, 1);
+        let runtime = AppRuntime::new_without_emitter();
+        fixture(&runtime, &file);
+        let owner = {
+            let mut state = runtime.lock();
+            state.local_participant.role = "Guest".into();
+            let owner = EpisodeTransitionOwner::current(&state).unwrap();
+            assert!(state
+                .episode_launch
+                .as_ref()
+                .unwrap()
+                .identity
+                .canonical_media
+                .is_none());
+            owner
+        };
+        runtime.follow_host_episode_transition_for(owner).await;
+        let state = runtime.lock();
+        assert!(state.media.is_none() && state.player.is_none());
+        let launch = state.episode_launch.as_ref().unwrap();
+        assert_eq!(launch.phase, crate::social::episodes::LaunchPhase::Refused);
+        assert!(launch
+            .refusal
+            .as_deref()
+            .is_some_and(|e| e.contains("exact episode source")));
+    }
+
+    #[test]
+    fn m39_episode_retirement_withdraws_old_served_source_and_every_ready_projection() {
+        let dir = Scratch::new();
+        let file = dir.file("retired-episode.mp4", 21, 1);
+        let runtime = AppRuntime::new_without_emitter();
+        fixture(&runtime, &file);
+        let served = Arc::new(Mutex::new(Some(file.display().to_string())));
+        let owner = {
+            let mut state = runtime.lock();
+            state.local_participant.role = "Host".into();
+            state.served_media = Some(served.clone());
+            state.ready_phase = "accepted";
+            state.local_participant.media_ready = true;
+            state.local_participant.buffer_ahead_ms = 8_000;
+            state.peers.upsert(super::super::ParticipantSnapshot {
+                id: "old-seat".into(),
+                display_name: "Fixture guest".into(),
+                role: "Guest".into(),
+                connected: true,
+                media_ready: true,
+                buffer_ahead_ms: 8_000,
+                camera_enabled: false,
+                microphone_enabled: false,
+            });
+            super::EpisodeTransitionOwner::current(&state).unwrap()
+        };
+        assert!(runtime.end_session_for_episode_transition(&owner));
+        assert!(served.lock().unwrap().is_none());
+        let state = runtime.lock();
+        assert_eq!(state.ready_phase, "idle");
+        assert!(!state.local_participant.media_ready);
+        let peer = state.peers.get("old-seat").unwrap();
+        assert!(peer.connected && !peer.media_ready && peer.buffer_ahead_ms == 0);
+        assert!(state.ballots.is_empty());
+        assert!(state.media.is_none() && state.transfer.is_none());
+        assert!(owner.owns(&state), "the authenticated room did not change");
     }
 
     #[tokio::test]

@@ -127,6 +127,7 @@ impl AppRuntime {
         Ok(snapshot_from_state(&state))
     }
 
+    #[cfg(test)]
     pub(super) fn receive_provider_descriptor(
         &self,
         descriptor: ProviderRoomDescriptor,
@@ -477,118 +478,104 @@ impl AppRuntime {
     }
 
     pub(super) fn spawn_provider_selection_worker(&self) {
-        if self.lock().provider.mode == MANUAL_WEBSITE {
-            return;
-        }
-
-        let (room_id, negotiated) = {
-            let mut state = self.lock();
-            if let Some(task) = state.provider_selection_task.take() {
-                task.abort();
-            }
-            let Some(credentials) = &state.credentials else {
-                return;
-            };
-            (
-                credentials.room_id.clone(),
-                Self::is_host_role(&state) || state.guest_provider.descriptor.is_some(),
-            )
-        };
-        if !negotiated {
-            return;
-        } // An older Local Perfect host has no extension.
+        let mut state = self.lock();
+        if let Some(task) = state.provider_selection_task.take() { task.abort(); }
+        if state.provider.mode == MANUAL_WEBSITE { return; }
+        let Some(room_id) = state.credentials.as_ref().map(|c|c.room_id.clone()) else { return; };
+        if !Self::is_host_role(&state) && state.guest_provider.descriptor.is_none() { return; }
+        let origin = super::guest_media_tx::RoomSource::capture(&state);
         let runtime = self.clone();
         let task = spawn_on_runtime(async move {
             loop {
-                if runtime
-                    .lock()
-                    .credentials
-                    .as_ref()
-                    .is_none_or(|c| c.room_id != room_id)
-                {
-                    break;
-                }
-                let client = runtime.lock().client.clone();
-                if let Some(client) = client {
-                    let source_current = match tokio::time::timeout(
-                        Duration::from_secs(5),
-                        client.provider_selection(),
-                    )
-                    .await
-                    {
-                        Ok(Ok(descriptor)) => {
-                            let operation = descriptor.playback.clone();
-                            let accepted = runtime.receive_provider_descriptor(descriptor);
-                            if accepted.is_ok() {
-                                if let Some(op) = operation {
-                                    runtime.apply_provider_decision(op);
+                if !origin.owns(&runtime.lock()) { break; }
+                if let Some(client) = origin.client.as_ref() {
+                    let result = tokio::time::timeout(Duration::from_secs(5),client.provider_selection()).await;
+                    let source_current = {
+                        let _events = runtime.inner.room_event_guard();
+                        if !origin.owns(&runtime.lock()) { return; }
+                        match result {
+                            Ok(Ok(descriptor)) => {
+                                let operation = descriptor.playback.clone();
+                                match runtime.receive_provider_descriptor_from(descriptor,Some(&origin)) {
+                                    Ok(_) => {
+                                        if let Some(op) = operation { runtime.apply_provider_decision(op); }
+                                        true
+                                    },
+                                    Err(error) => { runtime.provider_selection_error(error); false }
                                 }
+                            },
+                            _ => {
+                                runtime.provider_selection_error("Provider selection timed out. Retrying the authenticated host; playback remains paused.".into());
+                                false
                             }
-                            match accepted {
-                                Ok(_) => true,
-                                Err(error) => {
-                                    runtime.provider_selection_error(error);
-                                    false
-                                }
-                            }
-                        }
-                        _ => {
-                            runtime.provider_selection_error("Provider selection timed out. Retrying the authenticated host; playback remains paused.".into());
-                            false
                         }
                     };
-                    if source_current {
-                        runtime.open_guest_provider_if_needed(&room_id).await;
-                        runtime.observe_room_provider(&room_id).await;
-                        // M18A: a generic (non-subscription) room has no provider
-                        // selection; the host's versioned page descriptor is the
-                        // whole negotiation, and the guest judges it itself.
-                        if let Ok(Ok(Some(descriptor))) =
-                            tokio::time::timeout(Duration::from_secs(5), client.generic_source())
-                                .await
-                        {
+                    let (provider_active, generic_active) = {
+                        let state = runtime.lock();
+                        if !origin.owns(&state) { return; }
+                        (state.guest_provider.selection().is_some(),state.provider.mode == "GENERIC_LINK")
+                    };
+                    if source_current && provider_active {
+                        runtime.open_guest_provider_if_needed_owned(&room_id,Some(&origin)).await;
+                        if !origin.owns(&runtime.lock()) { return; }
+                        runtime.observe_room_provider(&room_id,&origin).await;
+                    }
+                    // A Local Perfect or direct-video source never consumes a
+                    // generic page descriptor. Do not ask for it every 2s.
+                    if source_current && generic_active {
+                        let result = tokio::time::timeout(Duration::from_secs(5),client.generic_source()).await;
+                        let _events = runtime.inner.room_event_guard();
+                        if !origin.owns(&runtime.lock()) { return; }
+                        if let Ok(Ok(Some(descriptor))) = result {
                             runtime.receive_generic_source(descriptor);
                         }
                     }
-                    let ack = runtime.lock().guest_provider.current_ack();
+                    let ack = {
+                        let state = runtime.lock();
+                        if !origin.owns(&state) { return; }
+                        state.guest_provider.current_ack()
+                    };
                     if let Some(ack) = ack {
-                        // Application acknowledgements are idempotent. On loss,
-                        // resend the same acknowledgement on a new QUIC request.
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(5),
-                            client.acknowledge_provider(ack),
-                        )
-                        .await;
+                        let _ = tokio::time::timeout(Duration::from_secs(5),client.acknowledge_provider(ack)).await;
                     }
-                } else if AppRuntime::is_host_role(&runtime.lock()) {
-                    runtime.observe_room_provider(&room_id).await;
-                    runtime.settle_provider_playback();
-                    let mut state = runtime.lock();
-                    let peer_ready = Self::provider_peer_selection_ready(&state);
-                    let pause_peer_loss = !peer_ready
-                        && (state.room_state == RoomState::Playing
-                            || state.provider_verifying.is_some());
-                    if !peer_ready {
-                        for peer in state.peers.iter_mut() {
-                            peer.media_ready = false;
+                } else {
+                    let active = {
+                        let state = runtime.lock();
+                        origin.owns(&state) && Self::selected_provider(&state).is_some()
+                    };
+                    if active {
+                        runtime.observe_room_provider(&room_id,&origin).await;
+                        let _events = runtime.inner.room_event_guard();
+                        if !origin.owns(&runtime.lock()) { return; }
+                        runtime.settle_provider_playback();
+                        let mut state = runtime.lock();
+                        let peer_ready = Self::provider_peer_selection_ready(&state);
+                        let pause_peer_loss = !peer_ready && (state.room_state == RoomState::Playing || state.provider_verifying.is_some());
+                        if !peer_ready {
+                            for peer in state.peers.iter_mut() { peer.media_ready = false; }
                         }
-                    }
-                    drop(state);
-                    if pause_peer_loss {
-                        let position = {
-                            let mut state = runtime.lock();
+                        let position = if pause_peer_loss {
                             Self::invalidate_provider_content(&mut state);
-                            state.sync.position_ms
-                        };
-                        runtime.report_buffer_low(position, 0);
+                            Some(state.sync.position_ms)
+                        } else { None };
+                        drop(state);
+                        if let Some(position) = position { runtime.report_buffer_low(position,0); }
                     }
                 }
-                runtime.pause_provider_for_recovery().await;
-                runtime.inner.emit(runtime.snapshot());
+                let provider_active = {
+                    let state = runtime.lock();
+                    if !origin.owns(&state) { return; }
+                    state.provider.mode == "PROVIDER_SYNC" || state.provider.mode == "GENERIC_LINK"
+                };
+                if provider_active {
+                    runtime.pause_provider_for_recovery().await;
+                    if !origin.owns(&runtime.lock()) { return; }
+                    runtime.inner.emit(runtime.snapshot());
+                }
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
         });
-        self.lock().provider_selection_task = Some(task);
+        state.provider_selection_task = Some(task);
     }
 
     pub(super) fn provider_selection_error(&self, error: String) {
@@ -657,13 +644,19 @@ impl AppRuntime {
         state.sync.strict_sync_paused = true;
     }
 
+    #[cfg(test)]
     async fn open_guest_provider_if_needed(&self, room_id: &str) {
+        self.open_guest_provider_if_needed_owned(room_id,None).await;
+    }
+
+    async fn open_guest_provider_if_needed_owned(&self, room_id: &str, origin: Option<&super::guest_media_tx::RoomSource>) {
         if self.lock().youtube.enabled {
             return;
         }
         let context = {
             let mut state = self.lock();
-            if state.youtube.enabled
+            if origin.is_some_and(|o|!o.owns(&state))
+                || state.youtube.enabled
                 || state
                     .credentials
                     .as_ref()
@@ -730,9 +723,10 @@ impl AppRuntime {
             })?(&provider, &url)
         })
         .await;
+        let _events = origin.map(|_|self.inner.room_event_guard());
         let still_current = {
             let state = self.lock();
-            state
+            !origin.is_some_and(|o|!o.owns(&state)) && state
                 .credentials
                 .as_ref()
                 .is_some_and(|c| c.room_id == room_id)
@@ -781,10 +775,14 @@ impl AppRuntime {
         self.spawn_provider_watch_worker();
     }
 
-    async fn observe_room_provider(&self, room_id: &str) {
-        if self.lock().youtube.enabled {
-            self.check_youtube_health();
-            return;
+    async fn observe_room_provider(&self, room_id: &str, origin: &super::guest_media_tx::RoomSource) {
+        {
+            let _events = self.inner.room_event_guard();
+            if !origin.owns(&self.lock()) { return; }
+            if self.lock().youtube.enabled {
+                self.check_youtube_health();
+                return;
+            }
         }
         let companion = {
             let state = self.lock();
@@ -862,6 +860,7 @@ impl AppRuntime {
         }
         let context = {
             let mut state = self.lock();
+            if !origin.owns(&state) { return; }
             let provider = if Self::is_host_role(&state) {
                 state
                     .provider_room
@@ -913,7 +912,10 @@ impl AppRuntime {
             (session, observed)
         })
         .await;
+        if !origin.owns(&self.lock()) { return; }
         let Ok((session, observed)) = result else {
+            let _events = self.inner.room_event_guard();
+            if !origin.owns(&self.lock()) { return; }
             self.provider_selection_error("Managed browser observation failed".into());
             return;
         };
@@ -1085,6 +1087,8 @@ impl AppRuntime {
                     (browser, failure)
                 })
                 .await;
+                let _events = self.inner.room_event_guard();
+                if !origin.owns(&self.lock()) { return; }
                 match paused {
                     Ok((browser, failure)) => {
                         session = Some(browser);

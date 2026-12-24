@@ -507,25 +507,20 @@ impl MoviePartyDb {
         &self,
         entry: &crate::watchlist::WatchlistEntry,
     ) -> Result<(), StorageError> {
-        let payload =
-            serde_json::to_string(entry).map_err(|e| StorageError::Sqlite(e.to_string()))?;
-        let conn = lock_mutex(&self.conn)?;
-        // A live copy that is stale relative to an existing tombstone must not
-        // resurrect the row. Only a newer restore (higher LWW stamp) wins.
-        if !entry.deleted {
-            let existing: Option<(i64, i64)> = conn
-                .query_row(
-                    "SELECT updated_at_ms, deleted FROM watchlist_entries WHERE entry_id = ?1",
-                    params![entry.entry_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(|e| StorageError::Sqlite(e.to_string()))?;
-            if let Some((updated_at_ms, deleted)) = existing {
-                if deleted != 0 && entry.updated_at_ms <= updated_at_ms {
-                    return Ok(());
-                }
-            }
+        let conn=lock_mutex(&self.conn)?;
+        Self::write_watchlist_entry(&conn,entry)
+    }
+
+    fn write_watchlist_entry(conn:&Connection,entry:&crate::watchlist::WatchlistEntry)->Result<(),StorageError> {
+        let payload = serde_json::to_string(entry).map_err(|e|StorageError::Sqlite(e.to_string()))?;
+        let existing:Option<String>=conn.query_row(
+            "SELECT payload FROM watchlist_entries WHERE entry_id=?1",
+            params![entry.entry_id], |row|row.get(0),
+        ).optional().map_err(|e|StorageError::Sqlite(e.to_string()))?;
+        if let Some(previous)=existing.and_then(|payload|serde_json::from_str::<crate::watchlist::WatchlistEntry>(&payload).ok()) {
+            let old=(previous.updated_at_ms,previous.updated_by_device_id.as_str());
+            let new=(entry.updated_at_ms,entry.updated_by_device_id.as_str());
+            if new<=old { return Ok(()); }
         }
         conn.execute(
             "INSERT INTO watchlist_entries
@@ -559,7 +554,11 @@ impl MoviePartyDb {
     pub fn list_watchlist_entries(
         &self,
     ) -> Result<Vec<crate::watchlist::WatchlistEntry>, StorageError> {
-        let conn = lock_mutex(&self.conn)?;
+        let conn=lock_mutex(&self.conn)?;
+        Self::read_watchlist_entries(&conn)
+    }
+
+    fn read_watchlist_entries(conn:&Connection)->Result<Vec<crate::watchlist::WatchlistEntry>,StorageError> {
         let mut stmt = conn
             .prepare(
                 "SELECT payload FROM watchlist_entries
@@ -577,6 +576,21 @@ impl MoviePartyDb {
             }
         }
         Ok(entries)
+    }
+
+    /// Merge and persist one complete peer frame while the same SQLite
+    /// transaction owns its base rows. Failure rolls back all writes.
+    pub(crate) fn merge_watchlist_entries(&self,incoming:&[crate::watchlist::WatchlistEntry])
+        ->Result<Vec<crate::watchlist::WatchlistEntry>,StorageError> {
+        let mut conn=lock_mutex(&self.conn)?;
+        let tx=conn.transaction().map_err(|e|StorageError::Sqlite(e.to_string()))?;
+        let local=Self::read_watchlist_entries(&tx)?;
+        let (merged,_)=crate::watchlist::merge_lists(&local,incoming);
+        for row in &merged {
+            if !local.iter().any(|prior|prior==row) { Self::write_watchlist_entry(&tx,row)?; }
+        }
+        tx.commit().map_err(|e|StorageError::Sqlite(e.to_string()))?;
+        Ok(merged)
     }
 
     // ── Mobile companion devices (M14) ─────────────────────────────────────
@@ -737,7 +751,8 @@ impl MoviePartyDb {
              VALUES (?1, ?2, ?3)
              ON CONFLICT(session_id) DO UPDATE SET
                 payload = excluded.payload,
-                updated_at_ms = excluded.updated_at_ms",
+                updated_at_ms = excluded.updated_at_ms
+             WHERE excluded.updated_at_ms >= continue_watching.updated_at_ms",
             params![candidate.session_id, payload, candidate.updated_at_ms],
         )
         .map_err(|e| StorageError::Sqlite(e.to_string()))?;
@@ -3302,6 +3317,21 @@ mod tests {
             1
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m39_watchlist_merge_rolls_back_the_complete_frame_on_storage_failure() {
+        let db=MoviePartyDb::open_in_memory().unwrap();
+        let before=test_watchlist_entry("w-base","Base",1000);
+        db.upsert_watchlist_entry(&before).unwrap();
+        {
+            let conn=db.conn.lock().unwrap();
+            conn.execute_batch("CREATE TRIGGER m39_deny BEFORE INSERT ON watchlist_entries WHEN NEW.entry_id = 'w-z-deny' BEGIN SELECT RAISE(ABORT,'synthetic disk refusal'); END;").unwrap();
+        }
+        let first=test_watchlist_entry("w-a-first","First",2000);
+        let denied=test_watchlist_entry("w-z-deny","Denied",2000);
+        assert!(db.merge_watchlist_entries(&[first,denied]).is_err());
+        assert_eq!(db.list_watchlist_entries().unwrap(),vec![before]);
     }
 
     #[test]

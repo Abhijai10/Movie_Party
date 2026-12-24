@@ -257,11 +257,19 @@ async fn s05_guest_joins_a_room_with_no_media_and_is_never_ready() {
 
     let ready = guest.set_ready();
     let ready_error = ready.error.clone().expect("readiness must be refused");
-    assert!(
-        ready_error.starts_with("MP-MEDIA-001"),
-        "expected MP-MEDIA-001, got {ready_error:?}"
+    assert_eq!(
+        ready_error, "Media is not ready for playback. Wait for it to open, then try Ready again.",
+        "must explain the current honest Ready refusal"
     );
-    assert_ne!(guest.snapshot().room.state, "READY");
+    assert_eq!(ready.ready_vote, "waitingForMedia");
+    assert!(!ready
+        .participants
+        .iter()
+        .any(|p| p.role == "GUEST" && p.media_ready));
+    assert!(!matches!(
+        ready.room.state.as_str(),
+        "READYCHECK" | "PLAYING"
+    ));
 
     // The host cannot start either: there is nothing to play and the guest is
     // not ready.

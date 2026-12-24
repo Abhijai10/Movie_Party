@@ -107,8 +107,8 @@ try {
       ["https://www.youtube.com/watch?v=abcdefghijk", "Official YouTube player", "youtube"],
       ["https://www.netflix.com/title/42", "subscription or provider page", "manualWebsite"],
       ["https://media.example/watch.html", "Looks like a website", "manualWebsite"],
-      ["https://media.example/live.m3u8", "HLS and DASH", null],
-      ["https://media.example/clear.mpd", "HLS and DASH", null],
+      ["https://media.example/clear.m3u8", "clear, on-demand HLS video", "link"],
+      ["https://media.example/clear.mpd", "DASH", null],
       ["https://user:pass@media.example/movie.mp4", "without a username", null],
     ]) {
       await page.goto(origin + "/" + fixtureRoot + "create.html?direct");

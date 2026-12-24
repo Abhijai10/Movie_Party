@@ -540,7 +540,8 @@ mod tests {
             ("02", false),
             ("3", true),
             ("4", true),
-            ("5", false),
+            ("5", true),
+            ("6", false),
         ] {
             let media_id = format!("direct-v{version}:{}", "a".repeat(64));
             input.session_id = format!("media:{media_id}");

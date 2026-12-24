@@ -97,7 +97,13 @@ mod macos {
         let one = dir.join("episode-one.mp4");
         let two = dir.join("episode-two.mp4");
         std::fs::write(&one, &bytes).expect("clip one");
-        std::fs::write(&two, &bytes).expect("clip two");
+        // Add a valid harmless top-level MP4 free box. Both clips are the
+        // existing silent playable fixture, but the exact source bytes and
+        // manifest IDs differ, so serving the previous file cannot pass.
+        let mut distinct = bytes;
+        distinct.extend_from_slice(&16_u32.to_be_bytes());
+        distinct.extend_from_slice(b"freeEPTWO001");
+        std::fs::write(&two, &distinct).expect("clip two");
         (one, two)
     }
 
@@ -181,6 +187,17 @@ mod macos {
         std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", "1");
 
         let (first_clip, second_clip) = two_short_clips(&fixture);
+        let intro = first_clip.with_file_name("party-intro.mp4");
+        let mut intro_bytes = std::fs::read(&first_clip).unwrap();
+        intro_bytes.extend_from_slice(&16_u32.to_be_bytes());
+        intro_bytes.extend_from_slice(b"freeINTRO001");
+        std::fs::write(&intro, intro_bytes).unwrap();
+        let first_manifest = movie_party_lib::media::manifest::build_manifest(&first_clip).unwrap();
+        let second_manifest =
+            movie_party_lib::media::manifest::build_manifest(&second_clip).unwrap();
+        let intro_manifest = movie_party_lib::media::manifest::build_manifest(&intro).unwrap();
+        assert_ne!(first_manifest.media_id, intro_manifest.media_id);
+        assert_ne!(first_manifest.media_id, second_manifest.media_id);
         // Never the production key store: this test must not touch the OS
         // keychain (project rule), so both devices get the in-memory store.
         let runtime = AppRuntime::new_with_key_store_for_test(Arc::new(FakeKeyStore::new()));
@@ -188,7 +205,7 @@ mod macos {
         runtime.init_db_at_path(&db_path);
         runtime.init_cache_root_for_test(first_clip.with_file_name("host-cache"));
         runtime
-            .create_local_party(Some(first_clip.to_string_lossy().into_owned()), false)
+            .create_local_party(Some(intro.to_string_lossy().into_owned()), false)
             .await
             .expect("host a room with a real clip");
 
@@ -260,7 +277,21 @@ mod macos {
             },
         )
         .await;
-        guest.report_buffer_status(0, 8_000, false);
+        // The entire short fixture must actually be verified in the
+        // sparse cache, and the embedded decoder must have opened its
+        // timeline. Do not invent 8 seconds of buffer for a 3-second clip.
+        wait_until(&guest, "the genuine complete short tail", |snapshot| {
+            snapshot.transfer.as_ref().is_some_and(|t| {
+                t.bytes_total > 0 && t.bytes_available == t.bytes_total
+            }) && snapshot.player.duration_ms.is_some_and(|duration| {
+                let remaining = duration.saturating_sub(snapshot.player.position_ms);
+                remaining > 0
+                    && snapshot.buffer.guest_buffer_ahead_ms > 0
+                    && snapshot.buffer.guest_buffer_ahead_ms.saturating_add(100) >= remaining
+            }) && snapshot.player.presentation.mode
+                == movie_party_lib::media::player::presentation::PlayerPresentationMode::EmbeddedNative
+        })
+        .await;
         guest.set_ready();
 
         // The room is playing the party's own media first — the state a host
@@ -305,6 +336,18 @@ mod macos {
         runtime.set_ready();
         runtime.host_play();
         wait_until_playing(&runtime, "the first episode").await;
+        wait_until(&guest, "guest plays exact first episode", |snapshot| {
+            snapshot.room.state == "PLAYING"
+                && snapshot
+                    .media
+                    .as_ref()
+                    .is_some_and(|m| m.media_id == first_manifest.media_id)
+        })
+        .await;
+        assert_eq!(
+            runtime.snapshot().media.unwrap().media_id,
+            first_manifest.media_id
+        );
 
         // From here on nothing is asked of the room: the clip reaches its end
         // and the host is expected to move the playlist on by itself.
@@ -387,10 +430,9 @@ mod macos {
             "selecting episode two must not mark it watched"
         );
 
-        // A guest votes ready for the new session, exactly as it does for the
-        // first film. The host may not start playback before that vote.
-        guest.report_buffer_status(0, 8_000, false);
-        guest.set_ready();
+        // No injected buffer or new manual Ready here. The production
+        // episode transition must publish the exact next source and cast/
+        // receive its real buffered readiness itself before starting playback.
 
         // MP-098: the announced episode has to actually start, on both peers,
         // and its position has to advance. Opening the source and collecting
@@ -408,7 +450,12 @@ mod macos {
         // The guest restarts from the top of the new episode: the PLAYING state
         // it already held proves nothing, a position at the start does.
         wait_until(&guest, "episode two's commit on the guest", |snapshot| {
-            snapshot.room.state == "PLAYING" && snapshot.sync.position_ms <= 1_500
+            snapshot.room.state == "PLAYING"
+                && snapshot.sync.position_ms <= 1_500
+                && snapshot
+                    .media
+                    .as_ref()
+                    .is_some_and(|m| m.media_id == second_manifest.media_id)
         })
         .await;
         assert_eq!(
@@ -417,6 +464,14 @@ mod macos {
             "the launch leaves Loading only when the room really plays"
         );
 
+        assert_eq!(
+            runtime.snapshot().media.unwrap().media_id,
+            second_manifest.media_id
+        );
+        assert_eq!(
+            guest.snapshot().media.unwrap().media_id,
+            second_manifest.media_id
+        );
         let host_from = runtime.snapshot().sync.position_ms;
         let guest_from = guest.snapshot().player.position_ms;
         wait_for_position(&runtime, host_from, "the host", |snapshot| {

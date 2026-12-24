@@ -314,7 +314,7 @@ pub fn find_duplicate<'a>(
 /// Apply a local mutation (the caller owns the clock): bump the stamp so the
 /// change wins over any stale copy the peers hold.
 pub fn touch(entry: &mut WatchlistEntry, device_id: &str, now_ms: i64) {
-    entry.updated_at_ms = now_ms;
+    entry.updated_at_ms = now_ms.max(entry.updated_at_ms.saturating_add(1));
     entry.updated_by_device_id = device_id.to_string();
 }
 

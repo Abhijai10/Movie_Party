@@ -347,10 +347,36 @@ fn build_episode(
 
 /// The identity of the episode a host is about to load, as it travels.
 ///
-/// The host's `media_id` never appears here: hashing `(source_kind, handle)`
-/// gives each participant something to compare without learning the host's
-/// private path. A peer that holds no fingerprint (an older row) can only
-/// match on metadata, and says so.
+/// The host's private source handle/path never appears here: hashing
+/// `(source_kind, handle)` gives each participant something to compare
+/// without learning that path. Once the exact local source is staged, an
+/// additive content-only binding identifies the real manifest that a guest
+/// must request, rather than whatever file happens to be current later.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EpisodeMediaBinding {
+    pub media_id: String,
+    pub full_hash: String,
+    pub file_size: u64,
+}
+
+impl EpisodeMediaBinding {
+    pub fn from_manifest(manifest: &crate::media::manifest::MediaManifest) -> Self {
+        Self {
+            media_id: manifest.media_id.clone(),
+            full_hash: manifest.full_hash.clone(),
+            file_size: manifest.file_size,
+        }
+    }
+
+    pub fn matches(&self, manifest: &crate::media::manifest::MediaManifest) -> bool {
+        self.media_id == manifest.media_id
+            && self.full_hash == manifest.full_hash
+            && self.file_size == manifest.file_size
+            && manifest.validate_for_guest().is_ok()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EpisodeSourceIdentity {
@@ -360,6 +386,10 @@ pub struct EpisodeSourceIdentity {
     pub source_kind: String,
     pub duration_ms: Option<i64>,
     pub fingerprint: Option<String>,
+    /// Optional on old wire messages. New receivers must hold instead of
+    /// fetching an unqualified mutable room source when this is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_media: Option<EpisodeMediaBinding>,
 }
 
 impl Episode {
@@ -371,6 +401,7 @@ impl Episode {
             source_kind: self.source_kind.clone(),
             duration_ms: self.duration_ms,
             fingerprint: self.source_fingerprint.clone(),
+            canonical_media: None,
         }
     }
 
@@ -1013,5 +1044,53 @@ mod tests {
             .map(|i| i.episode_id.clone())
             .collect();
         assert_eq!(a, b);
+    }
+}
+
+#[cfg(test)]
+mod canonical_episode_tests {
+    use super::*;
+    #[test]
+    fn m39_exact_episode_binding_rejects_same_id_wrong_hash_or_size_and_legacy_is_readable() {
+        let m = crate::media::manifest::MediaManifest {
+            media_id: "local-fixture".into(),
+            filename: "fixture.mp4".into(),
+            file_size: 64,
+            container: Some("mp4".into()),
+            full_hash: "full-fixture-digest".into(),
+            quick_fingerprint: crate::media::manifest::QuickFingerprint {
+                file_size: 64,
+                first_hash: "first".into(),
+                last_hash: "last".into(),
+            },
+            chunk_size: crate::media::manifest::DEFAULT_CHUNK_SIZE_BYTES,
+            chunk_count: 1,
+        };
+        let binding = EpisodeMediaBinding::from_manifest(&m);
+        assert!(binding.matches(&m));
+        let mut wrong = m.clone();
+        wrong.full_hash = "different-complete-digest".into();
+        assert!(!binding.matches(&wrong));
+        wrong = m.clone();
+        wrong.file_size = 65;
+        assert!(!binding.matches(&wrong));
+        wrong = m.clone();
+        wrong.media_id = "another-source".into();
+        assert!(!binding.matches(&wrong));
+        let legacy: EpisodeSourceIdentity = serde_json::from_value(serde_json::json!({
+            "episodeId":"first", "ordinal":1, "title":"Fixture", "sourceKind":"localFile",
+            "durationMs":3000, "fingerprint":null
+        }))
+        .unwrap();
+        assert!(legacy.canonical_media.is_none());
+        let mut current = legacy;
+        current.canonical_media = Some(binding);
+        assert_eq!(
+            serde_json::from_value::<EpisodeSourceIdentity>(
+                serde_json::to_value(&current).unwrap()
+            )
+            .unwrap(),
+            current
+        );
     }
 }

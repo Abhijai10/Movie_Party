@@ -105,6 +105,23 @@ provider-session interface, not copied into the chooser or scheduled room
 worker. Playback capability derives from a real attached adapter; early
 snapshots are unattached/loading, never playable because of a room label.
 
+## M39: consolidated room/source ownership (actual and target)
+
+The [M39 architecture and performance report](M39_ARCHITECTURAL_CONSOLIDATION.md)
+contains the before/after and incremental target diagrams, production-path
+inventory and exact local evidence. Create, join, deliberate local or remote
+room end use one retirement boundary (`room_lifecycle.rs`). The current renderer
+still has one RoomPlayback authority. Native local presentation/quality
+observations bind their exact player (`media_owner.rs`), while periodic guest
+work binds the authenticated client (`guest_workers.rs`). Explicit provider
+preparation is preserved, not inherited from an old room. Neither call capture
+nor periodic status measurements need to take a decoder mutex under the room
+lock; the native poll consumes one coalesced listening-volume target. Clear
+finite HLS remains a guarded native byte source, not arbitrary in-app web
+navigation. The remaining synchronous native surface/command boundaries,
+storage commit hotspots and unverified platform/product gates are documented,
+not represented as a wider release approval.
+
 ## Group calls, rendition switching and the companion (M19C–M20B)
 
 Three subsystems added after the two-person cinema share the same authority rule:
@@ -177,3 +194,14 @@ The Local Perfect receiver stores a versioned, source-bound sparse cache. The OS
 
 ## Scoped playback and call ownership
 A YouTube preview may retain a physical iframe across promotion while its logical selection changes. Driver changes, native attachments, commands and acknowledgments remain scoped to the initiating room and lease. The existing WebRTC mesh binds each pair to an exact physical connection, negotiates lanes before capture, and reports a device active only after an actual track arrives. The watch clock remains independent of the call. [Design, tests and limits](M36C_COMMUNICATION_LIFECYCLE.md).
+
+
+The source transition boundary additionally withdraws retired episode and
+rendition serving/Ready projections before announcing a fully staged exact
+episode manifest. The additive content-only episode binding is validated on
+the named authenticated guest request; old unbound announcements are held
+rather than guessed. A genuine finished episode may stage the next source,
+but every fresh source still requires its own actual Ready consensus. Native
+rendition publication and its exact applied-switch identity now share one
+lock/transaction; the host's separate commit acknowledgement remains
+mandatory before resumed playback.
