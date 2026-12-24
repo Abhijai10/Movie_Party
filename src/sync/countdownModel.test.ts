@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { COUNTDOWN_LEAD_MS, countdownDisplayFrom, countdownHandoff } from "./countdownModel";
+import { COUNTDOWN_LEAD_MS, countdownDisplayFrom, countdownHandoff, confirmedCountdownDeadline } from "./countdownModel";
 
 describe("§25 backend-driven countdown model", () => {
   it("is idle without a backend-provided deadline", () => {
@@ -80,4 +80,13 @@ describe("F8 — the cinema hand-off fires exactly once per countdown", () => {
     }
     expect(starts).toBe(1);
   });
+});
+
+
+it("never starts the visual countdown on an unconfirmed or non-Play operation", () => {
+  const pending = { kind: "PLAY", executeAtWallMs: 123456 };
+  expect(confirmedCountdownDeadline(pending)).toBeNull();
+  expect(confirmedCountdownDeadline({ ...pending, committed: false })).toBeNull();
+  expect(confirmedCountdownDeadline({ ...pending, kind: "PAUSE", committed: true })).toBeNull();
+  expect(confirmedCountdownDeadline({ ...pending, committed: true })).toBe(123456);
 });

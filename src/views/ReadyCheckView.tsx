@@ -6,7 +6,7 @@ import { ArrowLeft, ArrowRight, Film } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { AppSnapshot } from "../backend/appRuntime";
 import { hasCurrentQuorum } from "../sync/readyQuorum";
-import { countdownDisplayFrom, countdownHandoff } from "../sync/countdownModel";
+import { countdownDisplayFrom, confirmedCountdownDeadline } from "../sync/countdownModel";
 import { CinemaButton } from "../components/mp/CinemaButton";
 import { ParticipantRoster } from "../components/mp/ParticipantRoster";
 import { SilkBackground } from "../components/mp/SilkBackground";
@@ -20,7 +20,7 @@ type ReadyCheckViewProps = {
   /** §25: host presses Start — schedules the backend-owned countdown. */
   onRequestCountdown: () => void;
   onRetryReady?: () => void;
-  /** §25: called when the countdown completes so the shell enters cinema. */
+  /** §25: called when the backend actually commits Play. */
   onStarted: () => void;
   /** Leave Ready Check and return to the lobby (cleanup is backend-owned). */
   onBack: () => void;
@@ -51,7 +51,9 @@ export function ReadyCheckView({
   // never a frontend-invented timer chain. A rAF ticker re-derives the
   // display from the backend-provided deadline each frame.
   const [nowWallMs, setNowWallMs] = useState(() => Date.now());
-  const executeAtWallMs = snapshot.sync.pendingOperation?.executeAtWallMs ?? null;
+  const pendingPlay = snapshot.sync.pendingOperation?.kind === "PLAY" ? snapshot.sync.pendingOperation : null;
+  const executeAtWallMs = confirmedCountdownDeadline(pendingPlay);
+  const preparing = pendingPlay !== null && pendingPlay.committed !== true;
   const display = countdownDisplayFrom(executeAtWallMs, nowWallMs);
   const countdown =
     display.phase === "running" ? display.label : display.phase === "done" ? 0 : null;
@@ -64,44 +66,35 @@ export function ReadyCheckView({
     snapshot.network.connected &&
     snapshot.room.strictSync;
 
-  // F8: fire the hand-off into the cinema exactly once per countdown. The
-  // effect below restarts whenever its deps change — and `onStarted` is
-  // re-created by the parent on every render — so a guard local to the effect
-  // resets on each run and re-fired on an already-elapsed deadline. Keying the
-  // guard on the deadline (held in a ref, so it survives effect re-runs) keeps
-  // duplicate ready events, re-renders and reconnects from starting the
-  // transition twice, while still allowing a genuinely new countdown.
-  const startedForRef = useRef<number | null>(null);
-
+  // The countdown is presentation only. A stale wall deadline, a slow
+  // preparation or a React effect restart may never enter Cinema before
+  // the backend reports the committed room actually started.
+  const enteredRef = useRef(false);
+  const nativeStarted = snapshot.provider.mode !== "LOCAL_PERFECT" || snapshot.player.state === "PLAYING";
   useEffect(() => {
-    if (executeAtWallMs == null) {
-      startedForRef.current = null;
+    if (snapshot.sync.roomState !== "PLAYING" || !nativeStarted) {
+      enteredRef.current = false;
       return;
     }
+    if (!enteredRef.current) {
+      enteredRef.current = true;
+      onStarted();
+    }
+  }, [snapshot.sync.roomState, nativeStarted, onStarted]);
+
+  useEffect(() => {
+    if (executeAtWallMs == null) return;
     let frame = 0;
     const tick = () => {
-      const next = countdownDisplayFrom(executeAtWallMs, Date.now());
-      setNowWallMs(Date.now());
-      if (next.phase === "done") {
-        const { shouldStart, nextStartedFor } = countdownHandoff(
-          executeAtWallMs,
-          startedForRef.current,
-        );
-        startedForRef.current = nextStartedFor;
-        if (shouldStart) {
-          // The backend commit at the deadline is authoritative; this is
-          // the visual handoff into cinema once it has fired.
-          onStarted();
-        }
-        return;
+      const now = Date.now();
+      setNowWallMs(now);
+      if (countdownDisplayFrom(executeAtWallMs, now).phase !== "done") {
+        frame = window.requestAnimationFrame(tick);
       }
-      frame = window.requestAnimationFrame(tick);
     };
     frame = window.requestAnimationFrame(tick);
-    return () => {
-      window.cancelAnimationFrame(frame);
-    };
-  }, [executeAtWallMs, onStarted]);
+    return () => { window.cancelAnimationFrame(frame); };
+  }, [executeAtWallMs]);
 
   const enterCinema = () => {
     // §25: Start schedules the backend countdown (host authority, §15).
@@ -218,10 +211,10 @@ export function ReadyCheckView({
             <CinemaButton
               onClick={enterCinema}
               icon={ArrowRight}
-              disabled={!isHost || !everyoneReady}
+              disabled={!isHost || !everyoneReady || preparing}
               data-testid="enter-cinema-btn"
             >
-              {!isHost ? "Waiting for host" : everyoneReady ? "Enter Cinema" : "Waiting for readiness"}
+              {preparing ? "Preparing everyone" : !isHost ? "Waiting for host" : everyoneReady ? "Enter Cinema" : "Waiting for readiness"}
             </CinemaButton>
           ) : (
             <div

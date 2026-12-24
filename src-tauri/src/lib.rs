@@ -1937,38 +1937,13 @@ async fn validate_provider_content(
     .map_err(|_| "Content verification failed. Refresh the chooser.".to_string())?
 }
 
+/// Compatibility receipt for old local IPC callers. Arbitrary managed remote
+/// pages did not pass the native isolation gate. The production Paste Link
+/// route is guarded native media or an explicit manual website handoff.
 #[tauri::command]
-fn launch_generic_link(
-    app: tauri::AppHandle,
-    operations: tauri::State<'_, ChromeOperations>,
-    url: String,
-    runtime: tauri::State<'_, app_runtime::AppRuntime>,
-) -> Result<app_runtime::AppSnapshot, String> {
-    let _operation = operations.0.lock().unwrap_or_else(|e| e.into_inner());
-    use crate::providers::chrome::{
-        build_launch_plan, default_chrome_candidates, find_chrome, launch_managed_chrome,
-    };
-
-    if !crate::providers::sync::generic_link_accepts_url(&url) {
-        return Err("MP-PROVIDER-002 invalid third-party link".to_string());
-    }
-
-    let chrome_path = match find_chrome(&default_chrome_candidates()) {
-        Ok(path) => path,
-        Err(error) => return Ok(runtime.generic_link_unavailable(url, error.to_string())),
-    };
-    let profiles_root = prepare_managed_profile(&app, "generic-link")?;
-    let plan = match build_launch_plan(chrome_path, &profiles_root, "generic-link", &url) {
-        Ok(plan) => plan,
-        Err(error) => return Ok(runtime.generic_link_unavailable(url, error.to_string())),
-    };
-    runtime.close_provider_session();
-    let session = match launch_managed_chrome(plan) {
-        Ok(session) => session,
-        Err(error) => return Ok(runtime.generic_link_unavailable(url, error.to_string())),
-    };
-
-    Ok(runtime.store_launched_generic_link(url, session))
+fn launch_generic_link(url: String) -> Result<app_runtime::AppSnapshot, String> {
+    drop(url);
+    Err("MP-WEB-007 Arbitrary managed website playback is unavailable. Use a supported HTTPS video or a manual website room.".into())
 }
 
 /// M6A: ask the launched generic page which media elements it exposes. The
@@ -1997,26 +1972,45 @@ fn select_generic_media(
 /// `local` (the guest already has the page open itself).
 #[tauri::command]
 fn approve_generic_source(
-    runtime: tauri::State<'_, app_runtime::AppRuntime>,
     generation: u64,
     intent: String,
-) -> app_runtime::AppSnapshot {
-    let intent = match intent.as_str() {
-        "shared" => crate::providers::generic_source::OpenIntent::Shared,
-        "local" => crate::providers::generic_source::OpenIntent::Local,
-        _ => return runtime.snapshot(),
-    };
-    runtime.approve_generic_source(generation, intent)
+) -> Result<app_runtime::AppSnapshot, String> {
+    let _ = generation;
+    drop(intent);
+    Err("MP-WEB-007 Arbitrary managed website playback is unavailable. Use a supported HTTPS video or a manual website room.".into())
 }
 
-/// M18A: the guest opens a page whose address it supplied on this device. The
-/// address is never stored and never sent to the other participant.
+/// Compatibility receipt only: never navigate an existing managed YouTube
+/// session or a replacement room to a renderer-supplied arbitrary URL.
 #[tauri::command]
-fn open_generic_source_locally(
-    runtime: tauri::State<'_, app_runtime::AppRuntime>,
-    url: String,
-) -> app_runtime::AppSnapshot {
-    runtime.open_generic_source_locally(&url)
+fn open_generic_source_locally(url: String) -> Result<app_runtime::AppSnapshot, String> {
+    drop(url);
+    Err("MP-WEB-007 Arbitrary managed website playback is unavailable. Use a supported HTTPS video or a manual website room.".into())
+}
+
+#[cfg(test)]
+mod legacy_web_cinema_ipc_tests {
+    use super::*;
+
+    #[test]
+    fn launch_and_navigation_are_pure_unsupported_receipts() {
+        // No browser/runtime state is accepted or created by any of the real
+        // registered handlers. Deliberately do not resolve or fetch a URL.
+        for input in ["https://example.invalid/film", "http://127.0.0.1/",
+                      "https://subscriber.invalid/film?token=fixture", "file:///tmp/fixture"] {
+            for err in [
+                launch_generic_link(input.into()).unwrap_err(),
+                open_generic_source_locally(input.into()).unwrap_err(),
+            ] {
+                assert!(err.starts_with("MP-WEB-007"), "{err}");
+                assert!(!err.contains(input));
+            }
+        }
+        for intent in ["shared", "local", "invalid"] {
+            assert!(approve_generic_source(7, intent.into())
+                .unwrap_err().starts_with("MP-WEB-007"));
+        }
+    }
 }
 
 /// M18A: the guest answers a metadata-match prompt. A known mismatch is refused
@@ -2118,12 +2112,12 @@ fn invite_qr_svg(invite_url: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn guest_accept_schedule(
+async fn guest_accept_schedule(
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
     schedule_id: String,
     accepted: bool,
-) -> app_runtime::AppSnapshot {
-    runtime.guest_accept_schedule(&schedule_id, accepted)
+) -> Result<app_runtime::AppSnapshot, String> {
+    runtime.guest_accept_schedule(&schedule_id, accepted).await
 }
 
 /// (UI_UX_SPEC §11): truthful prerequisite statuses for First Run.
@@ -2437,10 +2431,7 @@ async fn advance_episode(
     // it just named, then the room collects readiness and playback starts
     // through the same coordinator every other start uses.
     if let Some(episode_id) = advance_target {
-        let owner = runtime
-            .host_load_owned_episode(&playlist_id, &episode_id)
-            .await?;
-        runtime.host_begin_transition_playback_for(&owner);
+        runtime.start_owned_episode_playback(&playlist_id, &episode_id).await?;
     }
     Ok(EpisodeTransitionView::from_transition(transition))
 }

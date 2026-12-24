@@ -27,6 +27,10 @@ pub(super) fn retire_room_resources(
     flush_room_closed: bool,
     keep_prepared_browser: bool,
 ) -> DeferredTeardown {
+    if let Some(preparing) = state.native_preflight.take() {
+        preparing.cancel.store(true, Ordering::Release);
+    }
+    state.native_preflight_verified = None;
     if let Some(host) = state.host_session.take() {
         if flush_room_closed {
             let handle = host.server_handle;
@@ -170,16 +174,21 @@ pub(super) fn reset_room_projection(state: &mut AppRuntimeState) {
     state.pending_operation_kind = None;
     state.pending_operation_target_ms = 0;
     state.pending_operation_execute_at_us = 0;
+    state.pending_play_lead_us = 0;
     state.pending_operation_resume_after = false;
     state.last_committed_operation_id = None;
     state.commit_scheduled_for = None;
     state.committed_playback = None;
+    state.native_host_anchor = None;
+    state.native_watch_observation = None;
     state.pending_guest_request_id = None;
     state.pending_guest_schedule = None;
     state.pending_preload_state = None;
     state.episode_launch = None;
     state.episode_hold_event_seq = 0;
     state.current_episode = None;
+    state.episode_ready_wait = None;
+    state.episode_cancel_revision = state.episode_cancel_revision.wrapping_add(1);
     state.rendition_switch = None;
     state.prepared_rendition = None;
     state.rendition_benefit_guard = Default::default();

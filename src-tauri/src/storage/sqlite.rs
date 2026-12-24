@@ -443,14 +443,10 @@ impl MoviePartyDb {
     pub fn insert_schedule(&self, schedule: &StoredSchedule) -> Result<(), StorageError> {
         let conn = lock_mutex(&self.conn)?;
         conn.execute(
-            "INSERT OR REPLACE INTO schedules
+            "INSERT OR IGNORE INTO schedules
              (schedule_id, room_id, media_id, scheduled_start_utc_ms, planned_preload_utc_ms,
               guest_device_id, status, created_at_ms)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
-             WHERE NOT EXISTS (
-               SELECT 1 FROM schedules
-               WHERE schedule_id = ?1 AND status IN ('Deleted', 'Cancelled', 'Completed', 'Failed')
-             )",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 schedule.schedule_id,
                 schedule.room_id,
@@ -2162,6 +2158,32 @@ impl MoviePartyDb {
         )
         .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         Ok(())
+    }
+
+    /// The exact audience of a local schedule. A local plan from another
+    /// room must not be broadcast into the current authenticated party.
+    pub fn schedule_route(&self, schedule_id: &str) -> Result<Option<(String, String)>, StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        conn.query_row(
+            "SELECT room_id, guest_device_id FROM schedules WHERE schedule_id=?1 AND status!='Deleted'",
+            params![schedule_id], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().map_err(|e| StorageError::Sqlite(e.to_string()))
+    }
+
+    /// First confirmed answer wins. Repeating that same answer is idempotent;
+    /// a different device, old room, conflicting answer or terminal state is
+    /// refused atomically. Do not reopen a claimed/started preload.
+    pub fn record_schedule_answer(
+        &self, schedule_id: &str, room_id: &str, guest_device_id: &str, accepted: bool,
+    ) -> Result<bool, StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        let status = if accepted { "Accepted" } else { "Declined" };
+        let changed = conn.execute(
+            "UPDATE schedules SET status=?1 WHERE schedule_id=?2 AND room_id=?3 AND guest_device_id=?4
+                AND (status IN ('Planned','WaitingForPeer') OR status=?1)",
+            params![status, schedule_id, room_id, guest_device_id],
+        ).map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(changed == 1)
     }
 
     pub fn update_schedule_status(

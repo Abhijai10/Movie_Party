@@ -74,3 +74,9 @@ export function countdownHandoff(
     nextStartedFor: deadlineMs,
   };
 }
+
+
+/** Only the coordinator's confirmed commit supplies a displayable deadline. */
+export function confirmedCountdownDeadline(pending: { kind: string; executeAtWallMs: number; committed?: boolean } | null): number | null {
+  return pending?.kind === "PLAY" && pending.committed === true ? pending.executeAtWallMs : null;
+}

@@ -56,19 +56,29 @@ fn media_file_present(media_id: &str) -> bool {
     !media_id.trim().is_empty() && std::path::Path::new(media_id).is_file()
 }
 
-/// Reduce the raw state of an interrupted party to the record we keep.
-fn interrupted_candidate(state: &AppRuntimeState, now_ms: i64) -> Option<ContinueCandidate> {
-    let position_ms = state
-        .sync
-        .position_ms
-        .max(state.player_snapshot.position_ms);
-    if position_ms == 0 {
-        return None;
+/// A current-room, exact decoder/source observation. This is not the
+/// projected room clock and cannot be changed by an uncommitted seek or a
+/// ReadyCheck preview. Back preserves the same source instead of dropping
+/// real watched progress; replacing the room, movie or decoder cannot claim it.
+pub(super) struct NativeWatchObservation {
+    room_generation: u64,
+    source: String,
+    player: std::sync::Weak<Mutex<dyn LocalPlayer + Send + Sync>>,
+    position_ms: u64,
+    duration_ms: u64,
+}
+impl NativeWatchObservation {
+    fn matches(&self, s:&AppRuntimeState) -> bool {
+        self.room_generation==s.session_generation
+            && AppRuntime::ballot_source(s).as_deref()==Some(self.source.as_str())
+            && s.player.as_ref().is_some_and(|p|self.player.ptr_eq(&Arc::downgrade(p)))
     }
-    let duration_ms = state
-        .player_snapshot
-        .duration_ms
-        .filter(|duration| *duration > 0);
+}
+
+/// Reduce the exact observed state of an interrupted party to the record we keep.
+fn interrupted_candidate(state: &AppRuntimeState, now_ms: i64,
+    position_ms:u64, duration_ms:Option<u64>) -> Option<ContinueCandidate> {
+    if position_ms == 0 { return None; }
     let participants: Vec<String> = {
         let mut names = vec![state.local_participant.display_name.clone()];
         names.extend(state.peers.iter().map(|peer| peer.display_name.clone()));
@@ -360,6 +370,31 @@ impl AppRuntime {
         Ok(Vec::new())
     }
 
+    /// Called by the already owner- and commit-checked native decoder poll,
+    /// not by an IPC position, tentative seek, or scheduled wall-clock event.
+    pub(super) fn observe_native_watch(
+        s:&mut AppRuntimeState, player:&Arc<Mutex<dyn LocalPlayer+Send+Sync>>,
+        actual:&crate::media::player::PlayerSnapshot, frame_proven:bool,
+    ) {
+        if !s.native_preflight_required || Self::provider_browser_is_media(s)
+            || s.committed_playback.is_none() || s.pending_operation_id.is_some()
+            || !frame_proven || actual.error_message.is_some()
+            || !s.player.as_ref().is_some_and(|p|Arc::ptr_eq(p,player)) {
+            return;
+        }
+        let Some(duration_ms)=actual.duration_ms.filter(|d|*d>0) else {return;};
+        if actual.position_ms==0 || actual.position_ms>=duration_ms {return;}
+        let playing=s.room_state==RoomState::Playing && actual.state==PlayerState::Playing;
+        let confirmed_pause=s.room_state==RoomState::Paused && actual.state==PlayerState::Paused
+            && s.native_watch_observation.as_ref().is_some_and(|old|old.matches(s));
+        if !playing && !confirmed_pause {return;}
+        let Some(source)=Self::ballot_source(s) else{return;};
+        s.native_watch_observation=Some(NativeWatchObservation{
+            room_generation:s.session_generation, source, player:Arc::downgrade(player),
+            position_ms:actual.position_ms, duration_ms,
+        });
+    }
+
     /// Record the room being torn down, if a movie was actually underway.
     ///
     /// Called from `leave_party` before playback state is reset. Failures are
@@ -367,10 +402,24 @@ impl AppRuntime {
     /// resume record could not be written.
     pub(super) fn interrupted_session_record(&self, state: &AppRuntimeState)
         -> Option<(Arc<MoviePartyDb>, ContinueCandidate)> {
-        if state.sync.room_state != "PLAYING" && state.sync.room_state != "PAUSED" {
-            return None;
-        }
-        Some((state.db.clone()?, interrupted_candidate(state, wall_now_ms())?))
+        let (position_ms,duration_ms)=if state.native_preflight_required
+            && !Self::provider_browser_is_media(state)
+            && (state.media.is_some() || state.direct_video.is_some()) {
+            // Native: only retain an actually observed, previously committed
+            // movie, even when the owner retreated to the lobby or a seek was
+            // cancelled. Never substitute a proposed target or stale source.
+            if state.room_state==RoomState::Ended {return None;}
+            let observed=state.native_watch_observation.as_ref().filter(|o|o.matches(state))?;
+            (observed.position_ms,Some(observed.duration_ms))
+        } else {
+            // Existing compatible provider / deterministic protocol history.
+            if state.sync.room_state != "PLAYING" && state.sync.room_state != "PAUSED" {
+                return None;
+            }
+            (state.sync.position_ms.max(state.player_snapshot.position_ms),
+                state.player_snapshot.duration_ms.filter(|d|*d>0))
+        };
+        Some((state.db.clone()?, interrupted_candidate(state, wall_now_ms(),position_ms,duration_ms)?))
     }
 
     #[cfg(test)]
@@ -557,6 +606,60 @@ mod tests {
         assert_eq!(stored[0].media_title, "the-film.mkv");
         assert_eq!(stored[0].position_ms, 900_000);
         assert_eq!(stored[0].source_kind, "localFile");
+    }
+
+    #[test]
+    fn native_history_survives_retreat_only_for_the_exact_observed_played_source() {
+        let runtime=runtime_with_db();
+        let player:Arc<Mutex<dyn LocalPlayer+Send+Sync>>=Arc::new(Mutex::new(
+            crate::media::player::LibMpvPlayer::new()));
+        let media=MediaManifest{
+            media_id:"observed-source".into(),filename:"observed.mp4".into(),file_size:12,
+            container:Some("mp4".into()),full_hash:"source".into(),
+            quick_fingerprint:QuickFingerprint{file_size:12,first_hash:"a".into(),last_hash:"b".into()},
+            chunk_size:12,chunk_count:1,
+        };
+        let mut s=runtime.lock();
+        s.native_preflight_required=true;
+        s.media=Some(media);
+        s.player=Some(player.clone());
+        let real_position=727_000;
+        let observed=crate::media::player::PlayerSnapshot{
+            state:PlayerState::Playing,position_ms:real_position,duration_ms:Some(4_500_000),
+            ..Default::default()
+        };
+        // An actual preview and nonzero initial position alone give no history.
+        s.room_state=RoomState::ReadyCheck;
+        AppRuntime::observe_native_watch(&mut s,&player,&observed,true);
+        assert!(runtime.interrupted_session_record(&s).is_none());
+        s.committed_playback=Some(ScheduledPlayback{operation_id:Uuid::now_v7(),
+            target_position_ms:0,execute_at_host_mono_us:0});
+        s.room_state=RoomState::Playing;
+        AppRuntime::observe_native_watch(&mut s,&player,&observed,true);
+        assert_eq!(runtime.interrupted_session_record(&s).unwrap().1.position_ms,real_position);
+        // A different uncommitted target is not the movie frame actually seen.
+        s.room_state=RoomState::Seeking;
+        s.sync.position_ms=960_000;
+        s.pending_operation_id=Some("tentative".into());
+        let mut proposed=observed;
+        proposed.state=PlayerState::Paused;
+        proposed.position_ms=960_000;
+        AppRuntime::observe_native_watch(&mut s,&player,&proposed,true);
+        s.pending_operation_id=None;
+        s.room_state=RoomState::Lobby;
+        s.sync.room_state="LOBBY".into();
+        let saved=runtime.interrupted_session_record(&s).unwrap().1;
+        assert_eq!(saved.position_ms,real_position);
+        assert_eq!(saved.media_id.as_deref(),Some("observed-source"));
+        // The exact record is not reusable by another decoder/source or room.
+        s.session_generation=s.session_generation.wrapping_add(1);
+        assert!(runtime.interrupted_session_record(&s).is_none());
+        s.session_generation=s.session_generation.wrapping_sub(1);
+        s.media.as_mut().unwrap().media_id="replacement".into();
+        assert!(runtime.interrupted_session_record(&s).is_none());
+        s.media.as_mut().unwrap().media_id="observed-source".into();
+        s.player=Some(Arc::new(Mutex::new(crate::media::player::LibMpvPlayer::new())));
+        assert!(runtime.interrupted_session_record(&s).is_none());
     }
 
     #[tokio::test]

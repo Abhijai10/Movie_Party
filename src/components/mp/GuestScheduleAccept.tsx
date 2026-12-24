@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Check, X } from "lucide-react";
-import { guestAcceptSchedule } from "../../backend/appRuntime";
+import { guestAcceptSchedule, type AppSnapshot } from "../../backend/appRuntime";
 
 /**
  * Whether the guest's answer may dismiss the prompt (F38).
@@ -27,7 +27,7 @@ export function GuestScheduleAccept({
 }: {
   scheduleId: string;
   scheduledStartUtcMs: number;
-  onAnswered: () => void;
+  onAnswered: (snapshot: AppSnapshot) => void;
 }) {
   const [error, setError] = useState<string | null>(null);
   const [answering, setAnswering] = useState(false);
@@ -37,12 +37,13 @@ export function GuestScheduleAccept({
     setAnswering(true);
     void guestAcceptSchedule(scheduleId, accepted)
       .then((next) => {
-        if (!answerRecorded(next)) {
+        if (!answerRecorded(next) || next.error || next.pendingGuestSchedule?.scheduleId === scheduleId) {
           setError("Could not record your answer. Try again.");
           return;
         }
-        onAnswered();
+        onAnswered(next);
       })
+      .catch(() => { setError("Could not confirm your answer with the host. Try again."); })
       .finally(() => {
         setAnswering(false);
       });

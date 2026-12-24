@@ -11,13 +11,14 @@ fn complete_sparse_tail(
     transfer: &TransferProgress,
     player: &PlayerSnapshot,
     headroom_ms: u64,
+    verified_headless: bool,
 ) -> bool {
     transfer.media_id == media.media_id
         && transfer.bytes_total == media.file_size
         && transfer.bytes_total > 0
         && transfer.bytes_available == transfer.bytes_total
-        && player.presentation.mode
-            == crate::media::player::presentation::PlayerPresentationMode::EmbeddedNative
+        && (verified_headless || player.presentation.mode
+            == crate::media::player::presentation::PlayerPresentationMode::EmbeddedNative)
         && matches!(player.state.as_str(), "READY" | "PAUSED" | "PLAYING")
         && player.error_message.is_none()
         && player.duration_ms.is_some_and(|duration| {
@@ -26,7 +27,269 @@ fn complete_sparse_tail(
         })
 }
 
+/// A native proof refers to the same target frame, not just enough bytes
+/// somewhere else in the film. Permit a single frame of normal quantization.
+pub(super) const NATIVE_PLAY_TARGET_TOLERANCE_MS: u64 = 150;
+
+type WeakDecoder = std::sync::Weak<std::sync::Mutex<dyn LocalPlayer + Send + Sync>>;
+
+pub(super) struct NativePreflightProof {
+    source: String,
+    player: WeakDecoder,
+}
+pub(super) struct NativePreflight {
+    proof: NativePreflightProof,
+    pub(super) cancel: Arc<AtomicBool>,
+}
+impl NativePreflightProof {
+    fn matches(&self, state: &AppRuntimeState) -> bool {
+        AppRuntime::ballot_source(state).as_deref() == Some(self.source.as_str())
+            && state.player.as_ref().is_some_and(|now| self.player.ptr_eq(&Arc::downgrade(now)))
+    }
+}
+
+pub(super) struct GuestPlayPreparation {
+    pub(super) client: QuicClient,
+    pub(super) generation: u64,
+    pub(super) revision: u64,
+    pub(super) source: Option<String>,
+    pub(super) operation_id: String,
+    pub(super) target_ms: u64,
+    pub(super) minimum_buffer_ms: u64,
+}
+
 impl AppRuntime {
+    pub(super) fn native_preflight_satisfied(state: &AppRuntimeState) -> bool {
+        if !state.native_preflight_required || state.provider.mode != "LOCAL_PERFECT"
+            || state.direct_video.is_some() || state.media.is_none() {
+            return true;
+        }
+        state.native_preflight_verified.as_ref().is_some_and(|proof| proof.matches(state))
+            || (state.native_surface_handle.is_some()
+                && state.player_snapshot.duration_ms.is_some_and(|duration| duration>0)
+                && state.player.as_ref().and_then(|p| p.try_lock().ok()).is_some_and(|p| p.native_frame_proven()))
+    }
+
+    /// The owned preflight loads paused and keeps the decoder mutex while
+    /// range demand is serviced. A concurrent room Pause must never hold the
+    /// room mutex waiting for that same worker: the range transfer needs it.
+    pub(super) fn native_preflight_in_progress(s: &AppRuntimeState) -> bool {
+        s.native_preflight.as_ref().is_some_and(|job| job.proof.matches(s))
+    }
+
+    /// Record proof only from the currently sampled real decoder, never from
+    /// the presence of an attached native layer or a filename.
+    pub(super) fn remember_native_frame(state: &mut AppRuntimeState, player: &Arc<Mutex<dyn LocalPlayer + Send + Sync>>) {
+        if state.native_preflight_required && state.provider.mode=="LOCAL_PERFECT" && state.direct_video.is_none()
+            && state.player.as_ref().is_some_and(|current| Arc::ptr_eq(current,player))
+            && !state.native_preflight_verified.as_ref().is_some_and(|proof|proof.matches(state)) {
+            if let Some(source)=Self::ballot_source(state) {
+                state.native_preflight_verified=Some(NativePreflightProof {source,player:Arc::downgrade(player)});
+            }
+        }
+    }
+
+    /// A real paused host decoder owns the starting frame, not a previous
+    /// 200 ms poll or a UI-supplied position. Never block the room waiting
+    /// for a busy renderer, or announce a false ready position.
+    pub(super) fn native_play_target(state: &mut AppRuntimeState) -> Result<u64,String> {
+        if !state.native_preflight_required || state.provider.mode != "LOCAL_PERFECT"
+            || (state.media.is_none() && state.direct_video.is_none()) {
+            return Ok(state.sync.position_ms);
+        }
+        if !Self::native_preflight_satisfied(state) {
+            return Err("MP-SYNC-004 Prepare this movie before starting.".into());
+        }
+        let player = state.player.clone().ok_or("MP-MEDIA-001 The movie is not available.")?;
+        let actual = player.try_lock().map_err(|_| "MP-SYNC-004 The movie is preparing. Try Play again.")?;
+        let actual = PlayerSnapshot::from_player(&*actual);
+        if !matches!(actual.state.as_str(), "PAUSED" | "READY") || actual.error_message.is_some()
+            || !actual.duration_ms.is_some_and(|duration|duration>0) {
+            return Err("MP-SYNC-004 Wait for the current movie frame before starting.".into());
+        }
+        state.player_snapshot.observe(actual);
+        state.sync.position_ms = state.player_snapshot.position_ms;
+        Ok(state.sync.position_ms)
+    }
+
+    /// Native preflight runs outside the room mutex and outside the async
+    /// reactor. This owns the same selected player, permits only one attempt
+    /// per current source, and cannot publish after Back/source/room changes.
+    pub(super) fn begin_native_preflight(&self, state: &mut AppRuntimeState) {
+        if state.native_preflight.as_ref().is_some_and(|job| job.proof.matches(state)) {
+            return;
+        }
+        if let Some(old) = state.native_preflight.take() { old.cancel.store(true, Ordering::Release); }
+        let owner = media_owner::NativePlayerOwner::capture(state);
+        let Some(player) = owner.player.clone() else {
+            state.error = Some("MP-MEDIA-001 The selected movie is not available.".into());
+            return;
+        };
+        let Some(source) = Self::ballot_source(state) else { return; };
+        let proof = NativePreflightProof { source: source.clone(), player: Arc::downgrade(&player) };
+        let cancel = Arc::new(AtomicBool::new(false));
+        state.native_preflight = Some(NativePreflight { proof, cancel: cancel.clone() });
+        let runtime = self.clone();
+        let cache = state.guest_cache.clone();
+        let manifest = state.media.clone();
+        spawn_on_runtime(async move {
+            let worker_cancel = cancel.clone();
+            let mut task = tokio::task::spawn_blocking(move || {
+                let mut player = player.lock().map_err(|_| PlayerError::NotReady)?;
+                player.prepare_native_decoder(&worker_cancel)?;
+                Ok::<_, PlayerError>((player.snapshot(), player.presentation_status()))
+            });
+            let owns = |s: &AppRuntimeState| owner.owns(s)
+                && Self::ballot_source(s).as_deref() == Some(source.as_str())
+                && s.native_preflight.as_ref().is_some_and(|job| Arc::ptr_eq(&job.cancel,&cancel))
+                && s.screen == "READY_CHECK";
+            let outcome = loop {
+                tokio::select! {
+                    joined = &mut task => break joined.ok().and_then(Result::ok),
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                        if !owns(&runtime.lock()) {
+                            cancel.store(true, Ordering::Release);
+                        }
+                    }
+                }
+            };
+            let observed = if let Some((snapshot, presentation)) = outcome {
+                let headroom = tokio::time::timeout(Duration::from_secs(1),
+                    media_owner::observed_buffer_ahead_ms(&snapshot, cache, manifest))
+                    .await.ok().unwrap_or(0);
+                Some((snapshot,presentation,headroom))
+            } else { None };
+            let snapshot = {
+                let mut s = runtime.lock();
+                if !owns(&s) { return; }
+                s.native_preflight = None;
+                if let Some((snapshot,presentation,headroom)) = observed {
+                    s.native_preflight_verified = Some(NativePreflightProof {
+                        source: source.clone(), player: Arc::downgrade(owner.player.as_ref().unwrap()),
+                    });
+                    s.player_snapshot.observe(PlayerSnapshot::from_parts(snapshot,presentation));
+                    s.buffer.guest_buffer_ahead_ms = headroom;
+                    s.local_participant.buffer_ahead_ms = headroom;
+                    s.error = None;
+                } else {
+                    s.error = Some("MP-MEDIA-001 Could not prepare a playable movie frame. Retry Ready or choose another movie.".into());
+                    s.local_participant.media_ready = false;
+                }
+                snapshot_from_state(&s)
+            };
+            let prepared = snapshot.error.is_none();
+            runtime.inner.emit(snapshot);
+            if prepared {
+                runtime.set_ready_if(|s| owner.owns(s) && s.screen == "READY_CHECK"
+                    && Self::ballot_source(s).as_deref() == Some(source.as_str())
+                    && Self::native_preflight_satisfied(s));
+            }
+        });
+    }
+
+    /// One bounded PREPARE worker, with no other player authority. Align
+    /// late guests while paused, observe the settled decoder and headroom
+    /// at the actual target and only then participate in the Play quorum.
+    pub(super) async fn prepare_guest_play(&self, request: GuestPlayPreparation) {
+        let owns = |s: &AppRuntimeState| {
+            s.session_generation == request.generation
+                && s.pending_operation_id.as_deref() == Some(request.operation_id.as_str())
+                && s.pending_operation_kind.as_deref() == Some("PLAY")
+                && s.ready_revision == request.revision
+                && Self::ballot_source(s) == request.source
+                && s.client.as_ref().is_some_and(|client|
+                    client.is_same_connection(&request.client))
+        };
+        let end = tokio::time::Instant::now() + Duration::from_secs(7);
+        let mut aligned_seek = false;
+        let mut rate_reset = false;
+        let answer = loop {
+            let capture = {
+                let s = self.lock();
+                if !owns(&s) { return; }
+                if Self::current_ready_phase(&s) == "pending" && tokio::time::Instant::now() < end {
+                    None
+                } else if Self::current_ready_phase(&s) != "accepted" {
+                    break (false, s.player_snapshot.position_ms, 0);
+                } else if Self::provider_browser_is_media(&s) || s.player.is_none() {
+                    // The official player keeps its own scoped adapter proof.
+                    let evidence = Self::readiness_evidence(&s);
+                    break (evidence.satisfies(request.minimum_buffer_ms),
+                        s.player_snapshot.position_ms, evidence.buffer_ahead_ms);
+                } else {
+                    // Only a real native / direct route needs a calibrated
+                    // clock before acknowledging a scheduled native commit.
+                    let real = s.native_surface_handle.is_some() || s.direct_video.is_some()
+                        || s.native_preflight_required;
+                    if real && !s.clock_calibrated {
+                        None
+                    } else {
+                        Some((media_owner::NativePlayerOwner::capture(&s),
+                            s.guest_cache.clone(), s.media.clone()))
+                    }
+                }
+            };
+            if let Some((owner, cache, manifest)) = capture {
+                let observation = owner.player.as_ref()
+                    .and_then(|p| p.try_lock().ok())
+                    .map(|p| (p.snapshot(), p.presentation_status()));
+                if let Some((actual, presentation)) = observation {
+                    let headroom = tokio::time::timeout_at(end,
+                        media_owner::observed_buffer_ahead_ms(&actual, cache, manifest))
+                        .await.ok().unwrap_or(0);
+                    let mut s = self.lock();
+                    if !owns(&s) || !owner.owns(&s) { return; }
+                    if Self::current_ready_phase(&s) != "accepted" {
+                        break (false, actual.position_ms, 0);
+                    }
+                    if actual.error_message.is_some() || matches!(actual.state, PlayerState::Error | PlayerState::Completed)
+                        || (s.native_preflight_required && !actual.duration_ms.is_some_and(|duration|duration>0)) {
+                        break (false, actual.position_ms, 0);
+                    }
+                    let settled = matches!(actual.state, PlayerState::Paused | PlayerState::Ready);
+                    if settled && actual.position_ms.abs_diff(request.target_ms) > NATIVE_PLAY_TARGET_TOLERANCE_MS {
+                        if !aligned_seek {
+                            aligned_seek = true;
+                            Self::dispatch_player_seek(&mut s, request.target_ms);
+                        }
+                    } else if settled && (actual.playback_rate - 1.0).abs() > 0.001 {
+                        if !rate_reset {
+                            rate_reset = true;
+                            Self::dispatch_player_command(&mut s, crate::playback::contract::PlaybackCommand::SetRate { rate: 1.0 });
+                        }
+                    } else if settled {
+                        // Cache estimate is tied to this decoder observation,
+                        // never to an old playhead or UI-supplied byte count.
+                        s.player_snapshot.observe(PlayerSnapshot::from_parts(actual.clone(), presentation));
+                        s.buffer.guest_buffer_ahead_ms = headroom;
+                        s.local_participant.buffer_ahead_ms = headroom;
+                        let evidence = Self::readiness_evidence(&s);
+                        if evidence.satisfies(request.minimum_buffer_ms) {
+                            s.drift_controller.reset();
+                            break (true, actual.position_ms, evidence.buffer_ahead_ms);
+                        }
+                    }
+                    if tokio::time::Instant::now() >= end {
+                        break (false, actual.position_ms, 0);
+                    }
+                }
+            }
+            if tokio::time::Instant::now() >= end { break (false, 0, 0); }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        {
+            let mut s = self.lock();
+            if !owns(&s) { return; }
+            if !answer.0 {
+                s.error = Some("MP-SYNC-004 The current movie position is not ready. Wait for it to buffer and try Play again.".into());
+            }
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2),request.client.send_play_ready(
+            request.operation_id, answer.0, answer.1, answer.2
+        )).await;
+    }
+
+
     pub(super) fn ballot_source(s: &AppRuntimeState) -> Option<String> {
         let key = if let Some(d) = &s.direct_video {
             ("direct", d.expected.media_id(), String::new())
@@ -119,7 +382,8 @@ impl AppRuntime {
                     .as_ref()
                     .zip(s.transfer.as_ref())
                     .is_some_and(|(media, transfer)| {
-                        complete_sparse_tail(media, transfer, &s.player_snapshot, headroom_ms)
+                        complete_sparse_tail(media, transfer, &s.player_snapshot, headroom_ms,
+                            s.native_preflight_verified.as_ref().is_some_and(|proof| proof.matches(s)))
                     });
             return observed;
         }
@@ -324,34 +588,102 @@ impl AppRuntime {
             {
                 return;
             }
-            if !ready {
+            let native = s.player.is_some() && !Self::provider_browser_is_media(&s);
+            if !ready || (native && pos.abs_diff(s.pending_operation_target_ms) > NATIVE_PLAY_TARGET_TOLERANCE_MS) {
                 Self::cancel_pending_play(&mut s);
+                s.error=Some("MP-SYNC-004 A participant could not confirm the current movie position. Wait for readiness and try Play again.".into());
                 sync_room_snapshot(&mut s);
                 let out = snapshot_from_state(&s);
                 drop(s);
                 self.inner.emit(out);
                 return;
             }
-            if s.play_votes.0 != op {
-                s.play_votes = (op.to_string(), Default::default());
+            if s.operation_votes.0 != op {
+                s.operation_votes = (op.to_string(), Default::default());
             }
-            s.play_votes.1.insert(sender.to_owned());
+            s.operation_votes.1.insert(sender.to_owned());
             let unanimous = s
                 .peers
                 .iter()
                 .filter(|p| p.connected)
-                .all(|p| s.play_votes.1.contains(&p.id));
+                .all(|p| s.operation_votes.1.contains(&p.id));
             unanimous
         };
         if unanimous {
             self.on_guest_play_ready(op, true, pos);
         }
     }
+    /// Resume via the canonical Play protocol only after the same host
+    /// decoder is paused at the committed seek target. No fixed wait: the
+    /// observation, room, source, operation and participant quorum own it.
+    pub(super) async fn resume_after_committed_seek(
+        &self, intent: PlaybackIntentScope, operation_id: &str, target: u64,
+    ) {
+        let current = |s: &AppRuntimeState| intent.owns(s)
+            && s.last_committed_operation_id.as_deref() == Some(operation_id)
+            && s.pending_operation_id.is_none()
+            && s.room_state == RoomState::ReadyCheck
+            && Self::selected_provider(s).is_none();
+        let end = tokio::time::Instant::now() + Duration::from_secs(7);
+        loop {
+            let owner = {
+                let s = self.lock();
+                if !current(&s) { return; }
+                if !s.native_preflight_required || Self::provider_browser_is_media(&s) {
+                    drop(s);
+                    self.host_play_if(None, current);
+                    return;
+                }
+                media_owner::NativePlayerOwner::capture(&s)
+            };
+            let settled = owner.player.as_ref().and_then(|p|p.try_lock().ok())
+                .map(|p|p.snapshot()).is_some_and(|actual|
+                    matches!(actual.state, PlayerState::Paused | PlayerState::Ready)
+                    && actual.error_message.is_none()
+                    && actual.duration_ms.is_some_and(|duration|duration>0)
+                    && actual.position_ms.abs_diff(target)<=NATIVE_PLAY_TARGET_TOLERANCE_MS);
+            if settled {
+                let result = self.host_play_if(None, |s| current(s) && owner.owns(s));
+                if result.sync.pending_operation.as_ref().is_some_and(|p| p.kind=="PLAY") {
+                    return;
+                }
+            }
+            if tokio::time::Instant::now() >= end {
+                let mut s = self.lock();
+                if !current(&s) || !owner.owns(&s) { return; }
+                s.error = Some("MP-SYNC-004 The seek target could not be confirmed. Remain paused and retry Play when ready.".into());
+                let snapshot = snapshot_from_state(&s);
+                drop(s);
+                self.inner.emit(snapshot);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    pub(super) fn cancel_pending_seek(s: &mut AppRuntimeState) {
+        if s.pending_operation_kind.as_deref() != Some("SEEK") { return; }
+        s.operation_votes = Default::default();
+        s.pending_operation_id = None;
+        s.pending_operation_kind = None;
+        s.commit_scheduled_for = None;
+        s.provider_prepare_started = None;
+        s.ready_phase = "retracted";
+        s.local_participant.media_ready = false;
+        s.local_readiness = ParticipantReadiness::not_ready("seek readiness not received");
+        s.ballots.clear();
+        let mut coordinator = s.sync_coordinator.lock().unwrap_or_else(|e| e.into_inner());
+        coordinator.retract_readiness();
+        s.room_state = coordinator.room_state;
+        drop(coordinator);
+        s.error=Some("MP-SYNC-004 A participant could not prepare the seek. Playback remains paused; retry after everyone is ready.".into());
+        sync_room_snapshot(s);
+    }
     pub(super) fn cancel_pending_play(s: &mut AppRuntimeState) {
         if s.pending_operation_kind.as_deref() != Some("PLAY") {
             return;
         }
-        s.play_votes = Default::default();
+        s.operation_votes = Default::default();
         s.pending_operation_id = None;
         s.pending_operation_kind = None;
         s.commit_scheduled_for = None;
@@ -364,6 +696,49 @@ impl AppRuntime {
 #[cfg(test)]
 mod sparse_tail_tests {
     use super::*;
+
+    #[test]
+    fn incoming_pause_does_not_wait_for_the_owned_paused_preflight_decoder() {
+        let runtime = AppRuntime::new_with_key_store_for_test(Arc::new(crate::secure::FakeKeyStore::new()));
+        let player: Arc<Mutex<dyn LocalPlayer + Send + Sync>> =
+            Arc::new(Mutex::new(crate::media::player::LibMpvPlayer::new()));
+        {
+            let mut state = runtime.lock();
+            state.media = Some(MediaManifest {
+                media_id:"preflight-fixture".into(), filename:"synthetic.mp4".into(),
+                file_size:100, container:Some("mp4".into()), full_hash:"test".into(),
+                quick_fingerprint: crate::media::manifest::QuickFingerprint {
+                    file_size:100, first_hash:"test".into(), last_hash:"test".into(),
+                },
+                chunk_size:100, chunk_count:1,
+            });
+            state.player = Some(player.clone());
+            state.native_preflight = Some(NativePreflight {
+                proof: NativePreflightProof {
+                    source: AppRuntime::ballot_source(&state).unwrap(),
+                    player: Arc::downgrade(&player),
+                },
+                cancel: Arc::new(AtomicBool::new(false)),
+            });
+        }
+        let (acquired, wait)=std::sync::mpsc::channel();
+        let guard_owner=std::thread::spawn(move || {
+            let _held=player.lock().unwrap();
+            acquired.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(450));
+        });
+        wait.recv_timeout(Duration::from_secs(2)).unwrap();
+        let start=Instant::now();
+        {
+            let mut state=runtime.lock();
+            assert!(AppRuntime::native_preflight_in_progress(&state));
+            AppRuntime::dispatch_player_pause(&mut state);
+            AppRuntime::sync_player_snapshot(&mut state);
+        }
+        assert!(start.elapsed() < Duration::from_millis(150),
+            "a room Pause/readback must not wait for the range-dependent decoder");
+        guard_owner.join().unwrap();
+    }
 
     #[test]
     fn short_verified_complete_cache_tail_requires_live_matching_decoder_evidence() {
@@ -390,27 +765,27 @@ mod sparse_tail_tests {
             presentation: PlayerPresentationStatus::embedded_native("fixture".to_string()),
             ..PlayerSnapshot::default()
         };
-        assert!(complete_sparse_tail(&media, &transfer, &player, 3_000));
-        assert!(!complete_sparse_tail(&media, &transfer, &player, 0));
-        assert!(!complete_sparse_tail(&media, &transfer, &player, 2_000));
+        assert!(complete_sparse_tail(&media, &transfer, &player, 3_000, false));
+        assert!(!complete_sparse_tail(&media, &transfer, &player, 0, false));
+        assert!(!complete_sparse_tail(&media, &transfer, &player, 2_000, false));
         transfer.bytes_available = 99;
-        assert!(!complete_sparse_tail(&media, &transfer, &player, 3_000));
+        assert!(!complete_sparse_tail(&media, &transfer, &player, 3_000, false));
         transfer.bytes_available = 100;
         transfer.media_id = "other".into();
-        assert!(!complete_sparse_tail(&media, &transfer, &player, 3_000));
+        assert!(!complete_sparse_tail(&media, &transfer, &player, 3_000, false));
         transfer.media_id = media.media_id.clone();
         player.presentation = PlayerPresentationStatus::native_render_host_required();
-        assert!(!complete_sparse_tail(&media, &transfer, &player, 3_000));
+        assert!(!complete_sparse_tail(&media, &transfer, &player, 3_000, false));
         player.presentation = PlayerPresentationStatus::embedded_native("fixture");
         for state in ["BUFFERING", "ERROR", "SEEKING", "COMPLETED"] {
             player.state = state.into();
-            assert!(!complete_sparse_tail(&media, &transfer, &player, 3_000));
+            assert!(!complete_sparse_tail(&media, &transfer, &player, 3_000, false));
         }
         player.state = "PAUSED".into();
         player.duration_ms = None;
-        assert!(!complete_sparse_tail(&media, &transfer, &player, 3_000));
+        assert!(!complete_sparse_tail(&media, &transfer, &player, 3_000, false));
         player.duration_ms = Some(3_000);
         player.position_ms = 3_000;
-        assert!(!complete_sparse_tail(&media, &transfer, &player, 3_000));
+        assert!(!complete_sparse_tail(&media, &transfer, &player, 3_000, false));
     }
 }

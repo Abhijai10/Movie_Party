@@ -99,6 +99,29 @@ try {
       rendered++;
     }
 
+    // Actual minified ReadyCheckView, with deliberately expired unconfirmed
+    // proposal, confirmed countdown ending, then actual native Play evidence.
+    // No browser IPC beyond this owned synthetic fixture.
+    await page.goto(origin + "/" + fixtureRoot + m31("ready-countdown"));
+    await page.getByTestId("ready-back-btn").waitFor();
+    const phase = (name) => page.evaluate((detail) =>
+      window.dispatchEvent(new CustomEvent("m40a-countdown-evidence", { detail })), name);
+    const note = page.getByTestId("m31b-fixture-note");
+    assert.equal(await page.getByTestId("cinema-countdown").count(), 0);
+    assert.equal(await note.textContent(), "");
+    await phase("confirm");
+    await page.getByTestId("cinema-countdown").waitFor();
+    await page.waitForTimeout(400);
+    assert.equal(await note.textContent(), "", "elapsed wall deadline is not an actual player commit");
+    await phase("roomPlaying");
+    await page.waitForTimeout(100);
+    assert.equal(await note.textContent(), "", "canonical room alone cannot fake native decode");
+    await phase("decoderPlaying");
+    await page.waitForFunction(() => document.querySelector('[data-testid="m31b-fixture-note"]')?.textContent === "entered");
+    await phase("decoderPlaying");
+    await page.waitForTimeout(100);
+    assert.equal(await note.textContent(), "entered", "actual native commit enters Cinema exactly once");
+    console.log("Confirmed countdown + actual native Play fixture passed:", theme);
     // The same eight Paste Link journeys, now on actual minified assets.
     const priorDenied = denied;
     for (const [url, expectHint, chosen] of [

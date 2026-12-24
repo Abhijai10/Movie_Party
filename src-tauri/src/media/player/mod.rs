@@ -90,6 +90,23 @@ pub trait LocalPlayer {
     /// Load media from a local file path.
     fn open(&mut self, path: &Path) -> Result<(), PlayerError>;
 
+    /// Open and prove the same decoder offscreen before the initial
+    /// ReadyCheck. Backends cannot claim this from metadata alone.
+    fn prepare_native_decoder(&mut self, _cancel: &std::sync::atomic::AtomicBool) -> Result<(), PlayerError> {
+        Err(PlayerError::PresentationUnsupported)
+    }
+
+    /// Actual successful software-frame observation, independent of the
+    /// existence of a view or metadata.
+    fn native_frame_proven(&self) -> bool { false }
+
+    /// ReadyCheck may remove a preview surface without retiring its one
+    /// decoder. Other backends keep their existing detach behavior.
+    fn release_surface_preserving_decoder(&mut self) { self.detach_native_surface(); }
+
+    #[cfg(any(test, debug_assertions))]
+    fn native_decoder_generation_for_test(&self) -> Option<u64> { None }
+
     /// Remember the position the next surface attach must reload at, before
     /// any media loads. A switch reopens the player and the attach reloads
     /// from this snapshot, so the committed playhead has to be set first.

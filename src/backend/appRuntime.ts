@@ -286,6 +286,7 @@ export type AppSnapshot = {
       targetPositionMs: number;
       executeAtHostMonoUs: number;
       executeAtWallMs: number;
+      committed?: boolean;
     } | null;
   };
   network: {

@@ -94,7 +94,13 @@ mockIPC((name, args) => {
 function Fixture() {
   const params = new URLSearchParams(window.location.search);
   const view = params.get("view");
-  const [state, setState] = useState(view === "call-modes" ? callFixture : snapshot);
+  const [state, setState] = useState(view === "call-modes" ? callFixture : view === "ready-countdown" ? {
+    ...snapshot, screen: "READY_CHECK",
+    provider: { ...snapshot.provider, mode: "LOCAL_PERFECT" as const },
+    sync: { ...snapshot.sync, roomState: "READYCHECK",
+      pendingOperation: { kind: "PLAY", targetPositionMs: 0, executeAtHostMonoUs: 1, executeAtWallMs: Date.now() - 1000, committed: false } },
+    player: { ...snapshot.player, state: "PAUSED" as const },
+  } : snapshot);
   const [note, setNote] = useState("");
   const [call, setCall] = useState({ ...createCallTileSessionState(), isHidden: true });
   const chat = useRoomChat(state, setState);
@@ -109,6 +115,22 @@ function Fixture() {
     window.addEventListener("fixture-fullscreen", changed);
     return () => { window.removeEventListener("fixture-fullscreen", changed); };
   }, []);
+  useEffect(() => {
+    if (view !== "ready-countdown") return;
+    const evidence = (event: Event) => {
+      const phase = (event as CustomEvent<string>).detail;
+      setState((current) => {
+        if (phase === "confirm") return { ...current, sync: { ...current.sync,
+          pendingOperation: { kind: "PLAY", targetPositionMs: 0, executeAtHostMonoUs: 2,
+            executeAtWallMs: Date.now() + 250, committed: true } } };
+        if (phase === "roomPlaying") return { ...current, sync: { ...current.sync, roomState: "PLAYING", pendingOperation: null } };
+        if (phase === "decoderPlaying") return { ...current, player: { ...current.player, state: "PLAYING" } };
+        return current;
+      });
+    };
+    window.addEventListener("m40a-countdown-evidence", evidence);
+    return () => { window.removeEventListener("m40a-countdown-evidence", evidence); };
+  }, [view]);
   const onBack = () => { setNote("back"); };
   const onAction = () => { setNote("accepted"); };
   let page;
@@ -128,6 +150,11 @@ function Fixture() {
       page = <LobbyView snapshot={state} chat={chat} onBack={onBack} onReady={onAction}
         onCinema={onAction} onToggleSharedControls={onAction} onSnapshot={setState}
         callTileSession={call} onCallTileSessionChange={setCall} />;
+      break;
+    case "ready-countdown":
+      page = <ReadyCheckView snapshot={state} onRequestCountdown={onAction}
+        onStarted={() => { setNote((previous) => previous + "entered"); }}
+        onBack={onBack} callTileSession={call} onCallTileSessionChange={setCall} />;
       break;
     case "ready":
       page = <ReadyCheckView snapshot={state} onRequestCountdown={onAction} onStarted={onAction}

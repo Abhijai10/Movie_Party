@@ -6,65 +6,8 @@
 mod common;
 
 use movie_party_lib::app_runtime::AppRuntime;
-use movie_party_lib::media::player::{LocalPlayer, PlayerError, PlayerSnapshot, PlayerState};
+use common::BufferedProtocolPlayer;
 use std::sync::{Arc, Mutex};
-
-// This suite verifies authenticated transport/room protocol, not decode of
-// the deliberately non-media dummy byte source. Use explicit stable decoder
-// evidence for positive buffer/seek controls; real decoder acceptance is
-// independently covered by real_* and two_person_acceptance targets.
-struct BufferedProtocolPlayer(PlayerSnapshot);
-impl BufferedProtocolPlayer {
-    fn new() -> Self {
-        Self(PlayerSnapshot {
-            state: PlayerState::Ready,
-            duration_ms: Some(180_000),
-            buffered_ahead_ms: Some(8_000),
-            ..PlayerSnapshot::default()
-        })
-    }
-}
-impl LocalPlayer for BufferedProtocolPlayer {
-    fn open(&mut self, _: &std::path::Path) -> Result<(), PlayerError> {
-        *self = Self::new();
-        Ok(())
-    }
-    fn play(&mut self) -> Result<(), PlayerError> {
-        self.0.state = PlayerState::Playing;
-        Ok(())
-    }
-    fn pause(&mut self) -> Result<(), PlayerError> {
-        self.0.state = PlayerState::Paused;
-        Ok(())
-    }
-    fn seek(&mut self, position_ms: u64) -> Result<(), PlayerError> {
-        self.0.position_ms = position_ms;
-        Ok(())
-    }
-    fn set_volume(&mut self, volume: f32) -> Result<(), PlayerError> {
-        self.0.volume = volume;
-        Ok(())
-    }
-    fn set_playback_rate(&mut self, rate: f32) -> Result<(), PlayerError> {
-        self.0.playback_rate = rate;
-        Ok(())
-    }
-    fn snapshot(&self) -> PlayerSnapshot {
-        self.0.clone()
-    }
-    fn duration(&self) -> Option<u64> {
-        self.0.duration_ms
-    }
-    fn buffered_ahead_ms(&self) -> Option<u64> {
-        self.0.buffered_ahead_ms
-    }
-    fn error_message(&self) -> Option<String> {
-        self.0.error_message.clone()
-    }
-    fn close(&mut self) {
-        self.0 = PlayerSnapshot::default();
-    }
-}
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
 

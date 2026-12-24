@@ -530,6 +530,12 @@ pub enum ServerResponse {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativePlaybackObservation {
+    pub operation_id: String,
+    pub observed_host_mono_us: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload")]
 /// `Eq` is deliberately NOT derived: `PreloadState.progress` is an `f64`
@@ -592,6 +598,11 @@ pub enum ServerEvent {
     RoomStateUpdate {
         state: String,
         position_ms: u64,
+        /// Additive native observation, scoped to the already committed play.
+        /// Older guests may read the legacy position but cannot invent this
+        /// real-clock anchor. Other room-state updates remain unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        observation: Option<NativePlaybackObservation>,
     },
     /// M13: the host ended the party on purpose. Sent to every seated guest
     /// before the host tears the room down, so a guest sees "the host ended the
@@ -695,6 +706,10 @@ pub enum ServerEvent {
     /// for scheduled movie time — playback sync stays monotonic, §16).
     ScheduleCreate {
         schedule_id: String,
+        // Additive wire target: only the intended authenticated guest receives
+        // this event. Old frames still parse, but are not new trusted offers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recipient: Option<String>,
         scheduled_start_utc_ms: i64,
         media_id: String,
         call_mode: String,
@@ -705,12 +720,20 @@ pub enum ServerEvent {
     /// confirmed on both sides.
     ScheduleAccept {
         schedule_id: String,
+        // Additive wire target: only the intended authenticated guest receives
+        // this event. Old frames still parse, but are not new trusted offers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recipient: Option<String>,
         accepted: bool,
     },
     /// Host-side schedule mutation (media/preload moved) broadcast to the
     /// guest so its persisted copy stays truthful.
     ScheduleUpdate {
         schedule_id: String,
+        // Additive wire target: only the intended authenticated guest receives
+        // this event. Old frames still parse, but are not new trusted offers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recipient: Option<String>,
         media_id: String,
         planned_preload_utc_ms: i64,
         scheduled_start_utc_ms: i64,
@@ -718,10 +741,18 @@ pub enum ServerEvent {
     /// §56: a cancelled schedule never fires notifications on either side.
     ScheduleCancel {
         schedule_id: String,
+        // Additive wire target: only the intended authenticated guest receives
+        // this event. Old frames still parse, but are not new trusted offers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recipient: Option<String>,
     },
     /// §57: host preload progress for a schedule the guest accepted.
     PreloadState {
         schedule_id: String,
+        // Additive wire target: only the intended authenticated guest receives
+        // this event. Old frames still parse, but are not new trusted offers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recipient: Option<String>,
         state: String,
         progress: f64,
         estimated_ready_utc_ms: i64,
@@ -775,6 +806,33 @@ pub enum QuicError {
 }
 
 impl ServerEvent {
+    pub(crate) fn recipient(&self) -> Option<&str> {
+        match self {
+            Self::CallSignal { to_device_id, .. } => to_device_id.as_deref(),
+            Self::ScheduleCreate { recipient, .. }
+            | Self::ScheduleAccept { recipient, .. }
+            | Self::ScheduleUpdate { recipient, .. }
+            | Self::ScheduleCancel { recipient, .. }
+            | Self::PreloadState { recipient, .. } => recipient.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_schedule(&self) -> bool {
+        matches!(self, Self::ScheduleCreate { .. } | Self::ScheduleAccept { .. }
+            | Self::ScheduleUpdate { .. } | Self::ScheduleCancel { .. } | Self::PreloadState { .. })
+    }
+
+    pub(crate) fn is_guest_proposal(&self) -> bool {
+        matches!(self, Self::WatchlistSync { .. } | Self::SocialSync { .. })
+    }
+
+    pub(crate) fn is_peer_relay(&self) -> bool {
+        self.is_guest_proposal() || matches!(self, Self::ChatMessage { .. }
+            | Self::Reaction { .. } | Self::CallSignal { .. }
+            | Self::BufferLow { .. } | Self::BufferRecovered { .. })
+    }
+
     pub fn is_playback(&self) -> bool {
         matches!(
             self,
@@ -801,9 +859,11 @@ pub enum QuicHostEvent {
     PeerAuthenticated {
         device_id: String,
         display_name: String,
+        seat: Option<u64>,
     },
     PeerDisconnected {
         device_id: String,
+        seat: Option<u64>,
     },
     GuestReadyState {
         broadcaster_device_id: String,
@@ -842,6 +902,7 @@ pub enum QuicHostEvent {
         broadcaster_device_id: String,
         schedule_id: String,
         accepted: bool,
+        applied: Arc<AtomicBool>,
     },
     ClockResultReceived {
         broadcaster_device_id: String,
@@ -1364,7 +1425,8 @@ impl AuthenticatedPeers {
     }
 
     fn claim(&self, device_id: &str) -> Option<AuthenticatedPeerGuard> {
-        if self.is_removed(device_id) {
+        let removed = self.removed.lock().unwrap_or_else(|p| p.into_inner());
+        if removed.contains(device_id) {
             return None;
         }
 
@@ -1390,29 +1452,14 @@ impl AuthenticatedPeers {
         })
     }
 
-    fn is_removed(&self, device_id: &str) -> bool {
-        match self.removed.lock() {
-            Ok(removed) => removed.contains(device_id),
-            Err(poisoned) => poisoned.into_inner().contains(device_id),
-        }
-    }
-
     /// M13: seat `device_id` and forget it permanently for this room. Used when
     /// the host removes a member; the live connection is closed separately by
     /// `QuicServer::remove_member`.
     fn remove(&self, device_id: &str) {
-        let mut seats = match self.seats.lock() {
-            Ok(seats) => seats,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        seats.remove(device_id);
-        drop(seats);
-
-        let mut removed = match self.removed.lock() {
-            Ok(removed) => removed,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut removed = self.removed.lock().unwrap_or_else(|p| p.into_inner());
+        let mut seats = self.seats.lock().unwrap_or_else(|p| p.into_inner());
         removed.insert(device_id.to_owned());
+        seats.remove(device_id);
     }
 
     /// The device ids currently seated, in stable (device id) order. This is the
@@ -1512,15 +1559,23 @@ impl HostAuthorization {
     /// stale handle. Bounded so a long party with many joiners cannot grow the
     /// map without limit: closed handles are pruned once it passes
     /// `MAX_TRACKED_CONNECTIONS`.
-    fn track_connection(&self, device_id: &str, connection: &Connection) {
-        let mut live = match self.live.lock() {
-            Ok(live) => live,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if live.len() >= MAX_TRACKED_CONNECTIONS {
-            live.retain(|_, connection| connection.close_reason().is_none());
+    fn track_connection(&self, device_id: &str, generation: u64, connection: &Connection) -> bool {
+        let seats = self.peers.seats.lock().unwrap_or_else(|p| p.into_inner());
+        if seats.get(device_id) != Some(&generation) {
+            return false;
         }
-        live.insert(device_id.to_owned(), connection.clone());
+        let previous = {
+            let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+            if live.len() >= MAX_TRACKED_CONNECTIONS {
+                live.retain(|_, connection| connection.close_reason().is_none());
+            }
+            live.insert(device_id.to_owned(), connection.clone())
+        };
+        drop(seats);
+        if let Some(previous) = previous.filter(|old| old.stable_id() != connection.stable_id()) {
+            previous.close(0u32.into(), b"seat replaced");
+        }
+        true
     }
 
     fn forget_connection(&self, device_id: &str, connection: &Connection) {
@@ -2429,6 +2484,7 @@ async fn handle_connection(
         let connection_for_events = connection.clone();
         let mut rx = tx.subscribe();
         let session_for_events = session.clone();
+        let host_device_id = authorization.host_device_id.clone();
         tokio::spawn(async move {
             let session = session_for_events;
             loop {
@@ -2459,7 +2515,15 @@ async fn handle_connection(
                 // guest; it proves nothing about the guest to the host, and the
                 // room's chat, playback commits, schedule metadata and call
                 // signals are not public to whoever can reach the port.
-                if lock_session(&session).authenticated_device_id.is_none() {
+                let recipient = {
+                    let session = lock_session(&session);
+                    if !session.authenticated_peer.as_ref().is_some_and(|peer| peer.is_current()) {
+                        continue;
+                    }
+                    session.authenticated_device_id.clone()
+                };
+                let Some(recipient) = recipient else { continue; };
+                if !event_for_guest(&envelope, &host_device_id, &recipient) {
                     continue;
                 }
                 let Ok((mut send, _)) = connection_for_events.open_bi().await else {
@@ -2563,6 +2627,7 @@ struct ConnectionSession {
     authenticated_display_name: Option<String>,
     sequence_tracker: SequenceTracker,
     direct_video_ready_seq: u64,
+    last_buffer_report_seq: u64,
     direct_video_ready: bool,
     guest_clock_offset_to_host_us: i64,
     guest_clock_rtt_p95_us: u64,
@@ -2601,7 +2666,9 @@ fn fire_peer_disconnected(
     }
     if let Some(device_id) = session.authenticated_device_id.clone() {
         if let Some(ref cb) = event_callback {
-            cb(QuicHostEvent::PeerDisconnected { device_id });
+            cb(QuicHostEvent::PeerDisconnected {
+                device_id, seat: session.authenticated_peer.as_ref().map(|g| g.generation),
+            });
         }
     }
 }
@@ -2611,6 +2678,16 @@ fn guest_display_name(session: &Arc<Mutex<ConnectionSession>>) -> String {
         .authenticated_display_name
         .clone()
         .unwrap_or_else(|| "Guest".to_string())
+}
+
+fn event_for_guest(envelope: &EventEnvelope, host: &str, guest: &str) -> bool {
+    if envelope.event.recipient().is_some_and(|recipient| recipient != guest) {
+        return false;
+    }
+    if envelope.event.is_schedule() {
+        return envelope.sender == host && envelope.event.recipient() == Some(guest);
+    }
+    !(envelope.event.is_guest_proposal() && envelope.sender != host)
 }
 
 fn broadcast_guest_event(
@@ -2726,6 +2803,7 @@ async fn handle_request(
                     // so a connection claims at most once.
                     match authorization.peers.claim(&authenticated_device_id) {
                         Some(guard) => {
+                            let seat = guard.generation;
                             session.authenticated_peer = Some(guard);
                             session.authenticated_device_id = Some(authenticated_device_id.clone());
                             session.authenticated_display_name = Some(guest_display_name.clone());
@@ -2733,7 +2811,9 @@ async fn handle_request(
                             // M13: keep the live handle so the host can remove
                             // this member immediately instead of waiting for a
                             // heartbeat timeout.
-                            authorization.track_connection(&authenticated_device_id, &connection);
+                            if !authorization.track_connection(&authenticated_device_id, seat, &connection) {
+                                ServerResponse::AuthReject { code: "AUTH_CONNECTION_REPLACED".into() }
+                            } else {
                             {
                                 let mut room = authorization
                                     .provider_room
@@ -2752,9 +2832,11 @@ async fn handle_request(
                                 cb(QuicHostEvent::PeerAuthenticated {
                                     device_id: authenticated_device_id,
                                     display_name: guest_display_name,
+                                    seat: Some(seat),
                                 });
                             }
                             ServerResponse::AuthAccept(accept)
+                            }
                         }
                         None => ServerResponse::AuthReject {
                             code: "SERVER_FULL".to_string(),
@@ -3128,6 +3210,11 @@ async fn handle_request(
         } => match validate_authenticated_sequence(&session, &sender, seq) {
             Ok(()) if authorization.manual_website => ServerResponse::BufferAck { accepted: false },
             Ok(()) => {
+                let mut live = lock_session(&session);
+                if seq <= live.last_buffer_report_seq || !live.authenticated_peer.as_ref().is_some_and(AuthenticatedPeerGuard::is_current) {
+                    ServerResponse::BufferAck { accepted: false }
+                } else {
+                live.last_buffer_report_seq = seq;
                 if stalled {
                     broadcast_guest_event(
                         &event_tx,
@@ -3149,6 +3236,7 @@ async fn handle_request(
                     );
                 }
                 ServerResponse::BufferAck { accepted: true }
+                }
             }
             Err(code) => ServerResponse::AuthReject { code },
         },
@@ -3436,37 +3524,28 @@ async fn handle_request(
         // (§56): the guest's schedule acknowledgement is relayed
         // to the host AppRuntime and echoed to both rooms as a broadcast so
         // each side can persist + register reminders exactly once.
-        ClientRequest::ScheduleAccept {
-            seq,
-            sender,
-            schedule_id,
-            accepted,
-        } => match validate_authenticated_sequence(&session, &sender, seq) {
-            Ok(()) => {
-                broadcast_guest_event(
-                    &event_tx,
-                    seq,
-                    &sender,
-                    &credentials.room_id,
-                    ServerEvent::ScheduleAccept {
-                        schedule_id: schedule_id.clone(),
-                        accepted,
-                    },
-                );
-                if let Some(ref cb) = event_callback {
-                    cb(QuicHostEvent::GuestScheduleAccept {
-                        broadcaster_device_id: sender,
-                        schedule_id: schedule_id.clone(),
-                        accepted,
-                    });
+        ClientRequest::ScheduleAccept { seq, sender, schedule_id, accepted } =>
+            match validate_authenticated_sequence(&session, &sender, seq) {
+                Err(code) => ServerResponse::AuthReject { code },
+                Ok(()) => {
+                    let applied = Arc::new(AtomicBool::new(false));
+                    if schedule_id.len() <= 128 {
+                        if let Some(ref cb) = event_callback {
+                            cb(QuicHostEvent::GuestScheduleAccept {
+                                broadcaster_device_id: sender,
+                                schedule_id: schedule_id.clone(),
+                                accepted,
+                                applied: applied.clone(),
+                            });
+                        }
+                    }
+                    if applied.load(Ordering::Acquire) {
+                        ServerResponse::ScheduleAcceptAck { schedule_id, accepted }
+                    } else {
+                        ServerResponse::AuthReject { code: "MP-SCHEDULE-005".into() }
+                    }
                 }
-                ServerResponse::ScheduleAcceptAck {
-                    schedule_id,
-                    accepted,
-                }
-            }
-            Err(code) => ServerResponse::AuthReject { code },
-        },
+            },
         // M3: Guest requests the media manifest for Local Perfect transfer.
         ClientRequest::ManifestRequest {
             seq,
@@ -3616,6 +3695,10 @@ fn validate_authenticated_sequence(
         Some(device_id) if device_id == sender => {}
         Some(_) => return Err("SENDER_MISMATCH".to_string()),
         None => return Err("AUTH_REQUIRED".to_string()),
+    }
+
+    if !session.authenticated_peer.as_ref().is_some_and(AuthenticatedPeerGuard::is_current) {
+        return Err("AUTH_CONNECTION_REPLACED".to_string());
     }
 
     if !session.sequence_tracker.accept(seq) {
@@ -4021,7 +4104,7 @@ fn goodput_bps(bytes: u64, elapsed: Duration) -> u64 {
 mod tests {
     use std::{
         net::{IpAddr, Ipv4Addr, SocketAddr},
-        sync::{atomic::AtomicU64, Arc},
+        sync::{atomic::AtomicU64, Arc, Mutex},
     };
 
     use super::{
@@ -4030,6 +4113,8 @@ mod tests {
         AuthReplayGuard, AuthRequest, ClientRequest, EventEnvelope, FingerprintVerifier,
         HelloPayload, QuicClient, QuicError, QuicHostEvent, QuicServer, RoomCredentials,
         ServerEvent, ServerResponse, MAX_AUTH_NONCES, MAX_BOUND_IDENTITIES,
+        AuthenticatedPeers, ConnectionSession, validate_authenticated_sequence, event_for_guest,
+        ENVELOPE_V_MAJOR, ENVELOPE_V_MINOR,
     };
     use crate::identity::DeviceIdentity;
     use crate::protocol::MAX_CONTROL_MESSAGE_BYTES;
@@ -5502,6 +5587,7 @@ mod tests {
             event: ServerEvent::RoomStateUpdate {
                 state: "LOBBY".to_string(),
                 position_ms: 0,
+                observation: None,
             },
         };
 
@@ -5543,10 +5629,51 @@ mod tests {
     /// JSON + u32-BE wire format with its payload intact. This proves the
     /// serde tag/content contract the frontend relies on.
     #[test]
+    fn m40a_replaced_or_revoked_connection_cannot_submit_any_late_request() {
+        let peers = AuthenticatedPeers::new(2);
+        let session = Arc::new(Mutex::new(ConnectionSession {
+            authenticated_device_id: Some("guest".into()),
+            authenticated_peer: peers.claim("guest"),
+            ..ConnectionSession::default()
+        }));
+        assert!(validate_authenticated_sequence(&session, "guest", 1).is_ok());
+        let replacement = peers.claim("guest").unwrap();
+        assert!(validate_authenticated_sequence(&session, "guest", 2).is_err());
+        let current = Arc::new(Mutex::new(ConnectionSession {
+            authenticated_device_id: Some("guest".into()),
+            authenticated_peer: Some(replacement),
+            ..ConnectionSession::default()
+        }));
+        assert!(validate_authenticated_sequence(&current, "guest", 1).is_ok());
+        peers.remove("guest");
+        assert!(validate_authenticated_sequence(&current, "guest", 2).is_err());
+        assert!(peers.claim("guest").is_none());
+    }
+
+    #[test]
+    fn m40a_host_forwards_only_addressed_signals_and_validated_storage_audience() {
+        let mut envelope = EventEnvelope {
+            v_major: ENVELOPE_V_MAJOR, v_minor: ENVELOPE_V_MINOR, room_id: "room".into(),
+            seq: 1000, sender: "guest-a".into(), sent_mono_us: 0,
+            event: ServerEvent::CallSignal { signal_type: "offer".into(), data: "fixture".into(), to_device_id: Some("guest-b".into()) },
+        };
+        assert!(event_for_guest(&envelope, "host", "guest-b"));
+        assert!(!event_for_guest(&envelope, "host", "guest-c"));
+        envelope.event = ServerEvent::WatchlistSync { entries: Vec::new() };
+        assert!(!event_for_guest(&envelope, "host", "guest-b"));
+        envelope.sender = "host".into();
+        assert!(event_for_guest(&envelope, "host", "guest-b"));
+        envelope.event = ServerEvent::ScheduleCancel { recipient: Some("guest-b".into()), schedule_id: "plan".into() };
+        assert!(event_for_guest(&envelope, "host", "guest-b"));
+        assert!(!event_for_guest(&envelope, "host", "guest-c"));
+    }
+
+    #[test]
     fn scheduling_events_round_trip_through_serde() {
         let events = vec![
             (
                 ServerEvent::ScheduleCreate {
+                    recipient: None,
                     schedule_id: "sched-1".to_string(),
                     scheduled_start_utc_ms: 1_786_811_400_000,
                     media_id: "media-1".to_string(),
@@ -5557,6 +5684,7 @@ mod tests {
             ),
             (
                 ServerEvent::ScheduleAccept {
+                    recipient: None,
                     schedule_id: "sched-1".to_string(),
                     accepted: true,
                 },
@@ -5564,6 +5692,7 @@ mod tests {
             ),
             (
                 ServerEvent::ScheduleUpdate {
+                    recipient: None,
                     schedule_id: "sched-1".to_string(),
                     media_id: "media-2".to_string(),
                     planned_preload_utc_ms: 1_786_800_600_000,
@@ -5573,12 +5702,14 @@ mod tests {
             ),
             (
                 ServerEvent::ScheduleCancel {
+                    recipient: None,
                     schedule_id: "sched-1".to_string(),
                 },
                 "ScheduleCancel",
             ),
             (
                 ServerEvent::PreloadState {
+                    recipient: None,
                     schedule_id: "sched-1".to_string(),
                     state: "TRANSFERRING".to_string(),
                     progress: 0.43,
@@ -5601,6 +5732,7 @@ mod tests {
     #[test]
     fn preload_state_progress_is_bounded_on_the_wire() {
         let event = ServerEvent::PreloadState {
+            recipient: None,
             schedule_id: "s".to_string(),
             state: "TRANSFERRING".to_string(),
             progress: 0.43,

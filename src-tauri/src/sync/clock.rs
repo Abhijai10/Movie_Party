@@ -94,7 +94,7 @@ pub fn p95_rtt_us(samples: &[ClockSample]) -> Option<u64> {
 /// Without measured RTT the minimum 750ms lead applies.
 pub fn play_lead_us(rtt_p95_us: Option<u64>) -> u64 {
     let base = match rtt_p95_us {
-        Some(rtt) => 2 * rtt + 250_000,
+        Some(rtt) => rtt.saturating_mul(2).saturating_add(250_000),
         None => 750_000,
     };
     base.clamp(750_000, 3_000_000)

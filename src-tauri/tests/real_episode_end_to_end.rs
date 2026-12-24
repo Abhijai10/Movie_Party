@@ -201,6 +201,7 @@ mod macos {
         // Never the production key store: this test must not touch the OS
         // keychain (project rule), so both devices get the in-memory store.
         let runtime = AppRuntime::new_with_key_store_for_test(Arc::new(FakeKeyStore::new()));
+        runtime.require_native_preflight_for_test();
         let db_path = first_clip.with_file_name("movie-party-m19a.sqlite");
         runtime.init_db_at_path(&db_path);
         runtime.init_cache_root_for_test(first_clip.with_file_name("host-cache"));
@@ -243,6 +244,7 @@ mod macos {
         // exactly as it does in the app.
         let invite = runtime.snapshot().room.invite_code.expect("invite code");
         let guest = AppRuntime::new_with_key_store_for_test(Arc::new(FakeKeyStore::new()));
+        guest.require_native_preflight_for_test();
         let guest_db = first_clip.with_file_name("movie-party-m19a-guest.sqlite");
         guest.init_db_at_path(&guest_db);
         guest.init_cache_root_for_test(first_clip.with_file_name("guest-cache"));
@@ -315,27 +317,44 @@ mod macos {
             } => episode_id,
             other => panic!("expected the first episode, got {other:?}"),
         };
-        runtime
-            .host_load_episode_media(&playlist_id, &first_episode)
-            .await
-            .expect("load the first episode");
-        // The guest loads the same source asynchronously and votes ready when
-        // its own player is genuine; the host can only schedule the play after
-        // that vote, so wait for it instead of racing it.
-        wait_until(
-            &runtime,
-            "the guest ready for the first episode",
-            |snapshot| {
-                snapshot
-                    .participants
-                    .iter()
-                    .any(|participant| participant.role == "GUEST" && participant.media_ready)
-            },
-        )
-        .await;
-        runtime.set_ready();
-        runtime.host_play();
-        wait_until_playing(&runtime, "the first episode").await;
+        // Exercise the exact asynchronous production manual-advance path.
+        // Cancel its original pending readiness before letting the new
+        // participant finish. A superseded wait may not start playback.
+        runtime.start_owned_episode_playback_for_test(&playlist_id,&first_episode)
+            .await.expect("the manual episode action loads and queues readiness");
+        runtime.back_to_lobby();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let cancelled=runtime.snapshot();
+        assert_ne!(cancelled.room.state,"PLAYING");
+        assert!(cancelled.sync.pending_operation.is_none());
+        assert_ne!(runtime.episode_launch().unwrap().phase,
+            movie_party_lib::social::episodes::LaunchPhase::Playing);
+        println!("MANUAL_EPISODE_WAIT_CANCELLED_WITHOUT_PLAY");
+        // The same actual source is available again. The guest explicitly
+        // re-confirms after Back, then the production manual action starts
+        // itself once the new exact quorum is ready; no host Play shortcut.
+        wait_until(&guest,"the exact first episode is loaded",|snapshot|
+            snapshot.media.as_ref().is_some_and(|m| m.media_id==first_manifest.media_id)
+            && guest.player_handle_for_test().is_some()).await;
+        guest.set_ready();
+        let guest_decoder=guest.native_decoder_generation_for_test().expect("guest episode decoder");
+        guest.detach_native_video_surface();
+        runtime.start_owned_episode_playback_for_test(&playlist_id,&first_episode)
+            .await.expect("retry the same manual episode action");
+        wait_until(&runtime,"manual ReadyCheck before its commit",|s|s.screen=="READY_CHECK").await;
+        let host_decoder=runtime.native_decoder_generation_for_test().expect("host episode decoder");
+        runtime.detach_native_video_surface();
+        wait_until_playing(&runtime, "the manual first episode starts itself").await;
+        wait_until_playing(&guest, "the guest starts the manual episode").await;
+        // Reproduce the actual view removal/reappearance during ReadyCheck.
+        // Both peers must retain the very same prepared decoder generation.
+        runtime.enter_cinema();
+        runtime.attach_native_video_surface(layer.layer as usize);
+        guest.enter_cinema();
+        guest.attach_native_video_surface(guest_layer.layer as usize);
+        assert_eq!(runtime.native_decoder_generation_for_test(),Some(host_decoder));
+        assert_eq!(guest.native_decoder_generation_for_test(),Some(guest_decoder));
+        println!("MANUAL_EPISODE_EXACT_NATIVE_READY_STARTED_WITH_CONTEXT_RETAINED");
         wait_until(&guest, "guest plays exact first episode", |snapshot| {
             snapshot.room.state == "PLAYING"
                 && snapshot

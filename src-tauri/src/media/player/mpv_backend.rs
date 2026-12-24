@@ -374,6 +374,9 @@ pub struct MpvPlayer {
     loaded_path: Option<std::path::PathBuf>,
     direct: Option<Box<DirectRegistration>>,
     first_direct_frame: bool,
+    frame_decoded: bool,
+    #[cfg(any(test, debug_assertions))]
+    decoder_generation: u64,
     snapshot: PlayerSnapshot,
     surface_handle: Option<usize>,
     unavailable: bool,
@@ -392,6 +395,9 @@ impl MpvPlayer {
             loaded_path: None,
             direct: None,
             first_direct_frame: false,
+            frame_decoded: false,
+            #[cfg(any(test, debug_assertions))]
+            decoder_generation: 0,
             snapshot: PlayerSnapshot::default(),
             surface_handle: None,
             unavailable: false,
@@ -654,6 +660,8 @@ impl MpvPlayer {
         player.snapshot.state = PlayerState::Ready;
         let (handle, fns, render) = Self::load_library(0).map_err(direct_player_error)?;
         player.handle = Some(handle);
+        #[cfg(any(test, debug_assertions))]
+        { player.decoder_generation += 1; }
         player.fns = Some(fns);
         player.render_ctx = Some(render);
         player.register_direct().map_err(direct_player_error)?;
@@ -754,6 +762,7 @@ impl MpvPlayer {
     }
 
     fn load_current_media(&mut self) -> Result<(), PlayerError> {
+        self.frame_decoded = false;
         let (handle, fns) = self.ensure_ready()?;
         let c_path = if self.direct.is_some() {
             DIRECT_RESOURCE.to_owned()
@@ -882,6 +891,79 @@ impl Drop for MpvPlayer {
 }
 
 impl LocalPlayer for MpvPlayer {
+    fn prepare_native_decoder(&mut self, cancel: &AtomicBool) -> Result<(), PlayerError> {
+        if self.loaded_path.is_none() {
+            return Err(PlayerError::NotReady);
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(PlayerError::NotReady);
+        }
+        let remembered = self.snapshot().position_ms;
+        let was_headless = self.handle.is_none();
+        let result = (|| {
+            if was_headless {
+                // Exactly the same software context Cinema later adopts;
+                // no native window, no second video or audio authority.
+                let (handle, fns, render) = Self::load_library(0)?;
+                self.handle = Some(handle);
+                #[cfg(any(test, debug_assertions))]
+                { self.decoder_generation += 1; }
+                self.fns = Some(fns);
+                self.render_ctx = Some(render);
+                self.unavailable = false;
+                self.snapshot.error_message = None;
+                self.load_current_media()?;
+            }
+            let deadline = Instant::now() + Duration::from_secs(7);
+            let mut seeked = false;
+            let mut rendered = self.frame_decoded;
+            while Instant::now() < deadline && !cancel.load(Ordering::Acquire) {
+                let snap = self.snapshot();
+                rendered |= self.render_next_frame().is_some();
+                if rendered && self.video_height().is_some()
+                    && snap.duration_ms.is_some_and(|duration| duration > 0)
+                    && snap.position_ms.abs_diff(remembered) <= 150
+                    && matches!(snap.state, PlayerState::Ready | PlayerState::Paused)
+                {
+                    self.snapshot.duration_ms = snap.duration_ms;
+                    self.snapshot.position_ms = snap.position_ms;
+                    self.snapshot.state = PlayerState::Paused;
+                    self.first_direct_frame = true; // retained software frame for attach
+                    return Ok(());
+                }
+                if !seeked && snap.duration_ms.is_some()
+                    && self.video_height().is_some() && !rendered {
+                    // The paused decoder may require one accurate frame
+                    // request, particularly after resuming at a nonzero time.
+                    self.seek(remembered)?;
+                    seeked = true;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(PlayerError::NotReady)
+        })();
+        if result.is_err() && was_headless {
+            self.detach_native_surface();
+            self.snapshot.position_ms = remembered;
+            self.snapshot.state = PlayerState::Ready;
+        }
+        result
+    }
+
+    fn native_frame_proven(&self) -> bool {
+        self.handle.is_some() && self.frame_decoded
+    }
+
+    fn release_surface_preserving_decoder(&mut self) {
+        self.surface_handle = None;
+        self.first_direct_frame = self.frame_decoded && !self.render_buf.is_empty();
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    fn native_decoder_generation_for_test(&self) -> Option<u64> {
+        self.handle.map(|_| self.decoder_generation)
+    }
+
     fn set_remembered_position(&mut self, position_ms: u64) {
         self.snapshot.position_ms = position_ms;
     }
@@ -979,11 +1061,10 @@ impl LocalPlayer for MpvPlayer {
         let seek_cmd = CString::new("seek").unwrap();
         let position_seconds = position_ms as f64 / 1_000.0;
         let pos_str = CString::new(format!("{position_seconds:.3}")).unwrap();
-        let absolute = if self.direct.is_some() {
-            c"absolute+exact"
-        } else {
-            c"absolute"
-        };
+        // A keyframe-only seek can be seconds away from the requested
+        // distributed timeline. Native PlayPrepare must observe the target
+        // frame, not merely the preceding keyframe.
+        let absolute = c"absolute+exact";
         let args = [
             seek_cmd.as_ptr(),
             pos_str.as_ptr(),
@@ -1065,6 +1146,18 @@ impl LocalPlayer for MpvPlayer {
                         snap.position_ms = duration;
                     }
                 }
+                // This applies to every native decoder, including sparse
+                // filesystem/range-server guests. A submitted seek is not a
+                // frame observation and a cache stall is not actual playback.
+                if snap.state != PlayerState::Completed {
+                    if mpv_get_flag(handle, fns, "seeking") == Some(true) {
+                        snap.state = PlayerState::Seeking;
+                    } else if mpv_get_flag(handle, fns, "paused-for-cache") == Some(true)
+                        && mpv_get_flag(handle, fns, "pause") != Some(true)
+                    {
+                        snap.state = PlayerState::Buffering;
+                    }
+                }
                 // A freshly reopened player loads with mpv's own pause flag
                 // set, but its snapshot still reports Ready. Read the flag so
                 // callers (playback readiness, resume protocol) see the true
@@ -1087,36 +1180,6 @@ impl LocalPlayer for MpvPlayer {
                     snap.buffered_ahead_ms = mpv_get_double(handle, fns, "demuxer-cache-duration")
                         .filter(|duration| duration.is_finite() && *duration >= 0.0)
                         .map(|duration| (duration * 1000.0) as u64);
-                    match mpv_get_flag(handle, fns, "seeking") {
-                        // The asynchronous native seek can still be decoding
-                        // a frame AFTER the coordinator commits Pause. Only
-                        // report actual paused/playing once mpv settles.
-                        Some(true)
-                            if matches!(
-                                snap.state,
-                                PlayerState::Ready
-                                    | PlayerState::Paused
-                                    | PlayerState::Playing
-                                    | PlayerState::Seeking
-                            ) =>
-                        {
-                            snap.state = PlayerState::Seeking
-                        }
-                        Some(false) if snap.state == PlayerState::Seeking => {
-                            snap.state = if mpv_get_flag(handle, fns, "pause") == Some(true) {
-                                PlayerState::Paused
-                            } else {
-                                PlayerState::Playing
-                            };
-                        }
-                        _ => {}
-                    }
-                    if snap.state != PlayerState::Completed
-                        && mpv_get_flag(handle, fns, "paused-for-cache") == Some(true)
-                        && mpv_get_flag(handle, fns, "pause") != Some(true)
-                    {
-                        snap.state = PlayerState::Buffering;
-                    }
                 }
             }
         }
@@ -1176,6 +1239,7 @@ impl LocalPlayer for MpvPlayer {
         self.loaded_path = None;
         self.direct = None;
         self.first_direct_frame = false;
+        self.frame_decoded = false;
         self.snapshot = PlayerSnapshot::default();
         self.surface_handle = None;
         self.render_w = 640;
@@ -1205,6 +1269,7 @@ impl LocalPlayer for MpvPlayer {
         }
         self.surface_handle = None;
         self.first_direct_frame = false;
+        self.frame_decoded = false;
         self.render_w = 640;
         self.render_h = 480;
         self.render_stride = 0;
@@ -1221,9 +1286,10 @@ impl LocalPlayer for MpvPlayer {
         if self.surface_handle == Some(surface_handle) && self.handle.is_some() {
             return Ok(());
         }
-        if self.direct.is_some() && self.surface_handle.is_none() && self.handle.is_some() {
-            // Preparation already rendered a frame in the same software
-            // context. Adopt the real native surface without reopening media.
+        if self.surface_handle.is_none() && self.handle.is_some() {
+            // ReadyCheck/direct preparation already opened the exact
+            // software context. Adopt the surface with no reload or second
+            // timeline, including after a genuine offscreen Play commit.
             self.surface_handle = Some(surface_handle);
             return Ok(());
         }
@@ -1247,6 +1313,8 @@ impl LocalPlayer for MpvPlayer {
             }
         };
         self.handle = Some(handle);
+        #[cfg(any(test, debug_assertions))]
+        { self.decoder_generation += 1; }
         self.fns = Some(fns);
         self.surface_handle = Some(surface_handle);
         self.render_ctx = Some(render_ctx);
@@ -1368,6 +1436,9 @@ impl LocalPlayer for MpvPlayer {
             self.render_buf.clear();
             self.render_stride = 0;
             return None;
+        }
+        if !self.frame_decoded && self.video_height().is_some() {
+            self.frame_decoded = true;
         }
         let surface = self.surface_handle.unwrap_or(0);
         let data = self.render_buf.clone();

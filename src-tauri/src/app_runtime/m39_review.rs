@@ -63,6 +63,7 @@ async fn replacement_create_and_join_retire_adapter_call_and_previous_room_event
     host.apply_host_event_owned(
         first_generation,
         QuicHostEvent::PeerAuthenticated {
+            seat: None,
             device_id: "retired-peer".into(),
             display_name: "retired".into(),
         },

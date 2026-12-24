@@ -250,9 +250,6 @@ function AppShellContent({
       window.clearInterval(timer);
     };
   }, [snapshot]);
-  /** §56: schedule ids the guest already answered (accepted or declined)
-   *  — the banner never re-prompts for the same schedule. */
-  const [answeredSchedules, setAnsweredSchedules] = useState<Set<string>>(new Set());
   /** M2B: the sync diagnostics panel must work in packaged test builds too,
    *  where no dev-preview query string exists — Alt+D toggles it (persisted),
    *  and ?debug still forces it in the dev preview. */
@@ -855,11 +852,7 @@ function AppShellContent({
   // Media naming for Upcoming cards — the snapshot's live media when it
   // matches, else a stored cache entry name, else the honest raw id.
   // §56: the guest's pending schedule accept — shown until answered.
-  const pendingGuestSchedule =
-    snapshot?.pendingGuestSchedule != null &&
-    !answeredSchedules.has(snapshot.pendingGuestSchedule.scheduleId)
-      ? snapshot.pendingGuestSchedule
-      : null;
+  const pendingGuestSchedule = snapshot?.pendingGuestSchedule ?? null;
 
   // §52: the post-party retention question (guest with transferred media).
   const retentionPrompt = snapshot?.retentionPrompt ?? null;
@@ -1398,13 +1391,7 @@ function AppShellContent({
           <GuestScheduleAccept
             scheduleId={pendingGuestSchedule.scheduleId}
             scheduledStartUtcMs={pendingGuestSchedule.scheduledStartUtcMs}
-            onAnswered={() => {
-              setAnsweredSchedules((current) => {
-                const next = new Set(current);
-                next.add(pendingGuestSchedule.scheduleId);
-                return next;
-              });
-            }}
+            onAnswered={applySnapshot}
           />
         ) : null}
       </>

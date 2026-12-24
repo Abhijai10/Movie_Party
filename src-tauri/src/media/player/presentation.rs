@@ -52,7 +52,7 @@ impl PlayerPresentationStatus {
             resize_managed: false,
             ipc_managed: true,
             lifecycle_managed: true,
-            message: "Waiting for the Cinema native video surface before starting local playback."
+            message: "Movie decoder opened; waiting for the Cinema native video surface."
                 .to_string(),
         }
     }

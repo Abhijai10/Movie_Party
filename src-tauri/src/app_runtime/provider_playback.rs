@@ -400,6 +400,7 @@ impl AppRuntime {
                     QuicServerEvent::RoomStateUpdate {
                         state: "ENDED".into(),
                         position_ms: player.position_ms,
+                        observation: None,
                     },
                 );
             } else {
