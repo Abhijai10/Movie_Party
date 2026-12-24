@@ -46,6 +46,7 @@ import AudioToolbox
 import CoreMedia
 import CoreVideo
 import Foundation
+import UniformTypeIdentifiers
 
 // Kept as a literal because tests/fixture_properties.rs pins this line against
 // the committed 30 fps fixture. `--fps` overrides it for measurement media only.
@@ -76,11 +77,35 @@ let highDetail = args.contains("--high-detail")
 let totalFrames = Int(frameRate) * max(seconds, 1)
 
 let url = URL(fileURLWithPath: outPath)
-try? FileManager.default.removeItem(at: url)
-
-guard let writer = try? AVAssetWriter(outputURL: url, fileType: .mp4) else {
-    FileHandle.standardError.write("FAILED: could not create AVAssetWriter\n".data(using: .utf8)!)
-    exit(1)
+// Optional HLS mode writes new objects in an existing, empty output directory;
+// the ordinary MP4 fixture path and its audio configuration are unchanged.
+final class HLSFixtureSink: NSObject, AVAssetWriterDelegate {
+    let directory: URL
+    var count = 0
+    var error: Error?
+    init(directory: URL) { self.directory = directory }
+    func assetWriter(_ writer: AVAssetWriter, didOutputSegmentData data: Data,
+                     segmentType type: AVAssetSegmentType, segmentReport: AVAssetSegmentReport?) {
+        let name = type == .initialization ? "init.mp4" : "part-\(count).m4s"
+        do {
+            try data.write(to: directory.appendingPathComponent(name), options: .withoutOverwriting)
+            if type != .initialization { count += 1 }
+        } catch { self.error = error }
+    }
+}
+let hls = args.contains("--hls-dir")
+let sink = HLSFixtureSink(directory: url)
+let writer: AVAssetWriter
+if hls {
+    writer = AVAssetWriter(contentType: .mpeg4Movie)
+    writer.delegate = sink
+    writer.outputFileTypeProfile = .mpeg4AppleHLS
+    writer.preferredOutputSegmentInterval = CMTime(value: 1, timescale: 1)
+    writer.initialSegmentStartTime = .zero
+} else {
+    try? FileManager.default.removeItem(at: url)
+    do { writer = try AVAssetWriter(outputURL: url, fileType: .mp4) }
+    catch { FileHandle.standardError.write(Data("FAILED: could not create AVAssetWriter\n".utf8)); exit(1) }
 }
 
 var settings: [String: Any] = [
@@ -392,6 +417,13 @@ guard writer.status == .completed else {
 
 let attrs = try? FileManager.default.attributesOfItem(atPath: outPath)
 let size = (attrs?[.size] as? Int) ?? 0
+if hls {
+    guard sink.error == nil && sink.count > 0 else {
+        FileHandle.standardError.write(Data("FAILED: HLS fixture output\n".utf8)); exit(1)
+    }
+    print("Wrote initialization and \(sink.count) independent fragments")
+    exit(0)
+}
 let audioNote = withAudio ? " + 440 Hz mono AAC audio" : " (no audio track)"
 print(
     "OK wrote \(outPath) (\(size) bytes, \(totalFrames) frames, \(width)x\(height) @ \(frameRate)fps\(audioNote))")

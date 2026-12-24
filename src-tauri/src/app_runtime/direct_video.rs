@@ -135,7 +135,7 @@ async fn prepare(
                     eprintln!("P1 decode: {error}");
                 })?;
             let identity = media.identity(player.duration().ok_or(DirectError::NotSeekable)?);
-            if !identity.valid() {
+            if !identity.valid() || !media.timeline_matches(identity.duration_ms) {
                 return Err(DirectError::NotSeekable);
             }
             let mut player = player;
@@ -717,6 +717,58 @@ mod tests {
         assert!(ready.media.is_none() && ready.transfer.is_none());
         host.leave_party();
         guest.leave_party();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hls_room_requires_independent_native_sources_and_real_ready_ack() {
+        let _serial = crate::app_runtime::tests::loopback_env_lock().lock().await;
+        let fixture = FixtureDirectory::new();
+        let host = fixture.runtime("hls-host");
+        let guest = fixture.runtime("hls-guest");
+        let a = Origin::with_reuse(Vec::new(), "\"host-origin\"", false, true);
+        let b = Origin::with_reuse(Vec::new(), "\"guest-origin\"", false, true);
+        let attempt = host
+            .begin_owned_creation("abcdabcdabcdabcdabcdabcdabcdabcd")
+            .unwrap();
+        let h = host
+            .create_direct_with_destination(&attempt, a.url("/clip.m3u8"), a.route(), None)
+            .await
+            .unwrap();
+        let hview = h.direct_video.as_ref().unwrap();
+        assert!(hview.ready && hview.media_id.starts_with("direct-v5:"));
+        assert!(!serde_json::to_string(&h).unwrap().contains("clip.m3u8"));
+        let joined = guest.join_party(h.room.invite_code.unwrap()).await.unwrap();
+        assert!(!joined.direct_video.unwrap().ready);
+        assert_eq!(b.calls(), 0);
+        assert!(guest
+            .supply_direct_with_destination(b.url("/hls"), b.route())
+            .await
+            .is_err());
+        assert!(guest.lock().player.is_none());
+        let ready = guest
+            .supply_direct_with_destination(b.url("/clip.m3u8"), b.route())
+            .await
+            .unwrap();
+        assert!(ready.direct_video.unwrap().ready);
+        assert!(ready.media.is_none() && ready.transfer.is_none());
+        host.set_ready();
+        guest.set_ready();
+        check(
+            "HLS independent source and host accepted current guest vote",
+            || {
+                guest.snapshot().ready_vote == "accepted"
+                    && host.snapshot().participants.iter().all(|p| p.media_ready)
+            },
+        )
+        .await;
+        host.host_play();
+        check("HLS synchronized host and guest PLAYING", || {
+            host.snapshot().sync.room_state == "PLAYING"
+                && guest.snapshot().sync.room_state == "PLAYING"
+        })
+        .await;
+        guest.leave_party();
+        host.leave_party();
     }
 
     async fn verify_direct_room(input: Vec<u8>) {

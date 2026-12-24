@@ -299,6 +299,8 @@ fn player_init_options() -> Vec<(&'static str, &'static str)> {
         ("msg-level", "all=status"),
         ("quiet", "yes"),
         ("terminal", "no"),
+        // This backend owns a software render context; never select a separate OS window.
+        ("vo", "libmpv"),
         // AUD-03: hold the last frame at end of file instead of dropping into
         // mpv's idle state. Without this the file is unloaded at EOF,
         // `time-pos`/`duration` stop resolving, and "the movie finished" is
@@ -658,7 +660,9 @@ impl MpvPlayer {
         player.load_current_media().map_err(direct_player_error)?;
         // Unlike local placeholder readiness, a direct URL must have opened,
         // discovered its actual timeline, and decoded a picture while paused.
-        let deadline = Instant::now() + Duration::from_secs(12);
+        let began = Instant::now();
+        let mut sought_first_frame = false;
+        let deadline = began + Duration::from_secs(12);
         loop {
             if cancelled.load(Ordering::Relaxed) {
                 return Err(DirectError::Superseded);
@@ -678,6 +682,19 @@ impl MpvPlayer {
                     player.first_direct_frame = true;
                     return Ok(player);
                 }
+            }
+            if source.is_hls()
+                && !sought_first_frame
+                && seekable
+                && snapshot.duration_ms.is_some()
+                && player.video_height().is_some()
+                && began.elapsed() > Duration::from_millis(250)
+            {
+                // Starting with a paused reordered fragment can leave libmpv with
+                // a configured VO but no presentation update. Seek once at the origin;
+                // a genuinely rendered frame is still required before admission.
+                player.seek(0).map_err(direct_player_error)?;
+                sought_first_frame = true;
             }
             if Instant::now() >= deadline {
                 return Err(DirectError::Unsupported);

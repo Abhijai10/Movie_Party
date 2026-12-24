@@ -164,6 +164,8 @@ pub struct HelloPayload {
     pub direct_webm_version: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct_exact_version: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_hls_version: Option<u16>,
 }
 
 impl HelloPayload {
@@ -180,6 +182,8 @@ impl HelloPayload {
             provider_selection_version: Some(SELECTION_VERSION),
             direct_video_version: Some(DIRECT_VERSION),
             direct_webm_version: cfg!(feature = "mpv").then_some(DIRECT_WEBM_VERSION),
+            direct_hls_version: cfg!(all(feature = "mpv", target_os = "macos"))
+                .then_some(crate::media::direct::DIRECT_HLS_VERSION),
             direct_exact_version: cfg!(feature = "mpv").then_some(DIRECT_EXACT_CAPABILITY),
         }
     }
@@ -3665,6 +3669,8 @@ fn validate_handshake(
                 direct.version,
                 DIRECT_WEBM_VERSION | DIRECT_EXACT_WEBM_VERSION
             ) && hello.direct_webm_version != Some(DIRECT_WEBM_VERSION))
+            || (direct.version == crate::media::direct::DIRECT_HLS_VERSION
+                && hello.direct_hls_version != Some(crate::media::direct::DIRECT_HLS_VERSION))
             || (direct.is_exact() && hello.direct_exact_version != Some(DIRECT_EXACT_CAPABILITY))
     }) {
         return ServerResponse::AuthReject {
@@ -6146,6 +6152,20 @@ mod tests {
         ));
         use crate::media::direct::{DIRECT_EXACT_MP4_VERSION, DIRECT_EXACT_WEBM_VERSION};
         let mut legacy = newer.clone();
+        legacy.direct_hls_version = None;
+        let v = crate::media::direct::DIRECT_HLS_VERSION;
+        assert_eq!(
+            outcome(legacy.clone(), v),
+            ServerResponse::AuthReject {
+                code: "DIRECT_VIDEO_UPDATE_REQUIRED".into()
+            }
+        );
+        if cfg!(target_os = "macos") {
+            assert!(matches!(
+                outcome(newer.clone(), v),
+                ServerResponse::AuthAccept(_)
+            ))
+        }
         legacy.direct_exact_version = None;
         for version in [DIRECT_EXACT_MP4_VERSION, DIRECT_EXACT_WEBM_VERSION] {
             assert_eq!(

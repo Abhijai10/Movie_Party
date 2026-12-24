@@ -57,6 +57,8 @@ temp/
 # Regenerate with scripts/make-test-media-macos.sh (see BATCH5_REPORT.md).
 !src-tauri/tests/fixtures/
 !src-tauri/tests/fixtures/*.mp4
+!src-tauri/tests/fixtures/hls-clear/init.mp4
+!src-tauri/tests/fixtures/hls-clear/av/init.mp4
 
 # Build artifacts
 *.dmg

@@ -37,8 +37,9 @@ try {
       ["https://www.youtube.com/watch?v=abcdefghijk", "Official YouTube player", "youtube"],
       ["https://www.netflix.com/title/42", "subscription or provider page", "manualWebsite"],
       ["https://media.example/watch.html", "Looks like a website", "manualWebsite"],
-      ["https://media.example/live.m3u8", "HLS and DASH", null],
-      ["https://media.example/clear.mpd", "HLS and DASH", null],
+      ["https://media.example/vod.m3u8", "on-demand HLS", "link"],
+      ["http://media.example/vod.m3u8", "Use an HTTPS", null],
+      ["https://media.example/clear.mpd", "DASH sources are not supported", null],
       ["https://user:pass@media.example/movie.mp4", "without a username", null],
     ]) {
       await page.goto(origin + "/src/test-ui/create.html?direct");

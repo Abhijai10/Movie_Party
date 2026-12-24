@@ -19,6 +19,7 @@ use std::{
     path::PathBuf,
     process::{Child, Stdio},
 };
+mod hls;
 #[cfg(target_os = "macos")]
 mod macos_http;
 
@@ -39,6 +40,7 @@ const REDIRECTS: usize = 3;
 const CACHE_BLOCKS: usize = 4;
 #[cfg(test)]
 static RANGE_SUBPROCESSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub const DIRECT_HLS_VERSION: u16 = 5;
 pub const DIRECT_VERSION: u16 = 1;
 pub const DIRECT_WEBM_VERSION: u16 = 2;
 pub const DIRECT_EXACT_MP4_VERSION: u16 = 3;
@@ -72,7 +74,7 @@ pub enum DirectError {
     #[error("MP-DIRECT-003 This is a website, not a direct video file. No browser was opened.")]
     Website,
     #[error(
-        "MP-DIRECT-004 HLS playlists, including clear on-demand and live streams, are unsupported by this direct player. Use an authorized seekable MP4 or WebM."
+        "MP-DIRECT-004 This playlist is not a supported fixed, clear HTTPS fMP4 HLS video. Live, alternate renditions and protected streams are not supported."
     )]
     Hls,
     #[error(
@@ -137,6 +139,7 @@ impl DirectIdentity {
                 | DIRECT_WEBM_VERSION
                 | DIRECT_EXACT_MP4_VERSION
                 | DIRECT_EXACT_WEBM_VERSION
+                | DIRECT_HLS_VERSION
         ) && version == number.to_string()
             && valid_fingerprint(fingerprint)
     }
@@ -148,6 +151,7 @@ impl DirectIdentity {
                 | DIRECT_WEBM_VERSION
                 | DIRECT_EXACT_MP4_VERSION
                 | DIRECT_EXACT_WEBM_VERSION
+                | DIRECT_HLS_VERSION
         ) && valid_fingerprint(&self.fingerprint)
             && (16..=MAX_MEDIA_LEN).contains(&self.byte_length)
             && (1..=24 * 60 * 60 * 1_000).contains(&self.duration_ms)
@@ -634,13 +638,16 @@ impl RangeSession {
     }
 
     fn adopt_pin(&mut self, target: PinnedTarget, force: bool) -> Result<(), DirectError> {
-        if force || target != self.target {
+        if force
+            || target.url.origin() != self.target.url.origin()
+            || target.addresses != self.target.addresses
+        {
             #[cfg(target_os = "macos")]
             {
                 self.client = macos_http::Client::new()?;
             }
-            self.target = target;
         }
+        self.target = target;
         Ok(())
     }
 
@@ -810,6 +817,12 @@ fn valid_etag(tag: &str) -> bool {
 fn range_total(response: &RangeResponse, start: u64, end: u64) -> Result<u64, DirectError> {
     normalize_status(response)?;
     media_type(response)?;
+    raw_range_total(response, start, end)
+}
+fn raw_range_total(response: &RangeResponse, start: u64, end: u64) -> Result<u64, DirectError> {
+    if response.status != 206 {
+        return Err(DirectError::NotSeekable);
+    }
     if response
         .content_encoding
         .as_deref()
@@ -843,6 +856,7 @@ fn range_total(response: &RangeResponse, start: u64, end: u64) -> Result<u64, Di
 type RangeCache = VecDeque<(u64, Arc<[u8]>)>;
 
 pub struct DirectMedia {
+    hls: Option<hls::Source>,
     format: DirectFormat,
     session: Mutex<RangeSession>,
     etag: String,
@@ -930,9 +944,34 @@ impl DirectMedia {
                 }
             })
             .ok_or(DirectError::Restricted)??;
+        // A mislabeled HTML/provider page is never promoted to native source.
+        let declared = media_type(&response);
+        let signature = check_signature(&response.bytes);
+        if declared == Err(DirectError::Hls) || signature == Err(DirectError::Hls) {
+            normalize_status(&response)?;
+            let plain = response
+                .content_type
+                .as_deref()
+                .unwrap_or("")
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("text/plain");
+            if !matches!(declared, Err(DirectError::Hls) | Ok(None)) && !plain {
+                return Err(declared.err().unwrap_or(DirectError::Unsupported));
+            }
+            if !cfg!(all(feature = "mpv", target_os = "macos")) {
+                return Err(DirectError::Hls);
+            }
+            if expected.is_some() {
+                return Err(DirectError::InvalidDigest);
+            }
+            return hls::Source::load(session, response, cancelled);
+        }
         normalize_status(&response)?;
-        let declared = media_type(&response)?;
-        let format = check_signature(&response.bytes)?;
+        let declared = declared?;
+        let format = signature?;
         if declared.is_some_and(|declared| declared != format) {
             return Err(DirectError::Unsupported);
         }
@@ -1019,6 +1058,7 @@ impl DirectMedia {
         };
         // No origin label/path/headers in room metadata or diagnostics.
         Ok(Arc::new(Self {
+            hls: None,
             format,
             session: Mutex::new(session),
             etag,
@@ -1030,9 +1070,21 @@ impl DirectMedia {
         }))
     }
 
+    pub(crate) fn is_hls(&self) -> bool {
+        self.hls.is_some()
+    }
+    pub(crate) fn timeline_matches(&self, duration: u64) -> bool {
+        self.hls
+            .as_ref()
+            .is_none_or(|h| h.duration_ms.abs_diff(duration) <= 150)
+    }
     pub fn identity(&self, duration_ms: u64) -> DirectIdentity {
         DirectIdentity {
-            version: self.format.version(self.exact_blocks.is_some()),
+            version: if self.hls.is_some() {
+                DIRECT_HLS_VERSION
+            } else {
+                self.format.version(self.exact_blocks.is_some())
+            },
             fingerprint: self.fingerprint.clone(),
             byte_length: self.length,
             duration_ms,
@@ -1051,13 +1103,27 @@ impl DirectMedia {
             return false;
         }
         let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        (0..self.length.div_ceil(BLOCK)).all(|i| {
-            let offset = i * BLOCK;
-            let need = (self.length - offset).min(BLOCK);
-            cache
+        let mut offset = 0;
+        while offset < self.length {
+            let Ok((start, end)) = self.block_bounds(offset) else {
+                return false;
+            };
+            if !cache
                 .iter()
-                .any(|(start, bytes)| *start == offset && bytes.len() as u64 == need)
-        })
+                .any(|(a, data)| *a == start && data.len() as u64 == end - start + 1)
+            {
+                return false;
+            }
+            offset = end + 1;
+        }
+        true
+    }
+    fn block_bounds(&self, offset: u64) -> Result<(u64, u64), DirectError> {
+        if let Some(h) = &self.hls {
+            return h.bounds(offset);
+        }
+        let a = offset / BLOCK * BLOCK;
+        Ok((a, (a + BLOCK - 1).min(self.length - 1)))
     }
     pub fn length(&self) -> u64 {
         self.length
@@ -1082,8 +1148,7 @@ impl DirectMedia {
         if offset >= self.length || buffer.is_empty() {
             return Ok(0);
         }
-        let start = offset / BLOCK * BLOCK;
-        let end = (start + BLOCK - 1).min(self.length - 1);
+        let (start, end) = self.block_bounds(offset)?;
         let data = match self.cached_block(start) {
             Some(data) => data,
             None => {
@@ -1114,22 +1179,18 @@ impl DirectMedia {
                 if let Some(data) = self.cached_block(start) {
                     data
                 } else {
-                    let mut result =
-                        checked_range(&mut session, &self.etag, self.length, start, end, cancelled);
+                    let get = |s: &mut RangeSession| match &self.hls {
+                        Some(h) => h.block(s, start, end, cancelled),
+                        None => checked_range(s, &self.etag, self.length, start, end, cancelled),
+                    };
+                    let mut result = get(&mut session);
                     if result == Err(DirectError::Connection) && !cancelled.load(Ordering::Relaxed)
                     {
                         // Retry only once, on a fresh pool and fully validated
                         // DNS result. The immutable ETag/range must still match.
-                        result = session.refresh(true, cancelled).and_then(|()| {
-                            checked_range(
-                                &mut session,
-                                &self.etag,
-                                self.length,
-                                start,
-                                end,
-                                cancelled,
-                            )
-                        });
+                        result = session
+                            .refresh(true, cancelled)
+                            .and_then(|()| get(&mut session));
                     }
                     if cancelled.load(Ordering::Relaxed) {
                         return Err(DirectError::Superseded);
@@ -1355,7 +1416,7 @@ mod m37a_transport_tests {
             let (mut client, target) = local_client(addr);
             let result = client
                 .request(&target, 0, 15, None, &AtomicBool::new(false))
-                .unwrap();
+                .unwrap_or_else(|err| panic!("owned pinned {binding}: {err:?}"));
             assert_eq!(range_total(&result, 0, 15).unwrap(), 16);
             assert_eq!(result.bytes, body);
             server.join().unwrap();
@@ -1476,6 +1537,7 @@ pub(crate) mod fixtures {
         pub address: SocketAddr,
         stop: Arc<AtomicBool>,
         calls: Arc<AtomicUsize>,
+        connections: Arc<AtomicUsize>,
         pub first_block: Arc<AtomicUsize>,
         worker: Option<std::thread::JoinHandle<()>>,
     }
@@ -1490,6 +1552,14 @@ pub(crate) mod fixtures {
             include_bytes!("../../tests/fixtures/movie_party_test_with_audio_320x240.webm");
 
         pub fn start(bytes: Vec<u8>, etag: &'static str, slow_retry: bool) -> Self {
+            Self::with_reuse(bytes, etag, slow_retry, false)
+        }
+        pub fn with_reuse(
+            bytes: Vec<u8>,
+            etag: &'static str,
+            slow_retry: bool,
+            reuse: bool,
+        ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("owned origin");
             let address = listener.local_addr().unwrap();
             listener.set_nonblocking(true).unwrap();
@@ -1498,13 +1568,23 @@ pub(crate) mod fixtures {
             let first_block = Arc::new(AtomicUsize::new(0));
             let stop_worker = stop.clone();
             let calls_worker = calls.clone();
+            let connections = Arc::new(AtomicUsize::new(0));
+            let tcp = connections.clone();
             let blocks_worker = first_block.clone();
             let worker = std::thread::spawn(move || {
                 while !stop_worker.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((socket, _)) => {
-                            calls_worker.fetch_add(1, Ordering::Relaxed);
-                            let _ = respond(socket, &bytes, etag, slow_retry, &blocks_worker);
+                            tcp.fetch_add(1, Ordering::Relaxed);
+                            let _ = respond(
+                                socket,
+                                &bytes,
+                                etag,
+                                slow_retry,
+                                &blocks_worker,
+                                &calls_worker,
+                                reuse,
+                            );
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(3));
@@ -1517,6 +1597,7 @@ pub(crate) mod fixtures {
                 address,
                 stop,
                 calls,
+                connections,
                 first_block,
                 worker: Some(worker),
             }
@@ -1527,6 +1608,9 @@ pub(crate) mod fixtures {
         }
         pub fn route(&self) -> Destination {
             Destination::fixture(self.address)
+        }
+        pub fn connections(&self) -> usize {
+            self.connections.load(Ordering::Relaxed)
         }
         pub fn calls(&self) -> usize {
             self.calls.load(Ordering::Relaxed)
@@ -1546,6 +1630,8 @@ pub(crate) mod fixtures {
         etag: &str,
         slow_retry: bool,
         blocks: &AtomicUsize,
+        calls: &AtomicUsize,
+        reuse: bool,
     ) -> std::io::Result<()> {
         // Darwin inherits the acceptor's nonblocking flag. The tiny
         // synthetic origin uses blocking bounded writes before closing.
@@ -1553,36 +1639,63 @@ pub(crate) mod fixtures {
         socket.set_read_timeout(Some(Duration::from_secs(2)))?;
         socket.set_write_timeout(Some(Duration::from_secs(2)))?;
         let mut request = BufReader::new(socket.try_clone()?);
-        let mut line = String::new();
-        request.read_line(&mut line)?;
-        let path = line
-            .split_ascii_whitespace()
-            .nth(1)
-            .unwrap_or("")
-            .to_string();
-        let mut range = None;
-        let mut condition = None;
         loop {
-            line.clear();
-            if request.read_line(&mut line)? == 0 || line == "\r\n" {
-                break;
+            let mut line = String::new();
+            if request.read_line(&mut line)? == 0 {
+                return Ok(());
             }
-            if let Some((name, value)) = line.split_once(':') {
-                if name.eq_ignore_ascii_case("Range") {
-                    range = value
-                        .trim()
-                        .strip_prefix("bytes=")
-                        .and_then(|v| v.split_once('-'))
-                        .and_then(|(a, b)| a.parse::<usize>().ok().zip(b.parse::<usize>().ok()));
-                } else if name.eq_ignore_ascii_case("If-Match") {
-                    condition = Some(value.trim().to_owned());
+            calls.fetch_add(1, Ordering::Relaxed);
+            let path = line
+                .split_ascii_whitespace()
+                .nth(1)
+                .unwrap_or("")
+                .to_string();
+            let mut range = None;
+            let mut condition = None;
+            loop {
+                line.clear();
+                if request.read_line(&mut line)? == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("Range") {
+                        range = value
+                            .trim()
+                            .strip_prefix("bytes=")
+                            .and_then(|v| v.split_once('-'))
+                            .and_then(|(a, b)| {
+                                a.parse::<usize>().ok().zip(b.parse::<usize>().ok())
+                            });
+                    } else if name.eq_ignore_ascii_case("If-Match") {
+                        condition = Some(value.trim().to_owned());
+                    }
                 }
             }
-        }
-        let (typ, body): (&str, &[u8]) = match path.as_str() {
+            let (typ, body): (&str, &[u8]) = match path.as_str() {
             "/redirect" => return socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: /content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
             "/exp" => return socket.write_all(b"HTTP/1.1 410 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
             "/hls" => ("application/vnd.apple.mpegurl", b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nsegment.mp4\n#EXT-X-ENDLIST"),
+            "/wrong-claimed-page" => ("text/html",clip),
+            "/again.m3u8" => ("application/vnd.apple.mpegurl", clip),
+            "/another-init" => return socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: /init.mp4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            "/same-tag" if condition.is_some() => ("video/iso.segment",clip),
+            "/same-tag" => ("video/iso.segment",include_bytes!("../../tests/fixtures/hls-clear/part-0.m4s")),
+            "/same-tag.m3u8" => ("application/vnd.apple.mpegurl",b"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\nsame-tag\n#EXT-X-ENDLIST\n"),
+            "/changed-part" if condition.is_some() => return socket.write_all(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            "/changed-part" => ("video/iso.segment",include_bytes!("../../tests/fixtures/hls-clear/part-0.m4s")),
+            "/av/clip.m3u8" => ("application/vnd.apple.mpegurl",include_bytes!("../../tests/fixtures/hls-clear/av/clip.m3u8")),
+            "/av/init.mp4" => ("video/mp4",include_bytes!("../../tests/fixtures/hls-clear/av/init.mp4")),
+            "/av/part-0.m4s" => ("video/iso.segment",include_bytes!("../../tests/fixtures/hls-clear/av/part-0.m4s")),
+            "/av/part-1.m4s" => ("video/iso.segment",include_bytes!("../../tests/fixtures/hls-clear/av/part-1.m4s")),
+            "/av/part-2.m4s" => ("video/iso.segment",include_bytes!("../../tests/fixtures/hls-clear/av/part-2.m4s")),
+            "/clip.m3u8" => ("application/vnd.apple.mpegurl",include_bytes!("../../tests/fixtures/hls-clear/clip.m3u8")),
+            "/init.mp4" => ("video/mp4",include_bytes!("../../tests/fixtures/hls-clear/init.mp4")),
+            "/part-0.m4s" => ("video/iso.segment",include_bytes!("../../tests/fixtures/hls-clear/part-0.m4s")),
+            "/part-1.m4s" => ("video/iso.segment",include_bytes!("../../tests/fixtures/hls-clear/part-1.m4s")),
+            "/part-2.m4s" => ("video/iso.segment",include_bytes!("../../tests/fixtures/hls-clear/part-2.m4s")),
+            "/part-3.m4s" => ("video/iso.segment",include_bytes!("../../tests/fixtures/hls-clear/part-3.m4s")),
+            "/part-4.m4s" => ("video/iso.segment",include_bytes!("../../tests/fixtures/hls-clear/part-4.m4s")),
+            "/part-5.m4s" => ("video/iso.segment",include_bytes!("../../tests/fixtures/hls-clear/part-5.m4s")),
             "/dash" => ("application/dash+xml", b"<MPD type=\"static\"><Period duration=\"PT2S\"/></MPD>"),
             "/page" => ("text/html", b"<!doctype html><html>Hello</html>"),
             "/bad-mime" => ("text/plain", clip),
@@ -1595,24 +1708,28 @@ pub(crate) mod fixtures {
             }
             _ => ("application/octet-stream", clip),
         };
-        if condition.as_deref().is_some_and(|actual| actual != etag) {
-            return socket.write_all(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-        }
-        let (start, requested_end) = range.expect("P1 uses bounded explicit byte ranges");
-        if start == 0 && requested_end > SAMPLE as usize - 1 {
-            let attempt = blocks.fetch_add(1, Ordering::Relaxed);
-            if slow_retry {
-                std::thread::sleep(Duration::from_millis(100));
-                if attempt == 0 {
-                    return socket.write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            if condition.as_deref().is_some_and(|actual| actual != etag) {
+                return socket.write_all(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+            let (start, requested_end) = range.expect("P1 uses bounded explicit byte ranges");
+            if start == 0 && requested_end > SAMPLE as usize - 1 {
+                let attempt = blocks.fetch_add(1, Ordering::Relaxed);
+                if slow_retry {
+                    std::thread::sleep(Duration::from_millis(100));
+                    if attempt == 0 {
+                        return socket.write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
                 }
             }
+            let end = requested_end.min(body.len() - 1);
+            let data = &body[start..=end];
+            write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Type: {typ}\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nETag: {etag}\r\nConnection: {}\r\n\r\n",
+            data.len(), body.len(),if reuse{"keep-alive"}else{"close"})?;
+            socket.write_all(data)?;
+            if !reuse {
+                return Ok(());
+            }
         }
-        let end = requested_end.min(body.len() - 1);
-        let data = &body[start..=end];
-        write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Type: {typ}\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nETag: {etag}\r\nConnection: close\r\n\r\n",
-            data.len(), body.len())?;
-        socket.write_all(data)
     }
 
     #[test]

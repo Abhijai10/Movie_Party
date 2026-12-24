@@ -14,7 +14,7 @@ describe("single Paste Link route", () => {
     ["https://youtube.com.evil.example/watch?v=abcdefghijk", "unknown"],
     ["https://youtube.com/watch?v=abcdefghijk&v=0123456789a", "unsupported"],
     ["https://www.youtube-nocookie.com/embed/abcdefghijk", "unsupported"],
-    ["https://media.example/live.m3u8", "unsupported"],
+    ["https://media.example/live.m3u8", "direct"],
     ["https://media.example/vod.mpd", "unsupported"],
     ["http://media.example/movie.mp4?private=1", "unsupported"],
     ["https://user:pass@media.example/movie.mp4", "unsupported"],

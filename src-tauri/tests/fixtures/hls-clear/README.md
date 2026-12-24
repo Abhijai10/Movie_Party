@@ -1,0 +1,5 @@
+# Owned finite HLS fixture
+
+Six seconds of an original moving test pattern, 320 × 240 AVC, 24 fps, six independent one-second fragments. No soundtrack or third-party content. Apple AVAssetWriter produces the files at the macOS project toolchain. In a **fresh empty directory**, run the binary compiled from `scripts/make-test-media-macos.swift` with `<directory> 6 --bitrate 250000 --fps 24 --hls-dir`. The small checked-in `clip.m3u8` names those relative objects. AVAssetWriter may change encoder metadata between SDK versions; tests check structure and decoding, not an SDK-specific file digest.
+
+The `av/` variant remuxes the existing repository-owned AAC sample packets from `movie_party_test_with_audio_320x240.mp4` without introducing a new soundtrack. Reproduce byte-for-byte with `python3 scripts/make-hls-mux-fixture.py <empty-directory>`. Its three H.264 and AAC fragments exercise continuity, interleaved byte ranges, codec recognition and sample clock behavior with system output muted in the player.

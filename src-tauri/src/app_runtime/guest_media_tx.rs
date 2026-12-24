@@ -167,6 +167,30 @@ impl Drop for GuestStageCache {
 }
 
 #[cfg(test)]
+pub(super) struct RuntimeCheckpoint {
+    reached: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(test)]
+impl RuntimeCheckpoint {
+    pub(super) fn pair() -> (
+        Self,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (reached, arrived) = tokio::sync::oneshot::channel();
+        let (resume, release) = tokio::sync::oneshot::channel();
+        (Self { reached, release }, arrived, resume)
+    }
+
+    pub(super) async fn hold(self) {
+        let _ = self.reached.send(());
+        let _ = self.release.await;
+    }
+}
+
+#[cfg(test)]
 mod crash_recovery_tests {
     use super::GuestStageCache;
     use std::{fs, path::PathBuf};
@@ -213,29 +237,5 @@ mod crash_recovery_tests {
         }
         drop(active);
         fs::remove_dir_all(root).unwrap();
-    }
-}
-
-#[cfg(test)]
-pub(super) struct RuntimeCheckpoint {
-    reached: tokio::sync::oneshot::Sender<()>,
-    release: tokio::sync::oneshot::Receiver<()>,
-}
-
-#[cfg(test)]
-impl RuntimeCheckpoint {
-    pub(super) fn pair() -> (
-        Self,
-        tokio::sync::oneshot::Receiver<()>,
-        tokio::sync::oneshot::Sender<()>,
-    ) {
-        let (reached, arrived) = tokio::sync::oneshot::channel();
-        let (resume, release) = tokio::sync::oneshot::channel();
-        (Self { reached, release }, arrived, resume)
-    }
-
-    pub(super) async fn hold(self) {
-        let _ = self.reached.send(());
-        let _ = self.release.await;
     }
 }

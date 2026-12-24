@@ -41,7 +41,8 @@ export function classifyPasteLink(raw: string, resume = false): PasteLinkChoice 
   }
   if (providerFamily.test(host)) return resume || !https ? refuse(resumeOnly) :
     choice("website", "Subscription or provider page. Choose its streaming provider or manual website room.", true);
-  if (/\.(m3u8?|mpd)$/.test(path)) return refuse("HLS and DASH (including live/protected streams) are not supported directly. Use a seekable clear MP4 or WebM.");
+  if (path.endsWith(".m3u8") && https) return choice("direct", "Check this clear, on-demand HLS video in the native player.", false, true);
+  if (/\.(m3u8?|mpd)$/.test(path)) return refuse("Use an HTTPS on-demand fMP4 playlist, MP4 or WebM. Live, protected and DASH sources are not supported.");
   if (!https && url.search) return refuse("Links with access parameters require HTTPS.");
   if (resume || /\.(mp4|webm)$/.test(path)) return choice("direct", "Check the file and timeline in the native player.", false, true);
   if (/\.(html?|php|aspx?)$/.test(path)) return https ?
