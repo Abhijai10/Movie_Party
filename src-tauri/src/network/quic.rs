@@ -819,8 +819,14 @@ impl ServerEvent {
     }
 
     pub(crate) fn is_schedule(&self) -> bool {
-        matches!(self, Self::ScheduleCreate { .. } | Self::ScheduleAccept { .. }
-            | Self::ScheduleUpdate { .. } | Self::ScheduleCancel { .. } | Self::PreloadState { .. })
+        matches!(
+            self,
+            Self::ScheduleCreate { .. }
+                | Self::ScheduleAccept { .. }
+                | Self::ScheduleUpdate { .. }
+                | Self::ScheduleCancel { .. }
+                | Self::PreloadState { .. }
+        )
     }
 
     pub(crate) fn is_guest_proposal(&self) -> bool {
@@ -828,9 +834,15 @@ impl ServerEvent {
     }
 
     pub(crate) fn is_peer_relay(&self) -> bool {
-        self.is_guest_proposal() || matches!(self, Self::ChatMessage { .. }
-            | Self::Reaction { .. } | Self::CallSignal { .. }
-            | Self::BufferLow { .. } | Self::BufferRecovered { .. })
+        self.is_guest_proposal()
+            || matches!(
+                self,
+                Self::ChatMessage { .. }
+                    | Self::Reaction { .. }
+                    | Self::CallSignal { .. }
+                    | Self::BufferLow { .. }
+                    | Self::BufferRecovered { .. }
+            )
     }
 
     pub fn is_playback(&self) -> bool {
@@ -1241,7 +1253,10 @@ impl QuicServer {
         coordinator_handle: Option<Arc<Mutex<crate::sync::local::LocalSyncCoordinator>>>,
     ) -> Result<(), QuicError> {
         let recent_guest_chat = Arc::new(Mutex::new(crate::chat::RecentRoomChat::default()));
-        let recent_reactions = Arc::new(Mutex::new((crate::chat::RecentRoomChat::default(),crate::chat::ReactionRateLimiter::default())));
+        let recent_reactions = Arc::new(Mutex::new((
+            crate::chat::RecentRoomChat::default(),
+            crate::chat::ReactionRateLimiter::default(),
+        )));
         while let Some(incoming) = self.endpoint.accept().await {
             // MP-19: bound the number of connection tasks. A tailnet peer can
             // open many connections; without a cap the accept loop grows the
@@ -1520,7 +1535,12 @@ struct HostAuthorization {
     direct_video: Option<DirectIdentity>,
     provider_room: Arc<Mutex<ProviderRoomAuthority>>,
     recent_guest_chat: Arc<Mutex<crate::chat::RecentRoomChat>>,
-    recent_reactions: Arc<Mutex<(crate::chat::RecentRoomChat,crate::chat::ReactionRateLimiter)>>,
+    recent_reactions: Arc<
+        Mutex<(
+            crate::chat::RecentRoomChat,
+            crate::chat::ReactionRateLimiter,
+        )>,
+    >,
     /// The host's own device id. A guest may never claim it: host-authored
     /// events are recognised by sender, so impersonating the host would let a
     /// guest speak with the host's authority (MP-15).
@@ -1917,7 +1937,8 @@ impl QuicClient {
     #[cfg(test)]
     pub(crate) async fn cancel_unsent_ready_stream(&self) -> Result<(), QuicError> {
         let (mut send, mut recv) = self.connection.open_bi().await?;
-        send.reset(0u32.into()).map_err(|_| QuicError::ClosedStream)?;
+        send.reset(0u32.into())
+            .map_err(|_| QuicError::ClosedStream)?;
         let _ = recv.stop(0u32.into());
         Ok(())
     }
@@ -2517,12 +2538,18 @@ async fn handle_connection(
                 // signals are not public to whoever can reach the port.
                 let recipient = {
                     let session = lock_session(&session);
-                    if !session.authenticated_peer.as_ref().is_some_and(|peer| peer.is_current()) {
+                    if !session
+                        .authenticated_peer
+                        .as_ref()
+                        .is_some_and(|peer| peer.is_current())
+                    {
                         continue;
                     }
                     session.authenticated_device_id.clone()
                 };
-                let Some(recipient) = recipient else { continue; };
+                let Some(recipient) = recipient else {
+                    continue;
+                };
                 if !event_for_guest(&envelope, &host_device_id, &recipient) {
                     continue;
                 }
@@ -2667,7 +2694,8 @@ fn fire_peer_disconnected(
     if let Some(device_id) = session.authenticated_device_id.clone() {
         if let Some(ref cb) = event_callback {
             cb(QuicHostEvent::PeerDisconnected {
-                device_id, seat: session.authenticated_peer.as_ref().map(|g| g.generation),
+                device_id,
+                seat: session.authenticated_peer.as_ref().map(|g| g.generation),
             });
         }
     }
@@ -2681,7 +2709,11 @@ fn guest_display_name(session: &Arc<Mutex<ConnectionSession>>) -> String {
 }
 
 fn event_for_guest(envelope: &EventEnvelope, host: &str, guest: &str) -> bool {
-    if envelope.event.recipient().is_some_and(|recipient| recipient != guest) {
+    if envelope
+        .event
+        .recipient()
+        .is_some_and(|recipient| recipient != guest)
+    {
         return false;
     }
     if envelope.event.is_schedule() {
@@ -2811,31 +2843,38 @@ async fn handle_request(
                             // M13: keep the live handle so the host can remove
                             // this member immediately instead of waiting for a
                             // heartbeat timeout.
-                            if !authorization.track_connection(&authenticated_device_id, seat, &connection) {
-                                ServerResponse::AuthReject { code: "AUTH_CONNECTION_REPLACED".into() }
+                            if !authorization.track_connection(
+                                &authenticated_device_id,
+                                seat,
+                                &connection,
+                            ) {
+                                ServerResponse::AuthReject {
+                                    code: "AUTH_CONNECTION_REPLACED".into(),
+                                }
                             } else {
-                            {
-                                let mut room = authorization
-                                    .provider_room
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                room.peer_version = peer_version;
-                                room.peer_connected = true;
-                                room.guest_ack = None;
-                                accept.provider_room = (peer_version == Some(SELECTION_VERSION))
+                                {
+                                    let mut room = authorization
+                                        .provider_room
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    room.peer_version = peer_version;
+                                    room.peer_connected = true;
+                                    room.guest_ack = None;
+                                    accept.provider_room = (peer_version
+                                        == Some(SELECTION_VERSION))
                                     .then(|| room.descriptor.clone());
-                                accept.direct_video = authorization.direct_video.clone();
-                                accept.manual_website = authorization.manual_website;
-                            }
+                                    accept.direct_video = authorization.direct_video.clone();
+                                    accept.manual_website = authorization.manual_website;
+                                }
 
-                            if let Some(ref cb) = event_callback {
-                                cb(QuicHostEvent::PeerAuthenticated {
-                                    device_id: authenticated_device_id,
-                                    display_name: guest_display_name,
-                                    seat: Some(seat),
-                                });
-                            }
-                            ServerResponse::AuthAccept(accept)
+                                if let Some(ref cb) = event_callback {
+                                    cb(QuicHostEvent::PeerAuthenticated {
+                                        device_id: authenticated_device_id,
+                                        display_name: guest_display_name,
+                                        seat: Some(seat),
+                                    });
+                                }
+                                ServerResponse::AuthAccept(accept)
                             }
                         }
                         None => ServerResponse::AuthReject {
@@ -3211,31 +3250,36 @@ async fn handle_request(
             Ok(()) if authorization.manual_website => ServerResponse::BufferAck { accepted: false },
             Ok(()) => {
                 let mut live = lock_session(&session);
-                if seq <= live.last_buffer_report_seq || !live.authenticated_peer.as_ref().is_some_and(AuthenticatedPeerGuard::is_current) {
+                if seq <= live.last_buffer_report_seq
+                    || !live
+                        .authenticated_peer
+                        .as_ref()
+                        .is_some_and(AuthenticatedPeerGuard::is_current)
+                {
                     ServerResponse::BufferAck { accepted: false }
                 } else {
-                live.last_buffer_report_seq = seq;
-                if stalled {
-                    broadcast_guest_event(
-                        &event_tx,
-                        seq,
-                        &sender,
-                        &credentials.room_id,
-                        ServerEvent::BufferLow {
-                            position_ms,
-                            buffer_ahead_ms,
-                        },
-                    );
-                } else {
-                    broadcast_guest_event(
-                        &event_tx,
-                        seq,
-                        &sender,
-                        &credentials.room_id,
-                        ServerEvent::BufferRecovered { buffer_ahead_ms },
-                    );
-                }
-                ServerResponse::BufferAck { accepted: true }
+                    live.last_buffer_report_seq = seq;
+                    if stalled {
+                        broadcast_guest_event(
+                            &event_tx,
+                            seq,
+                            &sender,
+                            &credentials.room_id,
+                            ServerEvent::BufferLow {
+                                position_ms,
+                                buffer_ahead_ms,
+                            },
+                        );
+                    } else {
+                        broadcast_guest_event(
+                            &event_tx,
+                            seq,
+                            &sender,
+                            &credentials.room_id,
+                            ServerEvent::BufferRecovered { buffer_ahead_ms },
+                        );
+                    }
+                    ServerResponse::BufferAck { accepted: true }
                 }
             }
             Err(code) => ServerResponse::AuthReject { code },
@@ -3405,19 +3449,44 @@ async fn handle_request(
                     }
                 } else {
                     use crate::chat::ChatAdmittance;
-                    let mut admission=authorization.recent_reactions.lock().unwrap_or_else(|p|p.into_inner());
-                    match admission.0.classify(&reaction_id,&sender,&reaction){
-                       ChatAdmittance::Conflict=>ServerResponse::ReactionRejected{reaction_id,code:"MP-CHAT-008".into()},
-                       ChatAdmittance::Duplicate=>ServerResponse::ReactionAccepted{reaction_id},
-                       ChatAdmittance::New => {
-                         if let Err(error)=admission.1.accept(&sender,monotonic_us()) {
-                           ServerResponse::ReactionRejected{reaction_id,code:error.to_string()}
-                         } else if try_broadcast_guest_event(&event_tx,seq,&sender,&credentials.room_id,ServerEvent::Reaction{
-                           reaction_id:reaction_id.clone(),sender:guest_display_name(&session),reaction:reaction.clone()}) {
-                           admission.0.remember(reaction_id.clone(),sender,reaction);
-                           ServerResponse::ReactionAccepted{reaction_id}
-                         } else {ServerResponse::ReactionRejected{reaction_id,code:"MP-CHAT-010".into()} }
-                       }
+                    let mut admission = authorization
+                        .recent_reactions
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    match admission.0.classify(&reaction_id, &sender, &reaction) {
+                        ChatAdmittance::Conflict => ServerResponse::ReactionRejected {
+                            reaction_id,
+                            code: "MP-CHAT-008".into(),
+                        },
+                        ChatAdmittance::Duplicate => {
+                            ServerResponse::ReactionAccepted { reaction_id }
+                        }
+                        ChatAdmittance::New => {
+                            if let Err(error) = admission.1.accept(&sender, monotonic_us()) {
+                                ServerResponse::ReactionRejected {
+                                    reaction_id,
+                                    code: error.to_string(),
+                                }
+                            } else if try_broadcast_guest_event(
+                                &event_tx,
+                                seq,
+                                &sender,
+                                &credentials.room_id,
+                                ServerEvent::Reaction {
+                                    reaction_id: reaction_id.clone(),
+                                    sender: guest_display_name(&session),
+                                    reaction: reaction.clone(),
+                                },
+                            ) {
+                                admission.0.remember(reaction_id.clone(), sender, reaction);
+                                ServerResponse::ReactionAccepted { reaction_id }
+                            } else {
+                                ServerResponse::ReactionRejected {
+                                    reaction_id,
+                                    code: "MP-CHAT-010".into(),
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -3524,28 +3593,37 @@ async fn handle_request(
         // (§56): the guest's schedule acknowledgement is relayed
         // to the host AppRuntime and echoed to both rooms as a broadcast so
         // each side can persist + register reminders exactly once.
-        ClientRequest::ScheduleAccept { seq, sender, schedule_id, accepted } =>
-            match validate_authenticated_sequence(&session, &sender, seq) {
-                Err(code) => ServerResponse::AuthReject { code },
-                Ok(()) => {
-                    let applied = Arc::new(AtomicBool::new(false));
-                    if schedule_id.len() <= 128 {
-                        if let Some(ref cb) = event_callback {
-                            cb(QuicHostEvent::GuestScheduleAccept {
-                                broadcaster_device_id: sender,
-                                schedule_id: schedule_id.clone(),
-                                accepted,
-                                applied: applied.clone(),
-                            });
-                        }
-                    }
-                    if applied.load(Ordering::Acquire) {
-                        ServerResponse::ScheduleAcceptAck { schedule_id, accepted }
-                    } else {
-                        ServerResponse::AuthReject { code: "MP-SCHEDULE-005".into() }
+        ClientRequest::ScheduleAccept {
+            seq,
+            sender,
+            schedule_id,
+            accepted,
+        } => match validate_authenticated_sequence(&session, &sender, seq) {
+            Err(code) => ServerResponse::AuthReject { code },
+            Ok(()) => {
+                let applied = Arc::new(AtomicBool::new(false));
+                if schedule_id.len() <= 128 {
+                    if let Some(ref cb) = event_callback {
+                        cb(QuicHostEvent::GuestScheduleAccept {
+                            broadcaster_device_id: sender,
+                            schedule_id: schedule_id.clone(),
+                            accepted,
+                            applied: applied.clone(),
+                        });
                     }
                 }
-            },
+                if applied.load(Ordering::Acquire) {
+                    ServerResponse::ScheduleAcceptAck {
+                        schedule_id,
+                        accepted,
+                    }
+                } else {
+                    ServerResponse::AuthReject {
+                        code: "MP-SCHEDULE-005".into(),
+                    }
+                }
+            }
+        },
         // M3: Guest requests the media manifest for Local Perfect transfer.
         ClientRequest::ManifestRequest {
             seq,
@@ -3697,7 +3775,11 @@ fn validate_authenticated_sequence(
         None => return Err("AUTH_REQUIRED".to_string()),
     }
 
-    if !session.authenticated_peer.as_ref().is_some_and(AuthenticatedPeerGuard::is_current) {
+    if !session
+        .authenticated_peer
+        .as_ref()
+        .is_some_and(AuthenticatedPeerGuard::is_current)
+    {
         return Err("AUTH_CONNECTION_REPLACED".to_string());
     }
 
@@ -4108,13 +4190,13 @@ mod tests {
     };
 
     use super::{
-        certificate_fingerprint, ensure_crypto_provider, installed_signature_algorithms,
-        loopback_bind_addr, monotonic_us, tailscale_bind_addr, validate_quic_bind_addr,
-        AuthReplayGuard, AuthRequest, ClientRequest, EventEnvelope, FingerprintVerifier,
+        certificate_fingerprint, ensure_crypto_provider, event_for_guest,
+        installed_signature_algorithms, loopback_bind_addr, monotonic_us, tailscale_bind_addr,
+        validate_authenticated_sequence, validate_quic_bind_addr, AuthReplayGuard, AuthRequest,
+        AuthenticatedPeers, ClientRequest, ConnectionSession, EventEnvelope, FingerprintVerifier,
         HelloPayload, QuicClient, QuicError, QuicHostEvent, QuicServer, RoomCredentials,
-        ServerEvent, ServerResponse, MAX_AUTH_NONCES, MAX_BOUND_IDENTITIES,
-        AuthenticatedPeers, ConnectionSession, validate_authenticated_sequence, event_for_guest,
-        ENVELOPE_V_MAJOR, ENVELOPE_V_MINOR,
+        ServerEvent, ServerResponse, ENVELOPE_V_MAJOR, ENVELOPE_V_MINOR, MAX_AUTH_NONCES,
+        MAX_BOUND_IDENTITIES,
     };
     use crate::identity::DeviceIdentity;
     use crate::protocol::MAX_CONTROL_MESSAGE_BYTES;
@@ -5653,17 +5735,30 @@ mod tests {
     #[test]
     fn m40a_host_forwards_only_addressed_signals_and_validated_storage_audience() {
         let mut envelope = EventEnvelope {
-            v_major: ENVELOPE_V_MAJOR, v_minor: ENVELOPE_V_MINOR, room_id: "room".into(),
-            seq: 1000, sender: "guest-a".into(), sent_mono_us: 0,
-            event: ServerEvent::CallSignal { signal_type: "offer".into(), data: "fixture".into(), to_device_id: Some("guest-b".into()) },
+            v_major: ENVELOPE_V_MAJOR,
+            v_minor: ENVELOPE_V_MINOR,
+            room_id: "room".into(),
+            seq: 1000,
+            sender: "guest-a".into(),
+            sent_mono_us: 0,
+            event: ServerEvent::CallSignal {
+                signal_type: "offer".into(),
+                data: "fixture".into(),
+                to_device_id: Some("guest-b".into()),
+            },
         };
         assert!(event_for_guest(&envelope, "host", "guest-b"));
         assert!(!event_for_guest(&envelope, "host", "guest-c"));
-        envelope.event = ServerEvent::WatchlistSync { entries: Vec::new() };
+        envelope.event = ServerEvent::WatchlistSync {
+            entries: Vec::new(),
+        };
         assert!(!event_for_guest(&envelope, "host", "guest-b"));
         envelope.sender = "host".into();
         assert!(event_for_guest(&envelope, "host", "guest-b"));
-        envelope.event = ServerEvent::ScheduleCancel { recipient: Some("guest-b".into()), schedule_id: "plan".into() };
+        envelope.event = ServerEvent::ScheduleCancel {
+            recipient: Some("guest-b".into()),
+            schedule_id: "plan".into(),
+        };
         assert!(event_for_guest(&envelope, "host", "guest-b"));
         assert!(!event_for_guest(&envelope, "host", "guest-c"));
     }
@@ -6526,17 +6621,39 @@ mod tests {
 
     #[tokio::test]
     async fn m36c_same_reaction_retry_gets_one_host_event_and_exact_receipt() {
-        let room=RoomCredentials::new_for_tests();let (tx,mut rx)=tokio::sync::broadcast::channel(32);
-        let server=bind_test_server(&room).with_event_broadcast(std::sync::Arc::new(tx));
-        let addr=server.local_addr().unwrap();let pin=server.certificate_fingerprint();
-        let task=tokio::spawn(server.run(None));let (client,_)=QuicClient::connect(addr,pin,room,test_identity(),"Movie guest".into()).await.unwrap();
-        while rx.try_recv().is_ok(){}
-        let id=uuid::Uuid::now_v7();
-        for _ in 0..2 {assert!(matches!(client.send_reaction(id,"🔥".into()).await.unwrap(),ServerResponse::ReactionAccepted{reaction_id} if reaction_id==id.to_string()));}
-        assert!(matches!(client.send_reaction(id,"😂".into()).await.unwrap(),ServerResponse::ReactionRejected{code,reaction_id} if code=="MP-CHAT-008" && reaction_id==id.to_string()));
-        let first=tokio::time::timeout(std::time::Duration::from_secs(3),rx.recv()).await.unwrap().unwrap();
-        assert!(matches!(first.event,ServerEvent::Reaction{reaction_id,..} if reaction_id==id.to_string()));
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(150),rx.recv()).await.is_err());task.abort();
+        let room = RoomCredentials::new_for_tests();
+        let (tx, mut rx) = tokio::sync::broadcast::channel(32);
+        let server = bind_test_server(&room).with_event_broadcast(std::sync::Arc::new(tx));
+        let addr = server.local_addr().unwrap();
+        let pin = server.certificate_fingerprint();
+        let task = tokio::spawn(server.run(None));
+        let (client, _) =
+            QuicClient::connect(addr, pin, room, test_identity(), "Movie guest".into())
+                .await
+                .unwrap();
+        while rx.try_recv().is_ok() {}
+        let id = uuid::Uuid::now_v7();
+        for _ in 0..2 {
+            assert!(
+                matches!(client.send_reaction(id,"🔥".into()).await.unwrap(),ServerResponse::ReactionAccepted{reaction_id} if reaction_id==id.to_string())
+            );
+        }
+        assert!(
+            matches!(client.send_reaction(id,"😂".into()).await.unwrap(),ServerResponse::ReactionRejected{code,reaction_id} if code=="MP-CHAT-008" && reaction_id==id.to_string())
+        );
+        let first = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(first.event,ServerEvent::Reaction{reaction_id,..} if reaction_id==id.to_string())
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(150), rx.recv())
+                .await
+                .is_err()
+        );
+        task.abort();
     }
 
     // ── MP-14: received chat/reaction validation at the host boundary ────
@@ -7259,11 +7376,23 @@ mod provider_handshake_tests {
         // Withdrawn renditions do not relabel the original. A consumer must
         // explicitly reselect the canonical source and validate its own ID.
         *rendition_handle.lock().unwrap() = None;
-        assert!(client.fetch_local_media_manifest_for(Some(&rendition.media_id)).await.is_err());
-        assert!(client.fetch_local_media_chunk(&rendition.media_id, 0).await.is_err());
-        let late = client.fetch_local_media_manifest().await.expect("explicitly reselect active original");
+        assert!(client
+            .fetch_local_media_manifest_for(Some(&rendition.media_id))
+            .await
+            .is_err());
+        assert!(client
+            .fetch_local_media_chunk(&rendition.media_id, 0)
+            .await
+            .is_err());
+        let late = client
+            .fetch_local_media_manifest()
+            .await
+            .expect("explicitly reselect active original");
         assert_eq!(late.media_id, original.media_id);
-        let original_again = client.fetch_local_media_chunk(&late.media_id,0).await.expect("reselected bytes");
+        let original_again = client
+            .fetch_local_media_chunk(&late.media_id, 0)
+            .await
+            .expect("reselected bytes");
         assert_eq!(original_again.payload, active_chunk.payload); // genuinely the original movie
 
         let refused = crate::playback::rendition::verify_guest_rendition(

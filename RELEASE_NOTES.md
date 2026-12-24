@@ -1,5 +1,9 @@
 # Movie Party — Release Notes
 
+## 0.9.13 (private engineering candidate)
+
+Native room playback, readiness, synchronized seeking and episode/source ownership hardened; finite clear HTTPS fMP4 HLS joins compatible direct MP4/WebM; local phone, scheduling, privacy and Continue Watching boundaries verified. Arbitrary remote Web Cinema and actual subscription-provider embedded playback are not supported. Exact package and physical acceptance are separate gates. This candidate is not a public release.
+
 ## 0.9.9 (stabilization)
 
 ### Release candidate status (M22A, 2026-12-13)

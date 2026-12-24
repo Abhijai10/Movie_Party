@@ -1,5 +1,18 @@
 # Movie Party — Browser & Provider Compatibility Matrix
 
+## M40B (0.9.13) supported engineering matrix
+| Route | Current status |
+|---|---|
+| Owned local files | Real bounded native decode and room engineering tests; physical Mac+Windows pending |
+| Direct MP4/WebM | Verified native controlled-origin engineering route; real networks pending |
+| Finite clear independent fMP4 HLS | Verified one native decoder, guarded HTTPS and bounded byte index; no keys/live/adaptive/DRM |
+| Eligible YouTube | Official IFrame route only; live eligible video/account/physical acceptance pending |
+| Vimeo official embeds | Publisher-authorized possibility researched, no verified secure desktop integration |
+| Netflix / Prime Video / JioHotstar | No verified compatible in-app playback/entitlement; explicitly external/manual where available |
+| Arbitrary remote Web Cinema | Deferred: failed strict process/network-isolation gate; never advertise supported |
+| Windows native, phone Safari | Separate package/physical gate pending; no fabricated support |
+Historical entries below are prior observations, not claims for 0.9.13. See [exact release and physical acceptance](../M40B_RELEASE_ENGINEERING.md).
+
 Created 2026-12-09 by batch M0A. This matrix states what Movie Party actually
 supports — not what providers claim. PRD §110 defines "supported": observed
 working, on a named OS and date, with the failure half also handled.

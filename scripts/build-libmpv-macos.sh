@@ -19,10 +19,15 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-WORK=/tmp/mpv-build-workspace
+WORK="${MPV_BUILD_WORKSPACE:-/tmp/mpv-build-workspace}"
 STAGE="$WORK/stage"
-JOBS="$(sysctl -n hw.ncpu)"
-export PKG_CONFIG_PATH="$STAGE/lib/pkgconfig:/opt/homebrew/opt/freetype/lib/pkgconfig:/opt/homebrew/opt/fribidi/lib/pkgconfig:/opt/homebrew/opt/libpng/lib/pkgconfig:/opt/homebrew/opt/brotli/lib/pkgconfig:/opt/homebrew/opt/gettext/lib/pkgconfig:/opt/homebrew/opt/pcre2/lib/pkgconfig:/opt/homebrew/opt/glib/lib/pkgconfig"
+JOBS="${MPV_BUILD_JOBS:-2}"
+case "$JOBS" in ''|*[!0-9]*|0) echo "Invalid MPV_BUILD_JOBS" >&2; exit 1;; esac
+BREW_PREFIX="${MPV_BREW_PREFIX:-$(brew --prefix)}"
+# Use the selected Xcode SDK/compiler as a coherent pair. A machine may
+# have newer incompatible CommandLineTools SDKs alongside that Xcode.
+export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+export PKG_CONFIG_PATH="$STAGE/lib/pkgconfig:$BREW_PREFIX/opt/freetype/lib/pkgconfig:$BREW_PREFIX/opt/fribidi/lib/pkgconfig:$BREW_PREFIX/opt/libpng/lib/pkgconfig:$BREW_PREFIX/opt/brotli/lib/pkgconfig:$BREW_PREFIX/opt/gettext/lib/pkgconfig:$BREW_PREFIX/opt/pcre2/lib/pkgconfig:$BREW_PREFIX/opt/glib/lib/pkgconfig"
 
 # ---------- verified downloads ----------
 # Every source tarball is pinned by SHA-256 and checked BEFORE it is extracted.
@@ -39,7 +44,15 @@ export PKG_CONFIG_PATH="$STAGE/lib/pkgconfig:/opt/homebrew/opt/freetype/lib/pkgc
 # and update the digest deliberately. Do not delete the check to make it pass.
 fetch_verified() {
     local out="$1" url="$2" expected="$3"
-    curl -sL --max-time 300 -o "$out" "$url"
+    # The ordinary build also supports a read-only pinned source cache.
+    # Whether downloaded or copied, every archive is checked before extraction.
+    if [ ! -f "$out" ]; then
+        if [ -n "${MPV_SOURCE_CACHE:-}" ] && [ -f "$MPV_SOURCE_CACHE/$out" ]; then
+            cp "$MPV_SOURCE_CACHE/$out" "$out"
+        else
+            curl -fsSL --max-time 300 -o "$out" "$url"
+        fi
+    fi
     local actual
     actual="$(shasum -a 256 "$out" | awk '{print toupper($1)}')"
     if [ "$actual" != "$expected" ]; then
@@ -56,7 +69,14 @@ fetch_verified() {
 mkdir -p "$WORK" "$STAGE"
 
 # ---------- 1. LGPL ffmpeg ----------
-if [ ! -f "$STAGE/lib/libavcodec.dylib" ]; then
+# A previous stage without this exact recipe receipt is not reproducible.
+# In particular the old auto-detected Homebrew X11 configuration is rejected.
+FFMPEG_RECIPE="$(shasum -a 256 "$REPO_ROOT/scripts/build-libmpv-macos.sh" | awk '{print $1}')"
+if [ -f "$STAGE/lib/libavcodec.dylib" ]; then
+    test -f "$STAGE/.ffmpeg-recipe" && test "$(cat "$STAGE/.ffmpeg-recipe")" = "$FFMPEG_RECIPE" || {
+        echo "Stale FFmpeg stage; use a new clean MPV_BUILD_WORKSPACE." >&2; exit 1;
+    }
+else
     cd "$WORK"
     fetch_verified ffmpeg.tar.gz "https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n8.1.tar.gz" \
         DD308201BB1239A1B73185F80C6B4121F4EFDFA424A009CE544FD00BF736BB2E
@@ -75,8 +95,8 @@ if [ ! -f "$STAGE/lib/libavcodec.dylib" ]; then
     # with "Can not open external file", which the real-player test now pins.
     # Keep this list in step with EXTERNAL_SUBTITLE_EXTENSIONS in
     # src-tauri/src/media/player/tracks.rs.
-    ./configure --prefix="$STAGE" --enable-shared --disable-static --disable-programs \
-        --disable-doc --enable-pic --enable-videotoolbox --enable-audiotoolbox --disable-everything \
+    ./configure --cc="xcrun --sdk macosx clang" --host-cc="xcrun --sdk macosx clang" --prefix="$STAGE" --enable-shared --disable-static --disable-programs \
+        --disable-doc --enable-pic --enable-videotoolbox --enable-audiotoolbox --disable-everything --disable-xlib \
         --enable-avcodec --enable-avformat --enable-avutil --enable-swresample --enable-swscale --enable-avfilter \
         --enable-decoder=h264 --enable-decoder=hevc --enable-decoder=vp8 --enable-decoder=vp9 --enable-decoder=av1 \
         --enable-decoder=aac --enable-decoder=mp3float --enable-decoder=mp2 --enable-decoder=ac3 --enable-decoder=eac3 --enable-decoder=dca \
@@ -93,6 +113,21 @@ if [ ! -f "$STAGE/lib/libavcodec.dylib" ]; then
         --enable-filter=scale --enable-filter=format --enable-filter=yadif --enable-filter=bwdif --enable-filter=transpose --enable-filter=afade --enable-filter=aformat
     make -j"$JOBS"
     make install
+    printf '%s\n' "$FFMPEG_RECIPE" > "$STAGE/.ffmpeg-recipe"
+fi
+for lib in libavcodec.62 libavfilter.11 libavformat.62 libavutil.60 libswresample.6 libswscale.9; do
+    test -f "$STAGE/lib/$lib.dylib"
+    # The production Cocoa path uses no X11, and no Homebrew X11 may leak
+    # into this portable stage even on machines which happen to have it.
+    if otool -L "$STAGE/lib/$lib.dylib" | tail -n +2 | grep -E '/libX11[^/]*\.dylib|/libxcb[^/]*\.dylib'; then
+        echo "FFmpeg linked an unsupported X11/XCB dependency" >&2; exit 1
+    fi
+done
+# Rebuild this exact ordinary pinned component against a previously verified
+# portable cache; the normal full recipe still builds all components.
+if [ "${MPV_FFMPEG_ONLY:-0}" = 1 ]; then
+    echo "FFMPEG_PORTABLE_COMPONENT_READY"
+    exit 0
 fi
 
 # ---------- 2. libplacebo (OpenGL, no vulkan) ----------
@@ -110,7 +145,7 @@ if [ ! -f "$STAGE/lib/libplacebo.dylib" ]; then
         --prefix="$STAGE" -Dvulkan=disabled -Dopengl=enabled -Dgl-proc-addr=enabled \
         -Dshaderc=disabled -Dlcms=disabled -Ddemos=false -Dtests=false -Dbench=false \
         -Ddovi=disabled -Dunwind=disabled -Dxxhash=disabled
-    PYTHONPATH="${MPV_PYTHONPATH:-/opt/homebrew/lib/python3.12/site-packages}" meson compile -C build-gl
+    PYTHONPATH="${MPV_PYTHONPATH:-/opt/homebrew/lib/python3.12/site-packages}" meson compile -j "$JOBS" -C build-gl
     PYTHONPATH="${MPV_PYTHONPATH:-/opt/homebrew/lib/python3.12/site-packages}" meson install -C build-gl
 fi
 
@@ -124,7 +159,7 @@ if [ ! -f "$STAGE/lib/libharfbuzz.dylib" ]; then
     meson setup build-stage --prefix="$STAGE" -Dfreetype=enabled -Dglib=disabled \
         -Dgobject=disabled -Dcairo=disabled -Dicu=disabled -Dgraphite=disabled \
         -Dtests=disabled -Dbenchmark=disabled -Ddocs=disabled -Dintrospection=disabled
-    meson compile -C build-stage
+    meson compile -j "$JOBS" -C build-stage
     meson install -C build-stage
 fi
 
@@ -161,11 +196,11 @@ if [ ! -f "$STAGE/lib/libmpv.dylib" ]; then
         -Dspirv-cross=disabled -Dvideotoolbox-pl=disabled -Dx11-clipboard=disabled \
         -Dplain-gl=disabled -Dvector=disabled -Dwin32-threads=disabled -Dzlib=enabled \
         -Diconv=enabled -Dhtml-build=disabled -Dtests=false
-    meson compile -C build-mpv
+    meson compile -j "$JOBS" -C build-mpv
     meson install -C build-mpv
 fi
 
 # ---------- 6. Stage into src-tauri/mpv_runtime ----------
-"$REPO_ROOT/scripts/stage-libmpv-macos.sh"
+MPV_BUILD_WORKSPACE="$WORK" MPV_BREW_PREFIX="$BREW_PREFIX" "$REPO_ROOT/scripts/stage-libmpv-macos.sh" --replace
 
 echo "Build complete."

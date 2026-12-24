@@ -11,7 +11,7 @@
 //! than letting the test report success without executing. The fixture is the
 //! same committed file the macOS tests use (no more `C:\Windows\Temp` copy
 //! that nothing in the repository created); the runtime is
-//! `mpv_runtime/libmpv.dll`, which this repository has no way to build or stage
+//! `mpv_runtime/mpv-2.dll`, which this repository has no way to build or stage
 //! — see BATCH5_REPORT.md, "Windows real tests cannot execute".
 //!
 //! If that runtime is absent the test FAILS. CI therefore does not run it and

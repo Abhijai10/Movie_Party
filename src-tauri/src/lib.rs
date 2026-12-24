@@ -383,6 +383,8 @@ fn app_metadata() -> AppMetadata {
         app_name: APP_NAME,
         app_version: env!("CARGO_PKG_VERSION"),
         git_sha: option_env!("MOVIE_PARTY_GIT_SHA").unwrap_or("unknown"),
+        source_sha: env!("MOVIE_PARTY_FULL_GIT_SHA"),
+        build_identity: env!("MOVIE_PARTY_BUILD_IDENTITY"),
         protocol_major: PROTOCOL_MAJOR,
         protocol_minor: PROTOCOL_MINOR,
     }
@@ -937,12 +939,22 @@ fn set_call_ducking(
 }
 
 #[tauri::command]
-fn authorize_call_capture(runtime:tauri::State<'_,app_runtime::AppRuntime>,kind:String,session_generation:u64,capture_revision:u64)->Result<app_runtime::AppSnapshot,String>{
-    runtime.authorize_call_capture(&kind,session_generation,capture_revision)
+fn authorize_call_capture(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    kind: String,
+    session_generation: u64,
+    capture_revision: u64,
+) -> Result<app_runtime::AppSnapshot, String> {
+    runtime.authorize_call_capture(&kind, session_generation, capture_revision)
 }
 #[tauri::command]
-fn observed_call_connection(runtime:tauri::State<'_,app_runtime::AppRuntime>,session_generation:u64,capture_revision:u64,connected:bool)->Result<app_runtime::AppSnapshot,String>{
-    runtime.observed_call_connection(session_generation,capture_revision,connected)
+fn observed_call_connection(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    session_generation: u64,
+    capture_revision: u64,
+    connected: bool,
+) -> Result<app_runtime::AppSnapshot, String> {
+    runtime.observed_call_connection(session_generation, capture_revision, connected)
 }
 #[tauri::command]
 fn submit_call_signal(
@@ -952,7 +964,12 @@ fn submit_call_signal(
     session_generation: u64,
     capture_revision: u64,
 ) -> Result<app_runtime::AppSnapshot, String> {
-    runtime.submit_call_signal_for_scope(signal, to_device_id, Some(session_generation), Some(capture_revision))
+    runtime.submit_call_signal_for_scope(
+        signal,
+        to_device_id,
+        Some(session_generation),
+        Some(capture_revision),
+    )
 }
 
 #[tauri::command]
@@ -1399,7 +1416,9 @@ fn youtube_attach(
     window: tauri::WebviewWindow,
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
 ) -> Result<app_runtime::youtube::EmbedAttachment, String> {
-    if window.label() != "main" { return Err("Only the main window can attach the YouTube player.".into()); }
+    if window.label() != "main" {
+        return Err("Only the main window can attach the YouTube player.".into());
+    }
     runtime.youtube_attach_for(&scope)
 }
 #[tauri::command]
@@ -1996,8 +2015,12 @@ mod legacy_web_cinema_ipc_tests {
     fn launch_and_navigation_are_pure_unsupported_receipts() {
         // No browser/runtime state is accepted or created by any of the real
         // registered handlers. Deliberately do not resolve or fetch a URL.
-        for input in ["https://example.invalid/film", "http://127.0.0.1/",
-                      "https://subscriber.invalid/film?token=fixture", "file:///tmp/fixture"] {
+        for input in [
+            "https://example.invalid/film",
+            "http://127.0.0.1/",
+            "https://subscriber.invalid/film?token=fixture",
+            "file:///tmp/fixture",
+        ] {
             for err in [
                 launch_generic_link(input.into()).unwrap_err(),
                 open_generic_source_locally(input.into()).unwrap_err(),
@@ -2008,7 +2031,8 @@ mod legacy_web_cinema_ipc_tests {
         }
         for intent in ["shared", "local", "invalid"] {
             assert!(approve_generic_source(7, intent.into())
-                .unwrap_err().starts_with("MP-WEB-007"));
+                .unwrap_err()
+                .starts_with("MP-WEB-007"));
         }
     }
 }
@@ -2431,7 +2455,9 @@ async fn advance_episode(
     // it just named, then the room collects readiness and playback starts
     // through the same coordinator every other start uses.
     if let Some(episode_id) = advance_target {
-        runtime.start_owned_episode_playback(&playlist_id, &episode_id).await?;
+        runtime
+            .start_owned_episode_playback(&playlist_id, &episode_id)
+            .await?;
     }
     Ok(EpisodeTransitionView::from_transition(transition))
 }
@@ -2536,6 +2562,10 @@ struct AppMetadata {
     /// The commit the binary was built from, captured by `build.rs`. Diagnostics
     /// shows it beside the version so a bug report names an exact build.
     git_sha: &'static str,
+    /// Full source and unambiguous binary marker are used by release
+    /// verification without launching an installed GUI or exposing any secret.
+    source_sha: &'static str,
+    build_identity: &'static str,
     protocol_major: u16,
     protocol_minor: u16,
 }
@@ -2549,6 +2579,19 @@ mod tests {
         let metadata = app_metadata();
 
         assert_eq!(metadata.app_name, APP_NAME);
+        assert_eq!(
+            metadata.build_identity,
+            format!(
+                "MP_BUILD_IDENTITY_V1|{}|{}|{}.{}|",
+                metadata.source_sha, metadata.app_version, PROTOCOL_MAJOR, PROTOCOL_MINOR
+            )
+        );
+        assert!(
+            metadata.source_sha == "unknown"
+                || (metadata.source_sha.len() == 40
+                    && metadata.source_sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        );
+
         assert_eq!(metadata.protocol_major, 1);
         assert_eq!(metadata.protocol_minor, 0);
     }

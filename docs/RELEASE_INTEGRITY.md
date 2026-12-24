@@ -36,10 +36,8 @@ Note the two different things:
 | `SHA256SUMS` | The same digests in `sha256sum -c` format, for users without Node |
 | `docs/release-public-key.json` | The verified SPKI public key the signature is checked against (committed; changes only on rotation). See "Public-key tracking policy" below |
 
-The manifest is produced by `scripts/release/manifest.mjs` in the
-`release-integrity` job of `.github/workflows/release.yml`, which refuses to
-publish when the signing key or the public key is missing. A missing key fails
-the release; it never silently produces unsigned metadata.
+New exact-source manifests also bind the full source SHA, protocol and the digest of release-package-evidence.json. The owner signs the complete set locally, using the existing pinned public authority.
+All hosted workflows are read-only private candidate builders. No CI release signing or public attachment is permitted. The offline complete-set gate in [Release process](RELEASE_PROCESS.md) checks the existing authority, both platform artifacts, exact evidence, complete checksums and trust gates before any explicit future owner-approved promotion.
 
 ## Verifying a download
 
@@ -65,83 +63,7 @@ A signature that does not verify means the manifest itself was edited or came
 from another key.
 
 ## Key management
-
-The release keypair was generated on 2026-12-13 for the M22A candidate. Its public
-half is committed at `docs/release-public-key.json`; its private half is **not in the
-repository** and never will be.
-
-### Public-key tracking policy (MP-122)
-
-Raw `*.pem` files are blocked by the workspace's secret-file guard, and that guard is
-not weakened. Instead the verified public half is tracked in one explicitly allowed
-format, `docs/release-public-key.json`:
-
-```json
-{
-  "format": "spki-pem",
-  "algorithm": "ed25519",
-  "public_key": "-----BEGIN PUBLIC KEY-----\n...",
-  "fingerprint_sha256": "f4ef9d489b172f3a2a60a79eaaa74784eb6b0cba5efe4189e5f78490f412f2e9"
-}
-```
-
-`scripts/release/manifest.mjs` accepts either this JSON wrapper or a raw SPKI
-`BEGIN PUBLIC KEY` PEM, and refuses any input containing `PRIVATE KEY`, any
-non-Ed25519 key, or a JSON fingerprint that disagrees with the key's SPKI SHA-256
-digest. This is a public-key format, not a disguise for private material: the
-private key stays outside Git under owner control (`.release-keys/` is ignored and
-never committed). Verification rejects tampered manifests, substituted artifacts,
-unexpected signing keys (including a manifest whose `signing.public_key_sha256`
-does not match the verifying key), and malformed metadata.
-
-```
-fingerprint (SHA-256 of the SPKI DER): f4ef9d489b172f3a2a60a79eaaa74784eb6b0cba5efe4189e5f78490f412f2e9
-```
-
-**Owner custody (one action).** The private key file is at
-`.release-keys/release-signing-key.pem` in the owner's working copy — mode 0600 and
-ignored by Git (`.release-keys/` in `.gitignore`). Move it into the owner's secret
-store (1Password/Vault) and into the repository secret `RELEASE_SIGNING_KEY`
-(Settings → Secrets and variables → Actions), then delete the workspace copy:
-
-```bash
-mv .release-keys/release-signing-key.pem ~/path/to/secure/store/
-rmdir .release-keys 2>/dev/null || true
-```
-
-If the key is lost before it reaches the secret store, do not reuse the committed
-public key: regenerate a pair, replace `docs/release-public-key.json` in the same
-commit as this document's fingerprint, and state the rotation in the release notes.
-
-Generate a keypair once, on a machine you control:
-
-```bash
-node scripts/release/manifest.mjs keygen --out ./release-keys \
-  --public-json docs/release-public-key.json
-```
-
-- `release-keys/release-signing-key.pem` → repository secret
-  `RELEASE_SIGNING_KEY` (Settings → Secrets and variables → Actions). Never
-  commit it, never paste it into an issue, never put it in CI logs.
-- `release-keys/release-public-key.pem` (or the generated JSON file) → commit as
-  `docs/release-public-key.json`. The `release-integrity` job verifies with this
-  file before uploading, so a manifest signed by any other key fails the job.
-
-The M22A candidate manifest and `SHA256SUMS` were produced and verified locally
-with this key; the exact hashes are in `docs/M22A_REPORT.md`. The artifact is not
-published, and no key material appears in any commit or log.
-
-The private key is only as safe as the machine and the secret store; it is not
-hardware-backed. Treat a lost key as a rotation, not a disaster: generate a new
-pair, commit the new public key, update the secret, and state in the release
-notes that downloads before that release verify against the previous key.
-
-```bash
-node scripts/release/manifest.mjs fingerprint --public-key docs/release-public-key.json
-```
-
-Publish the fingerprint in the release notes so a user can confirm they hold the
-right key even if they got it from somewhere else.
+Use the existing locally held Ed25519 private release key, only on the owner's Mac; do not generate a replacement or put it in GitHub secrets. The committed docs/release-public-key.json is an SPKI public key, pinned by fingerprint; it is not signing material. For a genuinely new signed complete set the owner locally invokes manifest.mjs create with the exact version, both platform artifacts, --source-sha, --protocol 1.0, --evidence release-package-evidence.json and the existing private key supplied locally as a file path. Verify immediately with manifest.mjs verify and the complete-set guard. Do not publish a new unsigned or partially signed manifest. Any future key rotation needs separate owner authorization. Do not use past metadata alone to authenticate a different binary.
 
 ## Immutable artifact storage (M29B)
 

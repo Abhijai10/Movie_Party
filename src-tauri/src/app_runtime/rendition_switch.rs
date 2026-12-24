@@ -926,7 +926,11 @@ impl AppRuntime {
         Self::applied_switch_locked(&self.lock(), *generation, media_id, switch_id)
     }
 
-    pub(super) fn record_applied_switch_locked(state: &mut AppRuntimeState, media_id: &str, switch_id: &str) {
+    pub(super) fn record_applied_switch_locked(
+        state: &mut AppRuntimeState,
+        media_id: &str,
+        switch_id: &str,
+    ) {
         let generation = state.session_generation;
         let mut applied = state.applied_rendition_switches.take().unwrap_or_default();
         applied.retain(|row| {

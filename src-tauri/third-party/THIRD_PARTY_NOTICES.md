@@ -12,6 +12,10 @@ the application bundle (`Contents/Resources/third-party/` on macOS).
 - 7 packages declare no licence file in their package source;
   their SPDX expression above is the declaration of record.
 
+## Windows x64 native media
+
+The pinned official upstream x64 DLL is built as LGPLv3 with the upstream LGPL FFmpeg environment. The actual archive includes LICENSE.LGPL and build-details.md (exact source commits/toolchain/container and dependency versions); the ordinary staging preserves both and its SHA-256 pin. See scripts/release/windows-lgpl-pin.json. The macOS-specific closure below is distinct. Full corresponding-source/licence review for distribution remains required.
+
 ## Bundled libmpv runtime (LGPL-2.1-or-later)
 
 The application bundles a locally built libmpv and its FFmpeg, freetype,

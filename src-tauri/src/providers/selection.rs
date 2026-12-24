@@ -492,14 +492,31 @@ mod tests {
     #[test]
     fn m38_legacy_wire_schema_does_not_authorize_protected_route() {
         for (provider, url, id) in [
-            ("netflix", "https://www.netflix.com/watch/12345678?ep=23456789", "12345678"),
-            ("prime", "https://www.primevideo.com/detail/B012345678?eid=episode2", "B012345678"),
-            ("jiohotstar", "https://www.hotstar.com/in/shows/fixture/1234567890", "1234567890"),
+            (
+                "netflix",
+                "https://www.netflix.com/watch/12345678?ep=23456789",
+                "12345678",
+            ),
+            (
+                "prime",
+                "https://www.primevideo.com/detail/B012345678?eid=episode2",
+                "B012345678",
+            ),
+            (
+                "jiohotstar",
+                "https://www.hotstar.com/in/shows/fixture/1234567890",
+                "1234567890",
+            ),
         ] {
             let mut host = ProviderRoomAuthority::default();
-            host.publish("room", &parse_content(provider, url).unwrap(), evidence(id)).unwrap();
+            host.publish("room", &parse_content(provider, url).unwrap(), evidence(id))
+                .unwrap();
             assert!(host.descriptor.validate("room").is_ok());
-            assert!(host.descriptor.validate_playback_route("room").unwrap_err().contains("browser only"));
+            assert!(host
+                .descriptor
+                .validate_playback_route("room")
+                .unwrap_err()
+                .contains("browser only"));
         }
         let mut current = ProviderRoomAuthority::default();
         publish(&mut current, "abcdefghijk");

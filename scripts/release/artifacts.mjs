@@ -99,7 +99,7 @@ export async function inventoryDirectory(dir, { recursive = true } = {}) {
       const full = path.join(current, entry.name);
       const relative = toPosix(path.relative(dir, full));
       if (entry.isDirectory()) {
-        if (recursive || depth > 0) walk(full, depth + 1);
+        if (recursive) await walk(full, depth + 1);
         continue;
       }
       if (entry.isSymbolicLink()) {

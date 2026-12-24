@@ -12,8 +12,8 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    snapshot_from_state, sync_room_snapshot, wall_now_ms, AppRuntime, AppRuntimeState, AppSnapshot, QuicServerEvent,
-    READY_MINIMUM_BUFFER_MS,
+    snapshot_from_state, sync_room_snapshot, wall_now_ms, AppRuntime, AppRuntimeState, AppSnapshot,
+    QuicServerEvent, READY_MINIMUM_BUFFER_MS,
 };
 use crate::media::manifest::MediaManifest;
 use crate::social::{
@@ -775,10 +775,12 @@ impl AppRuntime {
             range.shutdown();
         }
         state.episode_ready_wait = None;
-        if let Some(preparing)=state.native_preflight.take() {
-            preparing.cancel.store(true,std::sync::atomic::Ordering::Release);
+        if let Some(preparing) = state.native_preflight.take() {
+            preparing
+                .cancel
+                .store(true, std::sync::atomic::Ordering::Release);
         }
-        state.native_preflight_verified=None;
+        state.native_preflight_verified = None;
         let retired_player = state.player.take();
         state.player_tracks = None;
         state.guest_cache = None;
@@ -1031,8 +1033,11 @@ impl AppRuntime {
         {
             let next = next.clone();
             if let Ok(owner) = self.host_load_owned_episode(playlist_id, &next).await {
-                if let Some((scope,marker))=self.claim_episode_ready_wait(&owner,cancel_revision) {
-                    self.wait_owned_episode_ready_and_play(&owner,scope,marker).await;
+                if let Some((scope, marker)) =
+                    self.claim_episode_ready_wait(&owner, cancel_revision)
+                {
+                    self.wait_owned_episode_ready_and_play(&owner, scope, marker)
+                        .await;
                 }
             }
         }
@@ -1042,75 +1047,130 @@ impl AppRuntime {
     /// The manual IPC route and natural EOF both use the same bounded
     /// owner-scoped readiness wait, not a speculative Play while the new
     /// native decoder or a guest is still loading.
-    pub(crate) async fn start_owned_episode_playback(&self, playlist_id: &str, episode_id: &str) -> Result<(),String> {
-        let cancel_revision=self.lock().episode_cancel_revision;
-        let owner=self.host_load_owned_episode(playlist_id,episode_id).await?;
-        if let Some((scope,marker))=self.claim_episode_ready_wait(&owner,cancel_revision) {
-            let runtime=self.clone();
-            super::spawn_on_runtime(async move {runtime.wait_owned_episode_ready_and_play(&owner,scope,marker).await;});
+    pub(crate) async fn start_owned_episode_playback(
+        &self,
+        playlist_id: &str,
+        episode_id: &str,
+    ) -> Result<(), String> {
+        let cancel_revision = self.lock().episode_cancel_revision;
+        let owner = self
+            .host_load_owned_episode(playlist_id, episode_id)
+            .await?;
+        if let Some((scope, marker)) = self.claim_episode_ready_wait(&owner, cancel_revision) {
+            let runtime = self.clone();
+            super::spawn_on_runtime(async move {
+                runtime
+                    .wait_owned_episode_ready_and_play(&owner, scope, marker)
+                    .await;
+            });
         }
         Ok(())
     }
 
-    #[cfg(any(test,debug_assertions))]
+    #[cfg(any(test, debug_assertions))]
     #[doc(hidden)]
-    pub async fn start_owned_episode_playback_for_test(&self, playlist_id: &str, episode_id: &str) -> Result<(),String> {
-        self.start_owned_episode_playback(playlist_id,episode_id).await
+    pub async fn start_owned_episode_playback_for_test(
+        &self,
+        playlist_id: &str,
+        episode_id: &str,
+    ) -> Result<(), String> {
+        self.start_owned_episode_playback(playlist_id, episode_id)
+            .await
     }
 
     // Claim before spawning, so Back between returning the manual IPC
     // response and the worker first running cannot resurrect its old intent.
-    fn claim_episode_ready_wait(&self, owner:&EpisodeTransitionOwner,cancel_revision:u64)
-        -> Option<(super::PlaybackIntentScope,(String,u64))> {
-        let mut state=self.lock();
-        if !owner.owns(&state) || !Self::is_host_role(&state)
-            || state.episode_cancel_revision!=cancel_revision {return None;}
-        let marker=(owner.transition_id.clone(),state.playback_intent_epoch);
-        if state.episode_ready_wait.as_ref()==Some(&marker) {return None;}
-        state.episode_ready_wait=Some(marker.clone());
-        Some((super::PlaybackIntentScope::capture(&state),marker))
+    fn claim_episode_ready_wait(
+        &self,
+        owner: &EpisodeTransitionOwner,
+        cancel_revision: u64,
+    ) -> Option<(super::PlaybackIntentScope, (String, u64))> {
+        let mut state = self.lock();
+        if !owner.owns(&state)
+            || !Self::is_host_role(&state)
+            || state.episode_cancel_revision != cancel_revision
+        {
+            return None;
+        }
+        let marker = (owner.transition_id.clone(), state.playback_intent_epoch);
+        if state.episode_ready_wait.as_ref() == Some(&marker) {
+            return None;
+        }
+        state.episode_ready_wait = Some(marker.clone());
+        Some((super::PlaybackIntentScope::capture(&state), marker))
     }
 
-    async fn wait_owned_episode_ready_and_play(&self, owner: &EpisodeTransitionOwner,
-        scope:super::PlaybackIntentScope, marker:(String,u64)) {
-        let current=|state:&AppRuntimeState| owner.owns(state) && scope.owns(state)
-            && state.episode_ready_wait.as_ref()==Some(&marker)
-            && Self::is_host_role(state)
-            && state.episode_launch.as_ref().is_some_and(|launch|
-                launch.phase==crate::social::episodes::LaunchPhase::Loading);
+    async fn wait_owned_episode_ready_and_play(
+        &self,
+        owner: &EpisodeTransitionOwner,
+        scope: super::PlaybackIntentScope,
+        marker: (String, u64),
+    ) {
+        let current = |state: &AppRuntimeState| {
+            owner.owns(state)
+                && scope.owns(state)
+                && state.episode_ready_wait.as_ref() == Some(&marker)
+                && Self::is_host_role(state)
+                && state.episode_launch.as_ref().is_some_and(|launch| {
+                    launch.phase == crate::social::episodes::LaunchPhase::Loading
+                })
+        };
         // Explicit source transition is a Ready intent. The native proof may
         // complete asynchronously and call the same set_ready_if again.
-        self.set_ready_if(|s|current(s));
-        let deadline=tokio::time::Instant::now()+Duration::from_secs(45);
+        self.set_ready_if(|s| current(s));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
         loop {
-            let ready={
-                let mut state=self.lock();
-                if !current(&state) || state.pending_operation_id.is_some() {break;}
-                if state.native_preflight.is_none() && !Self::local_media_genuinely_ready(&state)
-                    && state.ready_phase=="waitingForMedia" && state.error.is_some() {
-                    Self::set_episode_refusal(&mut state,"MP-EP-019 the new episode did not open on the host; the room stays put");
+            let ready = {
+                let mut state = self.lock();
+                if !current(&state) || state.pending_operation_id.is_some() {
                     break;
                 }
-                let observed=Self::readiness_evidence(&state);
-                state.local_readiness=observed;
-                let _=Self::group_readiness_blockers(&mut state);
-                let mut coordinator=state.sync_coordinator.lock().unwrap_or_else(|e|e.into_inner());
+                if state.native_preflight.is_none()
+                    && !Self::local_media_genuinely_ready(&state)
+                    && state.ready_phase == "waitingForMedia"
+                    && state.error.is_some()
+                {
+                    Self::set_episode_refusal(
+                        &mut state,
+                        "MP-EP-019 the new episode did not open on the host; the room stays put",
+                    );
+                    break;
+                }
+                let observed = Self::readiness_evidence(&state);
+                state.local_readiness = observed;
+                let _ = Self::group_readiness_blockers(&mut state);
+                let mut coordinator = state
+                    .sync_coordinator
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 coordinator.host_ready(observed);
                 coordinator.update_readiness_consensus(READY_MINIMUM_BUFFER_MS);
-                Self::current_ready_phase(&state)=="accepted" && coordinator.all_ready(READY_MINIMUM_BUFFER_MS)
+                Self::current_ready_phase(&state) == "accepted"
+                    && coordinator.all_ready(READY_MINIMUM_BUFFER_MS)
             };
             if ready {
-                let snapshot=self.host_play_if(None,|s|current(s));
-                if snapshot.sync.pending_operation.as_ref().is_some_and(|operation|operation.kind=="PLAY")
-                    || snapshot.room.state=="PLAYING" {break;}
+                let snapshot = self.host_play_if(None, |s| current(s));
+                if snapshot
+                    .sync
+                    .pending_operation
+                    .as_ref()
+                    .is_some_and(|operation| operation.kind == "PLAY")
+                    || snapshot.room.state == "PLAYING"
+                {
+                    break;
+                }
             }
-            if tokio::time::Instant::now()>=deadline {break;}
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let snapshot={
-            let mut state=self.lock();
-            if state.episode_ready_wait.as_ref()!=Some(&marker) {return;}
-            state.episode_ready_wait=None;
+        let snapshot = {
+            let mut state = self.lock();
+            if state.episode_ready_wait.as_ref() != Some(&marker) {
+                return;
+            }
+            state.episode_ready_wait = None;
             snapshot_from_state(&state)
         };
         self.inner.emit(snapshot);
@@ -1168,15 +1228,19 @@ impl AppRuntime {
                 // Readiness comes from the current loaded player, not a
                 // sticky error or a result from a superseded transition.
                 self.set_ready_if(|state| owner.owns(state));
-                let deadline=tokio::time::Instant::now()+Duration::from_secs(10);
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
                 loop {
                     let waiting = {
-                        let state=self.lock();
-                        owner.owns(&state) && !state.local_participant.media_ready
-                            && state.error.is_none() && (state.native_preflight.is_some()
+                        let state = self.lock();
+                        owner.owns(&state)
+                            && !state.local_participant.media_ready
+                            && state.error.is_none()
+                            && (state.native_preflight.is_some()
                                 || Self::native_preflight_satisfied(&state))
                     };
-                    if !waiting || tokio::time::Instant::now()>=deadline {break;}
+                    if !waiting || tokio::time::Instant::now() >= deadline {
+                        break;
+                    }
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
                 let mut state = self.lock();

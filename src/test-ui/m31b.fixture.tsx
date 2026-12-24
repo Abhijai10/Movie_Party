@@ -84,7 +84,7 @@ mockIPC((name, args) => {
     case "companion_status": return { listening: false, port: 0, pairingCode: null,
       paired: false, browser: null, protocol: 1, granted: [], refused: [], error: null, guidance: null };
     case "app_metadata": return {
-      appName: "Movie Party", appVersion: "0.9.12", gitSha: "fixture-build",
+      appName: "Movie Party", appVersion: "0.9.13", gitSha: "fixture-build",
       protocolMajor: 1, protocolMinor: 0,
     } satisfies AppMetadataInfo;
     default: return null;

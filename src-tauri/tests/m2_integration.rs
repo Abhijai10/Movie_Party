@@ -5,8 +5,8 @@
 
 mod common;
 
-use movie_party_lib::app_runtime::AppRuntime;
 use common::BufferedProtocolPlayer;
+use movie_party_lib::app_runtime::AppRuntime;
 use std::sync::{Arc, Mutex};
 
 // ── Helpers ────────────────────────────────────────────────────────────────────

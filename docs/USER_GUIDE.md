@@ -6,13 +6,7 @@ account, no server in the middle and nothing to subscribe to.
 
 ## Before the first party
 
-1. **Install Movie Party** from the release page. macOS: open the DMG and drag the
-   app to Applications (the M22A candidate ships as a zip — unzip it into
-   Applications). Windows: run the `-setup.exe`. The build is unsigned, so
-   macOS asks for confirmation the first time (right-click → Open, or System
-   Settings → Privacy & Security → Open Anyway). Never disable Gatekeeper or
-   Windows Defender to run it. Check the SHA-256 first
-   (`docs/RELEASE_INTEGRITY.md`).
+1. **Install an exact verified private candidate** only when the owner has selected the matching package. macOS: verify the portable .app.zip checksum, unzip, use ordinary OS security handling (ad-hoc is not notarized). Windows: use the matching verified setup.exe when available. Never disable Gatekeeper, SmartScreen or Defender. Verify version/build identity. See the [release checklist](M40B_RELEASE_ENGINEERING.md).
 2. **Install Tailscale** on both devices and sign in to the same tailnet (or share
    a device). Movie Party cannot reach another machine without it. Settings →
    Connection shows whether the two devices can see each other.
@@ -121,3 +115,6 @@ subtitles, ducking), privacy (history retention, deleting conversations), and th
 diagnostics panel. Preferences and permitted history live in a local SQLite
 database on the device; deleting the app's data folder removes them. An upgrade
 keeps them: the database migrates in place.
+
+## Supported in-app playback (0.9.13 engineering scope)
+Local authorized files and independent verified direct MP4/WebM or finite clear fragmented MP4 HLS use the native player. Not every HLS link qualifies: live, encrypted, adaptive, unsafe URI/redirect, invalid timelines and unknown profiles are refused. Eligible YouTube IFrame videos use the official player; provider restrictions can reject playback. Discovery/Connected Services never prove entitlement; arbitrary remote websites and protected subscription-provider playback are unsupported in-app. External manual provider playback, when explicitly chosen, is not synchronized in-app. See the current support matrix and physical checklist.

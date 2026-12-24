@@ -109,6 +109,11 @@ afterEach(() => {
 describe("immutable release artifact store", () => {
   it("migrates legacy candidates byte-for-byte with verified before/after hashes", () => {
     const fixture = setupLegacySource(join(tempDir(), "public.json"));
+    const sourceModes = {
+      m22a: statSync(join(fixture.from, "Movie-Party-0.9.9-macos-aarch64.app.zip")).mode,
+      m24a: statSync(join(fixture.from, "m24a", "Movie-Party-0.9.9-macos-aarch64-m24a.app.zip")).mode,
+      m26b: statSync(join(fixture.from, "m26b", "Movie-Party-0.9.9-macos-aarch64-m26b.app.zip")).mode,
+    };
     const before = {
       m22a: sha256(join(fixture.from, "Movie-Party-0.9.9-macos-aarch64.app.zip")),
       m24a: sha256(join(fixture.from, "m24a", "Movie-Party-0.9.9-macos-aarch64-m24a.app.zip")),
@@ -132,7 +137,16 @@ describe("immutable release artifact store", () => {
       expect(existsSync(join(dir, "release-manifest.sig"))).toBe(true);
       expect(existsSync(join(dir, "SHA256SUMS"))).toBe(true);
       expect(sha256(join(dir, name))).toBe(before[label as keyof typeof before]);
-      expect(statSync(join(dir, name)).mode & 0o777).toBe(0o644);
+      const copiedMode = statSync(join(dir, name)).mode;
+      const originalMode = sourceModes[label as keyof typeof sourceModes];
+      if (process.platform === "win32") {
+        // Node chmod maps to the Windows read-only attribute; NTFS ACLs and
+        // POSIX group/other bits are not expressible through this API.
+        expect(Boolean(copiedMode & 0o222)).toBe(Boolean(originalMode & 0o222));
+        expect(statSync(join(dir, name)).isFile()).toBe(true);
+      } else {
+        expect(copiedMode & 0o777).toBe(originalMode & 0o777);
+      }
     }
     const ledger = JSON.parse(
       readFileSync(join(fixture.store, "migration-ledger.json"), "utf8"),

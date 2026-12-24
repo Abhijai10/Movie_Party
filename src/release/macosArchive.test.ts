@@ -132,7 +132,9 @@ describe.skipIf(!hasArchiveTools)("clean macOS release archive", () => {
     const unzipped = spawnSync("unzip", ["-q", zipPath, "-d", extract], { encoding: "utf8" });
     expect(unzipped.status, unzipped.stderr).toBe(0);
     const extractedApp = join(extract, "Movie Party.app");
-    expect(statSync(join(extractedApp, "Contents", "MacOS", "movie-party")).mode & 0o777).toBe(0o755);
+    const permissionMask=process.platform==="win32"?0o200:0o777;
+    expect(statSync(join(extractedApp, "Contents", "MacOS", "movie-party")).mode & permissionMask)
+      .toBe(statSync(join(app,"Contents","MacOS","movie-party")).mode & permissionMask);
     expect(readlinkSync(join(extractedApp, "Contents", "Resources", "libmpv-link.dylib"))).toBe(
       "mpv_runtime/libmpv.dylib",
     );
@@ -147,6 +149,7 @@ describe.skipIf(!hasArchiveTools)("clean macOS release archive", () => {
     };
     expect(provenance.version).toBe("0.9.9");
     expect(provenance.source_sha).toBe(sourceSha);
+    expect(provenance).toMatchObject({ verification: "fixture-only", signature_status: "not-verified" });
     expect(provenance.artifact.name).toBe("Movie-Party-v0.9.9-0123456789ab-macos-aarch64.app.zip");
     expect(provenance.artifact.sha256).toMatch(/^[0-9a-f]{64}$/);
     const sums = readFileSync(join(destDir, "SHA256SUMS"), "utf8");
@@ -196,6 +199,16 @@ describe.skipIf(!hasArchiveTools)("clean macOS release archive", () => {
     const result2 = runArchive(app2, join(root2, "release-artifacts"));
     expect(result2.status).toBe(1);
     expect(result2.stderr).toContain("development cache");
+  });
+
+  it("rejects a symlink that escapes the staged bundle and never exposes a partial candidate", () => {
+    const root=tempDir(), app=makeBundle(root), store=join(root,"release-artifacts");
+    write(join(root,"outside.txt"),"owned synthetic fixture");
+    symlinkSync(join(root,"outside.txt"),join(app,"Contents","Resources","escaping"));
+    const result=runArchive(app,store);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("Symlink escapes the bundle");
+    expect(existsSync(join(store,"v0.9.9",sourceSha))).toBe(false);
   });
 
   it("rejects a bundle missing required runtime or with mismatched version", () => {

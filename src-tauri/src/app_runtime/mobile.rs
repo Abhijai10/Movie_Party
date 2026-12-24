@@ -643,7 +643,11 @@ impl AppRuntime {
     /// phone makes is answered 401 and its stored token is worthless.
     pub fn mobile_revoke_device(&self, device_id: &str) -> Result<MobileStatus, String> {
         let _gate = self.lock_mobile_commit_gate();
-        let db = self.lock().db.clone().ok_or_else(|| "MP-STORE-001 no database".to_string())?;
+        let db = self
+            .lock()
+            .db
+            .clone()
+            .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
         db.delete_mobile_device(device_id)
             .map_err(|error| format!("MP-STORE-001 {error}"))?;
         bump_device_grant(&mut self.lock(), device_id, true);
@@ -666,7 +670,11 @@ impl AppRuntime {
         // epoch after the durable mask changes, before releasing the gate.
         // Publishing an epoch first permits a new capture with old DB rights.
         let _gate = self.lock_mobile_commit_gate();
-        let db = self.lock().db.clone().ok_or_else(|| "MP-STORE-001 no database".to_string())?;
+        let db = self
+            .lock()
+            .db
+            .clone()
+            .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
         #[cfg(test)]
         if let Some(hook) = GRANT_BEFORE_WRITE_HOOK.with(|slot| slot.borrow_mut().take()) {
             hook(self);
@@ -1122,8 +1130,10 @@ impl AppRuntime {
                             "That schedule invitation is no longer pending.",
                         ));
                     }
-                    tauri::async_runtime::block_on(self.guest_accept_schedule(&schedule_id, command.accepted))
-                        .map_err(|reason| MobileError::with_message(ErrorCode::RoomRefused, reason))
+                    tauri::async_runtime::block_on(
+                        self.guest_accept_schedule(&schedule_id, command.accepted),
+                    )
+                    .map_err(|reason| MobileError::with_message(ErrorCode::RoomRefused, reason))
                 }
             }
         })();
@@ -1131,7 +1141,12 @@ impl AppRuntime {
             // A failed command releases its reservation so a later retry can
             // be validated and attempted again; a success stays recorded so a
             // retry is answered without running the effect a second time.
-            self.finish_mobile_command(&key, outcome.as_ref().is_ok_and(|snapshot| snapshot.error.is_none()));
+            self.finish_mobile_command(
+                &key,
+                outcome
+                    .as_ref()
+                    .is_ok_and(|snapshot| snapshot.error.is_none()),
+            );
         }
         outcome
     }
@@ -1274,7 +1289,9 @@ impl AppRuntime {
         {
             let mut state = self.lock();
             authorization.verify(&state)?;
-            state.mobile.commit_room = authorization.room().map(|room| (std::thread::current().id(), room));
+            state.mobile.commit_room = authorization
+                .room()
+                .map(|room| (std::thread::current().id(), room));
         }
         // The room is not covered by the gate: `leave_party` runs on the
         // desktop's own command and cannot take it without inverting the lock
@@ -2000,7 +2017,10 @@ mod tests {
             json!({ "action": "schedule.respond", "scheduleId": "sched-g", "accepted": true })
                 .to_string();
         let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&accept));
-        assert_eq!(status, 409, "a guest without a host connection cannot claim an answer: {response}");
+        assert_eq!(
+            status, 409,
+            "a guest without a host connection cannot claim an answer: {response}"
+        );
         assert!(runtime.lock().pending_guest_schedule.is_some());
 
         runtime.lock().local_participant.role = "Host".to_string();
@@ -2881,33 +2901,50 @@ mod tests {
             *slot.borrow_mut() = Some(Box::new(move |runtime| {
                 let stamp = runtime.mobile_room_stamp();
                 let a = MobileAuthorization::capture(&runtime.lock(), &device_id, Some(stamp));
-                runtime.recheck_mobile_command(&device, Capability::SendChat, Some(stamp))
+                runtime
+                    .recheck_mobile_command(&device, Capability::SendChat, Some(stamp))
                     .expect("the old durable mask still permits chat in this exact window");
                 *held.lock().unwrap() = Some(a);
             }));
         });
-        runtime.mobile_set_device_capabilities("dev-lifecycle", vec![Capability::ViewRoom])
+        runtime
+            .mobile_set_device_capabilities("dev-lifecycle", vec![Capability::ViewRoom])
             .expect("narrow durable rights");
         let authorization = captured.lock().unwrap().take().unwrap();
-        assert!(runtime.begin_mobile_commit(&authorization).is_err(),
-            "an authorization obtained from old durable rights must not pass after removal");
+        assert!(
+            runtime.begin_mobile_commit(&authorization).is_err(),
+            "an authorization obtained from old durable rights must not pass after removal"
+        );
     }
 
     #[test]
     fn m40a_desktop_action_cannot_consume_another_threads_phone_room_stamp() {
         let runtime = runtime_with_db();
         let (token, _) = paired_phone(&runtime, Capability::default_grant());
-        let request = command_request(&token, json!({ "action": "chat", "text": "old phone room" }));
+        let request = command_request(
+            &token,
+            json!({ "action": "chat", "text": "old phone room" }),
+        );
         ROOM_HOOK.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(|runtime: &AppRuntime| {
                 runtime.leave_party();
                 let desktop = runtime.clone();
-                std::thread::spawn(move || desktop.pause_playback()).join().unwrap();
+                std::thread::spawn(move || desktop.pause_playback())
+                    .join()
+                    .unwrap();
             }));
         });
         let response = runtime.command_from_mobile(&request);
-        assert_eq!(status_of(&response), 409, "{}", String::from_utf8_lossy(&response));
-        assert!(runtime.snapshot().chat.is_empty(), "stale phone message must not spend authority");
+        assert_eq!(
+            status_of(&response),
+            409,
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        assert!(
+            runtime.snapshot().chat.is_empty(),
+            "stale phone message must not spend authority"
+        );
     }
 
     #[test]

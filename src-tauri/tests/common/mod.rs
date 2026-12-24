@@ -65,7 +65,7 @@ pub fn fixture_path() -> PathBuf {
 
 pub fn libmpv_path() -> PathBuf {
     let name = if cfg!(target_os = "windows") {
-        "libmpv.dll"
+        "mpv-2.dll"
     } else {
         "libmpv.dylib"
     };

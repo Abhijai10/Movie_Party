@@ -2058,7 +2058,10 @@ mod tests {
         // Individual extension commands still obey the exact tab, document and
         // playback receipt contract below. An authenticated guest may NOT use
         // a legacy protected provider room just because its Edge is paired.
-        let refused = guest.join_party(joined.room.invite_code.unwrap()).await.unwrap_err();
+        let refused = guest
+            .join_party(joined.room.invite_code.unwrap())
+            .await
+            .unwrap_err();
         assert!(refused.contains("browser only"));
         assert!(guest.lock().chrome_session.is_none());
         assert!(guest.lock().provider_companion_route.is_none());

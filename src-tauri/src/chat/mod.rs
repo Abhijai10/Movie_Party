@@ -173,7 +173,9 @@ pub struct ReactionRateLimiter {
 }
 
 impl ReactionRateLimiter {
-    pub(crate) fn forget(&mut self,participant_id:&str) { self.events_by_participant.remove(participant_id); }
+    pub(crate) fn forget(&mut self, participant_id: &str) {
+        self.events_by_participant.remove(participant_id);
+    }
     pub fn accept(&mut self, participant_id: &str, host_time_us: u64) -> Result<(), ChatError> {
         let events = self
             .events_by_participant

@@ -1,0 +1,74 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import crypto from "node:crypto";
+import {afterEach,describe,it,expect} from "vitest";
+import {create, hashFile, readPublicKey} from "./manifest.mjs";
+import {verifyCompleteCandidate} from "./verify-complete-candidate.mjs";
+import {verifyX64PE} from "./verify-windows-package.mjs";
+import {inventoryDirectory} from "./artifacts.mjs";
+const roots=[];
+const source="0123456789abcdef0123456789abcdef01234567",version="0.9.13",protocol="1.0";
+async function fixture({unsigned=false,missing=false,stale=false}={}){
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),"mp-guard-fixture-")); roots.push(dir);
+  const directory=path.join(dir,"candidate");fs.mkdirSync(directory);
+  const keys=crypto.generateKeyPairSync("ed25519");
+  const key=path.join(dir,"fixture-private.pem"),publicKey=path.join(dir,"fixture-public.pem");
+  fs.writeFileSync(key,keys.privateKey.export({type:"pkcs8",format:"pem"}));
+  fs.writeFileSync(publicKey,keys.publicKey.export({type:"spki",format:"pem"}));
+  const evidence={source_sha:source,version,protocol,hosted:{source_sha:stale?"0".repeat(40):source,status:"passed"},
+    physical_acceptance:{status:"passed"},artifacts:[]};
+  const artifact=[];
+  for(const platform of (missing?["macos-aarch64"]:["macos-aarch64","windows-x64"])){
+    const mac=platform==="macos-aarch64";
+    const name="Movie-Party-v"+version+"-"+source.slice(0,12)+"-"+platform+(mac?".app.zip":"-setup.exe");
+    const file=path.join(directory,name); fs.writeFileSync(file,"synthetic mock "+platform);
+    artifact.push(platform+":"+file);
+    evidence.artifacts.push({platform,artifact:{name,...await hashFile(file)},verification:"native-inspected",
+      architecture:mac?"arm64":"x64",embedded_identity:"MP_BUILD_IDENTITY_V1|"+source+"|"+version+"|"+protocol+"|",
+      phone_remote:[{name:"index.html"},{name:"app.js"},{name:"styles.css"}],deep_link:true,native_closure:{synthetic:true},licensing_verified:true,
+      signature_status:unsigned?"ad-hoc":mac?"developer-id":"authenticode-valid",notarization:"verified"});
+  }
+  const e=path.join(directory,"release-package-evidence.json"); fs.writeFileSync(e,JSON.stringify(evidence));
+  await create({version,artifact,out:directory,key,"source-sha":source,protocol,evidence:e});
+  const sums=[];
+  for(const name of fs.readdirSync(directory))sums.push((await hashFile(path.join(directory,name))).sha256+"  "+name);
+  fs.writeFileSync(path.join(directory,"SHA256SUMS"),sums.join("\n")+"\n");
+  return {directory,source,version,protocol,publicKey,expectedPin:readPublicKey(publicKey).fingerprint,publicRelease:true};
+}
+afterEach(()=>{for(const d of roots.splice(0))fs.rmSync(d,{recursive:true,force:true});});
+describe("complete candidate release gate (synthetic signed records only; no platform trust claim)",()=>{
+  it("accepts exact two-platform owner-attested fixture and rejects wrong source or pin",async()=>{
+    const f=await fixture();
+    expect((await verifyCompleteCandidate(f)).source).toBe(source);
+    await expect(verifyCompleteCandidate({...f,source:"a".repeat(40)})).rejects.toThrow(/identity/);
+    await expect(verifyCompleteCandidate({...f,expectedPin:"b".repeat(64)})).rejects.toThrow(/authority/);
+  });
+  it("refuses missing peer artifact, unsigned code and old hosted evidence",async()=>{
+    await expect(verifyCompleteCandidate(await fixture({missing:true}))).rejects.toThrow(/Both platform/);
+    await expect(verifyCompleteCandidate(await fixture({unsigned:true}))).rejects.toThrow(/Platform trust/);
+    await expect(verifyCompleteCandidate(await fixture({stale:true}))).rejects.toThrow(/hosted/);
+  });
+  it("refuses extra files, tampered bound evidence and missing signature",async()=>{
+    const f=await fixture(),extra=path.join(f.directory,"old.exe");
+    fs.writeFileSync(extra,"stale"); await expect(verifyCompleteCandidate(f)).rejects.toThrow(/Unexpected/); fs.unlinkSync(extra);
+    fs.appendFileSync(path.join(f.directory,"release-package-evidence.json")," ");
+    await expect(verifyCompleteCandidate(f)).rejects.toThrow(/evidence/);
+    fs.unlinkSync(path.join(f.directory,"release-manifest.sig"));await expect(verifyCompleteCandidate(f)).rejects.toThrow();
+  });
+  it("awaits nested inventory before concluding a candidate checksum set",async()=>{
+    const f=await fixture(),n=path.join(f.directory,"a","b");fs.mkdirSync(n,{recursive:true});
+    fs.writeFileSync(path.join(n,"owned.txt"),"nested");
+    expect((await inventoryDirectory(f.directory)).some(i=>i.path==="a/b/owned.txt")).toBe(true);
+    expect((await inventoryDirectory(f.directory,{recursive:false})).some(i=>i.path.startsWith("a/"))).toBe(false);
+  });
+  it("distinguishes real PE machine and DLL designation in bounded fixture",async()=>{
+    const f=await fixture(),file=path.join(f.directory,"fixture.dll");
+    const b=Buffer.alloc(256);b.write("MZ");b.writeUInt32LE(64,60);b.write("PE\x00\x00",64,"binary");
+    b.writeUInt16LE(0x8664,68);b.writeUInt16LE(0x2000,86);b.writeUInt16LE(0x20b,88);fs.writeFileSync(file,b);
+    expect(verifyX64PE(file,{dll:true}).length).toBe(256);
+    expect(()=>verifyX64PE(file)).toThrow(/DLL/);
+    b.writeUInt16LE(0xaa64,68);fs.writeFileSync(file,b);
+    expect(()=>verifyX64PE(file,{dll:true})).toThrow(/architecture/);
+  });
+});

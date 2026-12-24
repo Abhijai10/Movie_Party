@@ -661,7 +661,9 @@ impl MpvPlayer {
         let (handle, fns, render) = Self::load_library(0).map_err(direct_player_error)?;
         player.handle = Some(handle);
         #[cfg(any(test, debug_assertions))]
-        { player.decoder_generation += 1; }
+        {
+            player.decoder_generation += 1;
+        }
         player.fns = Some(fns);
         player.render_ctx = Some(render);
         player.register_direct().map_err(direct_player_error)?;
@@ -907,7 +909,9 @@ impl LocalPlayer for MpvPlayer {
                 let (handle, fns, render) = Self::load_library(0)?;
                 self.handle = Some(handle);
                 #[cfg(any(test, debug_assertions))]
-                { self.decoder_generation += 1; }
+                {
+                    self.decoder_generation += 1;
+                }
                 self.fns = Some(fns);
                 self.render_ctx = Some(render);
                 self.unavailable = false;
@@ -920,7 +924,8 @@ impl LocalPlayer for MpvPlayer {
             while Instant::now() < deadline && !cancel.load(Ordering::Acquire) {
                 let snap = self.snapshot();
                 rendered |= self.render_next_frame().is_some();
-                if rendered && self.video_height().is_some()
+                if rendered
+                    && self.video_height().is_some()
                     && snap.duration_ms.is_some_and(|duration| duration > 0)
                     && snap.position_ms.abs_diff(remembered) <= 150
                     && matches!(snap.state, PlayerState::Ready | PlayerState::Paused)
@@ -931,8 +936,11 @@ impl LocalPlayer for MpvPlayer {
                     self.first_direct_frame = true; // retained software frame for attach
                     return Ok(());
                 }
-                if !seeked && snap.duration_ms.is_some()
-                    && self.video_height().is_some() && !rendered {
+                if !seeked
+                    && snap.duration_ms.is_some()
+                    && self.video_height().is_some()
+                    && !rendered
+                {
                     // The paused decoder may require one accurate frame
                     // request, particularly after resuming at a nonzero time.
                     self.seek(remembered)?;
@@ -1314,7 +1322,9 @@ impl LocalPlayer for MpvPlayer {
         };
         self.handle = Some(handle);
         #[cfg(any(test, debug_assertions))]
-        { self.decoder_generation += 1; }
+        {
+            self.decoder_generation += 1;
+        }
         self.fns = Some(fns);
         self.surface_handle = Some(surface_handle);
         self.render_ctx = Some(render_ctx);

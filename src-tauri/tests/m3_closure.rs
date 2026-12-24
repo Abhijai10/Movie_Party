@@ -879,9 +879,11 @@ async fn guest_starvation_pauses_host_and_guest_with_consensus_resume() {
     // This deliberately non-media fixture tests protocol starvation, not
     // native decode. Fresh readiness observes an explicit deterministic
     // headless decoder; real independent decode has separate test targets.
-    guest.install_buffered_protocol_fixture_for_test(Arc::new(std::sync::Mutex::new(
-        common::BufferedProtocolPlayer::new(),
-    ))).expect("loopback guest has explicit protocol decoder fixture");
+    guest
+        .install_buffered_protocol_fixture_for_test(Arc::new(std::sync::Mutex::new(
+            common::BufferedProtocolPlayer::new(),
+        )))
+        .expect("loopback guest has explicit protocol decoder fixture");
     guest.report_buffer_status(0, 8_000, false);
     guest.set_ready();
     host.set_ready();

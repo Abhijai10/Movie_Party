@@ -1,5 +1,8 @@
 # Architecture overview
 
+## M40B packaging boundary
+0.9.13 staged artifact identity is the exact build SHA and protocol 1.0, compiled into the desktop. Ordinary macOS runtime has an explicit sibling/system-only native dependency closure and verifies it *before* the application resource seal. Package extraction repeats real closure, embedded identity, phone assets and code signature checks. Windows stages an explicit official LGPL x64 payload and verifies extracted installer contents. Artifact directories are immutable; all GitHub workflows are staging-only read-only, with independent owner-held manifest authority and complete-set offline public gate. Remote arbitrary Web Cinema remains deferred; no additional player or remote embedded network authority. See [release engineering](M40B_RELEASE_ENGINEERING.md).
+
 Movie Party is a Tauri 2 desktop application: a React/TypeScript UI, a Rust core
 that owns every decision that matters, and SQLite for durable local state. There is
 no backend service. Two installed copies talk to each other over a QUIC transport

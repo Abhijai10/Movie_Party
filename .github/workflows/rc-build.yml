@@ -1,42 +1,13 @@
-name: RC build (test artifacts — never publishes)
-
-# Manual-only. Produces the PRIVATE release-candidate installers used for
-# physical beta testing — nothing else.
-#
-#   gh workflow run rc-build.yml --ref main
-#
-# Inputs: none. The version comes from package.json on the dispatched commit;
-# `github.sha` is the source SHA used in every artifact path and filename.
-#
-# Outputs (workflow artifacts, never published as a Release):
-#   Movie-Party-v<version>-<full-sha>-RC-Windows-x64
-#     release-artifacts/v<version>/<full-sha>/
-#       Movie-Party-v<version>-<sha12>-windows-x64-setup.exe
-#       release-provenance.json, SHA256SUMS
-#   Movie-Party-v<version>-<full-sha>-RC-macOS-arm64
-#     release-artifacts/v<version>/<full-sha>/
-#       Movie-Party-v<version>-<sha12>-macos-aarch64.app.zip  (clean archive, no __MACOSX/._*)
-#       Movie-Party-v<version>-<sha12>-macos-aarch64.dmg
-#       release-provenance.json, SHA256SUMS
-#
-# Difference from the other two build workflows, and the reason this one
-# exists:
-#
-#   * release.yml  publishes a GitHub Release when pointed at a v* tag.
-#   * build.yml    is Windows-only, and attaches the installer to a release
-#                  when pointed at a v* tag.
-#   * rc-build.yml builds BOTH platforms, uploads only workflow artifacts,
-#                  and has NO publishing step at all — there is nothing here
-#                  that can create a tag, create a release, or add an asset to
-#                  an existing release. `permissions: contents: read` makes
-#                  that a property of the token, not just of the YAML.
-#
-# Toolchain pins, the libmpv staging process and its hashes are copied from
-# ci.yml / release.yml verbatim so an RC artifact is built the same way a
-# release artifact would be.
-
+name: Exact-source private RC builds (never publishes)
+# Workflow artifacts are staging only. No release creation, attachment,
+# private signing credentials or public promotion in hosted automation.
 on:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      windows_only:
+        type: boolean
+        default: false
 
 # Read-only on purpose: this workflow must be incapable of writing to the
 # repository, so it can never create or modify a tag or a release.
@@ -63,6 +34,10 @@ jobs:
             echo "::error title=No version::package.json declares no version, so the RC artifacts cannot be named."
             exit 1
           fi
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            test "$GITHUB_REF_NAME" = "v$VERSION"
+          fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Building RC test artifacts for version $VERSION"
 
@@ -72,9 +47,12 @@ jobs:
   release-gates:
     uses: ./.github/workflows/release-gates.yml
 
+  version-consistency:
+    uses: ./.github/workflows/version-consistency.yml
+
   windows:
     name: Windows x64 RC installer
-    needs: [version, release-gates]
+    needs: [version, release-gates, version-consistency]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -98,110 +76,28 @@ jobs:
         with:
           workspaces: "./src-tauri -> target"
 
-      # Identical to build.yml / release.yml, including the pinned SHA-256:
-      # the DLL staged here is bundled into the installer, so pinning the asset
-      # *name* is not enough (ADV-08).
-      - name: Download and stage libmpv (Windows)
+      - name: Stage exact official LGPL x64 libmpv
         shell: pwsh
-        run: |
-          # NOTE ON RETENTION: mpv-winbuild-cmake publishes a DAILY build and
-          # prunes old releases after roughly 8 days. The previous pin
-          # (20260830) disappeared upstream and this step started failing with
-          # a 404 -- correctly, because the integrity check refused to stage the
-          # HTML error page. When that happens again, re-pin to a current
-          # release and recompute the hash; do NOT delete the check.
-          $mpvRelease = "20261019"
-          $mpvAsset = "mpv-dev-x86_64-20261019-git-6a262d11f6.7z"
-          $mpvSha256 = "CA8604754170DB6F1B23139D8449782B1AE294A883211131954D30085985F77B"
-          $mpvUrl = "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/$mpvRelease/$mpvAsset"
-          $archive = Join-Path $env:RUNNER_TEMP "mpv-dev.7z"
-          $extract = Join-Path $env:RUNNER_TEMP "mpv-dev"
-          Invoke-WebRequest -Uri $mpvUrl -OutFile $archive
-          $actualHash = (Get-FileHash -Path $archive -Algorithm SHA256).Hash
-          if ($actualHash -ne $mpvSha256) {
-            throw "libmpv archive failed its integrity check: expected $mpvSha256 but got $actualHash. Refusing to stage an unverified DLL."
-          }
-          New-Item -ItemType Directory -Force -Path $extract | Out-Null
-          & "C:\Program Files\7-Zip\7z.exe" x $archive "-o$extract" -y | Out-Null
-          $dll = Get-ChildItem -Path $extract -Recurse -Filter "libmpv-2.dll" | Select-Object -First 1
-          if (-not $dll) { throw "libmpv-2.dll was not found in the downloaded archive" }
-          $stageDir = "src-tauri/mpv_runtime"
-          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
-          Copy-Item $dll.FullName (Join-Path $stageDir "mpv-2.dll") -Force
-          Get-Item (Join-Path $stageDir "mpv-2.dll") | Select-Object Name, Length
-
+        run: ./scripts/release/stage-windows-runtime.ps1
       - run: pnpm install --frozen-lockfile
-
-      - run: pnpm tauri build
-
-      # A green build is not a working app. `movie-party` used to carry two bin
-      # targets, and Tauri bundled the COMPANION HOST as the application binary —
-      # every installer shipped a ~420 KB stub that did nothing. This asserts the
-      # real application was built, so that failure can never pass silently again.
-      - name: Verify the app binary is real
+      - name: Native Windows runtime and permission tests
         shell: pwsh
         run: |
-          $app = Get-ChildItem -Path target -Recurse -Filter 'movie-party.exe' -File |
-            Where-Object { $_.Name -eq 'movie-party.exe' } |
-            Select-Object -First 1
-          if (-not $app) { throw "no movie-party.exe was produced" }
-          $mb = [math]::Round($app.Length / 1MB, 2)
-          "app binary: $($app.FullName) ($mb MB)"
-          if ($app.Length -lt 5MB) {
-            throw "movie-party.exe is only $mb MB — that is the companion-host stub, not the application"
-          }
-
-      # Discover the installer rather than hardcoding a path, and fail loudly
-      # if the build produced nothing — `if-no-files-found: error` would
-      # otherwise be the first thing to notice.
-      - name: Locate the NSIS installer
-        id: bundle
-        shell: pwsh
-        run: |
-          $exe = Get-ChildItem -Path target -Recurse -Filter *.exe -File |
-            Where-Object { $_.FullName -like '*\release\bundle\nsis\*' } |
-            Select-Object -First 1
-          if (-not $exe) {
-            throw "tauri build finished but no NSIS .exe was found under target\**\release\bundle\nsis\"
-          }
-          "dir=$($exe.DirectoryName)" >> $env:GITHUB_OUTPUT
-          "Found installer: $($exe.FullName)"
-
-      - name: Stage immutable Windows RC artifact
+          $env:MOVIE_PARTY_LIBMPV_PATH = (Resolve-Path src-tauri/mpv_runtime/mpv-2.dll).Path
+          cargo test --locked --test windows_native_surface_e2e -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --test real_playback_smoke_test --test real_sw_render_test --test real_range_server_playback_test --test real_audio_test --test real_eof_detection_test -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exact x64 NSIS build
+        env:
+          MP_RELEASE_SOURCE_SHA: ${{ github.sha }}
+        run: pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis
+      - name: Inspect and stage immutable Windows RC artifact
         shell: pwsh
         env:
           VERSION: ${{ needs.version.outputs.version }}
           SOURCE_SHA: ${{ github.sha }}
-        run: |
-          $exe = Get-ChildItem -Path "${{ steps.bundle.outputs.dir }}" -Filter *.exe -File | Select-Object -First 1
-          if (-not $exe) { throw "installer disappeared after locate step" }
-          $short = $env:SOURCE_SHA.Substring(0, 12)
-          $destDir = "release-artifacts/v$($env:VERSION)/$($env:SOURCE_SHA)"
-          New-Item -ItemType Directory -Force -Path $destDir | Out-Null
-          $name = "Movie-Party-v$($env:VERSION)-$short-windows-x64-setup.exe"
-          $target = Join-Path $destDir $name
-          if (Test-Path $target) { throw "immutable artifact already exists: $target" }
-          Copy-Item -LiteralPath $exe.FullName -Destination $target
-          $hash = (Get-FileHash -Path $target -Algorithm SHA256).Hash.ToLower()
-          $size = (Get-Item $target).Length
-          $sums = @("$hash  $name")
-          $prov = [ordered]@{
-            schema = 1
-            product = "Movie Party"
-            version = $env:VERSION
-            source_sha = $env:SOURCE_SHA
-            platform = "windows-x64"
-            artifact = [ordered]@{ name = $name; size = $size; sha256 = $hash }
-            created_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
-          }
-          $provJson = ($prov | ConvertTo-Json -Depth 4) + "`n"
-          $provPath = Join-Path $destDir "release-provenance.json"
-          [IO.File]::WriteAllText($provPath, $provJson)
-          $provHash = (Get-FileHash -Path $provPath -Algorithm SHA256).Hash.ToLower()
-          $sums += "$provHash  release-provenance.json"
-          [IO.File]::WriteAllText((Join-Path $destDir "SHA256SUMS"), (($sums | Sort-Object) -join "`n") + "`n")
-          Get-Content (Join-Path $destDir "SHA256SUMS")
-
+        run: ./scripts/release/stage-windows-package.ps1
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
         with:
@@ -211,8 +107,9 @@ jobs:
           compression-level: 0
 
   macos:
-    name: macOS arm64 RC DMG
-    needs: [version, release-gates]
+    name: macOS arm64 portable RC
+    if: ${{ !inputs.windows_only }}
+    needs: [version, release-gates, version-consistency]
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -258,83 +155,42 @@ jobs:
           bash ./scripts/build-libmpv-macos.sh
           ls -la src-tauri/mpv_runtime/
 
-      - name: Verify WebM against the staged macOS runtime
+      - name: Actual staged macOS decoder, HLS, subtitles, episode, transport and ordinary suites
         shell: bash
-        run: bash scripts/test-staged-direct-webm-macos.sh
+        run: |
+          set -euo pipefail
+          mkdir -p target/tmp
+          bash scripts/make-test-media-macos.sh 12 target/tmp/rc-source-640x480.mp4 --width 640 --height 480 --with-audio
+          export MP_RENDITION_SOURCE="$PWD/target/tmp/rc-source-640x480.mp4"
+          export MP_PERF_MEDIA="$MP_RENDITION_SOURCE"
+          export MP_PERF_SECONDS=8
+          export MOVIE_PARTY_LIBMPV_PATH="$PWD/src-tauri/mpv_runtime/libmpv.dylib"
+          # Explicit real-tailnet prerequisites are not present on a hosted runner.
+          cargo test --locked -- --test-threads=1 \
+            --skip dev_loopback_mode_selects_correct_bind_addr \
+            --skip real_tailscale_party_binds_cgnat_and_guest_joins \
+            --skip detect_status_works_without_terminal_environment \
+            --skip verify_peer_connection_reports_cleanly_without_terminal_env \
+            --skip tailnet_identity_matches_the_real_cli_output
+          echo "Five physical tailnet/CLI gates require authorized owner devices; not passed here."
+
 
       - run: pnpm install --frozen-lockfile
 
-      # Explicit target, matching release.yml: the project ships Apple Silicon.
-      - run: pnpm tauri build --target aarch64-apple-darwin
-
-      # Same guard as Windows. The macOS DMG in run 40236368933 contained only
-      # `movie-party-companion-host` and no application binary, so it installed
-      # an app that did nothing — while CI reported success.
-      - name: Verify the app binary is real
-        shell: bash
-        run: |
-          set -euo pipefail
-          app="$(find target -type f -path '*bundle/macos/Movie Party.app/Contents/MacOS/movie-party' | head -n 1)"
-          if [ -z "$app" ]; then
-            echo "::error title=No app binary::the bundle has no Contents/MacOS/movie-party"
-            exit 1
-          fi
-          size=$(stat -f%z "$app")
-          echo "app binary: $app ($size bytes)"
-          if [ "$size" -lt 5000000 ]; then
-            echo "::error title=Companion host bundled::the bundled binary is $size bytes — that is the companion-host stub, not the application"
-            exit 1
-          fi
-
-      - name: Locate the DMG
-        id: bundle
-        shell: bash
-        run: |
-          set -euo pipefail
-          dmg="$(find target -type f -name '*.dmg' -path '*/release/bundle/dmg/*' | head -n 1)"
-          if [ -z "$dmg" ]; then
-            echo "::error title=No DMG produced::tauri build finished but no .dmg was found under target/**/release/bundle/dmg/"
-            exit 1
-          fi
-          dir="$(dirname "$dmg")"
-          echo "dir=$dir" >> "$GITHUB_OUTPUT"
-          echo "Found DMG: $dmg"
-
-      - name: Stage immutable macOS RC artifacts
+      - name: Exact ARM64 portable app
+        env:
+          MP_RELEASE_SOURCE_SHA: ${{ github.sha }}
+        run: pnpm tauri build --target aarch64-apple-darwin --bundles app
+      - name: Inspect and stage immutable macOS archive
         shell: bash
         env:
           VERSION: ${{ needs.version.outputs.version }}
           SOURCE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          app="$(find target -type d -path '*/release/bundle/macos/Movie Party.app' | head -n 1)"
-          if [ -z "$app" ]; then
-            echo "::error title=No app bundle::tauri build finished but no .app bundle was found under target/**/release/bundle/macos/"
-            exit 1
-          fi
-          # Clean archive (MP-126): explicit file list excludes __MACOSX, ._*,
-          # .DS_Store and .gitkeep, verifies the bundle and refuses overwrite.
           node scripts/release/archive-macos.mjs \
-            --app "$app" \
-            --version "$VERSION" \
-            --source-sha "$SOURCE_SHA" \
-            --artifact-dir release-artifacts
-          dest="release-artifacts/v${VERSION}/${SOURCE_SHA}"
-          short="${SOURCE_SHA:0:12}"
-          dmg="$(find target -type f -name '*.dmg' -path '*/release/bundle/dmg/*' | head -n 1)"
-          if [ -z "$dmg" ]; then
-            echo "::error title=No DMG produced::tauri build finished but no .dmg was found under target/**/release/bundle/dmg/"
-            exit 1
-          fi
-          dmg_name="Movie-Party-v${VERSION}-${short}-macos-aarch64.dmg"
-          if [ -e "$dest/$dmg_name" ]; then
-            echo "::error title=Immutable artifact exists::refusing to overwrite $dest/$dmg_name"
-            exit 1
-          fi
-          cp "$dmg" "$dest/$dmg_name"
-          ( cd "$dest" && shasum -a 256 *.dmg *.app.zip release-provenance.json | sort -k 2 > SHA256SUMS )
-          ls -la "$dest"
-          cat "$dest/SHA256SUMS"
+            --app 'target/aarch64-apple-darwin/release/bundle/macos/Movie Party.app' \
+            --version "$VERSION" --source-sha "$SOURCE_SHA" --artifact-dir release-artifacts
 
       - name: Upload macOS RC artifacts
         uses: actions/upload-artifact@v4

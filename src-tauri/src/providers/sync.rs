@@ -367,15 +367,43 @@ pub fn provider_id_from_str(provider_id: &str) -> Option<ProviderId> {
 fn current_embed_actions() -> Vec<ProviderAction> {
     use ActionEvidence::{AutomatedOnly, Unverified};
     [
-        ("exact_public_video", AutomatedOnly, "Current IFrame lease, exact ID and playable observation."),
-        ("guest_identity_and_ready", AutomatedOnly, "Independent typed player observations and authenticated local room."),
-        ("play_pause_seek", AutomatedOnly, "Current observation and scoped command-receipt fixtures."),
-        ("gesture_and_recovery", AutomatedOnly, "Blocked, lost and retried player fixtures; room retained."),
-        ("live_provider_and_device_acceptance", Unverified, "Installed IFrame playback and two physical devices not checked."),
-        ("account_linking", Unverified, "No provider login or stored subscription entitlement is offered."),
+        (
+            "exact_public_video",
+            AutomatedOnly,
+            "Current IFrame lease, exact ID and playable observation.",
+        ),
+        (
+            "guest_identity_and_ready",
+            AutomatedOnly,
+            "Independent typed player observations and authenticated local room.",
+        ),
+        (
+            "play_pause_seek",
+            AutomatedOnly,
+            "Current observation and scoped command-receipt fixtures.",
+        ),
+        (
+            "gesture_and_recovery",
+            AutomatedOnly,
+            "Blocked, lost and retried player fixtures; room retained.",
+        ),
+        (
+            "live_provider_and_device_acceptance",
+            Unverified,
+            "Installed IFrame playback and two physical devices not checked.",
+        ),
+        (
+            "account_linking",
+            Unverified,
+            "No provider login or stored subscription entitlement is offered.",
+        ),
     ]
     .into_iter()
-    .map(|(operation, evidence, note)| ProviderAction { operation, evidence, note })
+    .map(|(operation, evidence, note)| ProviderAction {
+        operation,
+        evidence,
+        note,
+    })
     .collect()
 }
 
@@ -1114,11 +1142,26 @@ mod tests {
     #[test]
     fn m38_explicit_official_title_links_are_local_manual_destinations() {
         for (provider, link, expected) in [
-            ("netflix", "https://www.netflix.com/watch/12345678?ep=12345679&token=private", "https://www.netflix.com/watch/12345678?ep=12345679"),
-            ("prime", "https://www.primevideo.com/detail/B012345678?eid=episode2&auth=private#private", "https://www.primevideo.com/detail/B012345678?eid=episode2"),
-            ("jiohotstar", "https://www.hotstar.com/in/shows/fixture/1234567890?key=private", "https://www.hotstar.com/in/shows/fixture/1234567890"),
+            (
+                "netflix",
+                "https://www.netflix.com/watch/12345678?ep=12345679&token=private",
+                "https://www.netflix.com/watch/12345678?ep=12345679",
+            ),
+            (
+                "prime",
+                "https://www.primevideo.com/detail/B012345678?eid=episode2&auth=private#private",
+                "https://www.primevideo.com/detail/B012345678?eid=episode2",
+            ),
+            (
+                "jiohotstar",
+                "https://www.hotstar.com/in/shows/fixture/1234567890?key=private",
+                "https://www.hotstar.com/in/shows/fixture/1234567890",
+            ),
         ] {
-            assert_eq!(official_provider_destination(provider, Some(link)).unwrap(), expected);
+            assert_eq!(
+                official_provider_destination(provider, Some(link)).unwrap(),
+                expected
+            );
             assert!(require_authorized_provider_session(provider).is_err());
         }
         for link in [
@@ -1152,10 +1195,14 @@ mod tests {
             );
             assert_eq!(capability.actions.is_empty(), !youtube);
         }
-        assert!(capabilities.iter().all(|capability|
-            capability.connection_state == "UNLINKED" && !capability.shared_available &&
-            capability.actions.iter().all(|record| record.evidence != ActionEvidence::LiveVerified)
-        ));
+        assert!(capabilities
+            .iter()
+            .all(|capability| capability.connection_state == "UNLINKED"
+                && !capability.shared_available
+                && capability
+                    .actions
+                    .iter()
+                    .all(|record| record.evidence != ActionEvidence::LiveVerified)));
         assert_eq!(
             capabilities
                 .iter()

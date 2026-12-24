@@ -20,7 +20,9 @@ impl RoomSource {
         }
     }
 
-    pub(super) fn generation(&self) -> u64 { self.generation }
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
 
     pub(super) fn same_room(&self, state: &AppRuntimeState) -> bool {
         self.generation == state.session_generation

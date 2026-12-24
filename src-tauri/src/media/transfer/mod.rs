@@ -245,7 +245,7 @@ impl ChunkDemandHandle {
     /// True for a queued or currently fetched demanded range. In-flight
     /// work remains pending until finish_fetch, even with an empty heap.
     pub(crate) fn has_pending(&self) -> bool {
-        let queue=self.inner.queue.lock().unwrap_or_else(|p|p.into_inner());
+        let queue = self.inner.queue.lock().unwrap_or_else(|p| p.into_inner());
         !queue.queued.is_empty() || !queue.in_flight.is_empty()
     }
 

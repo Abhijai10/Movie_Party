@@ -14,8 +14,7 @@
 // manual download. A download link alone cannot tell a user whether the file is
 // the one this project built. The manifest names each artifact with its SHA-256
 // and size, and an Ed25519 signature over the whole manifest makes the list
-// itself unforgeable. Signing keys never touch the repository: CI reads the
-// private key from the RELEASE_SIGNING_KEY secret, and the verified public key
+// itself unforgeable. Signing keys never touch the repository: only the owner signs on their own trusted machine; the verified public key
 // is tracked in docs/release-public-key.json.
 //
 // Public-key tracking policy (MP-122): only an SPKI public key is accepted,
@@ -45,6 +44,7 @@ const RESERVED_ARTIFACT_NAMES = new Set([
   "SHA256SUMS",
   "SHA256SUMS.txt",
   "release-provenance.json",
+  "release-package-evidence.json",
 ]);
 
 export class ManifestError extends Error {}
@@ -258,6 +258,13 @@ export function validateManifest(manifest, { publicKeyFingerprint } = {}) {
       fail(`artifact ${artifact.name} has malformed sha256`);
     }
   }
+  const exactFields = ["source_sha","protocol","package_evidence_sha256"];
+  if (exactFields.some(key => Object.hasOwn(manifest,key))) {
+    if (!/^[0-9a-f]{40}$/.test(manifest.source_sha) ||
+        !/^\d+\.\d+$/.test(manifest.protocol) ||
+        !SHA256_PATTERN.test(manifest.package_evidence_sha256))
+      fail("Incomplete or malformed exact-source package identity");
+  }
   const signing = manifest.signing;
   if (!signing || typeof signing !== "object" || Array.isArray(signing)) {
     fail("manifest signing block is missing");
@@ -371,6 +378,15 @@ export async function create(options) {
       ),
     },
   };
+  if (options["source-sha"] || options.protocol || options.evidence) {
+    if (!options["source-sha"] || !options.protocol || !options.evidence)
+      fail("Exact-source signing requires source, protocol and package evidence");
+    if (path.basename(options.evidence) !== "release-package-evidence.json")
+      fail("Package evidence has the wrong canonical filename");
+    manifest.source_sha=options["source-sha"];
+    manifest.protocol=options.protocol;
+    manifest.package_evidence_sha256=(await hashFile(options.evidence)).sha256;
+  }
   validateManifest(manifest, { publicKeyFingerprint: manifest.signing.public_key_sha256 });
 
   const bytes = Buffer.from(canonical(manifest), "utf8");
@@ -420,6 +436,12 @@ export async function verifyRelease({
 
   const assets = assetsDir ?? path.dirname(manifestPath);
   const problems = [];
+  if (manifest.package_evidence_sha256) {
+    const evidence=path.join(assets,"release-package-evidence.json");
+    if (!fs.existsSync(evidence)||!fs.lstatSync(evidence).isFile()||
+        (await hashFile(evidence)).sha256!==manifest.package_evidence_sha256)
+      problems.push("Exact package evidence is missing, nonregular, or mismatched");
+  }
   for (const artifact of manifest.artifacts) {
     const file = path.join(assets, artifact.name);
     let stat;

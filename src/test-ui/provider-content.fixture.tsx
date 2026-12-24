@@ -107,7 +107,7 @@ mockIPC((command, payload) => {
   if (command === "browser_preferences") return {preferred:"managed", overrides:{},connectionLabels:{},confirmedSetup:{}};
   if (command === "browser_availability") return [];
   if (command === "get_tailscale_readiness") return {state:"STOPPED",code:"MP-NET-TS-003",ip:null,deviceName:null,message:"Synthetic"};
-  if (command === "app_metadata") return {appName:"Movie Party",appVersion:"0.9.12",gitSha:"fixture",protocolMajor:1,protocolMinor:0};
+  if (command === "app_metadata") return {appName:"Movie Party",appVersion:"0.9.13",gitSha:"fixture",protocolMajor:1,protocolMinor:0};
   if (command === "get_provider_content" || command === "open_provider_browser") {
     document.body.dataset.legacyProviderCalled = "true";
   }

@@ -1,5 +1,8 @@
 # Movie Party — Authoritative Requirements Ledger
 
+## M40B closure status (0.9.13 candidate)
+MP-220: source/version/protocol and actual package inspection wired; matching Windows and hosted/physical/Safari trusted acceptance remain open. MP-221: old auto-publication/attachment routes removed; exact complete-set signed offline promotion gate; public promotion remains HOLD. MP-222: ordinary runtime closure, no-X11 source recipe, resource-seal and immutable archive path repaired; exact clean hosted repeat remains unverified. M37B and M37C arbitrary remote Web Cinema portions explicitly deferred by the owner; not accepted as completed. See [M40B engineering and owner-operated physical gates](../M40B_RELEASE_ENGINEERING.md). No wider private-beta or public GO inferred from same-Mac tests.
+
 Created 2026-12-12 by batch M16A during the M16–M22 closure cycle.
 Branch: `integration/m0a-baseline`. Baseline audited: `5d75501`; ledger built
 from the current tree at `e06ac8e` plus the M16 provenance fix. Since M27A

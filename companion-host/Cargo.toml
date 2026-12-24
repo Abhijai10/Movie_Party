@@ -1,6 +1,6 @@
 [package]
 name = "movie-party-companion-host"
-version = "0.9.12"
+version = "0.9.13"
 description = "Movie Party native messaging host for the existing-browser companion"
 authors = ["Movie Party"]
 edition = "2021"

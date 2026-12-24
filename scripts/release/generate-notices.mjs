@@ -188,6 +188,10 @@ function render(rust, npm, runtimeLicenses) {
   out.push(`- ${unmatched.length} packages declare no licence file in their package source;`);
   out.push(`  their SPDX expression above is the declaration of record.`);
   out.push(``);
+  out.push("## Windows x64 native media");
+  out.push("");
+  out.push("The pinned official upstream x64 DLL is built as LGPLv3 with the upstream LGPL FFmpeg environment. The actual archive includes LICENSE.LGPL and build-details.md (exact source commits/toolchain/container and dependency versions); the ordinary staging preserves both and its SHA-256 pin. See scripts/release/windows-lgpl-pin.json. The macOS-specific closure below is distinct. Full corresponding-source/licence review for distribution remains required.");
+  out.push("");
   out.push(`## Bundled libmpv runtime (LGPL-2.1-or-later)`);
   out.push(``);
   out.push(`The application bundles a locally built libmpv and its FFmpeg, freetype,`);

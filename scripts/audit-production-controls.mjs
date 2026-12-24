@@ -1,13 +1,14 @@
 // Reproducible source inventory, not a claim of physical acceptance.
 // Run from any directory: node scripts/audit-production-controls.mjs [--check]
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { dirname, join, normalize, relative, resolve } from "node:path";
+import pathImplementation, { dirname, join, normalize, resolve } from "node:path";
+import { repositoryRelative, isDesktopSource } from "./production-inventory-paths.mjs";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const absolute = (path) => resolve(root, path);
-const rel = (path) => relative(root, path).replaceAll("\\", "/");
+const rel = (path) => repositoryRelative(pathImplementation, root, path);
 const read = (path) => readFileSync(path, "utf8");
 const single = (value) => String(value ?? "").replace(/\s+/g, " ").trim();
 const plain = (value) => single(value).slice(0, 260);
@@ -102,7 +103,7 @@ const scan = (path) => {
     if (ts.isCallExpression(node)) {
       const method = node.expression.getText(source);
       const first = node.arguments[0];
-      if (path.includes("/src/") && /^(invoke|invokeSnapshot)$/.test(method)) {
+      if (isDesktopSource(rel(path)) && /^(invoke|invokeSnapshot)$/.test(method)) {
         for (const name of commandNames(first)) {
           const spot = location(node);
           const wrapper = ownerName(node);

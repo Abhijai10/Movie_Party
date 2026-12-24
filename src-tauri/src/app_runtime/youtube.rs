@@ -24,14 +24,23 @@ impl YoutubeScope {
         let (video_id, selection) = if let Some(v) = &state.youtube.proposed {
             (v.content_id.clone(), None)
         } else {
-            let v=selected?;
+            let v = selected?;
             (v.content_id.clone(), Some(v.context()))
         };
-        Some(Self { room_id: room.room_id.clone(), generation: state.session_generation, video_id, selection, expected_lease: state.youtube.lease.clone() })
+        Some(Self {
+            room_id: room.room_id.clone(),
+            generation: state.session_generation,
+            video_id,
+            selection,
+            expected_lease: state.youtube.lease.clone(),
+        })
     }
     fn check(&self, state: &AppRuntimeState) -> Result<(), String> {
-        if !state.privacy_mode && Self::read(state).as_ref() == Some(self) { Ok(()) }
-        else { Err("This YouTube selection or player is no longer current.".into()) }
+        if !state.privacy_mode && Self::read(state).as_ref() == Some(self) {
+            Ok(())
+        } else {
+            Err("This YouTube selection or player is no longer current.".into())
+        }
     }
 }
 
@@ -125,8 +134,12 @@ pub struct EmbedEvent {
 }
 impl EmbedEvent {
     fn fresh(&self) -> bool {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-        self.observed_at_ms <= now.saturating_add(250) && now.saturating_sub(self.observed_at_ms) < 4000
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        self.observed_at_ms <= now.saturating_add(250)
+            && now.saturating_sub(self.observed_at_ms) < 4000
     }
 }
 #[derive(Deserialize)]
@@ -162,7 +175,8 @@ impl AppRuntime {
             Self::selected_provider(state).filter(|s| s.provider == "youtube")?;
         }
         Some(YoutubeSnapshot {
-            enabled: state.youtube.enabled && (!state.youtube.handoff || state.youtube.lease.is_some()),
+            enabled: state.youtube.enabled
+                && (!state.youtube.handoff || state.youtube.lease.is_some()),
             chosen: state.youtube.chosen,
             lease: state.youtube.lease.clone(),
             command: state.youtube.command.clone(),
@@ -209,7 +223,9 @@ impl AppRuntime {
         expected: &SelectionContext,
     ) -> Result<AppSnapshot, String> {
         let scope = YoutubeScope::read(&self.lock()).ok_or("No active video")?;
-        if scope.selection.as_ref()!=Some(expected) {return Err("The selected video changed.".into());}
+        if scope.selection.as_ref() != Some(expected) {
+            return Err("The selected video changed.".into());
+        }
         self.switch_youtube_player(&scope, true)
     }
 
@@ -235,7 +251,9 @@ impl AppRuntime {
             }
             Self::invalidate_youtube_content(&mut state);
             if enabled {
-                state.playback.stage_route(crate::playback::runtime::PlaybackRoute::YoutubeEmbed);
+                state
+                    .playback
+                    .stage_route(crate::playback::runtime::PlaybackRoute::YoutubeEmbed);
                 state.youtube.enabled = true;
                 state.youtube.lease = None;
                 state.youtube.last_seen = None;
@@ -321,7 +339,9 @@ impl AppRuntime {
                 return Err("The room selection changed during fallback.".into());
             }
             // Only retire the existing embed once the replacement browser exists and still belongs to this scope.
-            state.playback.stage_route(crate::playback::runtime::PlaybackRoute::ManagedChromium);
+            state
+                .playback
+                .stage_route(crate::playback::runtime::PlaybackRoute::ManagedChromium);
             state.youtube.enabled = false;
             state.youtube.lease = None;
             state.youtube.last_seen = None;
@@ -384,7 +404,9 @@ impl AppRuntime {
     /// Optional oEmbed metadata is descriptive, not a prerequisite for playback.
     pub fn youtube_preflight_event(&self, event: EmbedEvent) -> Result<AppSnapshot, String> {
         let mut state = self.lock();
-        if !event.fresh() {return Err("YouTube preview observation expired.".into());}
+        if !event.fresh() {
+            return Err("YouTube preview observation expired.".into());
+        }
         let identity = state.youtube.proposed.clone().ok_or("No YouTube preview")?;
         if !Self::is_host_role(&state)
             || !Self::has_live_room(&state)
@@ -464,7 +486,7 @@ impl AppRuntime {
 
     #[cfg(test)]
     pub fn youtube_attach(&self) -> Result<EmbedAttachment, String> {
-        let scope=YoutubeScope::read(&self.lock()).ok_or("No selected video")?;
+        let scope = YoutubeScope::read(&self.lock()).ok_or("No selected video")?;
         self.youtube_attach_for(&scope)
     }
     pub fn youtube_attach_for(&self, scope: &YoutubeScope) -> Result<EmbedAttachment, String> {
@@ -599,36 +621,43 @@ impl AppRuntime {
         let snapshot = {
             let mut state = self.lock();
             let expired = state.youtube.command.as_ref().is_some_and(|command| {
-                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis();
                 now > u128::from(command.expires_at_ms)
             });
             if expired {
                 if let Some(command) = state.youtube.command.take() {
                     if let Some(receipt) = command.receipt {
-                        state.playback.finish_receipt(receipt, crate::playback::contract::CommandOutcome::TimedOut);
+                        state.playback.finish_receipt(
+                            receipt,
+                            crate::playback::contract::CommandOutcome::TimedOut,
+                        );
                     }
                 }
                 Self::invalidate_youtube_content(&mut state);
                 Self::set_provider_selection_error(&mut state, "Could not confirm the in-app player command in time. Recheck playback before resuming.".into());
             }
-            if !expired && (!state.youtube.enabled
-                || state
-                    .youtube
-                    .last_seen
-                    .is_none_or(|t| t.elapsed() <= Duration::from_secs(4)))
+            if !expired
+                && (!state.youtube.enabled
+                    || state
+                        .youtube
+                        .last_seen
+                        .is_none_or(|t| t.elapsed() <= Duration::from_secs(4)))
             {
                 return;
             }
             if !expired {
-            state.youtube.last_seen = None;
-            // A stalled/disconnected iframe does not erase an explicit
-            // provider denial. Those failures must remain manual-only.
-            if matches!(state.youtube.error, None | Some(5 | 1001)) {
-                state.youtube.error = Some(1001);
-            }
-            state.playback.cancel_pending();
-            state.youtube.command = None;
-            Self::set_provider_selection_error(
+                state.youtube.last_seen = None;
+                // A stalled/disconnected iframe does not erase an explicit
+                // provider denial. Those failures must remain manual-only.
+                if matches!(state.youtube.error, None | Some(5 | 1001)) {
+                    state.youtube.error = Some(1001);
+                }
+                state.playback.cancel_pending();
+                state.youtube.command = None;
+                Self::set_provider_selection_error(
                 &mut state,
                 "The in-app player stopped responding. Retry the player or open YouTube separately."
                     .into(),
@@ -658,13 +687,27 @@ impl AppRuntime {
         context: SelectionContext,
         event: EmbedEvent,
     ) -> Result<AppSnapshot, String> {
-        if !event.fresh() {return Err("YouTube observation expired; waiting for a new measurement.".into());}
+        if !event.fresh() {
+            return Err("YouTube observation expired; waiting for a new measurement.".into());
+        }
         if event.result.is_some() {
             // A renderer may return after suspension before the periodic health tick.
             // Never convert an expired native ticket into a successful receipt.
-            let late={let s=self.lock();s.youtube.lease.as_deref()==Some(&event.lease) &&
-                s.youtube.command.as_ref().is_some_and(|c|std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()>u128::from(c.expires_at_ms))};
-            if late {self.check_youtube_health();return Err("The YouTube playback command expired.".into());}
+            let late = {
+                let s = self.lock();
+                s.youtube.lease.as_deref() == Some(&event.lease)
+                    && s.youtube.command.as_ref().is_some_and(|c| {
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis()
+                            > u128::from(c.expires_at_ms)
+                    })
+            };
+            if late {
+                self.check_youtube_health();
+                return Err("The YouTube playback command expired.".into());
+            }
         }
         let (selection, command) = {
             let mut state = self.lock();
@@ -869,7 +912,10 @@ mod tests {
     fn event(lease: &str, seq: u64) -> EmbedEvent {
         EmbedEvent {
             lease: lease.into(),
-            observed_at_ms:std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64,
+            observed_at_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64,
             seq,
             video_id: Some("abcdefghijk".into()),
             player: Observation {
@@ -1162,7 +1208,14 @@ mod tests {
         let mut e = event(&a.lease, 1);
         e.result = Some(EmbedResult {
             serial,
-            command_id: r.lock().youtube.command.as_ref().unwrap().command_id.clone(),
+            command_id: r
+                .lock()
+                .youtube
+                .command
+                .as_ref()
+                .unwrap()
+                .command_id
+                .clone(),
             outcome: Outcome::Rejected,
         });
         r.youtube_event(context(&r), e).unwrap();
@@ -1455,32 +1508,49 @@ mod tests {
     }
 
     #[test]
-    fn m36c_expired_exact_receipt_cannot_apply_before_next_health_tick(){
-        let r=host();let frame=r.youtube_attach().unwrap();
-        assert!(r.queue_youtube_command(Action::Seek,0,None));
-        let c={let mut s=r.lock();let c=s.youtube.command.as_mut().unwrap();c.expires_at_ms=0;c.clone()};
-        let mut ev=event(&frame.lease,3);ev.result=Some(EmbedResult{serial:c.serial,command_id:c.command_id,outcome:Outcome::Applied});
-        assert!(r.youtube_event(context(&r),ev).is_err());
+    fn m36c_expired_exact_receipt_cannot_apply_before_next_health_tick() {
+        let r = host();
+        let frame = r.youtube_attach().unwrap();
+        assert!(r.queue_youtube_command(Action::Seek, 0, None));
+        let c = {
+            let mut s = r.lock();
+            let c = s.youtube.command.as_mut().unwrap();
+            c.expires_at_ms = 0;
+            c.clone()
+        };
+        let mut ev = event(&frame.lease, 3);
+        ev.result = Some(EmbedResult {
+            serial: c.serial,
+            command_id: c.command_id,
+            outcome: Outcome::Applied,
+        });
+        assert!(r.youtube_event(context(&r), ev).is_err());
         assert!(r.lock().youtube.command.is_none());
-        assert_ne!(r.snapshot().provider.readiness,crate::providers::sync::ProviderReadiness::PlaybackReady);
+        assert_ne!(
+            r.snapshot().provider.readiness,
+            crate::providers::sync::ProviderReadiness::PlaybackReady
+        );
     }
 
     #[test]
     fn m36c_late_driver_attach_detach_and_sleep_observation_preserve_replacement() {
-        let r=host();let _selected=ready_then_lost(&r);
-        let old=YoutubeScope::read(&r.lock()).unwrap();let old_lease=old.expected_lease.clone().unwrap();
+        let r = host();
+        let _selected = ready_then_lost(&r);
+        let old = YoutubeScope::read(&r.lock()).unwrap();
+        let old_lease = old.expected_lease.clone().unwrap();
         r.youtube_detach(&old_lease).unwrap();
-        let new_scope=YoutubeScope::read(&r.lock()).unwrap();
-        let fresh=r.youtube_attach_for(&new_scope).unwrap().lease;
-        assert_ne!(old_lease,fresh);
+        let new_scope = YoutubeScope::read(&r.lock()).unwrap();
+        let fresh = r.youtube_attach_for(&new_scope).unwrap().lease;
+        assert_ne!(old_lease, fresh);
         assert!(r.youtube_attach_for(&old).is_err());
         assert!(r.youtube_driver_for(&old).is_err());
         assert!(r.managed_youtube_for(&old).is_err());
         r.youtube_detach(&old_lease).unwrap();
-        assert_eq!(r.lock().youtube.lease.as_deref(),Some(fresh.as_str()));
-        let mut stale=event(&fresh,20);stale.observed_at_ms-=5000;
-        assert!(r.youtube_event(context(&r),stale).is_err());
-        assert!(r.youtube_event(context(&r),event(&fresh,21)).is_ok());
+        assert_eq!(r.lock().youtube.lease.as_deref(), Some(fresh.as_str()));
+        let mut stale = event(&fresh, 20);
+        stale.observed_at_ms -= 5000;
+        assert!(r.youtube_event(context(&r), stale).is_err());
+        assert!(r.youtube_event(context(&r), event(&fresh, 21)).is_ok());
     }
 
     #[test]
@@ -1488,7 +1558,11 @@ mod tests {
         let r = host();
         let selection = ready_then_lost(&r);
         let previous = r.snapshot();
-        let lease = previous.youtube.unwrap().lease.expect("original embed lease");
+        let lease = previous
+            .youtube
+            .unwrap()
+            .lease
+            .expect("original embed lease");
         assert!(r.open_managed_youtube_fallback(&selection).is_err());
         let next = r.snapshot();
         assert_eq!(next.room.room_id, previous.room.room_id);
@@ -1592,7 +1666,14 @@ mod tests {
         let mut reply = event(&attachment.lease, 3);
         reply.result = Some(EmbedResult {
             serial: current_serial,
-            command_id: r.lock().youtube.command.as_ref().unwrap().command_id.clone(),
+            command_id: r
+                .lock()
+                .youtube
+                .command
+                .as_ref()
+                .unwrap()
+                .command_id
+                .clone(),
             outcome: Outcome::Applied,
         });
         r.youtube_event(context(&r), reply).unwrap();

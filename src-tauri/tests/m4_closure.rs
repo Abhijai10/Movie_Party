@@ -725,8 +725,15 @@ fn retention_runtime_keep_remove_save_as_preserve_host_source() {
     )
     .expect("cached data 2");
     runtime
-        .register_cached_media(media_id, "movie.mkv", 18, &base64::Engine::encode(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD,blake3::hash(b"cached movie bytes").as_bytes()))
+        .register_cached_media(
+            media_id,
+            "movie.mkv",
+            18,
+            &base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                blake3::hash(b"cached movie bytes").as_bytes(),
+            ),
+        )
         .expect("register 2");
     let destination = root.join("exported.mkv");
     runtime

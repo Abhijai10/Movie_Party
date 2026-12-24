@@ -150,7 +150,9 @@ async fn prepare(
                     player.verify_direct_seek(position)?;
                 }
             }
-            if _cancel.load(Ordering::Relaxed) { return Err(DirectError::Superseded); }
+            if _cancel.load(Ordering::Relaxed) {
+                return Err(DirectError::Superseded);
+            }
             Ok(PreparedDirect {
                 complete_local: media.completely_cached(),
                 identity,
@@ -1113,18 +1115,21 @@ mod tests {
             .unwrap()
             .unwrap();
         host.host_seek(1_250, false);
-        check("both native timelines completed seek and published their paused decoded position", || {
-            [&host, &guest].iter().all(|app| {
-                let player = app.lock().player.clone().unwrap();
-                let actual = player.lock().unwrap().snapshot();
-                let projected = app.snapshot();
-                actual.state == crate::media::player::PlayerState::Paused
-                    && projected.sync.room_state == "PAUSED"
-                    && projected.player.state == "PAUSED"
-                    && actual.position_ms.abs_diff(1_250) <= 120
-                    && projected.player.position_ms == actual.position_ms
-            })
-        })
+        check(
+            "both native timelines completed seek and published their paused decoded position",
+            || {
+                [&host, &guest].iter().all(|app| {
+                    let player = app.lock().player.clone().unwrap();
+                    let actual = player.lock().unwrap().snapshot();
+                    let projected = app.snapshot();
+                    actual.state == crate::media::player::PlayerState::Paused
+                        && projected.sync.room_state == "PAUSED"
+                        && projected.player.state == "PAUSED"
+                        && actual.position_ms.abs_diff(1_250) <= 120
+                        && projected.player.position_ms == actual.position_ms
+                })
+            },
+        )
         .await;
 
         let (seek_id, seek_count) = {
@@ -1151,18 +1156,33 @@ mod tests {
                 QuicServerEvent::SeekCommit { operation_id, .. } => operation_id == &seek_id,
                 _ => false,
             };
-            if wanted { saved.push(frame.event); }
+            if wanted {
+                saved.push(frame.event);
+            }
         }
-        assert_eq!(saved.len(), 3, "captured all three original canonical commits");
+        assert_eq!(
+            saved.len(),
+            3,
+            "captured all three original canonical commits"
+        );
         let replay_watermark = {
             let mut h = host.lock();
-            for event in saved.into_iter().rev() { AppRuntime::send_host_event(&mut h, event); }
+            for event in saved.into_iter().rev() {
+                AppRuntime::send_host_event(&mut h, event);
+            }
             let seq = h.sync_coordinator.lock().unwrap().coordinator_event_seq;
             seq
         };
-        check("real guest consumed reordered host commit replays", ||
-            guest.lock().sync_coordinator.lock().unwrap().last_peer_seq_received() >= replay_watermark
-        ).await;
+        check("real guest consumed reordered host commit replays", || {
+            guest
+                .lock()
+                .sync_coordinator
+                .lock()
+                .unwrap()
+                .last_peer_seq_received()
+                >= replay_watermark
+        })
+        .await;
         tokio::time::sleep(Duration::from_millis(250)).await;
         assert_eq!(guest.lock().playback_commit_seq, before_replay);
         assert_eq!(guest.snapshot().player.position_ms, before_position);

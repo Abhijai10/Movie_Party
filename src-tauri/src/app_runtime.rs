@@ -3,12 +3,12 @@ pub mod companion;
 pub mod continue_watching;
 pub(crate) mod creation_tx;
 mod direct_video;
-mod manual_website;
-mod readiness;
-mod room_lifecycle;
-mod media_owner;
 #[cfg(test)]
 mod m39_review;
+mod manual_website;
+mod media_owner;
+mod readiness;
+mod room_lifecycle;
 use manual_website::{SupplementalRoomSource, MODE as MANUAL_WEBSITE};
 pub mod friendship;
 mod guest_media_tx;
@@ -642,7 +642,9 @@ pub struct CallSignalSnapshot {
 const CALL_SIGNAL_UI_LIMIT: usize = 256;
 
 fn remember_call_signal(history: &mut Vec<CallSignalSnapshot>, mut signal: CallSignalSnapshot) {
-    signal.sequence = history.last().map_or(1, |tail| tail.sequence.saturating_add(1));
+    signal.sequence = history
+        .last()
+        .map_or(1, |tail| tail.sequence.saturating_add(1));
     if history.len() == CALL_SIGNAL_UI_LIMIT {
         history.remove(0);
     }
@@ -1029,7 +1031,7 @@ struct AppRuntimeState {
     last_quality_sample_at: Option<std::time::Instant>,
     /// M12: the host-authoritative episode cursor for the live party.
     current_episode: Option<crate::app_runtime::social::EpisodeCursor>,
-    episode_ready_wait: Option<(String,u64)>,
+    episode_ready_wait: Option<(String, u64)>,
     episode_cancel_revision: u64,
     /// M19A follow-up: Cinema's native surface, remembered so the player a
     /// transition opens for the next episode renders in the same place the
@@ -1544,7 +1546,9 @@ impl AppRuntime {
         );
         let runtime = Self::new_with_emitter_and_key_store(emitter, notifier, key_store);
         #[cfg(not(test))]
-        { runtime.lock().native_preflight_required = true; }
+        {
+            runtime.lock().native_preflight_required = true;
+        }
         runtime.anchor_wall_clock();
         runtime
     }
@@ -2431,8 +2435,8 @@ impl AppRuntime {
     /// paused for both (strict sync, §14).
     fn spawn_chrome_crash_watcher(&self) {
         let inner = Arc::clone(&self.inner);
-        let mut state=self.lock();
-        let generation=state.chrome_generation;
+        let mut state = self.lock();
+        let generation = state.chrome_generation;
         let task = spawn_on_runtime(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -2483,35 +2487,46 @@ impl AppRuntime {
     /// (reopen player + require readiness) so both sides pause (§14)
     /// instead of the room sitting in a half-broken play state.
     fn spawn_player_failure_watcher(&self) {
-        let inner=Arc::clone(&self.inner);
-        let mut state=self.lock();
-        let generation=state.session_generation;
-        let task=tokio::spawn(async move {
-            let mut prior:Option<media_owner::NativePlayerOwner>=None;
-            let mut consecutive=0_u8;
+        let inner = Arc::clone(&self.inner);
+        let mut state = self.lock();
+        let generation = state.session_generation;
+        let task = tokio::spawn(async move {
+            let mut prior: Option<media_owner::NativePlayerOwner> = None;
+            let mut consecutive = 0_u8;
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                let mut state=inner.lock();
-                if state.session_generation!=generation { return; }
-                if prior.as_ref().is_none_or(|owner|!owner.owns(&state)) {
-                    prior=Some(media_owner::NativePlayerOwner::capture(&state));
-                    consecutive=0;
+                let mut state = inner.lock();
+                if state.session_generation != generation {
+                    return;
                 }
-                let sticky=state.player_snapshot.state==PLAYER_STATE_ERROR &&
-                    state.player_snapshot.error_message.as_deref().is_some_and(|e|e.starts_with("MP-MEDIA-001"));
-                if !sticky {consecutive=0;continue;}
-                consecutive=consecutive.saturating_add(1);
-                if consecutive>=2 {
-                    let plan=recovery_plan(FailureEvent::PlayerFailure);
-                    apply_recovery_to_state(&mut state,FailureEvent::PlayerFailure,plan);
-                    let out=snapshot_from_state(&state);
+                if prior.as_ref().is_none_or(|owner| !owner.owns(&state)) {
+                    prior = Some(media_owner::NativePlayerOwner::capture(&state));
+                    consecutive = 0;
+                }
+                let sticky = state.player_snapshot.state == PLAYER_STATE_ERROR
+                    && state
+                        .player_snapshot
+                        .error_message
+                        .as_deref()
+                        .is_some_and(|e| e.starts_with("MP-MEDIA-001"));
+                if !sticky {
+                    consecutive = 0;
+                    continue;
+                }
+                consecutive = consecutive.saturating_add(1);
+                if consecutive >= 2 {
+                    let plan = recovery_plan(FailureEvent::PlayerFailure);
+                    apply_recovery_to_state(&mut state, FailureEvent::PlayerFailure, plan);
+                    let out = snapshot_from_state(&state);
                     drop(state);
                     inner.emit(out);
                     return;
                 }
             }
         });
-        if let Some(old)=state.player_failure_watcher_task.replace(task) { old.abort(); }
+        if let Some(old) = state.player_failure_watcher_task.replace(task) {
+            old.abort();
+        }
     }
 
     pub fn close_provider_session(&self) {
@@ -2553,7 +2568,8 @@ impl AppRuntime {
         if state.provider.provider_id.as_deref() == Some(provider_id) {
             state.provider.readiness = crate::providers::sync::ProviderReadiness::NotStarted;
             state.provider.url = None;
-            state.provider.state = "Local app browser profile cleared; the provider owns any sign-in".into();
+            state.provider.state =
+                "Local app browser profile cleared; the provider owns any sign-in".into();
             state.local_participant.media_ready = false;
             state.error = None;
         }
@@ -3163,10 +3179,23 @@ impl AppRuntime {
         incoming: Vec<WatchlistEntry>,
     ) -> Result<Vec<WatchlistEntry>, String> {
         let (db, _identity) = self.watchlist_store_and_identity()?;
-        let merged=db.merge_watchlist_entries(&incoming).map_err(|e|format!("MP-STORE-001 {e}"))?;
-        let expired:Vec<String>=merged.iter().filter(|e|e.deleted && wall_now_ms().saturating_sub(e.updated_at_ms)>=crate::watchlist::TOMBSTONE_RETENTION_MS).map(|e|e.entry_id.clone()).collect();
-        if !expired.is_empty() { db.delete_watchlist_entries_by_ids(&expired).map_err(|e|format!("MP-STORE-001 {e}"))?; }
-        Ok(merged.into_iter().filter(|entry|!entry.deleted).collect())
+        let merged = db
+            .merge_watchlist_entries(&incoming)
+            .map_err(|e| format!("MP-STORE-001 {e}"))?;
+        let expired: Vec<String> = merged
+            .iter()
+            .filter(|e| {
+                e.deleted
+                    && wall_now_ms().saturating_sub(e.updated_at_ms)
+                        >= crate::watchlist::TOMBSTONE_RETENTION_MS
+            })
+            .map(|e| e.entry_id.clone())
+            .collect();
+        if !expired.is_empty() {
+            db.delete_watchlist_entries_by_ids(&expired)
+                .map_err(|e| format!("MP-STORE-001 {e}"))?;
+        }
+        Ok(merged.into_iter().filter(|entry| !entry.deleted).collect())
     }
 
     /// Broadcast the current list to a joining guest and merge whatever the
@@ -3256,18 +3285,25 @@ impl AppRuntime {
     }
 
     fn broadcast_watchlist(&self, entries: &[WatchlistEntry]) {
-        let mut state=self.lock();
-        state.watchlist=entries.iter().filter(|e|!e.deleted).cloned().collect();
-        if let Some(client)=state.client.clone() {
-            let payload=entries.to_vec();
+        let mut state = self.lock();
+        state.watchlist = entries.iter().filter(|e| !e.deleted).cloned().collect();
+        if let Some(client) = state.client.clone() {
+            let payload = entries.to_vec();
             tokio::spawn(async move {
                 for chunk in payload.chunks(crate::watchlist::MAX_SYNC_ENTRIES) {
-                    if client.send_watchlist_sync(chunk.to_vec()).await.is_err() { break; }
+                    if client.send_watchlist_sync(chunk.to_vec()).await.is_err() {
+                        break;
+                    }
                 }
             });
         } else {
             for chunk in entries.chunks(crate::watchlist::MAX_SYNC_ENTRIES) {
-                Self::send_host_event(&mut state,QuicServerEvent::WatchlistSync { entries:chunk.to_vec() });
+                Self::send_host_event(
+                    &mut state,
+                    QuicServerEvent::WatchlistSync {
+                        entries: chunk.to_vec(),
+                    },
+                );
             }
         }
     }
@@ -3293,54 +3329,101 @@ impl AppRuntime {
         )?;
         let mut state = self.lock();
         let public_media = Self::schedule_public_media(&state, media_id);
-        Self::send_schedule_event(&mut state, room_id, QuicServerEvent::ScheduleCreate {
-            recipient: Some(guest_device_id.to_owned()),
-            schedule_id: schedule_id.clone(),
-            scheduled_start_utc_ms,
-            media_id: public_media,
-            call_mode: call_mode.to_string(),
-            planned_preload_utc_ms,
-        });
+        Self::send_schedule_event(
+            &mut state,
+            room_id,
+            QuicServerEvent::ScheduleCreate {
+                recipient: Some(guest_device_id.to_owned()),
+                schedule_id: schedule_id.clone(),
+                scheduled_start_utc_ms,
+                media_id: public_media,
+                call_mode: call_mode.to_string(),
+                planned_preload_utc_ms,
+            },
+        );
         Ok(schedule_id)
     }
 
     /// (§56): guest acknowledges a received schedule. The guest
     /// persists on ScheduleCreate (apply_peer_event); this sends the
     /// acceptance to the host, whose echo clears the pending marker.
-    pub async fn guest_accept_schedule(&self, schedule_id: &str, accepted: bool) -> Result<AppSnapshot, String> {
+    pub async fn guest_accept_schedule(
+        &self,
+        schedule_id: &str,
+        accepted: bool,
+    ) -> Result<AppSnapshot, String> {
         let (origin, room, guest, db, client) = {
             let state = self.lock();
             if mobile::stale_room(&state) || Self::is_host_role(&state) {
                 return Err("MP-SCHEDULE-005 The schedule invitation changed.".into());
             }
-            if state.pending_guest_schedule.as_ref().is_none_or(|pending| pending.schedule_id != schedule_id) {
-                return Err("MP-SCHEDULE-005 That schedule invitation is no longer pending.".into());
+            if state
+                .pending_guest_schedule
+                .as_ref()
+                .is_none_or(|pending| pending.schedule_id != schedule_id)
+            {
+                return Err(
+                    "MP-SCHEDULE-005 That schedule invitation is no longer pending.".into(),
+                );
             }
-            let room = state.credentials.as_ref().ok_or("MP-SCHEDULE-005 Not connected to the scheduling host.")?.room_id.clone();
-            let client = state.client.clone().ok_or("MP-SCHEDULE-005 Not connected to the scheduling host.")?;
+            let room = state
+                .credentials
+                .as_ref()
+                .ok_or("MP-SCHEDULE-005 Not connected to the scheduling host.")?
+                .room_id
+                .clone();
+            let client = state
+                .client
+                .clone()
+                .ok_or("MP-SCHEDULE-005 Not connected to the scheduling host.")?;
             let db = state.db.clone().ok_or("MP-STORE-001 no database")?;
-            (guest_media_tx::RoomSource::capture(&state), room, state.local_participant.id.clone(), db, client)
+            (
+                guest_media_tx::RoomSource::capture(&state),
+                room,
+                state.local_participant.id.clone(),
+                db,
+                client,
+            )
         };
-        let reply = tokio::time::timeout(Duration::from_secs(5), client.send_schedule_accept(schedule_id.to_owned(), accepted)).await;
+        let reply = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.send_schedule_accept(schedule_id.to_owned(), accepted),
+        )
+        .await;
         let mut state = self.lock();
         if !origin.owns(&state) {
-            return Err("MP-SCHEDULE-005 The party changed before that answer was confirmed.".into());
+            return Err(
+                "MP-SCHEDULE-005 The party changed before that answer was confirmed.".into(),
+            );
         }
         let exact_ack = matches!(reply, Ok(Ok(quic::ServerResponse::ScheduleAcceptAck { schedule_id: id, accepted: value })) if id == schedule_id && value == accepted);
         let desired = if accepted { "Accepted" } else { "Declined" };
         // An authoritative echo may already have durably recorded the exact
         // outcome even if the response stream was lost. Never infer success
         // from mere transport or a different room/schedule/answer.
-        let exact_echo = db.schedule_route(schedule_id).map_err(|e| format!("MP-STORE-001 {e}"))?
+        let exact_echo = db
+            .schedule_route(schedule_id)
+            .map_err(|e| format!("MP-STORE-001 {e}"))?
             .is_some_and(|route| route == (room.clone(), guest.clone()))
-            && db.schedule_status(schedule_id).map_err(|e| format!("MP-STORE-001 {e}"))?.as_deref() == Some(desired);
+            && db
+                .schedule_status(schedule_id)
+                .map_err(|e| format!("MP-STORE-001 {e}"))?
+                .as_deref()
+                == Some(desired);
         if !exact_ack && !exact_echo {
             return Err("MP-SCHEDULE-005 The host did not confirm your answer. Try again.".into());
         }
-        if !db.record_schedule_answer(schedule_id, &room, &guest, accepted).map_err(|e| format!("MP-STORE-001 {e}"))? {
+        if !db
+            .record_schedule_answer(schedule_id, &room, &guest, accepted)
+            .map_err(|e| format!("MP-STORE-001 {e}"))?
+        {
             return Err("MP-SCHEDULE-005 The schedule is no longer awaiting this answer.".into());
         }
-        if state.pending_guest_schedule.as_ref().is_some_and(|pending| pending.schedule_id == schedule_id) {
+        if state
+            .pending_guest_schedule
+            .as_ref()
+            .is_some_and(|pending| pending.schedule_id == schedule_id)
+        {
             state.pending_guest_schedule = None;
         }
         state.error = None;
@@ -3353,18 +3436,36 @@ impl AppRuntime {
     // Keep host-only paths and chosen source file names private. The active
     // canonical manifest ID is the only remote reference that can arm preload.
     fn schedule_public_media(state: &AppRuntimeState, media_id: &str) -> String {
-        if let Some(media) = state.media.as_ref().filter(|media|
-            media.media_id == media_id || state.local_media_path.as_deref() == Some(media_id)) {
+        if let Some(media) = state.media.as_ref().filter(|media| {
+            media.media_id == media_id || state.local_media_path.as_deref() == Some(media_id)
+        }) {
             return media.media_id.clone();
         }
-        media_id.rsplit(['/', '\\']).next().unwrap_or_default().split(['?', '#']).next().unwrap_or_default().chars().take(180).collect()
+        media_id
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .take(180)
+            .collect()
     }
 
-    fn guest_schedule_owned(state: &mut AppRuntimeState, db: &crate::storage::sqlite::MoviePartyDb, room: &str, schedule: &str) -> bool {
+    fn guest_schedule_owned(
+        state: &mut AppRuntimeState,
+        db: &crate::storage::sqlite::MoviePartyDb,
+        room: &str,
+        schedule: &str,
+    ) -> bool {
         match db.schedule_route(schedule) {
             Ok(route) => route == Some((room.to_owned(), state.local_participant.id.clone())),
             Err(error) => {
-                state.error = Some(storage_failure_message("could not verify the scheduled invitation", &error));
+                state.error = Some(storage_failure_message(
+                    "could not verify the scheduled invitation",
+                    &error,
+                ));
                 false
             }
         }
@@ -3372,8 +3473,12 @@ impl AppRuntime {
 
     fn send_schedule_event(state: &mut AppRuntimeState, room_id: &str, event: QuicServerEvent) {
         if Self::is_host_role(state)
-            && state.credentials.as_ref().is_some_and(|room| room.room_id == room_id)
-            && event.recipient().is_some() {
+            && state
+                .credentials
+                .as_ref()
+                .is_some_and(|room| room.room_id == room_id)
+            && event.recipient().is_some()
+        {
             Self::send_host_event(state, event);
         }
     }
@@ -3410,7 +3515,9 @@ impl AppRuntime {
             .db
             .clone()
             .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
-        let route = db.schedule_route(schedule_id).map_err(|e| format!("MP-STORE-001 {e}"))?;
+        let route = db
+            .schedule_route(schedule_id)
+            .map_err(|e| format!("MP-STORE-001 {e}"))?;
         let changed = db
             .edit_schedule(
                 schedule_id,
@@ -3435,13 +3542,17 @@ impl AppRuntime {
         }
         if let Some((room_id, recipient)) = route {
             let public_media = Self::schedule_public_media(&state, media_id);
-            Self::send_schedule_event(&mut state, &room_id, QuicServerEvent::ScheduleUpdate {
-                recipient: Some(recipient),
-                schedule_id: schedule_id.to_string(),
-                media_id: public_media,
-                planned_preload_utc_ms,
-                scheduled_start_utc_ms,
-            });
+            Self::send_schedule_event(
+                &mut state,
+                &room_id,
+                QuicServerEvent::ScheduleUpdate {
+                    recipient: Some(recipient),
+                    schedule_id: schedule_id.to_string(),
+                    media_id: public_media,
+                    planned_preload_utc_ms,
+                    scheduled_start_utc_ms,
+                },
+            );
         }
         Ok(())
     }
@@ -3515,7 +3626,9 @@ impl AppRuntime {
             .db
             .clone()
             .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
-        let route = db.schedule_route(schedule_id).map_err(|e| format!("MP-STORE-001 {e}"))?;
+        let route = db
+            .schedule_route(schedule_id)
+            .map_err(|e| format!("MP-STORE-001 {e}"))?;
         db.delete_schedule(schedule_id)
             .map_err(|e| format!("MP-STORE-001 {e}"))?;
         if state
@@ -3535,9 +3648,14 @@ impl AppRuntime {
             }
         }
         if let Some((room_id, recipient)) = route {
-            Self::send_schedule_event(&mut state, &room_id, QuicServerEvent::ScheduleCancel {
-                recipient: Some(recipient), schedule_id: schedule_id.to_string(),
-            });
+            Self::send_schedule_event(
+                &mut state,
+                &room_id,
+                QuicServerEvent::ScheduleCancel {
+                    recipient: Some(recipient),
+                    schedule_id: schedule_id.to_string(),
+                },
+            );
         }
         Ok(())
     }
@@ -3553,7 +3671,9 @@ impl AppRuntime {
             .db
             .clone()
             .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
-        let route = db.schedule_route(schedule_id).map_err(|e| format!("MP-STORE-001 {e}"))?;
+        let route = db
+            .schedule_route(schedule_id)
+            .map_err(|e| format!("MP-STORE-001 {e}"))?;
         db.update_schedule_status(schedule_id, "Cancelled")
             .map_err(|e| format!("MP-STORE-001 {e}"))?;
         if state
@@ -3572,9 +3692,14 @@ impl AppRuntime {
             }
         }
         if let Some((room_id, recipient)) = route {
-            Self::send_schedule_event(&mut state, &room_id, QuicServerEvent::ScheduleCancel {
-                recipient: Some(recipient), schedule_id: schedule_id.to_string(),
-            });
+            Self::send_schedule_event(
+                &mut state,
+                &room_id,
+                QuicServerEvent::ScheduleCancel {
+                    recipient: Some(recipient),
+                    schedule_id: schedule_id.to_string(),
+                },
+            );
         }
         Ok(())
     }
@@ -4137,7 +4262,7 @@ impl AppRuntime {
     /// ghost readiness cannot hold (or wrongly allow) the next start.
     fn forget_member(state: &mut AppRuntimeState, device_id: &str) {
         state.peers.remove(device_id);
-        state.peer_social.retain(|(owner,_)|owner!=device_id);
+        state.peer_social.retain(|(owner, _)| owner != device_id);
         state.reaction_limiter.forget(device_id);
         state.ballots.remove(device_id);
         state.operation_votes.1.remove(device_id);
@@ -4161,7 +4286,9 @@ impl AppRuntime {
     pub fn return_home(&self) -> AppSnapshot {
         let ended = self.leave_party();
         let mut state = self.lock();
-        if ended.session_generation != state.session_generation { return snapshot_from_state(&state); }
+        if ended.session_generation != state.session_generation {
+            return snapshot_from_state(&state);
+        }
         state.screen = "HOME".to_string();
         state.room_state = RoomState::Created;
         state.sync = SyncSnapshot {
@@ -4285,10 +4412,13 @@ impl AppRuntime {
             // this creation, not the room being retired. Preserve only that
             // approved pre-room preparation, never an active room's state.
             let prepared_provider = (keep_provider_session && !Self::has_live_room(&state))
-                .then(||state.provider.clone());
-            let teardown = room_lifecycle::retire_room_resources(&mut state, false, keep_provider_session);
+                .then(|| state.provider.clone());
+            let teardown =
+                room_lifecycle::retire_room_resources(&mut state, false, keep_provider_session);
             room_lifecycle::reset_room_projection(&mut state);
-            if let Some(provider)=prepared_provider { state.provider=provider; }
+            if let Some(provider) = prepared_provider {
+                state.provider = provider;
+            }
             state.local_participant.role = "Host".to_string();
             bump_session_generation(&mut state);
             if let Some(attempt) = owned {
@@ -4915,17 +5045,29 @@ impl AppRuntime {
     /// M9B: send the local watchlist to the host (guest side), or broadcast it
     /// to guests (host side). Called after a connection is established.
     pub fn push_local_watchlist_to_host(&self) {
-        let (db,origin)={
-            let state=self.lock();
-            (state.db.clone(),guest_media_tx::RoomSource::capture(&state))
+        let (db, origin) = {
+            let state = self.lock();
+            (
+                state.db.clone(),
+                guest_media_tx::RoomSource::capture(&state),
+            )
         };
-        let Some(db)=db else { return; };
-        let entries=db.list_watchlist_entries();
-        let _events=self.inner.room_event_guard();
-        if !origin.owns(&self.lock()) { return; }
+        let Some(db) = db else {
+            return;
+        };
+        let entries = db.list_watchlist_entries();
+        let _events = self.inner.room_event_guard();
+        if !origin.owns(&self.lock()) {
+            return;
+        }
         match entries {
-            Ok(entries)=>self.broadcast_watchlist(&entries),
-            Err(error)=>self.lock().error=Some(storage_failure_message("failed to read the watchlist",&error)),
+            Ok(entries) => self.broadcast_watchlist(&entries),
+            Err(error) => {
+                self.lock().error = Some(storage_failure_message(
+                    "failed to read the watchlist",
+                    &error,
+                ))
+            }
         }
     }
 
@@ -4952,18 +5094,32 @@ impl AppRuntime {
                 let ok = self.apply_ready_ballot(&sender, seat, ballot);
                 accepted.store(ok, Ordering::Release);
             }
-            QuicHostEvent::PeerAuthenticated { device_id, display_name, seat } => {
+            QuicHostEvent::PeerAuthenticated {
+                device_id,
+                display_name,
+                seat,
+            } => {
                 let mut state = self.lock();
                 // Live seats remain bounded by QUIC, but successive distinct
                 // visitors could otherwise leave an unlimited disconnected
                 // roster in this room. Keep reconnect identity until a new
                 // admitted seat needs that space; never evict a live seat.
-                if let Some(control)=state.member_control.as_ref() {
-                    let seated=control.seated_members();
-                    if !seat.is_some_and(|generation| control.owns_seat(&device_id, generation)) { return; }
-                    if state.peers.get(&device_id).is_none() && state.peers.len()>=quic::MAX_GUESTS {
-                        let retired=state.peers.iter().find(|p|!seated.contains(&p.id)).map(|p|p.id.clone());
-                        if let Some(retired)=retired { Self::forget_member(&mut state,&retired); }
+                if let Some(control) = state.member_control.as_ref() {
+                    let seated = control.seated_members();
+                    if !seat.is_some_and(|generation| control.owns_seat(&device_id, generation)) {
+                        return;
+                    }
+                    if state.peers.get(&device_id).is_none()
+                        && state.peers.len() >= quic::MAX_GUESTS
+                    {
+                        let retired = state
+                            .peers
+                            .iter()
+                            .find(|p| !seated.contains(&p.id))
+                            .map(|p| p.id.clone());
+                        if let Some(retired) = retired {
+                            Self::forget_member(&mut state, &retired);
+                        }
                     }
                 }
                 state.peers.upsert(ParticipantSnapshot {
@@ -5014,8 +5170,9 @@ impl AppRuntime {
             QuicHostEvent::PeerDisconnected { device_id, seat } => {
                 {
                     let state = self.lock();
-                    if state.member_control.as_ref().is_some_and(|control|
-                        !seat.is_some_and(|generation| control.owns_seat(&device_id, generation))) {
+                    if state.member_control.as_ref().is_some_and(|control| {
+                        !seat.is_some_and(|generation| control.owns_seat(&device_id, generation))
+                    }) {
                         return;
                     }
                     let mut room = state
@@ -5154,7 +5311,11 @@ impl AppRuntime {
                 // room RTT, bounded by the coordinator's lead-time cap.
                 state.clock_offset_to_host_us = 0;
                 let measured = rtt_p95_us.min(3_000_000);
-                state.peer_rtt_p95_us = Some(state.peer_rtt_p95_us.map_or(measured, |old| old.max(measured)));
+                state.peer_rtt_p95_us = Some(
+                    state
+                        .peer_rtt_p95_us
+                        .map_or(measured, |old| old.max(measured)),
+                );
                 state.clock_calibrated = true;
                 state.network.rtt_ms = Some((measured / 1_000) as u32);
                 let snapshot = snapshot_from_state(&state);
@@ -5165,27 +5326,49 @@ impl AppRuntime {
             // (§56): the guest accepted the schedule. Mark the
             // stored schedule Accepted so the host's Home Upcoming card and
             // the scheduler stop treating it as pending confirmation.
-            QuicHostEvent::GuestScheduleAccept { broadcaster_device_id, schedule_id, accepted, applied } => {
+            QuicHostEvent::GuestScheduleAccept {
+                broadcaster_device_id,
+                schedule_id,
+                accepted,
+                applied,
+            } => {
                 let mut state = self.lock();
-                let Some(room) = state.credentials.as_ref().map(|room| room.room_id.clone()) else { return; };
-                let Some(db) = state.db.clone() else { return; };
-                match db.record_schedule_answer(&schedule_id, &room, &broadcaster_device_id, accepted) {
+                let Some(room) = state.credentials.as_ref().map(|room| room.room_id.clone()) else {
+                    return;
+                };
+                let Some(db) = state.db.clone() else {
+                    return;
+                };
+                match db.record_schedule_answer(
+                    &schedule_id,
+                    &room,
+                    &broadcaster_device_id,
+                    accepted,
+                ) {
                     Ok(true) => {
-                        Self::send_schedule_event(&mut state, &room, QuicServerEvent::ScheduleAccept {
-                            recipient: Some(broadcaster_device_id), schedule_id, accepted,
-                        });
+                        Self::send_schedule_event(
+                            &mut state,
+                            &room,
+                            QuicServerEvent::ScheduleAccept {
+                                recipient: Some(broadcaster_device_id),
+                                schedule_id,
+                                accepted,
+                            },
+                        );
                         applied.store(true, Ordering::Release);
                     }
                     Ok(false) => return,
                     Err(error) => {
-                        state.error = Some(storage_failure_message("failed to record the invited guest's answer", &error));
+                        state.error = Some(storage_failure_message(
+                            "failed to record the invited guest's answer",
+                            &error,
+                        ));
                     }
                 }
                 let snapshot = snapshot_from_state(&state);
                 drop(state);
                 self.inner.emit(snapshot);
             }
-
         }
     }
 
@@ -5225,8 +5408,13 @@ impl AppRuntime {
             let lead = clock::play_lead_us(state.peer_rtt_p95_us).max(state.pending_play_lead_us);
             let execute_at = monotonic_us().saturating_add(lead);
             state.pending_operation_execute_at_us = execute_at;
-            if let Some(operation) = state.sync_coordinator.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()).pending_scheduled.as_mut() {
+            if let Some(operation) = state
+                .sync_coordinator
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pending_scheduled
+                .as_mut()
+            {
                 operation.execute_at_host_mono_us = execute_at;
             }
             let deadline = instant_for_host_mono(execute_at, 0);
@@ -5241,7 +5429,13 @@ impl AppRuntime {
                 presentation_epoch: state.presentation_epoch,
             };
             Self::send_host_event(&mut state, event);
-            (operation_id.to_string(), target, deadline, intent_scope, snapshot_from_state(&state))
+            (
+                operation_id.to_string(),
+                target,
+                deadline,
+                intent_scope,
+                snapshot_from_state(&state),
+            )
         };
         self.inner.emit(confirmation);
         let _ = position_ms;
@@ -5417,23 +5611,37 @@ impl AppRuntime {
                 state.operation_votes = (operation_id.to_owned(), Default::default());
             }
             state.operation_votes.1.insert(sender.to_owned());
-            if state.peers.iter().filter(|p| p.connected)
-                .any(|p| !state.operation_votes.1.contains(&p.id)) {
+            if state
+                .peers
+                .iter()
+                .filter(|p| p.connected)
+                .any(|p| !state.operation_votes.1.contains(&p.id))
+            {
                 return;
             }
-            let execute_at = monotonic_us().saturating_add(clock::play_lead_us(state.peer_rtt_p95_us));
+            let execute_at =
+                monotonic_us().saturating_add(clock::play_lead_us(state.peer_rtt_p95_us));
             state.pending_operation_execute_at_us = execute_at;
             let deadline = instant_for_host_mono(execute_at, 0);
             state.commit_scheduled_for = Some(deadline);
-            let target=state.pending_operation_target_ms;
-            let resume=state.pending_operation_resume_after;
-            Self::send_host_event(&mut state, QuicServerEvent::SeekCommit {
-                operation_id: operation_id.to_owned(),
-                target_position_ms: target,
-                execute_at_host_mono_us: execute_at,
-                resume_after_seek: resume,
-            });
-            (operation_id.to_owned(),target,resume,deadline,PlaybackIntentScope::capture(&state))
+            let target = state.pending_operation_target_ms;
+            let resume = state.pending_operation_resume_after;
+            Self::send_host_event(
+                &mut state,
+                QuicServerEvent::SeekCommit {
+                    operation_id: operation_id.to_owned(),
+                    target_position_ms: target,
+                    execute_at_host_mono_us: execute_at,
+                    resume_after_seek: resume,
+                },
+            );
+            (
+                operation_id.to_owned(),
+                target,
+                resume,
+                deadline,
+                PlaybackIntentScope::capture(&state),
+            )
         };
         let runtime = self.clone();
         tokio::spawn(async move {
@@ -5450,10 +5658,14 @@ impl AppRuntime {
                     return;
                 }
                 if !state.peers.iter().any(|p| p.connected)
-                    || state.peers.iter().filter(|p| p.connected)
-                        .any(|p| !state.operation_votes.1.contains(&p.id)) {
+                    || state
+                        .peers
+                        .iter()
+                        .filter(|p| p.connected)
+                        .any(|p| !state.operation_votes.1.contains(&p.id))
+                {
                     Self::cancel_pending_seek(&mut state);
-                    let snapshot=snapshot_from_state(&state);
+                    let snapshot = snapshot_from_state(&state);
                     drop(state);
                     runtime.inner.emit(snapshot);
                     return;
@@ -5491,7 +5703,9 @@ impl AppRuntime {
             // §31: when the seek resumes, the host follows with the play
             // protocol so both sides restart at the seek destination together.
             if resume_after_seek {
-                runtime.resume_after_committed_seek(intent_scope, &op_id, target).await;
+                runtime
+                    .resume_after_committed_seek(intent_scope, &op_id, target)
+                    .await;
             }
         });
     }
@@ -5567,7 +5781,9 @@ impl AppRuntime {
             const BACKOFF_MS: [u64; 6] = [250, 750, 1_500, 3_000, 5_000, 8_000];
             for delay_ms in BACKOFF_MS {
                 tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-                if !owner.owns(&runtime.lock()) { break; }
+                if !owner.owns(&runtime.lock()) {
+                    break;
+                }
                 match runtime.reconnect_guest_transport(&owner).await {
                     Ok(()) => break,
                     Err(ReconnectFailure::Terminal(message)) => {
@@ -5582,15 +5798,22 @@ impl AppRuntime {
                 }
             }
             let mut state = runtime.lock();
-            if owner.same_room(&state) { state.reconnect_task = None; }
+            if owner.same_room(&state) {
+                state.reconnect_task = None;
+            }
         });
         state.reconnect_task = Some(task);
     }
 
-    async fn reconnect_guest_transport(&self, owner: &guest_media_tx::RoomSource) -> Result<(), ReconnectFailure> {
+    async fn reconnect_guest_transport(
+        &self,
+        owner: &guest_media_tx::RoomSource,
+    ) -> Result<(), ReconnectFailure> {
         let (invite, identity, display_name, origin) = {
             let state = self.lock();
-            if !owner.owns(&state) { return Err(ReconnectFailure::Retryable); }
+            if !owner.owns(&state) {
+                return Err(ReconnectFailure::Retryable);
+            }
             (
                 state.invite.clone().ok_or_else(|| {
                     ReconnectFailure::Terminal(
@@ -5647,7 +5870,9 @@ impl AppRuntime {
             }
         };
         if let Some(descriptor) = auth_accept.provider_room.clone() {
-            descriptor.validate_playback_route(&invite.room_id).map_err(ReconnectFailure::Terminal)?;
+            descriptor
+                .validate_playback_route(&invite.room_id)
+                .map_err(ReconnectFailure::Terminal)?;
             self.receive_provider_descriptor_from(descriptor, Some(&origin))
                 .map_err(ReconnectFailure::Terminal)?;
         } else if self.lock().guest_provider.selection().is_some() {
@@ -5876,7 +6101,10 @@ impl AppRuntime {
             let state = inner.lock();
             !room_lifecycle::owns_generation(&state, generation)
                 || transport.is_some_and(|owner| !owner.owns(&state))
-                || state.credentials.as_ref().is_none_or(|room| room.room_id != envelope.room_id)
+                || state
+                    .credentials
+                    .as_ref()
+                    .is_none_or(|room| room.room_id != envelope.room_id)
         }) {
             return;
         }
@@ -5950,8 +6178,10 @@ impl AppRuntime {
                     selection: Some(selection.clone()),
                     manual_sync: *manual_sync,
                 };
-                let origin=guest_media_tx::RoomSource::capture(&runtime.lock());
-                if let Err(error) = runtime.receive_provider_descriptor_from(descriptor,Some(&origin)) {
+                let origin = guest_media_tx::RoomSource::capture(&runtime.lock());
+                if let Err(error) =
+                    runtime.receive_provider_descriptor_from(descriptor, Some(&origin))
+                {
                     runtime.provider_selection_error(error);
                 }
             }
@@ -5966,13 +6196,22 @@ impl AppRuntime {
             let from_other_guest = if Self::is_host_role(&state) {
                 sender != &state.local_participant.id
             } else {
-                state.invite.as_ref().is_some_and(|invite| &invite.host_device_id != sender)
+                state
+                    .invite
+                    .as_ref()
+                    .is_some_and(|invite| &invite.host_device_id != sender)
             };
-            if event.recipient().is_some_and(|target| target != state.local_participant.id) {
+            if event
+                .recipient()
+                .is_some_and(|target| target != state.local_participant.id)
+            {
                 return;
             }
-            if event.is_schedule() && state.client.is_some() &&
-                (event.recipient() != Some(state.local_participant.id.as_str()) || from_other_guest) {
+            if event.is_schedule()
+                && state.client.is_some()
+                && (event.recipient() != Some(state.local_participant.id.as_str())
+                    || from_other_guest)
+            {
                 return;
             }
             if event.is_guest_proposal() && !Self::is_host_role(&state) && from_other_guest {
@@ -6051,7 +6290,10 @@ impl AppRuntime {
                 // the newly staged decoder.
                 if Self::is_host_role(&state)
                     && seq <= state.episode_hold_event_seq
-                    && matches!(&event, QuicServerEvent::BufferLow { .. } | QuicServerEvent::BufferRecovered { .. })
+                    && matches!(
+                        &event,
+                        QuicServerEvent::BufferLow { .. } | QuicServerEvent::BufferRecovered { .. }
+                    )
                 {
                     return;
                 }
@@ -6099,11 +6341,20 @@ impl AppRuntime {
                         let delayed_ready = state.prepare_delivery_gate.take();
                         tokio::spawn(async move {
                             #[cfg(test)]
-                            if let Some(gate) = delayed_ready { gate.notified().await; }
-                            runtime.prepare_guest_play(readiness::GuestPlayPreparation {
-                                client, generation, revision, source: scope, operation_id,
-                                target_ms: target_position_ms, minimum_buffer_ms,
-                            }).await;
+                            if let Some(gate) = delayed_ready {
+                                gate.notified().await;
+                            }
+                            runtime
+                                .prepare_guest_play(readiness::GuestPlayPreparation {
+                                    client,
+                                    generation,
+                                    revision,
+                                    source: scope,
+                                    operation_id,
+                                    target_ms: target_position_ms,
+                                    minimum_buffer_ms,
+                                })
+                                .await;
                         });
                     }
                 }
@@ -6312,7 +6563,10 @@ impl AppRuntime {
                     }
                     Self::cancel_pending_play(&mut state);
                     Self::dispatch_player_pause(&mut state);
-                    state.sync_coordinator.lock().unwrap_or_else(|p| p.into_inner())
+                    state
+                        .sync_coordinator
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
                         .begin_seek(target_position_ms);
                     state.room_state = RoomState::Seeking;
                     state.sync.strict_sync_paused = true;
@@ -6541,7 +6795,10 @@ impl AppRuntime {
                     // lowers READY_CHECK → LOBBY, never invents a new room.
                     if room_state == RoomState::Lobby
                         && !guest_ready
-                        && matches!(state.pending_operation_kind.as_deref(), Some("PLAY" | "SEEK"))
+                        && matches!(
+                            state.pending_operation_kind.as_deref(),
+                            Some("PLAY" | "SEEK")
+                        )
                     {
                         state.playback_intent_epoch = state.playback_intent_epoch.wrapping_add(1);
                         state.pending_operation_id = None;
@@ -6572,29 +6829,45 @@ impl AppRuntime {
                     if let Some(observation) = observation {
                         // A real native host sample can refine a running
                         // clock, but never revive a paused/retired operation.
-                        let from_host = !Self::is_host_role(&state) && state.invite.as_ref()
-                            .is_some_and(|invite| invite.host_device_id == envelope.sender);
+                        let from_host = !Self::is_host_role(&state)
+                            && state
+                                .invite
+                                .as_ref()
+                                .is_some_and(|invite| invite.host_device_id == envelope.sender);
                         let matching_play = state.committed_playback.as_ref().and_then(|play| {
                             let id = Uuid::parse_str(&observation.operation_id).ok()?;
                             (play.operation_id == id
-                                && observation.observed_host_mono_us >= play.execute_at_host_mono_us
-                                && state.last_committed_operation_id.as_deref() == Some(observation.operation_id.as_str()))
-                                .then_some(id)
+                                && observation.observed_host_mono_us
+                                    >= play.execute_at_host_mono_us
+                                && state.last_committed_operation_id.as_deref()
+                                    == Some(observation.operation_id.as_str()))
+                            .then_some(id)
                         });
                         let host_now = Self::host_monotonic_us(&state);
-                        if from_host && state.clock_calibrated && state.room_state == RoomState::Playing
-                            && room_state == "PLAYING" && state.player.is_some()
+                        if from_host
+                            && state.clock_calibrated
+                            && state.room_state == RoomState::Playing
+                            && room_state == "PLAYING"
+                            && state.player.is_some()
                             && !Self::provider_browser_is_media(&state)
                             && observation.observed_host_mono_us <= host_now.saturating_add(250_000)
-                            && host_now.saturating_sub(observation.observed_host_mono_us) <= 2_000_000
-                            && state.player_snapshot.duration_ms.is_none_or(|duration| position_ms <= duration)
+                            && host_now.saturating_sub(observation.observed_host_mono_us)
+                                <= 2_000_000
+                            && state
+                                .player_snapshot
+                                .duration_ms
+                                .is_none_or(|duration| position_ms <= duration)
                         {
                             if let Some(id) = matching_play {
-                                let newer = state.native_host_anchor.as_ref().is_none_or(|old|
-                                    old.operation_id != id || observation.observed_host_mono_us > old.execute_at_host_mono_us);
+                                let newer = state.native_host_anchor.as_ref().is_none_or(|old| {
+                                    old.operation_id != id
+                                        || observation.observed_host_mono_us
+                                            > old.execute_at_host_mono_us
+                                });
                                 if newer {
                                     state.native_host_anchor = Some(ScheduledPlayback {
-                                        operation_id: id, target_position_ms: position_ms,
+                                        operation_id: id,
+                                        target_position_ms: position_ms,
                                         execute_at_host_mono_us: observation.observed_host_mono_us,
                                     });
                                 }
@@ -6634,7 +6907,9 @@ impl AppRuntime {
                     }
                     let runtime = Self::from_inner(inner);
                     let retirement = room_lifecycle::EndedRoom::capture(
-                        &runtime, &mut state, false,
+                        &runtime,
+                        &mut state,
+                        false,
                         Some(format!("{host_display_name} ended the party. {reason}")),
                     );
                     drop(state);
@@ -6679,7 +6954,9 @@ impl AppRuntime {
                     if validate_received_reaction(&reaction_id, &reaction).is_err() {
                         return;
                     }
-                    if state.reactions.iter().any(|r| r.id == reaction_id) { return; }
+                    if state.reactions.iter().any(|r| r.id == reaction_id) {
+                        return;
+                    }
                     let participant_id = envelope.sender.clone();
                     if let Err(_err) = state
                         .reaction_limiter
@@ -6702,29 +6979,41 @@ impl AppRuntime {
                     }
                 }
                 QuicServerEvent::WatchlistSync { entries } => {
-                    let Some(db)=state.db.clone() else { return; };
-                    let origin=guest_media_tx::RoomSource::capture(&state);
+                    let Some(db) = state.db.clone() else {
+                        return;
+                    };
+                    let origin = guest_media_tx::RoomSource::capture(&state);
                     drop(state);
-                    let merged=db.merge_watchlist_entries(&entries);
-                    let mut state=inner.lock();
-                    if !origin.owns(&state) { return; }
-                    let merged=match merged {
-                        Ok(entries)=>entries,
-                        Err(error)=>{
-                            state.error=Some(storage_failure_message("failed to merge the watchlist",&error));
-                            let snapshot=snapshot_from_state(&state);
+                    let merged = db.merge_watchlist_entries(&entries);
+                    let mut state = inner.lock();
+                    if !origin.owns(&state) {
+                        return;
+                    }
+                    let merged = match merged {
+                        Ok(entries) => entries,
+                        Err(error) => {
+                            state.error = Some(storage_failure_message(
+                                "failed to merge the watchlist",
+                                &error,
+                            ));
+                            let snapshot = snapshot_from_state(&state);
                             drop(state);
                             inner.emit(snapshot);
                             return;
                         }
                     };
-                    state.watchlist=merged.iter().filter(|e|!e.deleted).cloned().collect();
-                    if Self::is_host_role(&state) && envelope.sender!=state.local_participant.id {
+                    state.watchlist = merged.iter().filter(|e| !e.deleted).cloned().collect();
+                    if Self::is_host_role(&state) && envelope.sender != state.local_participant.id {
                         for chunk in merged.chunks(crate::watchlist::MAX_SYNC_ENTRIES) {
-                            Self::send_host_event(&mut state,QuicServerEvent::WatchlistSync { entries:chunk.to_vec() });
+                            Self::send_host_event(
+                                &mut state,
+                                QuicServerEvent::WatchlistSync {
+                                    entries: chunk.to_vec(),
+                                },
+                            );
                         }
                     }
-                    let snapshot=snapshot_from_state(&state);
+                    let snapshot = snapshot_from_state(&state);
                     drop(state);
                     inner.emit(snapshot);
                     return;
@@ -6755,7 +7044,9 @@ impl AppRuntime {
                     drop(state);
                     let merged = Self::merge_social_into_storage(&db, &snapshot);
                     let mut state = inner.lock();
-                    if !origin.owns(&state) { return; }
+                    if !origin.owns(&state) {
+                        return;
+                    }
                     let merged = match merged {
                         Ok(merged) => merged,
                         Err(message) => {
@@ -6825,7 +7116,7 @@ impl AppRuntime {
                             QuicServerEvent::SocialSync { snapshot: outgoing },
                         );
                     }
-                    let snapshot=snapshot_from_state(&state);
+                    let snapshot = snapshot_from_state(&state);
                     drop(state);
                     inner.emit(snapshot);
                     return;
@@ -6870,7 +7161,9 @@ impl AppRuntime {
                         // A caller with no reactor (a unit test driving events
                         // directly) simply records the launch and moves on.
                         let owner = social::EpisodeTransitionOwner::current(&runtime.lock());
-                        if let (Ok(handle), Some(owner)) = (tokio::runtime::Handle::try_current(), owner) {
+                        if let (Ok(handle), Some(owner)) =
+                            (tokio::runtime::Handle::try_current(), owner)
+                        {
                             handle.spawn(async move {
                                 runtime.follow_host_episode_transition_for(owner).await;
                             });
@@ -7001,30 +7294,48 @@ impl AppRuntime {
                                 signal_type: parsed_type,
                                 data: data.clone(),
                             };
-                            let room=state.credentials.as_ref().map(|c|c.room_id.clone()).unwrap_or_default();
-                            let Ok(scoped)=crate::call::scoped_signal(&mut state.call_signal_ledger,&from_device_id,&room,false,&signal) else {return;};
-                            match if scoped {Ok(())} else {validate_signal_for_peer(
-                                &signal,
+                            let room = state
+                                .credentials
+                                .as_ref()
+                                .map(|c| c.room_id.clone())
+                                .unwrap_or_default();
+                            let Ok(scoped) = crate::call::scoped_signal(
                                 &mut state.call_signal_ledger,
                                 &from_device_id,
-                            )} {
+                                &room,
+                                false,
+                                &signal,
+                            ) else {
+                                return;
+                            };
+                            match if scoped {
+                                Ok(())
+                            } else {
+                                validate_signal_for_peer(
+                                    &signal,
+                                    &mut state.call_signal_ledger,
+                                    &from_device_id,
+                                )
+                            } {
                                 Ok(()) => {
-                                    if !scoped {state.call.status = match parsed_type {
-                                        CallSignalType::Answer => CallRuntimeStatus::Connected,
-                                        CallSignalType::Ice if state.call.connected => {
-                                            CallRuntimeStatus::Connected
-                                        }
-                                        CallSignalType::Offer | CallSignalType::Renegotiate => {
-                                            if state.call.connected {
-                                                CallRuntimeStatus::Reconnecting
-                                            } else {
-                                                CallRuntimeStatus::Connecting
+                                    if !scoped {
+                                        state.call.status = match parsed_type {
+                                            CallSignalType::Answer => CallRuntimeStatus::Connected,
+                                            CallSignalType::Ice if state.call.connected => {
+                                                CallRuntimeStatus::Connected
                                             }
-                                        }
-                                        CallSignalType::Ice => CallRuntimeStatus::Connecting,
-                                    };
-                                    state.call.connected =
-                                        state.call.status == CallRuntimeStatus::Connected;}
+                                            CallSignalType::Offer | CallSignalType::Renegotiate => {
+                                                if state.call.connected {
+                                                    CallRuntimeStatus::Reconnecting
+                                                } else {
+                                                    CallRuntimeStatus::Connecting
+                                                }
+                                            }
+                                            CallSignalType::Ice => CallRuntimeStatus::Connecting,
+                                        };
+                                        state.call.connected =
+                                            state.call.status == CallRuntimeStatus::Connected;
+                                    }
                                     remember_call_signal(
                                         &mut state.call_signals,
                                         CallSignalSnapshot {
@@ -7080,16 +7391,30 @@ impl AppRuntime {
                             Ok(()) => {
                                 // A duplicate/replayed Create never rewrites an
                                 // accepted/declined/terminal or different-room row.
-                                let pending = Self::guest_schedule_owned(&mut state, &db, &envelope.room_id, &schedule_id) &&
-                                    match db.schedule_status(&schedule_id) {
-                                        Ok(status) => status.as_deref() == Some("Planned"),
-                                        Err(error) => {
-                                            state.error = Some(storage_failure_message("could not read the planned invitation", &error));
-                                            false
-                                        }
-                                    };
-                                if pending && state.pending_guest_schedule.as_ref().is_none_or(|p| p.schedule_id != schedule_id) {
-                                    let _ = inner.notifier.notify("Movie Party", "A friend scheduled a movie.");
+                                let pending = Self::guest_schedule_owned(
+                                    &mut state,
+                                    &db,
+                                    &envelope.room_id,
+                                    &schedule_id,
+                                ) && match db.schedule_status(&schedule_id) {
+                                    Ok(status) => status.as_deref() == Some("Planned"),
+                                    Err(error) => {
+                                        state.error = Some(storage_failure_message(
+                                            "could not read the planned invitation",
+                                            &error,
+                                        ));
+                                        false
+                                    }
+                                };
+                                if pending
+                                    && state
+                                        .pending_guest_schedule
+                                        .as_ref()
+                                        .is_none_or(|p| p.schedule_id != schedule_id)
+                                {
+                                    let _ = inner
+                                        .notifier
+                                        .notify("Movie Party", "A friend scheduled a movie.");
                                     state.pending_guest_schedule = Some((&schedule).into());
                                 }
                             }
@@ -7111,41 +7436,97 @@ impl AppRuntime {
                 }
                 // §56: the host echoed the guest's own acceptance — clears
                 // the pending request marker.
-                QuicServerEvent::ScheduleAccept { schedule_id, accepted, .. } => {
+                QuicServerEvent::ScheduleAccept {
+                    schedule_id,
+                    accepted,
+                    ..
+                } => {
                     if let Some(db) = state.db.clone() {
-                        match db.record_schedule_answer(&schedule_id, &envelope.room_id, &state.local_participant.id, accepted) {
+                        match db.record_schedule_answer(
+                            &schedule_id,
+                            &envelope.room_id,
+                            &state.local_participant.id,
+                            accepted,
+                        ) {
                             Ok(true) => {
-                                if state.pending_guest_schedule.as_ref().is_some_and(|p| p.schedule_id == schedule_id) {
+                                if state
+                                    .pending_guest_schedule
+                                    .as_ref()
+                                    .is_some_and(|p| p.schedule_id == schedule_id)
+                                {
                                     state.pending_guest_schedule = None;
                                 }
                             }
                             Ok(false) => {}
-                            Err(error) => state.error = Some(storage_failure_message("failed to record the confirmed schedule answer", &error)),
+                            Err(error) => {
+                                state.error = Some(storage_failure_message(
+                                    "failed to record the confirmed schedule answer",
+                                    &error,
+                                ))
+                            }
                         }
                     }
                 }
-                QuicServerEvent::ScheduleUpdate { schedule_id, media_id, planned_preload_utc_ms, scheduled_start_utc_ms, .. } => {
+                QuicServerEvent::ScheduleUpdate {
+                    schedule_id,
+                    media_id,
+                    planned_preload_utc_ms,
+                    scheduled_start_utc_ms,
+                    ..
+                } => {
                     if let Some(db) = state.db.clone() {
-                        if Self::guest_schedule_owned(&mut state, &db, &envelope.room_id, &schedule_id) {
-                            match db.edit_schedule(&schedule_id, &media_id, planned_preload_utc_ms, scheduled_start_utc_ms) {
+                        if Self::guest_schedule_owned(
+                            &mut state,
+                            &db,
+                            &envelope.room_id,
+                            &schedule_id,
+                        ) {
+                            match db.edit_schedule(
+                                &schedule_id,
+                                &media_id,
+                                planned_preload_utc_ms,
+                                scheduled_start_utc_ms,
+                            ) {
                                 Ok(1) => {
-                                    if let Some(pending) = state.pending_guest_schedule.as_mut().filter(|p| p.schedule_id == schedule_id) {
+                                    if let Some(pending) = state
+                                        .pending_guest_schedule
+                                        .as_mut()
+                                        .filter(|p| p.schedule_id == schedule_id)
+                                    {
                                         pending.media_id = media_id;
                                         pending.scheduled_start_utc_ms = scheduled_start_utc_ms;
                                     }
                                 }
                                 Ok(_) => {}
-                                Err(error) => state.error = Some(storage_failure_message("failed to apply the schedule edit", &error)),
+                                Err(error) => {
+                                    state.error = Some(storage_failure_message(
+                                        "failed to apply the schedule edit",
+                                        &error,
+                                    ))
+                                }
                             }
                         }
                     }
                 }
                 QuicServerEvent::ScheduleCancel { schedule_id, .. } => {
                     if let Some(db) = state.db.clone() {
-                        if Self::guest_schedule_owned(&mut state, &db, &envelope.room_id, &schedule_id) {
-                            if let Err(error) = db.update_schedule_status(&schedule_id, "Cancelled") {
-                                state.error = Some(storage_failure_message("failed to record a cancelled schedule", &error));
-                            } else if state.pending_guest_schedule.as_ref().is_some_and(|p| p.schedule_id == schedule_id) {
+                        if Self::guest_schedule_owned(
+                            &mut state,
+                            &db,
+                            &envelope.room_id,
+                            &schedule_id,
+                        ) {
+                            if let Err(error) = db.update_schedule_status(&schedule_id, "Cancelled")
+                            {
+                                state.error = Some(storage_failure_message(
+                                    "failed to record a cancelled schedule",
+                                    &error,
+                                ));
+                            } else if state
+                                .pending_guest_schedule
+                                .as_ref()
+                                .is_some_and(|p| p.schedule_id == schedule_id)
+                            {
                                 state.pending_guest_schedule = None;
                             }
                         }
@@ -7153,14 +7534,23 @@ impl AppRuntime {
                 }
                 // §57: preload progress from the host drives the Home
                 // "Upcoming" card percentage.
-                QuicServerEvent::PreloadState { schedule_id, state: preload_state, progress, .. } => {
+                QuicServerEvent::PreloadState {
+                    schedule_id,
+                    state: preload_state,
+                    progress,
+                    ..
+                } => {
                     if let Some(db) = state.db.clone() {
-                        if Self::guest_schedule_owned(&mut state, &db, &envelope.room_id, &schedule_id) {
+                        if Self::guest_schedule_owned(
+                            &mut state,
+                            &db,
+                            &envelope.room_id,
+                            &schedule_id,
+                        ) {
                             state.pending_preload_state = Some((preload_state, progress));
                         }
                     }
                 }
-
             }
             snapshot_from_state(&state)
         };
@@ -7451,7 +7841,10 @@ impl AppRuntime {
 
             let target_position = match Self::native_play_target(&mut state) {
                 Ok(position) => position,
-                Err(message) => { state.error = Some(message); return snapshot_from_state(&state); }
+                Err(message) => {
+                    state.error = Some(message);
+                    return snapshot_from_state(&state);
+                }
             };
             let lead = clock::play_lead_us(state.peer_rtt_p95_us);
             let now = monotonic_us();
@@ -7597,15 +7990,25 @@ impl AppRuntime {
             // today's media evidence and source instead of trusting an earlier click.
             if state.host_session.is_some() {
                 let evidence = Self::readiness_evidence(&state);
-                if Self::current_ready_phase(&state) != "accepted" || !evidence.satisfies(READY_MINIMUM_BUFFER_MS) {
-                    state.error = Some("Confirm readiness for the current movie before starting.".into());
+                if Self::current_ready_phase(&state) != "accepted"
+                    || !evidence.satisfies(READY_MINIMUM_BUFFER_MS)
+                {
+                    state.error =
+                        Some("Confirm readiness for the current movie before starting.".into());
                     return snapshot_from_state(&state);
                 }
-                state.sync_coordinator.lock().unwrap_or_else(|e| e.into_inner()).host_ready(evidence);
+                state
+                    .sync_coordinator
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .host_ready(evidence);
             }
             let target_position = match Self::native_play_target(&mut state) {
                 Ok(position) => position,
-                Err(message) => { state.error = Some(message); return snapshot_from_state(&state); }
+                Err(message) => {
+                    state.error = Some(message);
+                    return snapshot_from_state(&state);
+                }
             };
             let now = monotonic_us();
             if let Some(blocking) = Self::group_readiness_blockers(&mut state) {
@@ -7793,8 +8196,10 @@ impl AppRuntime {
             spawn_on_runtime(async move {
                 tokio::time::sleep(Duration::from_secs(7)).await;
                 let mut s = runtime.lock();
-                if intent_scope.owns(&s) && s.pending_operation_id.as_deref() == Some(&pending)
-                    && s.commit_scheduled_for.is_none() {
+                if intent_scope.owns(&s)
+                    && s.pending_operation_id.as_deref() == Some(&pending)
+                    && s.commit_scheduled_for.is_none()
+                {
                     Self::cancel_pending_seek(&mut s);
                     let snapshot = snapshot_from_state(&s);
                     drop(s);
@@ -7991,37 +8396,40 @@ impl AppRuntime {
         Ok((snapshot_from_state(state), changed))
     }
 
-    fn host_send_reaction_locked(state: &mut AppRuntimeState, reaction: String) -> Result<AppSnapshot, String> {
-            let host_time_us = monotonic_us();
-            let message = ReactionMessage {
-                reaction_id: Uuid::now_v7(),
-                reaction,
-            };
-            validate_reaction(&message).map_err(|error| error.to_string())?;
-            let participant_id = state.local_participant.id.clone();
-            state
-                .reaction_limiter
-                .accept(&participant_id, host_time_us)
-                .map_err(|error| error.to_string())?;
-            let sender = state.local_participant.display_name.clone();
-            push_bounded(
-                &mut state.reactions,
-                ReactionSnapshot {
-                    id: message.reaction_id.to_string(),
-                    sender: sender.clone(),
-                    reaction: message.reaction.clone(),
-                    created_host_time_us: host_time_us,
-                },
-                MAX_REACTION_HISTORY,
-            );
+    fn host_send_reaction_locked(
+        state: &mut AppRuntimeState,
+        reaction: String,
+    ) -> Result<AppSnapshot, String> {
+        let host_time_us = monotonic_us();
+        let message = ReactionMessage {
+            reaction_id: Uuid::now_v7(),
+            reaction,
+        };
+        validate_reaction(&message).map_err(|error| error.to_string())?;
+        let participant_id = state.local_participant.id.clone();
+        state
+            .reaction_limiter
+            .accept(&participant_id, host_time_us)
+            .map_err(|error| error.to_string())?;
+        let sender = state.local_participant.display_name.clone();
+        push_bounded(
+            &mut state.reactions,
+            ReactionSnapshot {
+                id: message.reaction_id.to_string(),
+                sender: sender.clone(),
+                reaction: message.reaction.clone(),
+                created_host_time_us: host_time_us,
+            },
+            MAX_REACTION_HISTORY,
+        );
 
-            let event = QuicServerEvent::Reaction {
-                reaction_id: message.reaction_id.to_string(),
-                sender,
-                reaction: message.reaction,
-            };
-            Self::send_host_event(state, event);
-            Ok(snapshot_from_state(state))
+        let event = QuicServerEvent::Reaction {
+            reaction_id: message.reaction_id.to_string(),
+            sender,
+            reaction: message.reaction,
+        };
+        Self::send_host_event(state, event);
+        Ok(snapshot_from_state(state))
     }
 
     // The PLAY commit remains the canonical operation. Scoped real native
@@ -8075,20 +8483,24 @@ impl AppRuntime {
             return None;
         }
         let committed = state.committed_playback.as_ref()?;
-        let observed = state.native_host_anchor.as_ref().filter(|actual|
+        let observed = state.native_host_anchor.as_ref().filter(|actual| {
             actual.operation_id == committed.operation_id
-            && actual.execute_at_host_mono_us >= committed.execute_at_host_mono_us
-            && actual.execute_at_host_mono_us <= host_sample_us.saturating_add(250_000)
-            && host_sample_us.saturating_sub(actual.execute_at_host_mono_us) <= 2_000_000);
+                && actual.execute_at_host_mono_us >= committed.execute_at_host_mono_us
+                && actual.execute_at_host_mono_us <= host_sample_us.saturating_add(250_000)
+                && host_sample_us.saturating_sub(actual.execute_at_host_mono_us) <= 2_000_000
+        });
         let anchor = observed.unwrap_or(committed);
         let elapsed_us = i128::from(host_sample_us) - i128::from(anchor.execute_at_host_mono_us);
         let projected = if observed.is_some() {
             // The guest sample can precede the most recent host sample by a
             // fraction of a frame. Compare the same actual observation time,
             // not whichever task acquired the room mutex last.
-            (i128::from(anchor.target_position_ms) + elapsed_us / 1_000).clamp(0, i128::from(u64::MAX)) as u64
+            (i128::from(anchor.target_position_ms) + elapsed_us / 1_000)
+                .clamp(0, i128::from(u64::MAX)) as u64
         } else {
-            anchor.target_position_ms.saturating_add((elapsed_us.max(0) / 1_000) as u64)
+            anchor
+                .target_position_ms
+                .saturating_add((elapsed_us.max(0) / 1_000) as u64)
         };
         // ADV-01: clamp to the media duration.
         //
@@ -8219,11 +8631,17 @@ impl AppRuntime {
         state: &AppRuntimeState,
         local_position_ms: u64,
     ) -> Option<(i64, u64)> {
-        Self::drift_correction_for_player_at(state, local_position_ms, Self::host_monotonic_us(state))
+        Self::drift_correction_for_player_at(
+            state,
+            local_position_ms,
+            Self::host_monotonic_us(state),
+        )
     }
 
     fn drift_correction_for_player_at(
-        state: &AppRuntimeState, local_position_ms: u64, host_sample_us: u64,
+        state: &AppRuntimeState,
+        local_position_ms: u64,
+        host_sample_us: u64,
     ) -> Option<(i64, u64)> {
         if Self::is_host_role(state)
             // ADV-01: refuse to correct until the clock offset is calibrated.
@@ -8253,12 +8671,19 @@ impl AppRuntime {
         // Fall back to the last known position only when no commit is active;
         // the room is then not advancing, so this covers just the edge between
         // a commit landing and the state guard settling.
-        if state.native_host_anchor.as_ref().zip(state.committed_playback.as_ref())
-            .is_some_and(|(actual, committed)| actual.operation_id == committed.operation_id
-                && host_sample_us.saturating_sub(actual.execute_at_host_mono_us) > 2_000_000) {
+        if state
+            .native_host_anchor
+            .as_ref()
+            .zip(state.committed_playback.as_ref())
+            .is_some_and(|(actual, committed)| {
+                actual.operation_id == committed.operation_id
+                    && host_sample_us.saturating_sub(actual.execute_at_host_mono_us) > 2_000_000
+            })
+        {
             return None;
         }
-        let canonical = Self::projected_host_position_at(state, host_sample_us).unwrap_or(state.sync.position_ms);
+        let canonical = Self::projected_host_position_at(state, host_sample_us)
+            .unwrap_or(state.sync.position_ms);
         Some((
             local_position_ms as i64 - canonical as i64,
             local_position_ms,
@@ -8320,8 +8745,8 @@ impl AppRuntime {
     /// and the leave/end teardown paths abort it with the room.
     fn spawn_provider_watch_worker(&self) {
         let runtime = self.clone();
-        let mut state=self.lock();
-        let generation=state.session_generation;
+        let mut state = self.lock();
+        let generation = state.session_generation;
         let task = spawn_on_runtime(async move {
             loop {
                 tokio::time::sleep(PROVIDER_WATCH_INTERVAL).await;
@@ -8329,7 +8754,9 @@ impl AppRuntime {
                 // here. Selected documents have their own identity-aware observer.
                 let context = {
                     let mut state = runtime.lock();
-                    if state.session_generation!=generation { return; }
+                    if state.session_generation != generation {
+                        return;
+                    }
                     let target = Self::provider_poll_target(&state);
                     if state.room_state != RoomState::Playing
                         || state.sync.strict_sync_paused
@@ -8937,12 +9364,17 @@ impl AppRuntime {
     /// either decoder before a fresh distributed Play operation.
     fn pause_native_for_starvation(state: &mut AppRuntimeState) {
         Self::cancel_pending_play(state);
-        if state.player.is_none() || Self::provider_browser_is_media(state)
-            || Self::native_preflight_in_progress(state) {
+        if state.player.is_none()
+            || Self::provider_browser_is_media(state)
+            || Self::native_preflight_in_progress(state)
+        {
             return;
         }
         Self::sync_player_snapshot(state);
-        if matches!(state.player_snapshot.state.as_str(), "PLAYING" | "BUFFERING" | "SEEKING") {
+        if matches!(
+            state.player_snapshot.state.as_str(),
+            "PLAYING" | "BUFFERING" | "SEEKING"
+        ) {
             Self::dispatch_player_pause(state);
         }
     }
@@ -9085,7 +9517,9 @@ impl AppRuntime {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 let (pending_volume, observed_commit) = {
                     let mut state = inner.lock();
-                    if !current(&state) { break; }
+                    if !current(&state) {
+                        break;
+                    }
                     (state.pending_movie_volume.take(), state.playback_commit_seq)
                 };
                 let (snap, presentation, native_proven) = {
@@ -9103,7 +9537,11 @@ impl AppRuntime {
                     if let Some(target) = pending_volume {
                         let _ = player.set_volume(target);
                     }
-                    (player.snapshot(), player.presentation_status(), player.native_frame_proven())
+                    (
+                        player.snapshot(),
+                        player.presentation_status(),
+                        player.native_frame_proven(),
+                    )
                 };
                 let sampled_mono_us = monotonic_us();
                 let (cache, manifest) = {
@@ -9131,12 +9569,19 @@ impl AppRuntime {
                 // leaves that intermediate projection indefinitely stale.
                 let direct_projection_changed = {
                     let state = inner.lock();
-                    if !current(&state) { break; }
+                    if !current(&state) {
+                        break;
+                    }
                     state.direct_video.is_some()
                         && (state.player_snapshot.position_ms != snap.position_ms
                             || state.player_snapshot.state != player_state_wire_name(&snap.state))
                 };
-                if position_changed || state_changed || buffer_changed || direct_projection_changed || pending_volume.is_some() {
+                if position_changed
+                    || state_changed
+                    || buffer_changed
+                    || direct_projection_changed
+                    || pending_volume.is_some()
+                {
                     last_headroom = Some(headroom_ms);
                     let mut buffering_now =
                         matches!(snap.state, crate::media::player::PlayerState::Buffering);
@@ -9163,11 +9608,13 @@ impl AppRuntime {
                     state
                         .player_snapshot
                         .observe(PlayerSnapshot::from_parts(snap.clone(), presentation));
-                    if native_proven && snap.duration_ms.is_some_and(|duration|duration>0)
-                        && snap.error_message.is_none() {
+                    if native_proven
+                        && snap.duration_ms.is_some_and(|duration| duration > 0)
+                        && snap.error_message.is_none()
+                    {
                         Self::remember_native_frame(&mut state, &player_arc);
                     }
-                    Self::observe_native_watch(&mut state,&player_arc,&snap,native_proven);
+                    Self::observe_native_watch(&mut state, &player_arc, &snap, native_proven);
                     last_position = snap.position_ms;
                     last_state_name = format!("{:?}", snap.state);
                     // libmpv's buffering value is authoritative when present.
@@ -9183,20 +9630,34 @@ impl AppRuntime {
                         // At most 2 Hz from the actual native timeline; the
                         // first sample follows each fresh committed Play.
                         // Headless protocol doubles do not advertise clocks.
-                        let active = state.committed_playback.as_ref().map(|play| play.operation_id);
-                        if (state.native_surface_handle.is_some() || state.direct_video.is_some()
-                            || (state.native_preflight_required && Self::native_preflight_satisfied(&state)))
+                        let active = state
+                            .committed_playback
+                            .as_ref()
+                            .map(|play| play.operation_id);
+                        if (state.native_surface_handle.is_some()
+                            || state.direct_video.is_some()
+                            || (state.native_preflight_required
+                                && Self::native_preflight_satisfied(&state)))
                             && state.room_state == RoomState::Playing
-                            && !state.sync.strict_sync_paused && snap.state == PlayerState::Playing
+                            && !state.sync.strict_sync_paused
+                            && snap.state == PlayerState::Playing
                         {
-                            if let Some(id) = active.filter(|id| sent_native_anchor.is_none_or(|(old, at)|
-                                old != *id || sampled_mono_us.saturating_sub(at) >= 500_000)) {
-                                Self::send_host_event(&mut state, QuicServerEvent::RoomStateUpdate {
-                                    state: "PLAYING".into(), position_ms: snap.position_ms,
-                                    observation: Some(quic::NativePlaybackObservation {
-                                        operation_id: id.to_string(), observed_host_mono_us: sampled_mono_us,
-                                    })
-                                });
+                            if let Some(id) = active.filter(|id| {
+                                sent_native_anchor.is_none_or(|(old, at)| {
+                                    old != *id || sampled_mono_us.saturating_sub(at) >= 500_000
+                                })
+                            }) {
+                                Self::send_host_event(
+                                    &mut state,
+                                    QuicServerEvent::RoomStateUpdate {
+                                        state: "PLAYING".into(),
+                                        position_ms: snap.position_ms,
+                                        observation: Some(quic::NativePlaybackObservation {
+                                            operation_id: id.to_string(),
+                                            observed_host_mono_us: sampled_mono_us,
+                                        }),
+                                    },
+                                );
                                 sent_native_anchor = Some((id, sampled_mono_us));
                             }
                         }
@@ -9222,9 +9683,17 @@ impl AppRuntime {
                     // `drift_correction_for_player` so it is testable at the
                     // call site rather than only through the threshold mapping.
                     let host_sample_us = (sampled_mono_us as i64)
-                        .saturating_add(state.clock_offset_to_host_us).max(0) as u64;
+                        .saturating_add(state.clock_offset_to_host_us)
+                        .max(0) as u64;
                     if let Some((drift_ms, _)) = (snap.state == PlayerState::Playing)
-                        .then(|| Self::drift_correction_for_player_at(&state, snap.position_ms, host_sample_us)).flatten()
+                        .then(|| {
+                            Self::drift_correction_for_player_at(
+                                &state,
+                                snap.position_ms,
+                                host_sample_us,
+                            )
+                        })
+                        .flatten()
                     {
                         // M3C: exactly one decision per observation. The policy
                         // (capability-aware bands, hysteresis, rate memory,
@@ -9262,10 +9731,9 @@ impl AppRuntime {
                     // A short verified tail becomes eligible below the
                     // nominal five-second threshold. Refresh an existing vote
                     // on that eligibility change too, not merely 5s crossings.
-                    let eligible = Self::readiness_evidence(&state)
-                        .satisfies(READY_MINIMUM_BUFFER_MS);
-                    let eligibility_changed =
-                        last_eligible.is_some_and(|old| old != eligible);
+                    let eligible =
+                        Self::readiness_evidence(&state).satisfies(READY_MINIMUM_BUFFER_MS);
+                    let eligibility_changed = last_eligible.is_some_and(|old| old != eligible);
                     last_eligible = Some(eligible);
                     if (threshold_changed || eligibility_changed)
                         && Self::current_ready_phase(&state) == "accepted"
@@ -9278,7 +9746,9 @@ impl AppRuntime {
                     // built so the room state the frontend receives is
                     // already truthful.
                     let media_ended = Self::apply_end_of_media(&mut state, snap.state);
-                    if media_ended {state.native_watch_observation=None;}
+                    if media_ended {
+                        state.native_watch_observation = None;
+                    }
                     let finished_episode = if media_ended {
                         state
                             .current_episode
@@ -9440,7 +9910,10 @@ impl AppRuntime {
                 if !current(&inner.lock()) {
                     break;
                 }
-                let frame = player_arc.try_lock().ok().and_then(|mut player| player.render_next_frame());
+                let frame = player_arc
+                    .try_lock()
+                    .ok()
+                    .and_then(|mut player| player.render_next_frame());
                 match frame {
                     Some((surface, data, width, height, stride)) => {
                         if !current(&inner.lock()) {
@@ -9471,35 +9944,57 @@ impl AppRuntime {
     /// for 30 seconds during an active transfer.
     fn spawn_transfer_stall_watcher(
         &self,
-        cache:&Arc<tokio::sync::Mutex<crate::media::cache::SparseCache>>,
-        demand:crate::media::transfer::ChunkDemandHandle,
+        cache: &Arc<tokio::sync::Mutex<crate::media::cache::SparseCache>>,
+        demand: crate::media::transfer::ChunkDemandHandle,
     ) {
-        let inner=Arc::clone(&self.inner);
-        let mut state=self.lock();
-        if !state.guest_cache.as_ref().is_some_and(|c|Arc::ptr_eq(c,cache)) { return; }
-        let generation=state.session_generation;
-        let cache=cache.clone();
-        let task=tokio::spawn(async move {
-            let mut stall=guest_workers::DemandStallClock::default();
+        let inner = Arc::clone(&self.inner);
+        let mut state = self.lock();
+        if !state
+            .guest_cache
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, cache))
+        {
+            return;
+        }
+        let generation = state.session_generation;
+        let cache = cache.clone();
+        let task = tokio::spawn(async move {
+            let mut stall = guest_workers::DemandStallClock::default();
             loop {
                 tokio::time::sleep(Duration::from_secs(5)).await;
-                let pending=demand.has_pending();
-                let mut state=inner.lock();
-                if state.session_generation!=generation || !state.guest_cache.as_ref().is_some_and(|c|Arc::ptr_eq(c,&cache)) { return; }
-                let transfer=state.transfer.as_ref();
-                let short_of_playback=state.player_snapshot.state=="BUFFERING" ||
-                    (state.room_state==RoomState::Playing && state.buffer.guest_buffer_ahead_ms<READY_MINIMUM_BUFFER_MS);
-                let active=pending && short_of_playback && transfer.is_some_and(|p|p.bytes_available<p.bytes_total);
-                if stall.sample(active,transfer.map(|p|p.bytes_available).unwrap_or(0),Instant::now()) {
-                    let plan=recovery_plan(FailureEvent::TransferInterrupted);
-                    apply_recovery_to_state(&mut state,FailureEvent::TransferInterrupted,plan);
-                    let out=snapshot_from_state(&state);
+                let pending = demand.has_pending();
+                let mut state = inner.lock();
+                if state.session_generation != generation
+                    || !state
+                        .guest_cache
+                        .as_ref()
+                        .is_some_and(|c| Arc::ptr_eq(c, &cache))
+                {
+                    return;
+                }
+                let transfer = state.transfer.as_ref();
+                let short_of_playback = state.player_snapshot.state == "BUFFERING"
+                    || (state.room_state == RoomState::Playing
+                        && state.buffer.guest_buffer_ahead_ms < READY_MINIMUM_BUFFER_MS);
+                let active = pending
+                    && short_of_playback
+                    && transfer.is_some_and(|p| p.bytes_available < p.bytes_total);
+                if stall.sample(
+                    active,
+                    transfer.map(|p| p.bytes_available).unwrap_or(0),
+                    Instant::now(),
+                ) {
+                    let plan = recovery_plan(FailureEvent::TransferInterrupted);
+                    apply_recovery_to_state(&mut state, FailureEvent::TransferInterrupted, plan);
+                    let out = snapshot_from_state(&state);
                     drop(state);
                     inner.emit(out);
                 }
             }
         });
-        if let Some(old)=state.transfer_stall_watcher_task.replace(task) { old.abort(); }
+        if let Some(old) = state.transfer_stall_watcher_task.replace(task) {
+            old.abort();
+        }
     }
 
     pub fn set_ready(&self) -> AppSnapshot {
@@ -9601,7 +10096,7 @@ impl AppRuntime {
         let snapshot = {
             let mut state = self.lock();
             state.episode_ready_wait = None;
-            state.episode_cancel_revision=state.episode_cancel_revision.wrapping_add(1);
+            state.episode_cancel_revision = state.episode_cancel_revision.wrapping_add(1);
             if let Some(preparing) = state.native_preflight.take() {
                 preparing.cancel.store(true, Ordering::Release);
             }
@@ -9718,8 +10213,11 @@ impl AppRuntime {
         // A view may disappear while the room is still loading its first
         // player. Clear the remembered handle before Tauri frees that view.
         state.native_surface_handle = None;
-        if state.native_preflight_required && state.screen == "READY_CHECK"
-            && state.provider.mode == "LOCAL_PERFECT" && state.media.is_some() {
+        if state.native_preflight_required
+            && state.screen == "READY_CHECK"
+            && state.provider.mode == "LOCAL_PERFECT"
+            && state.media.is_some()
+        {
             // A preview/episode view may unmount as ReadyCheck starts. Clear
             // the surface association, not the selected software decoder.
             let owner = media_owner::NativePlayerOwner::capture(&state);
@@ -9732,21 +10230,25 @@ impl AppRuntime {
                     // owns the decoder. If a new surface wins first, leave it
                     // alone. A retired source owns no future surface.
                     let runtime = self.clone();
-                    let deferred_player=player.clone();
+                    let deferred_player = player.clone();
                     spawn_on_runtime(async move {
-                        let deadline=tokio::time::Instant::now()+Duration::from_secs(10);
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
                         loop {
                             let done = {
-                                let mut s=runtime.lock();
+                                let mut s = runtime.lock();
                                 if !owner.owns(&s) || s.native_surface_handle.is_some() {
                                     true
-                                } else if let Ok(mut decoder)=deferred_player.try_lock() {
+                                } else if let Ok(mut decoder) = deferred_player.try_lock() {
                                     decoder.release_surface_preserving_decoder();
-                                    s.player_snapshot=PlayerSnapshot::from_player(&*decoder);
+                                    s.player_snapshot = PlayerSnapshot::from_player(&*decoder);
                                     true
-                                } else {false}
+                                } else {
+                                    false
+                                }
                             };
-                            if done || tokio::time::Instant::now()>=deadline {break;}
+                            if done || tokio::time::Instant::now() >= deadline {
+                                break;
+                            }
                             tokio::time::sleep(Duration::from_millis(25)).await;
                         }
                     });
@@ -9796,9 +10298,13 @@ impl AppRuntime {
         if !due {
             return;
         }
-        let Some((owner,reading)) = self.quality_reading_owned() else { return; };
+        let Some((owner, reading)) = self.quality_reading_owned() else {
+            return;
+        };
         let mut state = self.lock();
-        if !owner.owns(&state) { return; }
+        if !owner.owns(&state) {
+            return;
+        }
         while state.quality_samples.len() >= MAX_QUEUED_QUALITY_SAMPLES {
             state.quality_samples.pop_front();
         }
@@ -9819,7 +10325,7 @@ impl AppRuntime {
     /// accepted from the frontend. Returns `None` when no media is loaded, so
     /// an idle room never counts as measured evidence.
     pub fn quality_reading(&self) -> Option<LiveQualityReading> {
-        self.quality_reading_owned().map(|(_,reading)| reading)
+        self.quality_reading_owned().map(|(_, reading)| reading)
     }
 
     /// M20B follow-up: who the room-wide prepare must hear from.
@@ -10576,45 +11082,94 @@ impl AppRuntime {
             }
             if Self::is_host_role(&state) {
                 // Admission and journal update belong to the same locked room.
-                let snapshot=Self::host_send_reaction_locked(&mut state,reaction)?;
+                let snapshot = Self::host_send_reaction_locked(&mut state, reaction)?;
                 drop(state);
                 self.inner.emit(snapshot.clone());
                 return Ok(snapshot);
             }
-            let client = state.client.clone().ok_or("Could not send the reaction. Reconnect to the host first.")?;
-            let room=state.credentials.as_ref().ok_or("The party is no longer connected.")?.room_id.clone();
-            let id=Uuid::now_v7();
-            validate_reaction(&ReactionMessage { reaction_id:id,reaction:reaction.clone() }).map_err(|e|e.to_string())?;
-            let sender=state.local_participant.display_name.clone();
+            let client = state
+                .client
+                .clone()
+                .ok_or("Could not send the reaction. Reconnect to the host first.")?;
+            let room = state
+                .credentials
+                .as_ref()
+                .ok_or("The party is no longer connected.")?
+                .room_id
+                .clone();
+            let id = Uuid::now_v7();
+            validate_reaction(&ReactionMessage {
+                reaction_id: id,
+                reaction: reaction.clone(),
+            })
+            .map_err(|e| e.to_string())?;
+            let sender = state.local_participant.display_name.clone();
             // The host charges each accepted ID once. The normal receive path
             // accounts for its authoritative echo; pre-charging here counted it twice.
-            (client,state.session_generation,room,id,sender)
+            (client, state.session_generation, room, id, sender)
         };
-        let mut confirmed=false;
+        let mut confirmed = false;
         // If the first ACK alone is lost, retry once with the same stable event ID.
         for _ in 0..2 {
             {
-                let state=self.lock();
-                if state.session_generation!=generation || state.client.as_ref().is_none_or(|c|!c.is_same_connection(&client)) {
+                let state = self.lock();
+                if state.session_generation != generation
+                    || state
+                        .client
+                        .as_ref()
+                        .is_none_or(|c| !c.is_same_connection(&client))
+                {
                     return Err("The party changed before the reaction was confirmed.".into());
                 }
             }
-            match tokio::time::timeout(Duration::from_secs(2),client.send_reaction(id,reaction.clone())).await {
-                Ok(Ok(quic::ServerResponse::ReactionAccepted{reaction_id})) if reaction_id==id.to_string()=>{confirmed=true;break;},
-                Ok(Ok(quic::ServerResponse::ReactionRejected{code,..})) if code.contains("004")=>return Err("Reaction limit reached".into()),
-                Ok(Ok(_))=>return Err("The host did not accept this reaction.".into()),
-                _=>continue
+            match tokio::time::timeout(
+                Duration::from_secs(2),
+                client.send_reaction(id, reaction.clone()),
+            )
+            .await
+            {
+                Ok(Ok(quic::ServerResponse::ReactionAccepted { reaction_id }))
+                    if reaction_id == id.to_string() =>
+                {
+                    confirmed = true;
+                    break;
+                }
+                Ok(Ok(quic::ServerResponse::ReactionRejected { code, .. }))
+                    if code.contains("004") =>
+                {
+                    return Err("Reaction limit reached".into())
+                }
+                Ok(Ok(_)) => return Err("The host did not accept this reaction.".into()),
+                _ => continue,
             }
         }
-        let mut state=self.lock();
-        if state.session_generation!=generation || state.credentials.as_ref().is_none_or(|r|r.room_id!=room) ||
-            state.client.as_ref().is_none_or(|live| !live.is_same_connection(&client)) {
+        let mut state = self.lock();
+        if state.session_generation != generation
+            || state.credentials.as_ref().is_none_or(|r| r.room_id != room)
+            || state
+                .client
+                .as_ref()
+                .is_none_or(|live| !live.is_same_connection(&client))
+        {
             return Err("The party changed before the reaction was confirmed.".into());
         }
-        let echoed=state.reactions.iter().any(|event| event.id==id.to_string() && event.sender==sender && event.reaction==reaction);
-        if !confirmed && !echoed{return Err("The host didn't confirm this reaction in time.".into());}
+        let echoed = state.reactions.iter().any(|event| {
+            event.id == id.to_string() && event.sender == sender && event.reaction == reaction
+        });
+        if !confirmed && !echoed {
+            return Err("The host didn't confirm this reaction in time.".into());
+        }
         if !echoed {
-            push_bounded(&mut state.reactions,ReactionSnapshot{id:id.to_string(),sender,reaction,created_host_time_us:self.host_time_us()},MAX_REACTION_HISTORY);
+            push_bounded(
+                &mut state.reactions,
+                ReactionSnapshot {
+                    id: id.to_string(),
+                    sender,
+                    reaction,
+                    created_host_time_us: self.host_time_us(),
+                },
+                MAX_REACTION_HISTORY,
+            );
         }
         let next = snapshot_from_state(&state);
         drop(state);
@@ -10698,7 +11253,11 @@ fn broadcast_from_inner(inner: &Arc<RuntimeInner>, expected_room: &str, event: Q
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        if state.credentials.as_ref().is_none_or(|room| room.room_id != expected_room) {
+        if state
+            .credentials
+            .as_ref()
+            .is_none_or(|room| room.room_id != expected_room)
+        {
             return;
         }
         let Some(tx) = state.host_event_tx.clone() else {
@@ -10880,26 +11439,55 @@ impl AppRuntime {
         self.submit_call_signal_for_scope(signal, to_device_id, session_generation, None)
     }
 
-    pub fn authorize_call_capture(&self,kind:&str,generation:u64,revision:u64)->Result<AppSnapshot,String>{
-        let state=self.lock();Self::check_call_generation(&state,Some(generation))?;Self::check_capture_revision(&state,Some(revision))?;
-        if !Self::has_live_room(&state) || state.privacy_mode || state.call.mode==CallMode::Off ||
-            !matches!(kind,"audio"|"video") || (kind=="video" && state.call.mode!=CallMode::VideoVoice) {return Err("MP-CALL-009 capture unavailable".into());}
+    pub fn authorize_call_capture(
+        &self,
+        kind: &str,
+        generation: u64,
+        revision: u64,
+    ) -> Result<AppSnapshot, String> {
+        let state = self.lock();
+        Self::check_call_generation(&state, Some(generation))?;
+        Self::check_capture_revision(&state, Some(revision))?;
+        if !Self::has_live_room(&state)
+            || state.privacy_mode
+            || state.call.mode == CallMode::Off
+            || !matches!(kind, "audio" | "video")
+            || (kind == "video" && state.call.mode != CallMode::VideoVoice)
+        {
+            return Err("MP-CALL-009 capture unavailable".into());
+        }
         Ok(snapshot_from_state(&state))
     }
 
-    pub fn observed_call_connection(&self, generation:u64, revision:u64, connected:bool) -> Result<AppSnapshot,String> {
-        let mut state=self.lock();
-        Self::check_call_generation(&state,Some(generation))?;
-        Self::check_capture_revision(&state,Some(revision))?;
-        if state.privacy_mode || state.call.mode==CallMode::Off {return Err("MP-CALL-009 call unavailable".into());}
-        state.call.connected=connected;
-        state.call.status=if connected {CallRuntimeStatus::Connected} else {CallRuntimeStatus::Connecting};
+    pub fn observed_call_connection(
+        &self,
+        generation: u64,
+        revision: u64,
+        connected: bool,
+    ) -> Result<AppSnapshot, String> {
+        let mut state = self.lock();
+        Self::check_call_generation(&state, Some(generation))?;
+        Self::check_capture_revision(&state, Some(revision))?;
+        if state.privacy_mode || state.call.mode == CallMode::Off {
+            return Err("MP-CALL-009 call unavailable".into());
+        }
+        state.call.connected = connected;
+        state.call.status = if connected {
+            CallRuntimeStatus::Connected
+        } else {
+            CallRuntimeStatus::Connecting
+        };
         apply_movie_ducking(&mut state);
         Ok(snapshot_from_state(&state))
     }
 
-    pub fn submit_call_signal_for_scope(&self, signal: CallSignal, to_device_id: Option<String>,
-        session_generation: Option<u64>, capture_revision: Option<u64>) -> Result<AppSnapshot,String> {
+    pub fn submit_call_signal_for_scope(
+        &self,
+        signal: CallSignal,
+        to_device_id: Option<String>,
+        session_generation: Option<u64>,
+        capture_revision: Option<u64>,
+    ) -> Result<AppSnapshot, String> {
         let signal_type_str = format!("{:?}", signal.signal_type).to_ascii_uppercase();
         let data = signal.data.clone();
         // M19C: every signal belongs to exactly one pair. Resolve the pair
@@ -10915,23 +11503,38 @@ impl AppRuntime {
             state.call.connected = false;
             return Err("MP-CALL-009 call unavailable".to_string());
         }
-        let room=state.credentials.as_ref().map(|c|c.room_id.clone()).unwrap_or_default();
-        let scoped=crate::call::scoped_signal(&mut state.call_signal_ledger,pair_id.as_deref().unwrap_or(""),&room,true,&signal)?;
+        let room = state
+            .credentials
+            .as_ref()
+            .map(|c| c.room_id.clone())
+            .unwrap_or_default();
+        let scoped = crate::call::scoped_signal(
+            &mut state.call_signal_ledger,
+            pair_id.as_deref().unwrap_or(""),
+            &room,
+            true,
+            &signal,
+        )?;
         if !scoped {
-        validate_signal_for_peer(&signal,&mut state.call_signal_ledger,pair_id.as_deref().unwrap_or(""))?;
-        state.call.status = match signal.signal_type {
-            CallSignalType::Answer => CallRuntimeStatus::Connected,
-            CallSignalType::Ice if state.call.connected => CallRuntimeStatus::Connected,
-            CallSignalType::Offer | CallSignalType::Renegotiate => {
-                if state.call.connected {
-                    CallRuntimeStatus::Reconnecting
-                } else {
-                    CallRuntimeStatus::Connecting
+            validate_signal_for_peer(
+                &signal,
+                &mut state.call_signal_ledger,
+                pair_id.as_deref().unwrap_or(""),
+            )?;
+            state.call.status = match signal.signal_type {
+                CallSignalType::Answer => CallRuntimeStatus::Connected,
+                CallSignalType::Ice if state.call.connected => CallRuntimeStatus::Connected,
+                CallSignalType::Offer | CallSignalType::Renegotiate => {
+                    if state.call.connected {
+                        CallRuntimeStatus::Reconnecting
+                    } else {
+                        CallRuntimeStatus::Connecting
+                    }
                 }
-            }
-            CallSignalType::Ice => CallRuntimeStatus::Connecting,
-        };
-        state.call.connected = state.call.status == CallRuntimeStatus::Connected; }
+                CallSignalType::Ice => CallRuntimeStatus::Connecting,
+            };
+            state.call.connected = state.call.status == CallRuntimeStatus::Connected;
+        }
         let from_device_id = state.local_participant.id.clone();
         remember_call_signal(
             &mut state.call_signals,
@@ -11844,11 +12447,14 @@ impl AppRuntime {
             (cache.bytes_available(), headroom)
         };
         if stage_cache.is_some() && cache.complete() {
-            let data=cache.data_path();
-            let digest=manifest.full_hash.clone();
-            tokio::task::spawn_blocking(move || crate::media::transfer::verify_source_complete(&data,&digest))
-                .await.map_err(|_|"MP-MEDIA-005 verification did not complete".to_string())?
-                .map_err(|error|format!("MP-MEDIA-005 rejected cached source: {error}"))?;
+            let data = cache.data_path();
+            let digest = manifest.full_hash.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::media::transfer::verify_source_complete(&data, &digest)
+            })
+            .await
+            .map_err(|_| "MP-MEDIA-005 verification did not complete".to_string())?
+            .map_err(|error| format!("MP-MEDIA-005 rejected cached source: {error}"))?;
         }
         let retired_player = {
             let mut state = self.lock();
@@ -11907,7 +12513,8 @@ impl AppRuntime {
             ));
             state.player_tracks = None;
             state.player_snapshot = player.1;
-            let ready = bytes_available > 0 && state.player_snapshot.error_message.is_none()
+            let ready = bytes_available > 0
+                && state.player_snapshot.error_message.is_none()
                 && (!state.native_preflight_required || state.native_surface_handle.is_some());
             state.local_participant.media_ready = ready;
             state.buffer.guest_buffer_ahead_ms = state
@@ -11927,7 +12534,11 @@ impl AppRuntime {
             // host's separate commit acknowledgement still happens only
             // through the existing scoped post-publication path.
             if let Some(offer) = rendition {
-                Self::record_applied_switch_locked(&mut state, &manifest.media_id, &offer.switch_id);
+                Self::record_applied_switch_locked(
+                    &mut state,
+                    &manifest.media_id,
+                    &offer.switch_id,
+                );
             }
             state.transfer_task = transfer_task.0.take();
             phase.published.store(true, Ordering::Release);
@@ -11964,9 +12575,11 @@ impl AppRuntime {
         if preload && manifest.chunk_count > 1 {
             demand.request(1, ChunkPriority::ImmediateFuture);
         }
-        let _events=self.inner.room_event_guard();
-        if !claim.owns(&self.lock()) { return Err(Self::stale_transfer_session_error()); }
-        self.spawn_transfer_stall_watcher(&cache_arc,demand);
+        let _events = self.inner.room_event_guard();
+        if !claim.owns(&self.lock()) {
+            return Err(Self::stale_transfer_session_error());
+        }
+        self.spawn_transfer_stall_watcher(&cache_arc, demand);
         self.spawn_player_event_loop();
         self.spawn_player_render_loop();
         self.spawn_player_failure_watcher();
@@ -11999,7 +12612,9 @@ impl AppRuntime {
     /// projection. Test-only: no IPC or release control is created.
     #[cfg(any(test, debug_assertions))]
     #[doc(hidden)]
-    pub fn native_player_observation_for_test(&self) -> Option<crate::media::player::PlayerSnapshot> {
+    pub fn native_player_observation_for_test(
+        &self,
+    ) -> Option<crate::media::player::PlayerSnapshot> {
         let owner = media_owner::NativePlayerOwner::capture(&self.lock());
         let sample = owner.player.as_ref()?.lock().ok()?.snapshot();
         owner.owns(&self.lock()).then_some(sample)
@@ -12009,7 +12624,12 @@ impl AppRuntime {
     #[doc(hidden)]
     pub fn native_decoder_generation_for_test(&self) -> Option<u64> {
         let owner = media_owner::NativePlayerOwner::capture(&self.lock());
-        let generation = owner.player.as_ref()?.lock().ok()?.native_decoder_generation_for_test()?;
+        let generation = owner
+            .player
+            .as_ref()?
+            .lock()
+            .ok()?
+            .native_decoder_generation_for_test()?;
         owner.owns(&self.lock()).then_some(generation)
     }
 
@@ -12034,9 +12654,8 @@ impl AppRuntime {
         &self,
         player: Arc<Mutex<dyn LocalPlayer + Send + Sync>>,
     ) -> Result<(), String> {
-        let observed = PlayerSnapshot::from_player(
-            &*player.lock().unwrap_or_else(|p| p.into_inner()),
-        );
+        let observed =
+            PlayerSnapshot::from_player(&*player.lock().unwrap_or_else(|p| p.into_inner()));
         let retired = {
             let mut state = self.lock();
             if !crate::network::tailscale::dev_loopback_enabled()
@@ -12211,9 +12830,15 @@ impl crate::scheduling::preload::PreloadExecutor for AppRuntimePreloadExecutor {
     ) -> Result<crate::scheduling::preload::PreloadOutcome, String> {
         let schedule_matches_active_media = {
             let state = self.runtime.lock();
-            state.credentials.as_ref().is_some_and(|room| room.room_id == schedule.room_id)
+            state
+                .credentials
+                .as_ref()
+                .is_some_and(|room| room.room_id == schedule.room_id)
                 && state.local_participant.id == schedule.guest_device_id
-                && state.media.as_ref().is_some_and(|media| media.media_id == schedule.media_id)
+                && state
+                    .media
+                    .as_ref()
+                    .is_some_and(|media| media.media_id == schedule.media_id)
         };
         if self.runtime.client_for_test().is_none() || !schedule_matches_active_media {
             return Ok(crate::scheduling::preload::PreloadOutcome::WaitingForPrerequisites);
@@ -12441,7 +13066,8 @@ fn apply_movie_ducking(state: &mut AppRuntimeState) {
     let target = crate::call::ducking::effective_movie_volume(state.movie_base_volume, active);
     // One coalesced target, consumed by the already-owned decoder poll.
     // A busy decoder must never hold up microphone, call signaling or chat.
-    if supported && (state.player_snapshot.volume != target || state.pending_movie_volume.is_some()) {
+    if supported && (state.player_snapshot.volume != target || state.pending_movie_volume.is_some())
+    {
         state.pending_movie_volume = Some(target);
     } else if !supported {
         state.pending_movie_volume = None;
@@ -12558,7 +13184,7 @@ fn snapshot_from_state(state: &AppRuntimeState) -> AppSnapshot {
                         execute_at_wall_ms: project_host_mono_to_wall_ms(
                             (i128::from(state.pending_operation_execute_at_us)
                                 - i128::from(state.clock_offset_to_host_us))
-                                .clamp(0, i128::from(u64::MAX)) as u64,
+                            .clamp(0, i128::from(u64::MAX)) as u64,
                             state.pending_operation_wall_anchor_mono_us,
                             state.pending_operation_wall_anchor_ms,
                         ),
@@ -12832,13 +13458,37 @@ fn apply_recovery_to_state(state: &mut AppRuntimeState, event: FailureEvent, pla
 mod tests {
     #[test]
     fn m36c_room_call_history_rollover_and_stale_capture_submission() {
-        let r=AppRuntime::new_without_emitter();
-        let old=r.snapshot(); r.set_call_mode(crate::call::CallMode::Off); r.set_call_mode(crate::call::CallMode::VideoVoice);
-        let result=r.submit_call_signal_for_scope(CallSignal{signal_type:CallSignalType::Ice,data:"{}".into()},None,Some(old.session_generation),Some(old.call.capture_revision));
+        let r = AppRuntime::new_without_emitter();
+        let old = r.snapshot();
+        r.set_call_mode(crate::call::CallMode::Off);
+        r.set_call_mode(crate::call::CallMode::VideoVoice);
+        let result = r.submit_call_signal_for_scope(
+            CallSignal {
+                signal_type: CallSignalType::Ice,
+                data: "{}".into(),
+            },
+            None,
+            Some(old.session_generation),
+            Some(old.call.capture_revision),
+        );
         assert!(result.unwrap_err().contains("changed"));
-        let mut history=Vec::new();
-        for n in 0..512 {super::remember_call_signal(&mut history,super::CallSignalSnapshot{sequence:0,signal_type:"ICE".into(),data:"same".into(),from_device_id:"same".into(),to_device_id:None,created_host_time_us:n%2});}
-        assert_eq!(history.len(),256);assert_eq!(history[0].sequence,257);assert_eq!(history.last().unwrap().sequence,512);
+        let mut history = Vec::new();
+        for n in 0..512 {
+            super::remember_call_signal(
+                &mut history,
+                super::CallSignalSnapshot {
+                    sequence: 0,
+                    signal_type: "ICE".into(),
+                    data: "same".into(),
+                    from_device_id: "same".into(),
+                    to_device_id: None,
+                    created_host_time_us: n % 2,
+                },
+            );
+        }
+        assert_eq!(history.len(), 256);
+        assert_eq!(history[0].sequence, 257);
+        assert_eq!(history.last().unwrap().sequence, 512);
     }
 
     #[test]
@@ -12847,16 +13497,24 @@ mod tests {
         let initial = runtime.set_call_mode(crate::call::CallMode::VideoVoice);
         let room = Some(initial.session_generation);
         let capture = Some(initial.call.capture_revision);
-        runtime.set_microphone_enabled_for_session(true, room, capture).unwrap();
-        runtime.set_camera_enabled_for_session(true, room, capture).unwrap();
+        runtime
+            .set_microphone_enabled_for_session(true, room, capture)
+            .unwrap();
+        runtime
+            .set_camera_enabled_for_session(true, room, capture)
+            .unwrap();
 
         // The renderer sends these existing commands for trusted source-end
         // events. Each updates only its own device and the current room row.
-        let microphone_lost = runtime.set_microphone_enabled_for_session(false, room, capture).unwrap();
+        let microphone_lost = runtime
+            .set_microphone_enabled_for_session(false, room, capture)
+            .unwrap();
         assert!(!microphone_lost.call.microphone.enabled && microphone_lost.call.camera.enabled);
         let local = &microphone_lost.participants[0];
         assert!(!local.microphone_enabled && local.camera_enabled);
-        let both_lost = runtime.set_camera_enabled_for_session(false, room, capture).unwrap();
+        let both_lost = runtime
+            .set_camera_enabled_for_session(false, room, capture)
+            .unwrap();
         let local = &both_lost.participants[0];
         assert!(!both_lost.call.camera.enabled && !both_lost.call.microphone.enabled);
         assert!(!local.camera_enabled && !local.microphone_enabled);
@@ -12864,9 +13522,15 @@ mod tests {
         runtime.set_privacy_mode(true);
         let returned = runtime.set_privacy_mode(false);
         assert!(!returned.call.camera.enabled && !returned.call.microphone.enabled);
-        assert!(runtime.set_camera_enabled_for_session(true, room, capture).is_err());
-        let explicit = runtime.set_camera_enabled_for_session(true, room, Some(returned.call.capture_revision)).unwrap();
-        assert!(explicit.participants[0].camera_enabled && !explicit.participants[0].microphone_enabled);
+        assert!(runtime
+            .set_camera_enabled_for_session(true, room, capture)
+            .is_err());
+        let explicit = runtime
+            .set_camera_enabled_for_session(true, room, Some(returned.call.capture_revision))
+            .unwrap();
+        assert!(
+            explicit.participants[0].camera_enabled && !explicit.participants[0].microphone_enabled
+        );
     }
 
     #[test]
@@ -13399,7 +14063,13 @@ mod tests {
         let _loopback = super::m39_review::Loopback::start();
         let host = AppRuntime::new_without_emitter();
         let runtime = AppRuntime::new_without_emitter();
-        let invite = host.create_local_party(None,false).await.unwrap().room.invite_code.unwrap();
+        let invite = host
+            .create_local_party(None, false)
+            .await
+            .unwrap()
+            .room
+            .invite_code
+            .unwrap();
         runtime.join_party(invite).await.unwrap();
         let old_aborted = Arc::new(AtomicBool::new(false));
         let old_started = Arc::new(AtomicBool::new(false));
@@ -13422,7 +14092,9 @@ mod tests {
         });
         {
             let mut state = runtime.lock();
-            if let Some(previous)=state.heartbeat_task.replace(old) { previous.abort(); }
+            if let Some(previous) = state.heartbeat_task.replace(old) {
+                previous.abort();
+            }
         }
         // Ensure the old worker actually started before it is replaced;
         // aborting a never-polled task never runs its body or Drop.
@@ -13434,7 +14106,7 @@ mod tests {
         }
         assert!(old_started.load(Ordering::SeqCst), "old worker must start");
         // Second spawn replaces (aborts) the first.
-        let owner=super::guest_media_tx::RoomSource::capture(&runtime.lock());
+        let owner = super::guest_media_tx::RoomSource::capture(&runtime.lock());
         runtime.start_guest_workers(&owner);
         let mut aborted = false;
         for _ in 0..50 {
@@ -13579,7 +14251,13 @@ mod tests {
         let _loopback = super::m39_review::Loopback::start();
         let host = AppRuntime::new_without_emitter();
         let runtime = AppRuntime::new_without_emitter();
-        let invite = host.create_local_party(None,false).await.unwrap().room.invite_code.unwrap();
+        let invite = host
+            .create_local_party(None, false)
+            .await
+            .unwrap()
+            .room
+            .invite_code
+            .unwrap();
         runtime.join_party(invite).await.unwrap();
         let old_aborted = Arc::new(AtomicBool::new(false));
         let old_started = Arc::new(AtomicBool::new(false));
@@ -13602,7 +14280,9 @@ mod tests {
         });
         {
             let mut state = runtime.lock();
-            if let Some(previous)=state.buffer_status_task.replace(old) { previous.abort(); }
+            if let Some(previous) = state.buffer_status_task.replace(old) {
+                previous.abort();
+            }
         }
         for _ in 0..50 {
             if old_started.load(Ordering::SeqCst) {
@@ -13612,7 +14292,7 @@ mod tests {
         }
         assert!(old_started.load(Ordering::SeqCst), "old worker must start");
 
-        let owner=super::guest_media_tx::RoomSource::capture(&runtime.lock());
+        let owner = super::guest_media_tx::RoomSource::capture(&runtime.lock());
         runtime.start_guest_workers(&owner);
 
         let mut aborted = false;
@@ -14854,7 +15534,10 @@ mod tests {
             anchor_wall + 1_500
         );
         // A real first-process anchor can legitimately be zero.
-        assert_eq!(project_host_mono_to_wall_ms(3_000_000, 0, anchor_wall), anchor_wall + 3_000);
+        assert_eq!(
+            project_host_mono_to_wall_ms(3_000_000, 0, anchor_wall),
+            anchor_wall + 3_000
+        );
         assert_eq!(project_host_mono_to_wall_ms(3_000_000, 0, 0), 0);
         // Before the anchor saturates rather than underflowing.
         assert_eq!(
@@ -15906,20 +16589,39 @@ mod tests {
         state.room_state = RoomState::Playing;
         let id = Uuid::now_v7();
         state.committed_playback = Some(ScheduledPlayback {
-            operation_id: id, target_position_ms: 1_000, execute_at_host_mono_us: 1_000_000,
+            operation_id: id,
+            target_position_ms: 1_000,
+            execute_at_host_mono_us: 1_000_000,
         });
         state.native_host_anchor = Some(ScheduledPlayback {
-            operation_id: id, target_position_ms: 1_300, execute_at_host_mono_us: 2_000_000,
+            operation_id: id,
+            target_position_ms: 1_300,
+            execute_at_host_mono_us: 2_000_000,
         });
         // Host actually advanced 300 ms by 2s, not the idealized 1s.
-        assert_eq!(AppRuntime::projected_host_position_at(&state, 2_100_000), Some(1_400));
-        assert_eq!(AppRuntime::projected_host_position_at(&state, 1_950_000), Some(1_250));
+        assert_eq!(
+            AppRuntime::projected_host_position_at(&state, 2_100_000),
+            Some(1_400)
+        );
+        assert_eq!(
+            AppRuntime::projected_host_position_at(&state, 1_950_000),
+            Some(1_250)
+        );
         // Old sample expiry uses the existing committed fallback.
-        assert_eq!(AppRuntime::projected_host_position_at(&state, 4_100_000), Some(4_100));
+        assert_eq!(
+            AppRuntime::projected_host_position_at(&state, 4_100_000),
+            Some(4_100)
+        );
         state.native_host_anchor.as_mut().unwrap().operation_id = Uuid::now_v7();
-        assert_eq!(AppRuntime::projected_host_position_at(&state, 2_100_000), Some(2_100));
+        assert_eq!(
+            AppRuntime::projected_host_position_at(&state, 2_100_000),
+            Some(2_100)
+        );
         state.room_state = RoomState::Paused;
-        assert_eq!(AppRuntime::projected_host_position_at(&state, 2_100_000), None);
+        assert_eq!(
+            AppRuntime::projected_host_position_at(&state, 2_100_000),
+            None
+        );
     }
 
     /// ADV-01 regression: an **uncalibrated** guest must not be drift-corrected.
@@ -16245,21 +16947,23 @@ mod tests {
     /// protocol run. If readiness were left unset, the readiness gate would
     /// refuse the play and the test would pass without proving anything.
     fn ready_aud16_runtime(ended: bool) -> AppRuntime {
+        use crate::media::{manifest::build_manifest, player::LocalPlayer};
         use crate::sync::consensus::ParticipantReadiness;
-        use crate::media::{manifest::build_manifest,player::LocalPlayer};
 
         let runtime = AppRuntime::new();
         {
             let mut state = runtime.lock();
             state.local_participant.role = "Host".to_string();
-            let path=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/movie_party_test_320x240.mp4");
-            state.media=Some(build_manifest(&path).unwrap());
-            state.local_media_path=Some(path.to_string_lossy().into_owned());
-            let mut player=crate::media::player::LibMpvPlayer::with_availability(true);
+            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/movie_party_test_320x240.mp4");
+            state.media = Some(build_manifest(&path).unwrap());
+            state.local_media_path = Some(path.to_string_lossy().into_owned());
+            let mut player = crate::media::player::LibMpvPlayer::with_availability(true);
             player.open(&path).unwrap();
-            state.player_snapshot=PlayerSnapshot::from_player(&player);
-            let player:Arc<std::sync::Mutex<dyn LocalPlayer+Send+Sync>>=Arc::new(std::sync::Mutex::new(player));
-            state.player=Some(player.clone());
+            state.player_snapshot = PlayerSnapshot::from_player(&player);
+            let player: Arc<std::sync::Mutex<dyn LocalPlayer + Send + Sync>> =
+                Arc::new(std::sync::Mutex::new(player));
+            state.player = Some(player.clone());
             state.playback.install_native(player);
             let coord_room_state = {
                 let mut coord = state
@@ -16269,7 +16973,9 @@ mod tests {
                 coord.host_ready(ParticipantReadiness::ready(5_000));
                 coord.guest_ready(ParticipantReadiness::ready(5_000));
                 coord.update_readiness_consensus(5_000);
-                if ended { coord.ended(); }
+                if ended {
+                    coord.ended();
+                }
                 coord.room_state
             };
             state.room_state = coord_room_state;
@@ -16278,7 +16984,9 @@ mod tests {
         runtime
     }
 
-    fn ended_host_runtime() -> AppRuntime { ready_aud16_runtime(true) }
+    fn ended_host_runtime() -> AppRuntime {
+        ready_aud16_runtime(true)
+    }
 
     /// AUD-16 regression — a play request must not restart an ended room.
     ///
@@ -16340,7 +17048,7 @@ mod tests {
     /// an operation.
     #[test]
     fn negative_control_host_play_still_starts_a_room_that_has_not_ended() {
-        let runtime=ready_aud16_runtime(false);
+        let runtime = ready_aud16_runtime(false);
         assert_ne!(
             runtime.lock().room_state,
             RoomState::Ended,
@@ -17299,7 +18007,7 @@ mod provider_dispatch_tests {
 
 #[cfg(test)]
 mod scheduling_tests {
-    use super::{AppRuntime,RoomCredentials,Arc,AtomicBool};
+    use super::{AppRuntime, Arc, AtomicBool, RoomCredentials};
     use crate::network::quic::{EventEnvelope, ServerEvent};
 
     /// Build a runtime with an in-memory-ish temp DB so schedule persistence
@@ -17400,7 +18108,10 @@ mod scheduling_tests {
             scheduled_start_utc_ms: 120,
         };
         assert_eq!(runtime.snapshot().pending_guest_schedule, Some(expected));
-        let cancel = ServerEvent::ScheduleCancel { schedule_id: id, recipient: None };
+        let cancel = ServerEvent::ScheduleCancel {
+            schedule_id: id,
+            recipient: None,
+        };
         AppRuntime::apply_peer_event_pub(&inner, envelope(cancel.clone()), cancel);
         assert!(runtime.snapshot().pending_guest_schedule.is_none());
         assert_eq!(runtime.list_schedules().unwrap()[0].status, "Cancelled");
@@ -17435,8 +18146,12 @@ mod scheduling_tests {
         let (runtime, _dir) = runtime_with_db();
         let inner = runtime.inner_for_events();
         let create = ServerEvent::ScheduleCreate {
-            recipient: None, schedule_id: "sched-g3".into(), scheduled_start_utc_ms: 10,
-            media_id: "synthetic".into(), call_mode: "VOICE".into(), planned_preload_utc_ms: 5,
+            recipient: None,
+            schedule_id: "sched-g3".into(),
+            scheduled_start_utc_ms: 10,
+            media_id: "synthetic".into(),
+            call_mode: "VOICE".into(),
+            planned_preload_utc_ms: 5,
         };
         super::AppRuntime::apply_peer_event_pub(&inner, envelope(create.clone()), create);
         let __ev = ServerEvent::PreloadState {
@@ -17702,7 +18417,10 @@ mod scheduling_tests {
         let (runtime, _dir) = runtime_with_db();
         {
             let mut state = runtime.lock();
-            state.credentials = Some(RoomCredentials { room_id: "r".into(), join_secret: "fixture".into() });
+            state.credentials = Some(RoomCredentials {
+                room_id: "r".into(),
+                join_secret: "fixture".into(),
+            });
             let db = state.db.as_ref().expect("db");
             db.insert_schedule(&crate::storage::sqlite::StoredSchedule {
                 schedule_id: "sched-h1".to_string(),
@@ -17844,15 +18562,24 @@ mod scheduling_tests {
                 .expect("coordinator")
                 .record_peer_seq(100);
         }
-        let stale_buffer = ServerEvent::BufferLow { position_ms: 444, buffer_ahead_ms: 7 };
+        let stale_buffer = ServerEvent::BufferLow {
+            position_ms: 444,
+            buffer_ahead_ms: 7,
+        };
         let mut stale_delivery = delivery.clone();
         stale_delivery.event = stale_buffer.clone();
         stale_delivery.seq = 400;
         let prior = runtime.snapshot();
         AppRuntime::apply_peer_event_from_session(&inner, &stale_delivery, stale_buffer, Some(19));
-        assert_eq!(runtime.snapshot().sync.room_state, prior.sync.room_state,
-            "an old transport cannot put the replacement room into strict buffering");
-        assert_eq!(runtime.snapshot().buffer.guest_buffer_ahead_ms, prior.buffer.guest_buffer_ahead_ms);
+        assert_eq!(
+            runtime.snapshot().sync.room_state,
+            prior.sync.room_state,
+            "an old transport cannot put the replacement room into strict buffering"
+        );
+        assert_eq!(
+            runtime.snapshot().buffer.guest_buffer_ahead_ms,
+            prior.buffer.guest_buffer_ahead_ms
+        );
         AppRuntime::apply_peer_event_from_session(&inner, &delivery, event.clone(), Some(19));
         assert!(
             runtime.snapshot().chat.is_empty(),
@@ -18677,15 +19404,23 @@ mod session_lifecycle_tests {
         (runtime, operation_id)
     }
 
-    fn actual_confirmed_test_deadline(runtime:&AppRuntime) -> Instant {
-        let deadline=runtime.lock().commit_scheduled_for.expect("the commit must be scheduled");
-        assert!(deadline.saturating_duration_since(Instant::now())>=Duration::from_millis(600),
-            "the authoritative post-quorum lead must not inherit the short test proposal");
+    fn actual_confirmed_test_deadline(runtime: &AppRuntime) -> Instant {
+        let deadline = runtime
+            .lock()
+            .commit_scheduled_for
+            .expect("the commit must be scheduled");
+        assert!(
+            deadline.saturating_duration_since(Instant::now()) >= Duration::from_millis(600),
+            "the authoritative post-quorum lead must not inherit the short test proposal"
+        );
         deadline
     }
 
-    async fn wait_past_confirmed_test_deadline(deadline:Instant) {
-        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline+Duration::from_millis(200))).await;
+    async fn wait_past_confirmed_test_deadline(deadline: Instant) {
+        tokio::time::sleep_until(tokio::time::Instant::from_std(
+            deadline + Duration::from_millis(200),
+        ))
+        .await;
     }
 
     #[tokio::test]
@@ -18697,7 +19432,7 @@ mod session_lifecycle_tests {
             state.session_generation
         };
         runtime.on_guest_play_ready(&operation.to_string(), true, 0);
-        let deadline=actual_confirmed_test_deadline(&runtime);
+        let deadline = actual_confirmed_test_deadline(&runtime);
         {
             let mut state = runtime.lock();
             assert!(state.commit_scheduled_for.is_some());
@@ -18722,7 +19457,7 @@ mod session_lifecycle_tests {
 
         // The guest answered PLAY_READY, so the host spawns the commit task.
         runtime.on_guest_play_ready(&operation_id.to_string(), true, 0);
-        let deadline=actual_confirmed_test_deadline(&runtime);
+        let deadline = actual_confirmed_test_deadline(&runtime);
         assert!(
             runtime.lock().commit_scheduled_for.is_some(),
             "the commit must actually have been scheduled, or this test proves nothing"
@@ -18762,7 +19497,7 @@ mod session_lifecycle_tests {
     async fn play_commit_fires_while_the_session_is_still_live() {
         let (runtime, operation_id) = runtime_with_pending_play(Duration::from_millis(120));
         runtime.on_guest_play_ready(&operation_id.to_string(), true, 0);
-        let deadline=actual_confirmed_test_deadline(&runtime);
+        let deadline = actual_confirmed_test_deadline(&runtime);
 
         wait_past_confirmed_test_deadline(deadline).await;
 
@@ -18785,7 +19520,7 @@ mod session_lifecycle_tests {
     async fn play_commit_after_room_replacement_leaves_the_new_operation_alone() {
         let (runtime, old_operation) = runtime_with_pending_play(Duration::from_millis(120));
         runtime.on_guest_play_ready(&old_operation.to_string(), true, 0);
-        let deadline=actual_confirmed_test_deadline(&runtime);
+        let deadline = actual_confirmed_test_deadline(&runtime);
 
         // A replacement session starts: the generation bumps and a NEW
         // operation takes over the pending slot.
@@ -20768,18 +21503,30 @@ mod m13_group_runtime {
                     episode_id: first.clone(),
                     ordinal: 1,
                 });
-                state.room_state = if ended { RoomState::Ended } else { RoomState::Paused };
+                state.room_state = if ended {
+                    RoomState::Ended
+                } else {
+                    RoomState::Paused
+                };
                 state.player_snapshot.state = if ended { "COMPLETED" } else { "PAUSED" }.into();
                 state.local_readiness = ParticipantReadiness::not_ready("no old headroom");
                 state.local_participant.media_ready = false;
                 state.peers.upsert(ParticipantSnapshot {
-                    id: "fixture-seat".into(), display_name: "Fixture guest".into(),
-                    role: "GUEST".into(), connected: true, media_ready: false,
-                    camera_enabled: false, microphone_enabled: false, buffer_ahead_ms: 0,
+                    id: "fixture-seat".into(),
+                    display_name: "Fixture guest".into(),
+                    role: "GUEST".into(),
+                    connected: true,
+                    media_ready: false,
+                    camera_enabled: false,
+                    microphone_enabled: false,
+                    buffer_ahead_ms: 0,
                 });
             }
             let transition = runtime.advance_episode(&playlist_id, Some(&first)).unwrap();
-            assert_eq!(matches!(transition, EpisodeTransition::Advance { ordinal: 2, .. }), ended);
+            assert_eq!(
+                matches!(transition, EpisodeTransition::Advance { ordinal: 2, .. }),
+                ended
+            );
             let state = runtime.lock();
             if ended {
                 assert_eq!(state.current_episode.as_ref().unwrap().ordinal, 2);
