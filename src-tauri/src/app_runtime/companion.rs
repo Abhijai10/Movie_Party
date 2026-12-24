@@ -1979,7 +1979,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn existing_chrome_host_and_edge_guest_reach_the_real_coordinator_over_loopback() {
+    async fn m38_browser_pairing_never_authorizes_external_only_room() {
         use crate::{
             app_runtime::browser_preferences::{BrowserChoice, BrowserPreferences},
             playback::contract::CommandOutcome,
@@ -2055,34 +2055,15 @@ mod tests {
                 ..BrowserPreferences::default()
             })
             .unwrap();
-        guest
-            .join_party(joined.room.invite_code.unwrap())
-            .await
-            .unwrap();
-        guest.companion_start().unwrap();
-        let code = guest.companion_status().pairing_code.unwrap();
-        let (guest_secret, g) = paired_as(&guest, &code, Some("edge"));
-        let limit = Instant::now() + Duration::from_secs(6);
-        while guest.lock().provider_companion_route != Some(BrowserChoice::Edge) {
-            assert!(
-                Instant::now() < limit,
-                "guest must prepare its own Edge route"
-            );
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        // Individual extension commands still obey the exact tab, document and
+        // playback receipt contract below. An authenticated guest may NOT use
+        // a legacy protected provider room just because its Edge is paired.
+        let refused = guest.join_party(joined.room.invite_code.unwrap()).await.unwrap_err();
+        assert!(refused.contains("browser only"));
         assert!(guest.lock().chrome_session.is_none());
-        let guest_media = observed(44, "guest-fixture-doc");
-        assert_eq!(
-            command(&guest, &guest_secret, g + 1, "reportContent", guest_media)["ok"],
-            true
-        );
-        while !guest.lock().provider_chooser.content_ready {
-            assert!(
-                Instant::now() < limit,
-                "guest must verify the same title independently"
-            );
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        assert!(guest.lock().provider_companion_route.is_none());
+        assert!(guest.lock().guest_provider.selection().is_none());
+        assert!(!guest.snapshot().participants[0].media_ready);
 
         let generation = host.lock().session_generation;
         let receipt = host

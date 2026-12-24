@@ -4,7 +4,7 @@ import { openOfficialProviderSite, openSavedProviderSite, type ProviderCapabilit
 import { VideoLinkForm } from "../components/mp/VideoLinkForm";
 import {
   discoveryAvailability, discoveryEpisode, episodeNumber, offerKey, offerLabels,
-  rankConnectedOffers, readWatchRegion, rememberWatchRegion, searchDiscovery, watchRegions,
+  readWatchRegion, rememberWatchRegion, searchDiscovery, watchRegions,
   type Availability, type DiscoveryEpisode, type DiscoveryTitle, type Lookup,
 } from "../home/tmdbDiscovery";
 import type { CreatePartyRequest } from "./CreatePartyView";
@@ -44,7 +44,7 @@ export function StreamingPartySetup({ capabilities, resume, onCreateParty, creat
   const [region, setRegion] = useState(readWatchRegion);
   const [title, setTitle] = useState<DiscoveryTitle | null>(null);
   const [results, setResults] = useState<Lookup<DiscoveryTitle[]> | null>(null);
-  const [availability, setAvailability] = useState<Lookup<Availability> | null>(null);
+  const [available, setAvailable] = useState<{ source: DiscoveryTitle | DiscoveryEpisode; region: string; result: Lookup<Availability> } | null>(null);
   const [retry, setRetry] = useState(0);
   const [selectedOffer, setSelectedOffer] = useState("");
   const [seasonInput, setSeasonInput] = useState("1");
@@ -71,20 +71,24 @@ export function StreamingPartySetup({ capabilities, resume, onCreateParty, creat
     });
     return () => { request.abort(); };
   }, [title, episodeRequest, retry]);
-  const episode = episodeLookup && "data" in episodeLookup ? episodeLookup.data : null;
+  const observedEpisode = episodeLookup && "data" in episodeLookup ? episodeLookup.data : null;
+  const episode = observedEpisode?.seriesId === title?.id
+    && observedEpisode?.season === episodeRequest?.season
+    && observedEpisode?.episode === episodeRequest?.episode ? observedEpisode : null;
   const source = episodeRequest ? episode : title;
+  const availability = available?.source === source && available.region === region ? available.result : null;
   useEffect(() => {
     if (!source || !region) return;
     const request = new AbortController();
     void discoveryAvailability(source, region, { signal: request.signal }).then((next) => {
-      if (!request.signal.aborted) setAvailability(next);
+      if (!request.signal.aborted) setAvailable({ source, region, result: next });
     });
     return () => { request.abort(); };
   }, [source, region, retry]);
 
   const currentLookup = title ? availability : results;
   const offers = availability && "data" in availability
-    ? rankConnectedOffers(availability.data.offers, capabilities) : [];
+    ? availability.data.offers : [];
   const matches = results && "data" in results ? results.data : [];
   const offer = offers.find((entry) => offerKey(entry) === selectedOffer);
   const service = capabilities.find((entry) => entry.id === offer?.adapter);
@@ -93,12 +97,12 @@ export function StreamingPartySetup({ capabilities, resume, onCreateParty, creat
   ));
   const clearChoice = () => { setSelectedOffer(""); setNotice(""); };
   const clearEpisode = () => {
-    setAvailability(null); setEpisodeRequest(null); setEpisodeLookup(null); clearChoice();
+    setEpisodeRequest(null); setEpisodeLookup(null); clearChoice();
   };
   const openSite = async (action: () => Promise<void>) => {
     setOpening(true); setNotice("");
     try { await action(); }
-    catch { setNotice("Could not open the provider site."); }
+    catch { setNotice("Link failed. Try the official home page."); }
     finally { setOpening(false); }
   };
   const searchEpisode = () => {
@@ -111,7 +115,9 @@ export function StreamingPartySetup({ capabilities, resume, onCreateParty, creat
     clearEpisode();
     setEpisodeRequest({ season, episode: selected });
   };
-  const selectedTitle = episode ? `${episode.title} (S${String(episode.season)} E${String(episode.episode)})` : title?.title;
+  const selectedTitle = episode ? `${title?.title ?? ""} · ${episode.title} (S${String(episode.season)} E${String(episode.episode)})` : title?.title;
+  const startManual = <CinemaButton size="settings" disabled={creating || opening}
+    onClick={() => { void onCreateParty({ source: "manualWebsite" }); }}>Start manual website room</CinemaButton>;
 
   return (
     <section className="provider-chooser streaming-setup" aria-label="Streaming party setup">
@@ -166,7 +172,7 @@ export function StreamingPartySetup({ capabilities, resume, onCreateParty, creat
           <select id="stream-region" className="mp-form-field" value={region} disabled={creating || opening}
             onChange={(event) => {
               setRegion(event.target.value); rememberWatchRegion(event.target.value);
-              setAvailability(null); clearChoice();
+              clearChoice();
             }}>
             <option value="">Choose a region</option>
             {regions.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
@@ -175,7 +181,7 @@ export function StreamingPartySetup({ capabilities, resume, onCreateParty, creat
             ? !source ? "Confirm or change the episode before checking offers."
               : availability
                 ? notice[availability.status] || (offers.length
-                  ? `${title.kind === "tv" && !episode ? "Series offers may vary by episode. " : ""}Confirm the exact title and your access on its service.`
+                  ? `${title.kind === "tv" && !episode ? "Series offers may vary by episode. " : ""}Confirm title and access on the service.`
                   : "No listed offers for this region.")
                 : "Checking availability…"
             : "Choose your region."}</p>
@@ -189,7 +195,7 @@ export function StreamingPartySetup({ capabilities, resume, onCreateParty, creat
                 {supported ? <button type="button" className="streaming-choice" aria-pressed={selectedOffer === offerKey(entry)}
                   disabled={creating || opening} onClick={() => {
                     setNotice(""); setSelectedOffer(offerKey(entry));
-                  }}>{entry.name}<small>{offerLabels[entry.kind]}{supported.connectionState === "CONNECTED" ? " · Connected" : ""} · {supported.playbackMethod === "EXTERNAL_ONLY" || !["free", "ads"].includes(entry.kind) ? "Browser only" : "Public embed must be checked separately"}</small></button>
+                  }}>{entry.name}<small>{offerLabels[entry.kind]} · {supported.playbackMethod === "EXTERNAL_ONLY" || !["free", "ads"].includes(entry.kind) ? "Browser only" : "Public embed must be checked separately"}</small></button>
                   : <span className="streaming-choice">{entry.name}<small>{offerLabels[entry.kind]} · No Movie Party integration</small></span>}
               </li>;
             })}
@@ -198,7 +204,7 @@ export function StreamingPartySetup({ capabilities, resume, onCreateParty, creat
       )}
       {((currentLookup && !("data" in currentLookup)) || (episodeLookup && !("data" in episodeLookup))) &&
         <CinemaButton size="settings" variant="neutral" onClick={() => {
-          setResults(null); setAvailability(null); clearChoice(); setRetry((n) => n + 1);
+          setResults(null); setAvailable(null); clearChoice(); setRetry((n) => n + 1);
         }}>Retry lookup</CinemaButton>}
       {resume && (
         <section aria-label="Saved streaming title" className="provider-chooser-find">
@@ -213,8 +219,7 @@ export function StreamingPartySetup({ capabilities, resume, onCreateParty, creat
             <>
               <CinemaButton size="settings" variant="neutral" disabled={creating || opening}
                 onClick={() => { void openSite(() => openSavedProviderSite(resume.sessionId)); }}>Open saved title on its service</CinemaButton>
-              <CinemaButton size="settings" disabled={creating || opening}
-                onClick={() => { void onCreateParty({ source: "manualWebsite" }); }}>Start manual website room</CinemaButton>
+              {startManual}
             </>
           )}
         </section>
@@ -222,11 +227,12 @@ export function StreamingPartySetup({ capabilities, resume, onCreateParty, creat
       {service && externalOffer && (
         <section aria-label="External streaming" className="provider-chooser-find">
           <h3>{service.displayName}{offer ? ` · ${offerLabels[offer.kind]}` : ""}</h3>
-          <p className="pc-help">The catalogue is not a playback link. Find {selectedTitle ?? "the exact title"} on the provider’s site and watch in your browser, not in Cinema. Each viewer uses their own access and controls.</p>
+          <p className="pc-help">Find {selectedTitle ?? "the exact title"} and watch in your browser, not in Cinema. Each viewer checks access, episode and edition.</p>
           <CinemaButton size="settings" variant="neutral" disabled={creating || opening}
             onClick={() => { void openSite(() => openOfficialProviderSite(service.id)); }}>Open service home page</CinemaButton>
-          <CinemaButton size="settings" disabled={creating || opening}
-            onClick={() => { void onCreateParty({ source: "manualWebsite" }); }}>Start manual website room</CinemaButton>
+          <VideoLinkForm key={offer?.id} busy={creating || opening} label="Official title link" button="Open title in browser"
+            onLink={(url) => { void openSite(() => openOfficialProviderSite(service.id, url)); }} />
+          {startManual}
         </section>
       )}
       {!resume && (

@@ -90,16 +90,6 @@ export const FALLBACK_FEATURES: TmdbFeature[] = [
   },
 ];
 
-/** The accent/gradient palette recycled for TMDB items without art. */
-const ACCENTS: Array<{ from: string; to: string; accent: string }> = [
-  { from: "#1E1B4B", to: "#4C1D95", accent: "#A78BFA" },
-  { from: "#082F49", to: "#0E7490", accent: "#67E8F9" },
-  { from: "#7C2D12", to: "#B45309", accent: "#FDBA74" },
-  { from: "#064E3B", to: "#0F766E", accent: "#6EE7B7" },
-  { from: "#78350F", to: "#A16207", accent: "#FCD34D" },
-  { from: "#831843", to: "#BE185D", accent: "#F9A8D4" },
-];
-
 /** The user's own TMDB credential — localStorage only, never the repo. */
 export const TMDB_TOKEN_STORAGE_KEY = "mp_tmdb_token";
 
@@ -159,20 +149,7 @@ export type TmdbStorage = {
 /** Resolves the browser localStorage, or null outside a DOM. */
 export function browserStorage(): TmdbStorage | null {
   try {
-    const storage = typeof window === "undefined" ? null : window.localStorage;
-    return storage != null
-      ? {
-          getItem: (key) => {
-            return storage.getItem(key);
-          },
-          setItem: (key, value) => {
-            storage.setItem(key, value);
-          },
-          removeItem: (key) => {
-            storage.removeItem(key);
-          },
-        }
-      : null;
+    return typeof window === "undefined" ? null : window.localStorage;
   } catch {
     // Accessing localStorage can itself throw (privacy mode).
     return null;
@@ -215,7 +192,7 @@ export function setTmdbToken(storage: TmdbStorage | null, token: string): void {
 }
 
 function paletteFor(index: number): { from: string; to: string; accent: string } {
-  return ACCENTS[index % ACCENTS.length] ?? {
+  return FALLBACK_FEATURES[index % FALLBACK_FEATURES.length] ?? {
     from: "#1E1B4B",
     to: "#0C0A20",
     accent: "#8B5CF6",

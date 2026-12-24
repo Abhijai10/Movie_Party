@@ -6,7 +6,7 @@ import { DEFAULT_BROWSER, listBrowserAvailability,
   readBrowserPreferences, saveBrowserPreferences, type BrowserAvailability,
   type BrowserPreferences } from "../backend/browserPreferences";
 import { m } from "framer-motion";
-import { ArrowLeft, Download, Play } from "lucide-react";
+import { ArrowLeft, Download } from "lucide-react";
 import { CinemaButton } from "../components/mp/CinemaButton";
 import { CompanionSettings } from "./CompanionSettings";
 import { MobileCompanionSettings } from "./MobileCompanionSettings";
@@ -26,7 +26,7 @@ import {
   getAppMetadataInfo,
   getProviderCapabilities,
   getTailscaleReadiness,
-  openOfficialProviderSite,
+  openOfficialProviderSite, resetProviderSession,
   setCallDucking,
   setDisplayName,
   type AppSnapshot,
@@ -226,11 +226,16 @@ export function SettingsView({ snapshot, onBack, onSnapshot, showPhone }: Settin
   const [capabilities, setCapabilities] = useState<ProviderCapability[]>([]);
   const [providerNotice, setProviderNotice] = useState("");
   const [providerBusy, setProviderBusy] = useState(false);
-  const openService = async (id: string) => {
-    setProviderBusy(true);
-    setProviderNotice("");
-    try { await openOfficialProviderSite(id); }
-    catch { setProviderNotice("Could not open the provider in your browser."); }
+  const [clearService, setClearService] = useState("");
+  const openService = async (id: string, clear = false) => {
+    setProviderBusy(true); setProviderNotice("");
+    try {
+      if (clear) {
+        const next = await resetProviderSession(id, true);
+        onSnapshot?.(next);
+        setClearService(""); setProviderNotice("App browser data cleared.");
+      } else await openOfficialProviderSite(id);
+    } catch { setProviderNotice(clear ? "Leave the party and close its app browser, then retry." : "Could not open the provider in your browser."); }
     finally { setProviderBusy(false); }
   };
   const [tailscale, setTailscale] = useState<TailscaleReadiness | null>(null);
@@ -676,17 +681,24 @@ export function SettingsView({ snapshot, onBack, onSnapshot, showPhone }: Settin
 
           {section === "providers" && (
             <section aria-label="Connected Services" data-testid="settings-providers" className="space-y-4">
-              <p className="mp-text-secondary text-sm">No accounts are linked. Sign in or manage subscriptions on the provider’s own site.</p>
+              <p className="mp-text-secondary text-sm">No accounts are linked. Sign in or out on each service. Browser pairing does not link a subscription.</p>
+              {!capabilities.length && <p role="status">Service availability not confirmed.</p>}
               {capabilities.map(({ id, displayName, playbackMethod }) => (
                 <article key={id} className="settings-provider-card rounded-xl border mp-border-rule mp-bg-wash" data-testid={'provider-card-' + id}>
-                  <h3 className="flex items-center gap-2 text-base mp-text-fg"><Play size={16} aria-hidden="true" />{displayName}</h3>
+                  <h3 className="text-base mp-text-fg">{displayName}</h3>
                   <p className="mp-text-secondary text-sm">
                     {playbackMethod === "YOUTUBE_EMBED"
-                      ? "Official public embed. No sign-in. Desktop playback not release-verified."
-                      : "External browser only. Account linking and playback sync unavailable."}
+                      ? "Public in-app player · no account; live verification pending."
+                      : "External browser only · service manages access; no playback sync."}
                   </p>
-                  <CinemaButton size="settings" variant="neutral" disabled={providerBusy}
+                  <CinemaButton size="settings" variant="neutral" disabled={providerBusy || snapshot.privacyMode}
                     onClick={() => { void openService(id); }}>Open official site</CinemaButton>
+                  <CinemaButton size="settings" variant="ghost" disabled={providerBusy || snapshot.room.active || snapshot.privacyMode}
+                    onClick={() => { if (clearService === id) void openService(id, true); else setClearService(id); }}
+                    >{clearService === id ? "Confirm clear" : "Clear app browser data"}</CinemaButton>
+                  {clearService === id && <p>Only Movie Party’s separate browser profile will be cleared.
+                    <CinemaButton size="settings" variant="ghost" disabled={providerBusy} onClick={() => { setClearService(""); }}>Cancel</CinemaButton>
+                  </p>}
                 </article>
               ))}
               {providerNotice && <p role="alert">{providerNotice}</p>}

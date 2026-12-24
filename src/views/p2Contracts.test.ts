@@ -104,7 +104,10 @@ describe("F10 — provider settings do not promise sign-in or logout", () => {
     expect(settings).toContain("No accounts are linked.");
     expect(settings).toContain("Open official site");
     expect(settings).toContain("await openOfficialProviderSite(id)");
-    expect(settings).not.toMatch(/checkProviderStatus|resetProviderSession|I signed in on this browser/);
+    expect(settings).not.toMatch(/checkProviderStatus|I signed in on this browser/);
+    expect(settings).toContain("Only Movie Party’s separate browser profile will be cleared.");
+    expect(settings).toContain("resetProviderSession(id, true)");
+    expect(settings).toContain("Confirm clear");
   });
 });
 

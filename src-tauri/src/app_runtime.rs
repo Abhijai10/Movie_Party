@@ -2513,7 +2513,7 @@ impl AppRuntime {
         if state.provider.provider_id.as_deref() == Some(provider_id) {
             state.provider.readiness = crate::providers::sync::ProviderReadiness::NotStarted;
             state.provider.url = None;
-            state.provider.state = "Session reset; open the provider to sign in again".into();
+            state.provider.state = "Local app browser profile cleared; the provider owns any sign-in".into();
             state.local_participant.media_ready = false;
             state.error = None;
         }
@@ -4948,7 +4948,7 @@ impl AppRuntime {
         self.record_guest_side_handshake(&invite.host_device_id);
 
         if let Some(descriptor) = &auth_accept.provider_room {
-            descriptor.validate(&credentials.room_id)?;
+            descriptor.validate_playback_route(&credentials.room_id)?;
         }
         let provider_descriptor = auth_accept.provider_room.clone();
         if auth_accept
@@ -5936,6 +5936,7 @@ impl AppRuntime {
             }
         };
         if let Some(descriptor) = auth_accept.provider_room.clone() {
+            descriptor.validate_playback_route(&invite.room_id).map_err(ReconnectFailure::Terminal)?;
             self.receive_provider_descriptor_from(descriptor, Some(&origin))
                 .map_err(ReconnectFailure::Terminal)?;
         } else if self.lock().guest_provider.selection().is_some() {

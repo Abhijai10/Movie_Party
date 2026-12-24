@@ -93,6 +93,7 @@ pub fn run() {
             }
             let provider_app = app.handle().clone();
             runtime.set_room_browser_launcher(std::sync::Arc::new(move |provider, url| {
+                crate::providers::sync::require_authorized_provider_session(provider)?;
                 let operations = provider_app.state::<ChromeOperations>();
                 let _operation = operations.0.lock().unwrap_or_else(|e| e.into_inner());
                 use crate::providers::chrome::{
@@ -667,9 +668,10 @@ fn open_official_provider_site(
     provider_id: String,
     video_url: Option<String>,
     window: tauri::WebviewWindow,
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
 ) -> Result<(), String> {
-    if window.label() != "main" {
-        return Err("Only the main window can open a provider website.".into());
+    if window.label() != "main" || runtime.snapshot().privacy_mode {
+        return Err("The provider website cannot be opened here.".into());
     }
     let url =
         crate::providers::sync::official_provider_destination(&provider_id, video_url.as_deref())?;
@@ -1178,7 +1180,11 @@ fn reset_provider_session(
     provider_id: String,
     confirmed: bool,
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    window: tauri::WebviewWindow,
 ) -> Result<app_runtime::AppSnapshot, String> {
+    if window.label() != "main" || runtime.snapshot().privacy_mode {
+        return Err("The app's provider profile cannot be cleared here.".into());
+    }
     let _operation = operations.0.lock().unwrap_or_else(|e| e.into_inner());
     if !confirmed {
         return Err(crate::providers::chrome::ManagedChromeError::ConfirmationRequired.to_string());

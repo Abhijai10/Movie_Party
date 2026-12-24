@@ -108,7 +108,8 @@ pub struct ProviderAction {
 /// honestly claim. Everything here is either an automated test that exists in
 /// this repository or a run recorded in a batch report; nothing is inferred
 /// from a selector having been written.
-pub fn provider_actions(provider: ProviderId) -> Vec<ProviderAction> {
+#[cfg(test)]
+fn provider_actions(provider: ProviderId) -> Vec<ProviderAction> {
     use ActionEvidence::{AutomatedOnly, LiveVerified, Unverified};
     let live = provider == ProviderId::YouTube;
     let youtube_gate = [
@@ -361,6 +362,23 @@ pub fn provider_id_from_str(provider_id: &str) -> Option<ProviderId> {
     }
 }
 
+// The old CDP experiment is a historical record, not evidence about the
+// currently offered official IFrame adapter.
+fn current_embed_actions() -> Vec<ProviderAction> {
+    use ActionEvidence::{AutomatedOnly, Unverified};
+    [
+        ("exact_public_video", AutomatedOnly, "Current IFrame lease, exact ID and playable observation."),
+        ("guest_identity_and_ready", AutomatedOnly, "Independent typed player observations and authenticated local room."),
+        ("play_pause_seek", AutomatedOnly, "Current observation and scoped command-receipt fixtures."),
+        ("gesture_and_recovery", AutomatedOnly, "Blocked, lost and retried player fixtures; room retained."),
+        ("live_provider_and_device_acceptance", Unverified, "Installed IFrame playback and two physical devices not checked."),
+        ("account_linking", Unverified, "No provider login or stored subscription entitlement is offered."),
+    ]
+    .into_iter()
+    .map(|(operation, evidence, note)| ProviderAction { operation, evidence, note })
+    .collect()
+}
+
 pub fn provider_capabilities() -> Vec<ProviderCapability> {
     [
         (
@@ -369,13 +387,13 @@ pub fn provider_capabilities() -> Vec<ProviderCapability> {
             "YouTube",
             "DIRECT_URL",
         ),
-        (ProviderId::Netflix, "netflix", "Netflix", "PROVIDER_SEARCH"),
-        (ProviderId::Prime, "prime", "Prime Video", "PROVIDER_SEARCH"),
+        (ProviderId::Netflix, "netflix", "Netflix", "EXTERNAL_TITLE_OR_HOME"),
+        (ProviderId::Prime, "prime", "Prime Video", "EXTERNAL_TITLE_OR_HOME"),
         (
             ProviderId::JioHotstar,
             "jiohotstar",
             "JioHotstar",
-            "PROVIDER_SEARCH",
+            "EXTERNAL_TITLE_OR_HOME",
         ),
     ]
     .into_iter()
@@ -386,14 +404,14 @@ pub fn provider_capabilities() -> Vec<ProviderCapability> {
         title_resolution: title_resolution.to_string(),
         // Browser pairing or ordinary public YouTube does not link any
         // streaming account. Do not promote either to a known connection.
-        connection_state: "UNKNOWN",
+        connection_state: "UNLINKED",
         playback_method: if provider == ProviderId::YouTube { "YOUTUBE_EMBED" } else { "EXTERNAL_ONLY" },
         sync_available: provider == ProviderId::YouTube,
         shared_available: false,
         shared_reason: "Provider Shared is experimental and unavailable until capture is verified on this device."
             .to_string(),
         verification: "NOT_LIVE_VERIFIED".into(),
-        actions: if provider == ProviderId::YouTube { provider_actions(provider) } else { Vec::new() },
+        actions: if provider == ProviderId::YouTube { current_embed_actions() } else { Vec::new() },
     })
     .collect()
 }
@@ -597,10 +615,12 @@ pub fn official_provider_destination(id: &str, video_url: Option<&str>) -> Resul
     let home = official_provider_site(id)?;
     match video_url {
         None => Ok(home.into()),
-        Some(video_url) if id == "youtube" => {
-            Ok(super::content::parse_content(id, video_url)?.allowed_url)
-        }
-        Some(_) => Err("MP-PROVIDER-002 Find the title on the provider’s official site.".into()),
+        // Opening a locally supplied, provider-owned title URL is an explicit
+        // external handoff only. Reuse the strict canonical content parser;
+        // strip tracking/access parameters and never synthesize a provider
+        // ID from a catalogue record, treat a URL as entitlement, or launch
+        // a controlled browser. The official site may still reject playback.
+        Some(video_url) => Ok(super::content::parse_content(id, video_url)?.allowed_url),
     }
 }
 
@@ -1092,6 +1112,29 @@ mod tests {
     }
 
     #[test]
+    fn m38_explicit_official_title_links_are_local_manual_destinations() {
+        for (provider, link, expected) in [
+            ("netflix", "https://www.netflix.com/watch/12345678?ep=12345679&token=private", "https://www.netflix.com/watch/12345678?ep=12345679"),
+            ("prime", "https://www.primevideo.com/detail/B012345678?eid=episode2&auth=private#private", "https://www.primevideo.com/detail/B012345678?eid=episode2"),
+            ("jiohotstar", "https://www.hotstar.com/in/shows/fixture/1234567890?key=private", "https://www.hotstar.com/in/shows/fixture/1234567890"),
+        ] {
+            assert_eq!(official_provider_destination(provider, Some(link)).unwrap(), expected);
+            assert!(require_authorized_provider_session(provider).is_err());
+        }
+        for link in [
+            "https://netflix.com.evil.example/watch/12345678",
+            "https://www.netflix.com@evil.example/watch/12345678",
+            "https://user:pass@www.netflix.com/watch/12345678",
+            "https://www.netflix.com:444/watch/12345678",
+            "http://www.netflix.com/watch/12345678",
+            "https://www.netflix.com/browse",
+            "https://www.netflix.com/watch/12345678?ep=a&ep=b",
+        ] {
+            assert!(official_provider_destination("netflix", Some(link)).is_err());
+        }
+    }
+
+    #[test]
     fn p3_capabilities_only_expose_official_embed_as_sync_candidate() {
         let capabilities = provider_capabilities();
 
@@ -1109,9 +1152,10 @@ mod tests {
             );
             assert_eq!(capability.actions.is_empty(), !youtube);
         }
-        assert!(capabilities
-            .iter()
-            .all(|capability| !capability.shared_available));
+        assert!(capabilities.iter().all(|capability|
+            capability.connection_state == "UNLINKED" && !capability.shared_available &&
+            capability.actions.iter().all(|record| record.evidence != ActionEvidence::LiveVerified)
+        ));
         assert_eq!(
             capabilities
                 .iter()
@@ -1137,7 +1181,7 @@ mod tests {
         assert!(capabilities
             .iter()
             .filter(|capability| capability.id != "youtube")
-            .all(|capability| capability.title_resolution == "PROVIDER_SEARCH"));
+            .all(|capability| capability.title_resolution == "EXTERNAL_TITLE_OR_HOME"));
     }
 
     #[test]

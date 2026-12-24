@@ -59,6 +59,26 @@ describe("Movie Party discovery metadata", () => {
     expect(await searchDiscovery("fixture offline catalogue", { storage, fetchImpl })).toEqual({status: "offline"});
     expect(await searchDiscovery("fixture malformed catalogue", { storage, fetchImpl })).toEqual({status: "unavailable"});
   });
+  it("labels saved public catalogue data stale when the explicit credential is gone", async () => {
+    vi.stubEnv("VITE_TMDB_TOKEN", "");
+    try {
+      const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(response({ results: [] }));
+      expect((await searchDiscovery("fixture cached without credential", { storage, fetchImpl, now: () => 10 })).status).toBe("ok");
+      expect((await searchDiscovery("fixture cached without credential", { storage: null, fetchImpl, now: () => 11 })).status).toBe("stale");
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+    } finally { vi.unstubAllEnvs(); }
+  });
+  it("remembers only valid regions and clears a persisted selection when requested", async () => {
+    const { rememberWatchRegion, readWatchRegion } = await import("./tmdbDiscovery");
+    let value: string | null = null;
+    const mocked = { getItem: () => value, setItem: (_key: string, next: string) => { value = next; }, removeItem: () => { value = null; } };
+    rememberWatchRegion("IN", mocked);
+    expect(readWatchRegion(mocked)).toBe("IN");
+    rememberWatchRegion("invalid", mocked);
+    expect(readWatchRegion(mocked)).toBe("IN");
+    rememberWatchRegion("", mocked);
+    expect(readWatchRegion(mocked)).toBe("");
+  });
   it("does no work without creds or after cancellation, and aborts a superseded lookup", async () => {
     vi.stubEnv("VITE_TMDB_TOKEN", "");
     const fetchImpl = vi.fn<typeof fetch>();
@@ -115,16 +135,14 @@ describe("M32B precise catalogue resolution", () => {
       { kind: "episode", id: 44, seriesId: 991, season: 3, episode: 1, title: "Exact" })?.listing).toBeNull();
   });
 
-  it("only promotes a known service connection and retains each distinct offer category", async () => {
-    const { rankConnectedOffers, offerKey, episodeNumber } = await import("./tmdbDiscovery");
+  it("retains distinct offer categories without promoting remembered accounts", async () => {
+    const { offerKey, episodeNumber } = await import("./tmdbDiscovery");
     const offers = [
       { id: 8, name: "Netflix", kind: "flatrate", adapter: "netflix" },
       { id: 119, name: "Prime", kind: "rent", adapter: "prime" },
       { id: 119, name: "Prime", kind: "buy", adapter: "prime" },
     ] satisfies import("./tmdbDiscovery").Offer[];
-    expect(rankConnectedOffers(offers, [{ id: "prime", connectionState: "UNKNOWN" }])).toEqual(offers);
-    expect(rankConnectedOffers(offers, [{ id: "prime", connectionState: "CONNECTED" }]).map(offerKey))
-      .toEqual(["rent:119", "buy:119", "flatrate:8"]);
+    expect(offers.map(offerKey)).toEqual(["flatrate:8", "rent:119", "buy:119"]);
     expect(episodeNumber("0", true)).toBe(0);
     expect(episodeNumber("0")).toBeNull();
     expect(episodeNumber("3.5")).toBeNull();

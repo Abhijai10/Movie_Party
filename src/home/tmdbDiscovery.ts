@@ -16,14 +16,6 @@ export type Offer = { id: number; name: string; kind: OfferKind; adapter: Adapte
 export type Availability = { region: string; offers: Offer[]; listing: string | null; scope: "movie" | "series" | "season" | null };
 export const offerKey = (offer: Offer) => `${offer.kind}:${String(offer.id)}`;
 
-export function rankConnectedOffers(
-  offers: Offer[], services: readonly { id: string; connectionState?: string }[],
-): Offer[] {
-  const connected = new Set(services.filter((entry) => entry.connectionState === "CONNECTED").map((entry) => entry.id));
-  const priority = (offer: Offer) => offer.adapter !== null && connected.has(offer.adapter) ? 1 : 0;
-  // Keep the catalogue's ordering within each evidence group.
-  return [...offers].sort((first, second) => priority(second) - priority(first));
-}
 export type Lookup<T> =
   | { status: "ok" | "stale"; data: T }
   | { status: "missing-key" | "offline" | "limited" | "unauthorized" | "unavailable" | "cancelled" };
@@ -43,8 +35,10 @@ export function readWatchRegion(storage = browserStorage()): string {
   } catch { return ""; }
 }
 export function rememberWatchRegion(region: string, storage = browserStorage()): void {
-  if (!regionSet.has(region)) return;
-  try { storage?.setItem(REGION_KEY, region); } catch { /* usable for this session */ }
+  try {
+    if (region === "") storage?.removeItem(REGION_KEY);
+    else if (regionSet.has(region)) storage?.setItem(REGION_KEY, region);
+  } catch { /* usable for this session */ }
 }
 
 function record(raw: unknown): Record<string, unknown> {
@@ -159,7 +153,7 @@ async function lookup<T extends CacheValue["data"]>(
   if (options.signal?.aborted) return { status: "cancelled" };
   const at = options.now?.() ?? Date.now();
   const current = cache.get(key);
-  if (current && at >= current.at && at - current.at < FRESH_MS)
+  if (token && current && at >= current.at && at - current.at < FRESH_MS)
     return { status: "ok", data: current.data as T };
   const fail = (status: "missing-key" | "offline" | "limited" | "unauthorized" | "unavailable"): Lookup<T> =>
     current && at >= current.at && at - current.at < STALE_MS ? { status: "stale", data: current.data as T } : { status };

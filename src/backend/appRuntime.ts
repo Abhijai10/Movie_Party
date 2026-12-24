@@ -63,7 +63,7 @@ export type ProviderReadiness =
 
 export type ProviderSupportLevel = "SUPPORTED" | "PARTIAL" | "UNAVAILABLE";
 
-export type ProviderTitleResolution = "DIRECT_URL" | "PROVIDER_SEARCH";
+export type ProviderTitleResolution = "DIRECT_URL" | "PROVIDER_SEARCH" | "EXTERNAL_TITLE_OR_HOME";
 
 /** M6A: one media element as the generic page reported it (no URLs, facts only). */
 export type GenericMediaCandidate = {

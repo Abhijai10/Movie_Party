@@ -139,6 +139,22 @@ impl AppRuntime {
         descriptor: ProviderRoomDescriptor,
         origin: Option<&super::guest_media_tx::RoomSource>,
     ) -> Result<bool, String> {
+        self.receive_provider_descriptor_checked(descriptor, origin, true)
+    }
+
+    // Historic adapter fixture tests cover wire ordering and episode identity,
+    // but cannot authorize an unsupported provider in the real route.
+    #[cfg(test)]
+    fn receive_legacy_fixture_descriptor(&self, descriptor: ProviderRoomDescriptor) -> Result<bool, String> {
+        self.receive_provider_descriptor_checked(descriptor, None, false)
+    }
+
+    fn receive_provider_descriptor_checked(
+        &self,
+        descriptor: ProviderRoomDescriptor,
+        origin: Option<&super::guest_media_tx::RoomSource>,
+        enforce_product_route: bool,
+    ) -> Result<bool, String> {
         let mut state = self.lock();
         if origin.is_some_and(|owner| !owner.owns(&state)) {
             return Ok(false);
@@ -156,10 +172,16 @@ impl AppRuntime {
             .room_id
             .clone();
         let manual_sync = descriptor.manual_sync;
+        let prior_external = enforce_product_route && state.guest_provider.selection().is_some_and(|s| {
+            crate::providers::sync::require_authorized_provider_session(&s.provider).is_err()
+        });
         let changed = match state.guest_provider.apply(descriptor, &room) {
             Err(error) if error == "PROVIDER_SELECTION_STALE" => return Ok(false),
             result => result?,
         };
+        let unsupported = enforce_product_route.then(|| state.guest_provider.selection()
+            .and_then(|s| crate::providers::sync::require_authorized_provider_session(&s.provider).err()))
+            .flatten();
         state.provider.manual_sync = manual_sync;
         let mut retired_player = None;
         let mut retired_browser = None;
@@ -172,10 +194,11 @@ impl AppRuntime {
                 // A change retires consent for the previous title. In-app
                 // YouTube rooms always get the official player for the new
                 // title; no amount of polling opens the old fallback again.
-                if state.provider.provider_id.as_deref() == Some("youtube") || state.youtube.enabled
+                if unsupported.is_some() || prior_external
+                    || state.provider.provider_id.as_deref() == Some("youtube") || state.youtube.enabled
                 {
-                    let embed = selection.provider == "youtube"
-                        && (state.youtube.chosen || state.youtube.enabled);
+                    let embed = unsupported.is_none() && selection.provider == "youtube"
+                        && (prior_external || state.youtube.chosen || state.youtube.enabled);
                     retired_browser = Self::reset_youtube_source(&mut state, embed);
                 }
                 state.provider.mode = "PROVIDER_SYNC".into();
@@ -221,6 +244,16 @@ impl AppRuntime {
                 state.transfer = None;
                 state.guest_source_recovery_required = false;
                 state.error = None;
+                if let Some(error) = &unsupported {
+                    // Retire the old lease and readiness, but keep the room's
+                    // chat/call and current descriptor revision. A later valid
+                    // public video can recover without another invitation.
+                    state.guest_provider.observe(ContentLoadingState::Error, None).ok();
+                    state.provider.readiness = crate::providers::sync::ProviderReadiness::Unavailable;
+                    state.provider.state = "External browser only; ask the host to choose a supported source.".into();
+                    state.error = Some(error.clone());
+                    state.sync.strict_sync_paused = true;
+                }
             }
         }
         drop(state);
@@ -231,6 +264,9 @@ impl AppRuntime {
             tauri::async_runtime::spawn_blocking(move || {
                 player.lock().unwrap_or_else(|e| e.into_inner()).close();
             });
+        }
+        if let Some(error) = unsupported {
+            return Err(error);
         }
         Ok(changed)
     }
@@ -615,7 +651,7 @@ impl AppRuntime {
         state.provider_open_started = None;
         state.provider.readiness = crate::providers::sync::ProviderReadiness::Unavailable;
         state.provider.state =
-            "ERROR · Open the host's selected content in managed Chrome, then retry".into();
+            "ERROR · Selected video unavailable. Recheck the player or ask the host for a supported source.".into();
         state.error = Some(error);
         state.local_participant.media_ready = false;
         state.sync.strict_sync_paused = true;
@@ -1313,7 +1349,7 @@ mod tests {
             .publish(&credentials.room_id, &chosen, proof.clone())
             .unwrap();
         runtime
-            .receive_provider_descriptor(authority.descriptor)
+            .receive_legacy_fixture_descriptor(authority.descriptor)
             .unwrap();
         let mut current = tab("abcdefghijk");
         current.identity = Some(episode("80181172"));
@@ -1565,6 +1601,72 @@ mod tests {
         AppRuntime::apply_peer_event(&runtime.inner, &envelope, wrapped);
         assert!(runtime.lock().pending_operation_id.is_none());
     }
+    #[test]
+    fn m38_late_protected_selection_retires_prior_player_and_allows_supported_recovery() {
+        let runtime = guest();
+        let current = runtime.lock().guest_provider.descriptor.clone().unwrap();
+        {
+            let mut state = runtime.lock();
+            state.youtube.enabled = true;
+            state.youtube.chosen = true;
+            state.youtube.lease = Some("old-player".into());
+        }
+        runtime.apply_guest_provider_observation(vec![tab("abcdefghijk")]);
+        runtime.apply_guest_provider_observation(vec![tab("abcdefghijk")]);
+        assert_eq!(runtime.lock().guest_provider.state, ContentLoadingState::PlaybackReady);
+        let mut authority = ProviderRoomAuthority { descriptor: current, ..Default::default() };
+        let room = runtime.lock().credentials.as_ref().unwrap().room_id.clone();
+        authority.publish(&room, &parse_content("netflix", "https://www.netflix.com/watch/12345678").unwrap(), ContentEvidence {
+            title: "Legacy fixture".into(), duration_ms: 10_000, player_content_id: Some("12345678".into()),
+        }).unwrap();
+        let blocked = authority.descriptor.clone();
+        assert!(runtime.receive_provider_descriptor(blocked.clone()).is_err());
+        {
+            let state = runtime.lock();
+            assert!(state.youtube.lease.is_none());
+            assert!(!state.youtube.enabled);
+            assert!(state.provider_open_consent.is_none());
+            assert_eq!(state.guest_provider.state, ContentLoadingState::Error);
+            assert!(!state.local_participant.media_ready);
+            assert_eq!(state.credentials.as_ref().unwrap().room_id, room);
+        }
+        let valid = tab("dQw4w9WgXcQ");
+        authority.publish(&room, valid.identity.as_ref().unwrap(), valid.evidence.clone().unwrap()).unwrap();
+        assert!(runtime.receive_provider_descriptor(authority.descriptor).unwrap());
+        assert!(runtime.lock().youtube.enabled);
+        assert!(!runtime.receive_provider_descriptor(blocked).unwrap(), "late old protected revision cannot invalidate newer source");
+        runtime.apply_guest_provider_observation(vec![valid.clone()]);
+        runtime.apply_guest_provider_observation(vec![valid]);
+        assert_eq!(runtime.lock().guest_provider.state, ContentLoadingState::PlaybackReady);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m38_legacy_protected_room_is_rejected_at_authenticated_join() {
+        std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", "1");
+        let host = AppRuntime::new();
+        let mut legacy = tab("abcdefghijk");
+        legacy.identity = Some(parse_content("netflix", "https://www.netflix.com/watch/12345678").unwrap());
+        legacy.evidence.as_mut().unwrap().player_content_id = Some("12345678".into());
+        {
+            let mut state = host.lock();
+            state.provider.mode = "PROVIDER_SYNC".into();
+            state.provider.provider_id = Some("netflix".into());
+            state.provider.url = legacy.identity.as_ref().map(|i| i.allowed_url.clone());
+            state.provider.readiness = crate::providers::sync::ProviderReadiness::PlaybackReady;
+            state.provider_chooser.selected = Some(legacy);
+        }
+        // A fixture simulates an older peer. No provider browser/account is opened.
+        let hosted = host.create_local_party(None, true).await.unwrap();
+        let guest = AppRuntime::new();
+        guest.set_room_browser_launcher(Arc::new(|_, _| panic!("legacy protected service must not launch")));
+        let error = guest.join_party(hosted.room.invite_code.unwrap()).await.unwrap_err();
+        assert!(error.contains("browser only"), "{error}");
+        assert!(guest.lock().client.is_none());
+        assert!(guest.lock().guest_provider.selection().is_none());
+        assert!(!guest.snapshot().participants[0].media_ready);
+        host.leave_party();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn actual_join_preserves_provider_sync_and_propagates_new_host_content() {
         std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", "1");
@@ -1691,7 +1793,7 @@ mod tests {
             )
             .unwrap();
         runtime
-            .receive_provider_descriptor(authority.descriptor)
+            .receive_legacy_fixture_descriptor(authority.descriptor)
             .unwrap();
         runtime
             .open_guest_provider_if_needed(&credentials.room_id)

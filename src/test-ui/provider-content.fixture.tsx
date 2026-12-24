@@ -4,6 +4,8 @@ import { MotionProvider } from "../components/mp/MotionProvider";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { useState } from "react";
 import { CreatePartyView } from "../views/CreatePartyView";
+import { SettingsView } from "../views/SettingsView";
+import { providerRoomSnapshot } from "./room-fixture-state";
 import { type ProviderCapability } from "../backend/appRuntime";
 import { TMDB_TOKEN_STORAGE_KEY } from "../home/tmdbFeed";
 import "../styles.css";
@@ -11,12 +13,13 @@ import "../styles.css";
 const capability: ProviderCapability = {
   id: "youtube",
   displayName: "YouTube",
-  supportLevel: "SUPPORTED",
+  supportLevel: "PARTIAL",
+  connectionState: "UNLINKED",
   titleResolution: "DIRECT_URL", playbackMethod: "YOUTUBE_EMBED",
   syncAvailable: true,
   sharedAvailable: false,
   sharedReason: "Off",
-  verification: "LIVE_VERIFIED_MACOS_PARTIAL",
+  verification: "NOT_LIVE_VERIFIED",
   actions: [
     {
       operation: "seek_command",
@@ -36,6 +39,13 @@ const capability: ProviderCapability = {
   ],
 };
 const query = new URLSearchParams(window.location.search);
+const services: ProviderCapability[] = [capability, ...([
+  ["prime", "Prime Video"], ["netflix", "Netflix"], ["jiohotstar", "JioHotstar"],
+] as const).map(([id, displayName]): ProviderCapability => ({
+  ...capability, id, displayName, playbackMethod: "EXTERNAL_ONLY",
+  supportLevel: "UNAVAILABLE", syncAvailable: false, connectionState: query.has("discovery") && id === "prime" ? "CONNECTED" : "UNLINKED",
+  titleResolution: "EXTERNAL_TITLE_OR_HOME", actions: [],
+}))];
 if (query.has("discovery")) {
   localStorage.setItem(TMDB_TOKEN_STORAGE_KEY, "movie-party-test-catalogue");
   const fixtureResponse = (body: object, status = 200) =>
@@ -51,6 +61,21 @@ if (query.has("discovery")) {
         { media_type: "movie", id: 700, title: "Fixture Cinema", release_date: "2018-01-22" },
         { media_type: "tv", id: 700, name: "Fixture Cinema", first_air_date: "2024-01-22" },
       ] }));
+    }
+    if (address.pathname.endsWith("/tv/700/season/2/episode/3")) {
+      return Promise.resolve(fixtureResponse({ id: 203, name: "The exact fixture episode", season_number: 2, episode_number: 3, show_id: 700 }));
+    }
+    if (address.pathname.endsWith("/tv/700/season/2/episode/6")) {
+      return new Promise((resolve) => { setTimeout(() => { resolve(fixtureResponse({ id: 206, name: "Delayed episode", season_number: 2, episode_number: 6, show_id: 700 })); }, 300); });
+    }
+    if (address.pathname.endsWith("/tv/700/season/2/episode/4")) {
+      return Promise.resolve(fixtureResponse({ id: 204, name: "Wrong server installment", season_number: 2, episode_number: 9, show_id: 700 }));
+    }
+    if (address.pathname.endsWith("/tv/700/season/2/watch/providers")) {
+      return new Promise((resolve) => { setTimeout(() => { resolve(fixtureResponse({results:{ GB:{flatrate:[{provider_id:8,provider_name:"Netflix"}]}, IN:{flatrate:[{provider_id:119,provider_name:"Amazon Prime Video"}]} }})); }, 180); });
+    }
+    if (address.pathname.endsWith("/movie/700/watch/providers")) {
+      return Promise.resolve(fixtureResponse({ results: { IN: { free: [{ provider_id:192, provider_name: "YouTube" }] } } }));
     }
     if (address.pathname.endsWith("/tv/700/watch/providers")) {
       return Promise.resolve(fixtureResponse({ results: {
@@ -72,7 +97,17 @@ let releaseCreation: (() => void) | null = null;
 mockIPC((command, payload) => {
   if (command === "open_official_provider_site" && payload && "providerId" in payload) {
     document.body.dataset.explicitProvider = String(payload.providerId);
+    document.body.dataset.explicitTitle = "videoUrl" in payload && typeof payload.videoUrl === "string" ? payload.videoUrl : "";
   }
+  if (command === "reset_provider_session" && payload && "providerId" in payload && "confirmed" in payload) {
+    document.body.dataset.profileCleanup = String(payload.providerId) + ":" + String(payload.confirmed);
+    return providerRoomSnapshot;
+  }
+  if (command === "get_provider_capabilities") return services;
+  if (command === "browser_preferences") return {preferred:"managed", overrides:{},connectionLabels:{},confirmedSetup:{}};
+  if (command === "browser_availability") return [];
+  if (command === "get_tailscale_readiness") return {state:"STOPPED",code:"MP-NET-TS-003",ip:null,deviceName:null,message:"Synthetic"};
+  if (command === "app_metadata") return {appName:"Movie Party",appVersion:"0.9.12",gitSha:"fixture",protocolMajor:1,protocolMinor:0};
   if (command === "get_provider_content" || command === "open_provider_browser") {
     document.body.dataset.legacyProviderCalled = "true";
   }
@@ -81,7 +116,10 @@ mockIPC((command, payload) => {
 function Fixture() {
   const [creating, setCreating] = useState(false);
   const [result, setResult] = useState("No party created");
-  const capabilities: ProviderCapability[] = [capability, { ...capability, id: "prime", displayName: "Prime Video", playbackMethod: "EXTERNAL_ONLY", syncAvailable: false, actions: [] }];
+  const capabilities = services;
+  if (query.has("m38-settings")) return <SettingsView snapshot={{
+    ...providerRoomSnapshot, privacyMode: query.has("private"), room: { ...providerRoomSnapshot.room, active: query.has("active") },
+  }} onBack={() => {}} />;
   return (
     <>
       <aside

@@ -166,6 +166,10 @@ See the [P3 platform matrix and acceptance gates](../P3_CONNECTED_SERVICES_REPOR
 This classification supersedes older assertions about the currently offered
 provider routes; earlier measurements remain historical.
 
+### M38 — Authorized provider and exact title decisions
+
+See the updated [official-source capability matrix, accepted scope and held requirements](../M38_CONNECTED_SERVICES.md). Local metadata/discovery, explicit external title/home handoff, managed profile cleanup and current public YouTube adapter evidence are separate from subscription login or catalog playback. Current account state is UNLINKED for every service. Legacy protected-service synchronization is not admitted even when an older peer or a paired extension supplies a schema-valid title. Typed/current YouTube observations and existing native direct-source routes remain available; confirmed source recovery retains the room. Finite clear native HLS is the separate guarded preview profile in [M37B_CLEAR_HLS_VOD.md](../M37B_CLEAR_HLS_VOD.md). No arbitrary remote Web Cinema, service-certified live playback, Windows, packaged or real two-device release acceptance.
+
 ## A2 — Performance and resilience
 
 | Environment | Latest evidence | Still unverified |
