@@ -97,6 +97,7 @@ async function matrix(chromePath, destination) {
       "--headless=new", "--remote-debugging-pipe",
       "--user-data-dir=" + profile.path, "--no-first-run", "--no-default-browser-check",
       "--disable-background-networking", "--disable-sync", "--use-mock-keychain",
+      ...(process.env.MP_F_LISTEN_ONLY==="1"?["--mute-audio","--autoplay-policy=no-user-gesture-required"]:[]),
       "--proxy-server=" + denyUrl, "--proxy-bypass-list=<-loopback>;" + base,
       "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", "--disable-quic",
       "about:blank",
@@ -175,6 +176,138 @@ async function matrix(chromePath, destination) {
     console.log("M31B network fence: owned fixture rendered; non-fixture loopback and external-shaped requests refused");
     // M41E: real shipped direct link component and command wrapper. Synthetic
     // IPC deliberately replies to the old check after its exact cancellation.
+    if(process.env.MP_F_MODE_ONLY==="1"){
+      for(const role of ["host","guest"]){
+        await navigate("privacy "+role,ownFixture("call-modes")+"&role="+role,"[data-testid=room-ghost-mode]");
+        await click("[data-testid=room-fullscreen]");
+        await wait(()=>js("document.querySelector('[data-testid=room-fixture-scene]').dataset.fullscreen==='true'"),"synthetic fullscreen route");
+        await click("[data-testid=cinema-chat-btn]");
+        await wait(()=>js("Boolean(document.querySelector('[data-testid=chat-input]'))"),"actual chat focus");
+        await js("document.querySelector('[data-testid=chat-input]').focus();document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'P',ctrlKey:true,shiftKey:true,isComposing:true,bubbles:true,cancelable:true}));true");
+        assert.equal(await js("document.querySelector('[data-testid=room-privacy-mode]').getAttribute('aria-pressed')"),"false");
+        for(let i=0;i<3;i++){
+          if(i===1)await js("(()=>{const d=document.createElement('dialog');d.id='owned-modal';d.innerHTML='<button>Owned modal</button>';document.body.append(d);d.showModal();return true;})()");
+          if(i===0||i===1){
+            await send("Input.dispatchKeyEvent",{type:"rawKeyDown",key:"P",code:"KeyP",windowsVirtualKeyCode:80,modifiers:10});
+            await send("Input.dispatchKeyEvent",{type:"keyUp",key:"P",code:"KeyP",windowsVirtualKeyCode:80,modifiers:10});
+          }else await click("[data-testid=room-privacy-mode]");
+          await wait(()=>js("document.querySelector('[data-testid=room-privacy-mode]').getAttribute('aria-pressed')==='true'"),"Privacy entry "+role+" "+i);
+          assert(!await js("Boolean(document.querySelector('[data-testid=cinema-mic-btn]'))"),"Privacy exposed social/mic controls");
+          if(i===1)await js("document.querySelector('#owned-modal').close();document.querySelector('#owned-modal').remove();true");
+          await click("[data-testid=room-privacy-mode]");
+          await wait(()=>js("document.querySelector('[data-testid=room-privacy-mode]').getAttribute('aria-pressed')==='false'&&document.body.textContent.includes('Privacy ended. Camera and microphone remain off.')"),"privacy exit and clear notice");
+          await wait(()=>js("document.querySelector('[data-testid=cinema-mic-btn]')?.getAttribute('aria-label')==='Unmute microphone'"),"receive-only UI after exit");
+        }
+        await click("[data-testid=room-ghost-mode]");
+        await wait(()=>js("document.querySelector('[data-testid=room-ghost-mode]').getAttribute('aria-pressed')==='true'&&document.activeElement===document.querySelector('[data-testid=room-ghost-mode]')"),"visible ghost recovery focused");
+        await click("[data-testid=room-ghost-mode]");
+      }
+      console.log("M41F rendered synthetic host/guest Privacy 3 entries/exits each via chat focus/IME, modal, visible buttons, fullscreen and receive-only exit; no physical capture.");
+      return;
+    }
+    if(process.env.MP_F_LISTEN_ONLY==="1"){
+      await navigate("instrumented call audio and chat","m41f-listening.html","#f-listening-proof");
+      await click("#start-synthetic-listening");
+      try {await wait(()=>js("document.querySelectorAll('audio').length===2&&Array.from(document.querySelectorAll('audio')).every(a=>a.srcObject?.getAudioTracks().length===1&&!a.muted)"),"two actual receive audio elements");}
+      catch(error){console.error("Synthetic local audio status",await js("JSON.stringify({audio:Array.from(document.querySelectorAll('audio')).map(a=>({muted:a.muted,paused:a.paused,tracks:a.srcObject?.getAudioTracks().length,error:a.error?.code})),note:document.querySelector('[role=status]')?.textContent,energy:window.fAudioEnergy?.()})"));throw error;}
+      await wait(()=>js("window.fAudioEnergy?.().every(x=>x.energy>0)"),"independent generated audio energy");
+      const source=await js("Array.from(document.querySelectorAll('audio')).map(a=>a.srcObject.getAudioTracks()[0].id)");
+      assert.equal(new Set(source).size,2,"one distinct source per peer");
+      await wait(()=>js("document.querySelectorAll('video.f-owned-preview').length===2&&Array.from(document.querySelectorAll('video.f-owned-preview')).every(v=>v.muted&&v.srcObject?.getVideoTracks().length===1&&v.currentTime>0)"),"actual muted generated preview frames");
+      await send("Emulation.setDeviceMetricsOverride",{width:900,height:600,deviceScaleFactor:1.5,mobile:false});
+      await wait(()=>js("Boolean(document.querySelector('.camera-card-resize'))"),"actual floating resize at 1.5 DPI");
+      await js("document.querySelector('.camera-card-resize').focus()");
+      const changesBefore=await js("window.fListening.tileChanges");
+      await keyboard("ArrowRight","ArrowRight",39);
+      await wait(()=>js("window.fListening.tileChanges>"+String(changesBefore)),"keyboard tile resize");
+      const fits=await js("(()=>{const r=document.querySelector('.camera-card').getBoundingClientRect();return r.left>=0&&r.top>=0&&r.right<=innerWidth+1&&r.bottom<=innerHeight+1;})()");
+      assert(fits,"call tile escapes CSS viewport at 1.5 DPI");
+      await js(`(()=>{const grip=document.querySelector('.camera-card-resize');grip.dispatchEvent(new PointerEvent('pointerdown',{pointerId:41,clientX:100,clientY:100,bubbles:true}));window.dispatchEvent(new PointerEvent('pointermove',{pointerId:41,clientX:112,clientY:110}));window.dispatchEvent(new PointerEvent('pointercancel',{pointerId:41}));return true;})()`);
+      const cancelledChanges=await js("window.fListening.tileChanges");
+      await js("window.dispatchEvent(new PointerEvent('pointermove',{pointerId:41,clientX:140,clientY:140}));true");
+      assert.equal(await js("window.fListening.tileChanges"),cancelledChanges,"cancelled resize still changes tile");
+      await js("document.querySelector('.camera-card-resize').dispatchEvent(new PointerEvent('pointerdown',{pointerId:42,clientX:100,clientY:100,bubbles:true}));window.fPreviewRefs=Array.from(document.querySelectorAll('video.f-owned-preview'));true");
+
+      await click("#hide-synthetic-previews");
+      await wait(()=>js("!document.querySelector('video.f-owned-preview')&&window.fPreviewRefs.every(v=>v.srcObject===null)&&document.querySelectorAll('audio').length===2"),"preview-only hide releases video element, not call audio");
+      const hiddenChanges=await js("window.fListening.tileChanges");
+      await js("window.dispatchEvent(new PointerEvent('pointermove',{pointerId:42,clientX:140,clientY:140}));true");
+      assert.equal(await js("window.fListening.tileChanges"),hiddenChanges,"unmounted tile retained resize callback");
+
+
+      await click("details summary");
+      await wait(()=>js("document.querySelector('[aria-label=\"Call output device\"] option[value=fixture-a]')!==null"),"fixture output inventory");
+      await js("document.querySelector('input[type=range]').focus()");
+      await keyboard("Home","Home",36);
+      await wait(()=>js("document.querySelectorAll('audio')[0].volume===0&&document.querySelectorAll('audio')[1].volume===1"),"one local peer muted by own volume");
+      const actualOutputSupported=await js("window.fListening.supported");
+      assert.equal(actualOutputSupported,true,"Managed Chromium must expose a real sink-selection API");
+      const setOutput=(id)=>js(`(()=>{const x=document.querySelector('[aria-label="Call output device"]');x.value=${JSON.stringify(id)};x.dispatchEvent(new Event('change',{bubbles:true}));return true;})()`);
+      await js("window.fListening.hold=true");
+      await setOutput("fixture-a");
+      await wait(()=>js("window.fListening.release.length===2&&Array.from(document.querySelectorAll('audio')).every(a=>a.muted)"),"two owned output changes pending, no unintended playback");
+      await setOutput("fixture-b");
+      await js("window.fListening.release.splice(0).forEach(r=>r())");
+      await wait(()=>js("document.body.textContent.includes('Call output unavailable')&&Array.from(document.querySelectorAll('audio')).every(a=>a.muted)"),"newer refused sink fail closed");
+      await setOutput("");
+      await wait(()=>js("Array.from(document.querySelectorAll('audio')).every(a=>!a.muted&&a.sinkId==='')"),"explicit default restored through actual sink API");
+      assert.equal(await js("document.querySelectorAll('audio')[0].volume"),0);
+      assert.deepEqual(await js("Array.from(document.querySelectorAll('audio')).map(a=>a.srcObject.getAudioTracks()[0].id)"),source);
+      console.log("M41F actual local instrumented two-source energy, one sink per peer, independent volume, stale output/refusal and explicit default; actual output API present, synthetic nondefault devices only, browser-muted.");
+      const draft=body=>js(`(()=>{const el=document.querySelector('[data-testid=chat-input]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,${JSON.stringify(body)});el.dispatchEvent(new Event('input',{bubbles:true}));return true;})()`);
+      await js("window.fListening.chatMode='lose'");
+      await draft("same test words");await click("[data-testid=chat-send-btn]");
+      await wait(()=>js("document.querySelector('#f-listening-proof').dataset.delivery==='failed'"),"uncertain lost receipt");
+      assert.equal(await js("document.querySelector('#f-listening-proof').dataset.history"),"0");
+      await js("window.fListening.chatMode='refuse'");
+      await js("Array.from(document.querySelectorAll('button')).find(b=>b.textContent==='Retry').click()");
+      await wait(()=>js("document.querySelector('#f-listening-proof').dataset.delivery==='failed'&&window.fListening.chatIds.length===2"),"refused retry cannot settle older unknown delivery");
+      await js("window.fListening.chatMode='accept'");
+      await js("Array.from(document.querySelectorAll('button')).find(b=>b.textContent==='Retry').click()");
+      await wait(()=>js("document.querySelector('#f-listening-proof').dataset.delivery==='sent'&&document.querySelector('#f-listening-proof').dataset.history==='1'"),"exact retry accepted");
+      assert.equal(await js("window.fListening.chatIds[0]===window.fListening.chatIds[1]&&window.fListening.chatIds[1]===window.fListening.chatIds[2]"),true);
+      assert(await js("document.body.textContent.includes('Room accepted')"));
+      await draft("same test words");await click("[data-testid=chat-send-btn]");
+      await wait(()=>js("document.querySelector('#f-listening-proof').dataset.history==='2'"),"same-text independent message");
+      assert.equal(await js("window.fListening.chatIds[2]!==window.fListening.chatIds[3]"),true);
+      await js("window.fListening.chatMode='refuse'");
+      await draft("fixture refused");await click("[data-testid=chat-send-btn]");
+      await wait(()=>js("document.querySelector('#f-listening-proof').dataset.delivery==='refused'"),"explicit refusal");
+      assert(await js("document.body.textContent.includes('Room refused this message.')"));
+      assert.equal(await js("Array.from(document.querySelectorAll('button')).some(b=>b.textContent==='Retry')"),false);
+      await js("window.fListening.chatMode='late'");
+      await draft("retired message");await click("[data-testid=chat-send-btn]");
+      await wait(()=>js("typeof window.fListening.chatRelease==='function'"),"held old receipt");
+      await draft("keep newer draft");await click("#new-listening-room");
+      await js("window.fListening.chatRelease()");
+      await wait(()=>js("document.querySelector('#f-listening-proof').dataset.history==='0'&&document.querySelector('#f-listening-proof').dataset.delivery===''"),"successor excludes retired receipt");
+      assert.equal(await js("document.querySelector('[data-testid=chat-input]').value"),"keep newer draft");
+      await wait(()=>js("document.querySelectorAll('audio')[0].volume===1&&document.querySelectorAll('audio')[1].volume===1"),"peer volume resets under new room ownership");
+      console.log("M41F actual rendered chat: unknown/refused/room-accepted, lost ACK exact-ID retry, same text distinct, newer draft and successor preserved.");
+      const {data}=await send("Page.captureScreenshot",{format:"png",captureBeyondViewport:false});
+      await writeFile(path.join(destination,"m41f-local-listening.png"),Buffer.from(data,"base64"));
+      return;
+    }
+    if(process.env.MP_F_DIAG_ONLY==="1"){
+      await navigate("diagnostic privacy","m31b.html?view=settings&fdiag=1","[data-testid=settings-general]");
+      await js(`(() => {
+        window.showSaveFilePicker=async()=>({createWritable:async()=>({
+          write:async(blob)=>{window.fixtureDiagnostic=await blob.text()},
+          close:async()=>undefined,
+        })});
+        Array.from(document.querySelectorAll('[aria-label="Settings sections"] button')).find(b=>b.textContent.trim()==="Diagnostics").click();
+        return true;
+      })()`);
+      await wait(()=>js("Boolean(document.querySelector('[data-testid=settings-diagnostics]'))"),"diagnostic settings mounted");
+      await js("Array.from(document.querySelectorAll('button')).find(b=>b.textContent.trim()==='Export').click()");
+      const payload=await wait(()=>js("window.fixtureDiagnostic"),"actual exported local JSON");
+      const data=JSON.parse(payload);
+      const privateMatches=["DIAGNOSTIC_PRIVATE_","192.0.2.42","fixture.invalid","31337"].filter(x=>payload.includes(x));
+      console.log("M41F actual diagnostic export summary: private markers="+privateMatches.join(",")+"; keys="+Object.keys(data).join(","));
+      assert.equal(privateMatches.length,0,"Diagnostic export must not include raw private URLs, names, IDs, SDP or IP:port");
+      assert.ok(data.app && data.network && data.room && data.call,"Technical status should remain exported");
+      return;
+    }
     if(process.env.MP_E_VISUAL_ONLY==="1"){
       await navigate("direct verification","direct-verification.html","#proof");
       await js(`(() => {

@@ -1191,12 +1191,12 @@ export async function sendChatMessage(
   return invokeSnapshot("send_chat_message", { body, messageId, roomId, roomGeneration });
 }
 
-export async function sendReaction(reaction: string): Promise<AppSnapshot> {
-  return invokeSnapshot("send_reaction", { reaction });
+export async function sendReaction(reaction: string, roomId: string, roomGeneration: number): Promise<AppSnapshot> {
+  return invokeSnapshot("send_reaction", { reaction, roomId, roomGeneration });
 }
 
-export async function setSharedControls(enabled: boolean): Promise<AppSnapshot> {
-  return invokeSnapshot("set_shared_controls", { enabled });
+export async function setSharedControls(enabled: boolean, roomId: string, roomGeneration: number): Promise<AppSnapshot> {
+  return invokeSnapshot("set_shared_controls", { enabled, roomId, roomGeneration });
 }
 
 export async function reportBufferStatus(

@@ -955,16 +955,22 @@ async fn send_chat_message(
 async fn send_reaction(
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
     reaction: String,
+    room_id: String,
+    room_generation: u64,
 ) -> Result<app_runtime::AppSnapshot, String> {
-    runtime.send_reaction_confirmed(reaction).await
+    runtime
+        .send_reaction_for_room(reaction, &room_id, room_generation)
+        .await
 }
 
 #[tauri::command]
 fn set_shared_controls(
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
     enabled: bool,
-) -> app_runtime::AppSnapshot {
-    runtime.set_shared_controls(enabled)
+    room_id: String,
+    room_generation: u64,
+) -> Result<app_runtime::AppSnapshot, String> {
+    runtime.set_shared_controls_for_room(enabled, &room_id, room_generation)
 }
 
 /// M13: the host's uplink budget, in bits per second. Absent means "not

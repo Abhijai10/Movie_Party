@@ -3041,14 +3041,11 @@ impl AppRuntime {
             Err(_) => return false,
         };
         let mut detected = false;
-        for schedule in &overdue {
+        for _ in &overdue {
             detected = true;
             let result = self.inner.notifier.notify(
                 "Movie Party — Overdue Preload",
-                &format!(
-                    "Scheduled session for '{}' needs preloading now.",
-                    schedule.media_id
-                ),
+                "A scheduled session needs preloading. Open Movie Party for details.",
             );
             if let Err(error) = result {
                 eprintln!("MovieParty: notification failed (recoverable): {error}");
@@ -4053,10 +4050,7 @@ impl AppRuntime {
                             if should_notify {
                                 let _ = inner.notifier.notify(
                                     "Movie Party — Preload Waiting",
-                                    &format!(
-                                        "Movie Party needs your device or partner online to prepare '{}'.",
-                                        schedule.media_id
-                                    ),
+                                    "Movie Party needs your device or partner online to prepare a session.",
                                 );
                             }
                         }
@@ -10376,10 +10370,46 @@ impl AppRuntime {
     // Host-only Shared Controls toggle (UI_UX_SPEC §33). The flag is shared
     // with QuicServer so ControlRequest granting happens at the boundary.
     pub fn set_shared_controls(&self, enabled: bool) -> AppSnapshot {
+        self.set_shared_controls_scoped(enabled, None)
+            .expect("internal unscoped toggle")
+    }
+
+    pub fn set_shared_controls_for_room(
+        &self,
+        enabled: bool,
+        room: &str,
+        generation: u64,
+    ) -> Result<AppSnapshot, String> {
+        self.set_shared_controls_scoped(enabled, Some((room, generation)))
+    }
+
+    fn owns_desktop_room(state: &AppRuntimeState, room: &str, generation: u64) -> bool {
+        state.session_generation == generation
+            && Self::has_live_room(state)
+            && state
+                .credentials
+                .as_ref()
+                .is_some_and(|c| c.room_id == room)
+    }
+
+    fn set_shared_controls_scoped(
+        &self,
+        enabled: bool,
+        scope: Option<(&str, u64)>,
+    ) -> Result<AppSnapshot, String> {
         let mut state = self.lock();
+        if scope
+            .is_some_and(|(room, generation)| !Self::owns_desktop_room(&state, room, generation))
+        {
+            return Err("MP-CTRL-002 the party changed before the control grant".to_owned());
+        }
         if !Self::is_host_role(&state) {
-            state.error = Some("MP-CTRL-002 only the host can change Shared Controls".to_string());
-            return snapshot_from_state(&state);
+            let error = "MP-CTRL-002 only the host can change Shared Controls".to_owned();
+            if scope.is_some() {
+                return Err(error);
+            }
+            state.error = Some(error);
+            return Ok(snapshot_from_state(&state));
         }
         if state.shared_controls != enabled {
             let previous = state.shared_controls_flag.load(Ordering::SeqCst);
@@ -10393,7 +10423,7 @@ impl AppRuntime {
             state.shared_controls = next & 1 == 1;
         }
         sync_room_snapshot(&mut state);
-        snapshot_from_state(&state)
+        Ok(snapshot_from_state(&state))
     }
 
     /// Ready Check "Back to lobby": retract the readiness votes, drop any
@@ -11152,21 +11182,37 @@ impl AppRuntime {
         id: Uuid,
         reaction: String,
     ) -> Result<AppSnapshot, String> {
-        tauri::async_runtime::block_on(self.send_reaction_for_id(id, reaction))
+        tauri::async_runtime::block_on(self.send_reaction_for_id(id, reaction, None))
     }
 
     pub async fn send_reaction_confirmed(&self, reaction: String) -> Result<AppSnapshot, String> {
-        self.send_reaction_for_id(Uuid::now_v7(), reaction).await
+        self.send_reaction_for_id(Uuid::now_v7(), reaction, None)
+            .await
+    }
+
+    pub async fn send_reaction_for_room(
+        &self,
+        reaction: String,
+        room: &str,
+        generation: u64,
+    ) -> Result<AppSnapshot, String> {
+        self.send_reaction_for_id(Uuid::now_v7(), reaction, Some((room, generation)))
+            .await
     }
 
     async fn send_reaction_for_id(
         &self,
         id: Uuid,
         reaction: String,
+        scope: Option<(&str, u64)>,
     ) -> Result<AppSnapshot, String> {
         let (client, generation, room, sender) = {
             let mut state = self.lock();
-            if mobile::stale_room(&state) {
+            if mobile::stale_room(&state)
+                || scope.is_some_and(|(room, generation)| {
+                    !Self::owns_desktop_room(&state, room, generation)
+                })
+            {
                 return Err("The party changed before the reaction was sent.".into());
             }
             if Self::is_host_role(&state) {

@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { metadataDisplay, UNKNOWN_METADATA } from "./settingsMetadata";
-import type { AppMetadataInfo } from "../backend/appRuntime";
+import { metadataDisplay, safeDiagnostic, UNKNOWN_METADATA } from "./settingsMetadata";
+import { providerRoomSnapshot } from "../test-ui/room-fixture-state";
+import type { AppMetadataInfo, AppSnapshot } from "../backend/appRuntime";
 import {
   DEFAULT_PERSONALIZATION,
   DEFAULT_SUBTITLE_STYLE,
@@ -128,5 +129,25 @@ describe("playback personalisation wiring", () => {
   it("reserves no chat zone while nothing is showing", () => {
     expect(subtitleZoneFraction(false, 2)).toBe(0);
     expect(subtitleZoneFraction(true, 1)).toBeCloseTo(0.15, 5);
+  });
+});
+
+
+describe("M41F local diagnostic export allowlist",()=>{
+  it("retains safe technical identity and status but removes raw private-shaped fields",()=>{
+    const state=structuredClone(providerRoomSnapshot);
+    state.network.path="Listening on 192.0.2.44:9911";
+    state.provider.url="https://fixture.invalid/private?token=PRIVATE_TOKEN";
+    state.provider.state="PRIVATE_TITLE";
+    state.media={filename:"/isolated/PRIVATE_FILENAME",fileSize:12345} as NonNullable<AppSnapshot["media"]>;
+    state.callSignals=[{signalType:"OFFER",data:"PRIVATE_SDP",createdHostTimeUs:1}];
+    state.chat=[{id:"PRIVATE_ID",sender:"PRIVATE_NAME",body:"PRIVATE_CHAT",createdHostTimeUs:1}];
+    const exported=safeDiagnostic(metadataDisplay(REAL),state);
+    const json=JSON.stringify(exported);
+    for(const marker of ["PRIVATE_","fixture.invalid","192.0.2.44","9911"])expect(json).not.toContain(marker);
+    expect(exported.app.appVersion).toBe(REAL.appVersion);
+    expect(exported.network.path).toBe("listening");
+    expect(exported.media).toEqual({fileSize:12345});
+    expect(exported.provider.readiness).toBe("LOGIN_REQUIRED");
   });
 });

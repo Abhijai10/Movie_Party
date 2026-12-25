@@ -2,6 +2,7 @@ import { errorNoteGap2Class } from "./classTokens";
 import { Users, X } from "lucide-react";
 import { useState } from "react";
 import type { ParticipantSnapshot, PartyCapacity } from "../../backend/appRuntime";
+import type { RoomCall } from "../../call/useRoomCall";
 import { ParticipantRoster } from "./ParticipantRoster";
 
 type GroupRosterPanelProps = {
@@ -14,6 +15,7 @@ type GroupRosterPanelProps = {
   onRemove?: (deviceId: string) => void;
   removingDeviceId?: string | null;
   error?: string | null;
+  call?:RoomCall;
   onClose: () => void;
 };
 
@@ -44,6 +46,7 @@ export function GroupRosterPanel({
   onRemove,
   removingDeviceId = null,
   error = null,
+  call,
   onClose,
 }: GroupRosterPanelProps) {
   const guests = participants.filter((participant) => participant.role === "GUEST");
@@ -84,8 +87,8 @@ export function GroupRosterPanel({
         onRemove={onRemove}
         removingDeviceId={removingDeviceId}
         testId="cinema-roster"
+        call={call}
       />
-
       {buffering.length > 0 ? (
         <p
           className="mt-3 rounded-xl border mp-border-warning mp-bg-warning-wash px-3 py-2 text-[11px] leading-relaxed mp-text-warning"
@@ -121,6 +124,7 @@ export function GroupRosterOverlay({
   onRemove,
   removingDeviceId = null,
   error = null,
+  call,
 }: GroupRosterOverlayProps) {
   const [open, setOpen] = useState(false);
   const watching = participants.filter((participant) => participant.connected).length;
@@ -158,6 +162,7 @@ export function GroupRosterOverlay({
           onRemove={onRemove}
           removingDeviceId={removingDeviceId}
           error={error}
+          call={call}
           onClose={() => {
             setOpen(false);
           }}

@@ -1,6 +1,6 @@
 import { callCameraBadgeClass } from "../components/mp/classTokens";
 import { MicOff, Video, VideoOff, WifiOff } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { CallVideoSurface } from "../call/CallVideoSurface";
 import type { PeerCallState } from "../call/peerMesh";
 
 export type GroupCallMemberView = {
@@ -45,40 +45,6 @@ function stateLabel(state: PeerCallState, errorCode: string | null): string {
     case "closed":
       return "Left the call";
   }
-}
-
-function VideoSurface({
-  stream,
-  muted,
-  label,
-}: {
-  stream: MediaStream | null;
-  muted: boolean;
-  label: string;
-}) {
-  const ref = useRef<HTMLVideoElement | null>(null);
-  useEffect(() => {
-    const element = ref.current;
-    if (!element) {
-      return;
-    }
-    // Setting srcObject is what actually plays the track; React does not do
-    // it for an object URL or a MediaStream.
-    element.srcObject = stream;
-    return () => {
-      element.srcObject = null;
-    };
-  }, [stream]);
-  return (
-    <video
-      ref={ref}
-      className="group-call-video"
-      autoPlay
-      playsInline
-      muted={muted}
-      aria-label={label}
-    />
-  );
 }
 
 /**
@@ -127,7 +93,7 @@ export function GroupCallStrip({
       {collapsed ? null : (
         <div className="group-call-strip-tiles" role="group" aria-label="Participants in the call">
           <div className="group-call-tile group-call-tile-self">
-            <VideoSurface stream={localStream} muted label={`Your camera, ${selfName}`} />
+            <CallVideoSurface stream={localStream} className="group-call-video" label={`Your camera, ${selfName}`} />
             <span className="group-call-tile-name">You</span>
             {localMicrophoneEnabled ? null : (
               <MicOff className="group-call-badge" aria-label="Your microphone is off" />
@@ -156,9 +122,9 @@ export function GroupCallStrip({
                   onFocus(member.deviceId);
                 }}
               >
-                <VideoSurface
+                <CallVideoSurface
                   stream={member.cameraEnabled ? member.stream : null}
-                  muted
+                  className="group-call-video"
                   label={`${member.displayName}'s camera`}
                 />
                 <span className="group-call-tile-name">{member.displayName}</span>

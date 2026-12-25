@@ -184,7 +184,9 @@ export function ReadyCheckView({
             sharedControls={snapshot.room.sharedControls}
             variant="row"
             testId="ready-roster"
+            call={!snapshot.ghostMode&&!snapshot.privacyMode?call:undefined}
           />
+
         </m.div>
 
         <m.div

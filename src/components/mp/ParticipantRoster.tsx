@@ -1,3 +1,5 @@
+import { CallListeningControls } from "../../call/RoomCallAudio";
+import type { RoomCall } from "../../call/useRoomCall";
 import { participantStatusClass } from "./classTokens";
 import { localPhotoImage, storedPhoto } from "./LocalProfilePhoto";
 import { Check, Crown, Loader2, ShieldCheck, WifiOff } from "lucide-react";
@@ -21,6 +23,7 @@ type ParticipantRosterProps = {
   removingDeviceId?: string | null;
   variant?: RosterVariant;
   testId?: string;
+  call?:RoomCall;
 };
 
 function initialsOf(name: string): string {
@@ -147,12 +150,14 @@ export function ParticipantRoster({
   removingDeviceId = null,
   variant = "list",
   testId,
+  call,
 }: ParticipantRosterProps) {
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
   const [photo] = useState(storedPhoto);
   const rows = rosterRows(participants, buffering, sharedControls, bufferingIds);
 
   return (
+    <>
     <div
       className={
         variant === "row"
@@ -329,5 +334,7 @@ export function ParticipantRoster({
         );
       })}
     </div>
+    {call&&<CallListeningControls listening={call.listening} peers={call.peers} names={participants}/>}
+    </>
   );
 }

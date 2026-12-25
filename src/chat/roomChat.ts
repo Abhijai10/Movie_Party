@@ -6,7 +6,7 @@ import {
 
 export type ChatEntry = { id: string; sender: string; body: string };
 export const CHAT_BODY_MAX_BYTES = 2_000;
-const RECENT_CHAT_IDS = 800;
+export const RECENT_CHAT_IDS = 800;
 
 /** getRandomValues also works in desktop webviews without a secure-context randomUUID. */
 export function newChatMessageId(): string {
@@ -40,7 +40,7 @@ export function ingestRoomChat(
   history: readonly ChatEntry[],
   hidden: boolean,
   nowMs: number,
-  ownId: string | undefined,
+  ownIds: ReadonlySet<string> | undefined,
 ): RoomChatHistory {
   if (roomKey === null) return emptyRoomChat;
   if (roomKey !== previous.roomKey) {
@@ -57,7 +57,7 @@ export function ingestRoomChat(
     if (known.has(message.id)) continue;
     known.add(message.id);
     changed = true;
-    if (message.id !== ownId) unread = true;
+    if (!ownIds?.has(message.id)) unread = true;
     if (!hidden) queue = enqueueChatBubble(queue, message, nowMs);
   }
 

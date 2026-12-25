@@ -296,7 +296,9 @@ export function LobbyView({
                 onRemove={isHost ? handleRemoveMember : undefined}
                 removingDeviceId={removingDeviceId}
                 testId="lobby-roster"
+                call={!snapshot.ghostMode&&!snapshot.privacyMode?call:undefined}
               />
+
               {partyCommandError ? (
                 <p
                   role="alert"

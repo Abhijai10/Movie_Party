@@ -987,3 +987,43 @@ async fn host_delete_and_cancel_abort_a_running_preload_worker_and_release_it() 
     runtime.stop_scheduler_for_test();
     let _ = std::fs::remove_dir_all(db_path.parent().expect("parent"));
 }
+
+#[test]
+fn m41f_local_preload_notification_does_not_publish_private_media_identity() {
+    use std::sync::{Arc, Mutex};
+    #[derive(Clone, Debug)]
+    struct Captured(Arc<Mutex<Vec<(String, String)>>>);
+    impl movie_party_lib::notifications::Notifier for Captured {
+        fn notify(&self, title: &str, body: &str) -> Result<(), String> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((title.to_owned(), body.to_owned()));
+            Ok(())
+        }
+    }
+    let _guard = env_lock().lock();
+    let db_path = temp_db_path("private_notify");
+    let records = Arc::new(Mutex::new(vec![]));
+    let runtime = AppRuntime::new_with_notifier(Captured(records.clone()));
+    runtime.init_db_at_path(&db_path);
+    let now = now_utc_ms();
+    runtime
+        .create_schedule(
+            "fixture-room",
+            "PRIVATE_FIXTURE_MEDIA_ID",
+            now + 3_600_000,
+            now - 1,
+            "fixture-guest",
+        )
+        .unwrap();
+    assert!(runtime.check_overdue_schedules_with_notifier());
+    let rows = records.lock().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].0.contains("Preload"));
+    assert!(
+        !rows[0].1.contains("PRIVATE_FIXTURE_MEDIA_ID"),
+        "Lock-screen notification must not reveal a private media identity"
+    );
+    assert!(rows[0].1.contains("preload"));
+}

@@ -412,12 +412,10 @@ export function CinemaView({
   };
 
   const sendReaction = (reaction: string) => {
-    if (isGhostMode) {
-      return;
-    }
-
+    const roomId=snapshot.room.roomId;
+    if (isSocialHiddenMode || !roomId) return;
     setReactionWarning("");
-    void sendBackendReaction(reaction).then(
+    void sendBackendReaction(reaction,roomId,snapshot.sessionGeneration).then(
       (next) => {
         onSnapshot(next);
       },
@@ -498,7 +496,8 @@ export function CinemaView({
       }}
       sharedControls={sharedControls}
       onToggleSharedControls={() => {
-        void setSharedControls(!sharedControls)
+        if(!snapshot.room.roomId)return;
+        void setSharedControls(!sharedControls,snapshot.room.roomId,snapshot.sessionGeneration)
           .then(onSnapshot)
           .catch((error: unknown) => {
             console.error("set_shared_controls failed", error);
@@ -545,6 +544,7 @@ export function CinemaView({
           onRemove={isHost ? handleRemoveMember : undefined}
           removingDeviceId={removingDeviceId}
           error={groupRosterError}
+          call={!isSocialHiddenMode?call:undefined}
         />
           {roomModes}
         </div>

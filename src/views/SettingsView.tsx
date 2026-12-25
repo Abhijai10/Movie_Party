@@ -1,6 +1,6 @@
 import { decorativeBackdropClass, secondaryBodyClass, desktopHeaderClass, settingsSelectClass, pageTitleClass, desktopPageClass, backLinkClass } from "../components/mp/classTokens";
 import { StreamingCredits } from "./StreamingPartySetup";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AppearanceChoice, PerformanceChoice } from "../components/ThemeControl";
 import { LocalProfilePhoto } from "../components/mp/LocalProfilePhoto";
 import { DEFAULT_BROWSER, listBrowserAvailability,
@@ -14,12 +14,13 @@ import { MobileCompanionSettings } from "./MobileCompanionSettings";
 import { PlaybackPersonalizationPanel } from "../components/mp/PlaybackPersonalizationPanel";
 import {
   announceCallDevicePreferences,
-  enumerateCallDevices,
+  useCallDeviceInventory,
   readCallDevicePreferences,
-  type CallDeviceInventory,
   type CallDeviceKind,
   type CallDevicePreferences,
 } from "../call/mediaDevices";
+import { CallOutputChoice } from "../call/RoomCallAudio";
+import { idleListening,type Listening } from "../call/listening";
 import { SilkBackground } from "../components/mp/SilkBackground";
 import { StatusIndicator } from "../components/mp/StatusIndicator";
 import {
@@ -42,7 +43,7 @@ import {
   setTmdbToken,
 } from "../home/tmdbFeed";
 import {
-  metadataDisplay,
+  metadataDisplay, safeDiagnostic,
   UNKNOWN_METADATA,
   type MetadataDisplay,
 } from "./settingsMetadata";
@@ -60,6 +61,7 @@ type SettingsViewProps = {
   snapshot: AppSnapshot;
   onBack: () => void;
   showPhone?: boolean;
+  listening?:Listening;
   /** Applied after a successful rename so the whole app sees the new name. */
   onSnapshot?: (next: AppSnapshot) => void;
 };
@@ -112,7 +114,7 @@ function formatBytes(bytes: number): string {
   return `${label} ${units[exponent] ?? "B"}`;
 }
 
-export function SettingsView({ snapshot, onBack, onSnapshot, showPhone }: SettingsViewProps) {
+export function SettingsView({ snapshot, onBack, onSnapshot, showPhone,listening=idleListening }: SettingsViewProps) {
   const [section, setSection] = useState<SettingsSection>(showPhone ? "phone" : "general");
   const [preferences, setPreferences] = useState(DEFAULT_BROWSER);
   const [browserAvailability, setBrowserAvailability] = useState<BrowserAvailability[]>([]);
@@ -146,34 +148,13 @@ export function SettingsView({ snapshot, onBack, onSnapshot, showPhone }: Settin
   // M8A: call device pickers. Choices are a local preference (two devices in a
   // room have different hardware), announced so the live call swaps the device
   // through its existing sender instead of needing a restart.
-  const [devices, setDevices] = useState<CallDeviceInventory | null>(null);
+  const devices=useCallDeviceInventory(section==="call");
   const [devicePreferences, setDevicePreferences] = useState<CallDevicePreferences>(() =>
     readCallDevicePreferences(typeof window === "undefined" ? null : window.localStorage),
   );
 
-  useEffect(() => {
-    let cancelled = false;
-    const load = () => {
-      void enumerateCallDevices().then((inventory) => {
-        if (!cancelled) {
-          setDevices(inventory);
-        }
-      });
-    };
-    load();
-    const runtimeNavigator = navigator as { mediaDevices?: MediaDevices };
-    runtimeNavigator.mediaDevices?.addEventListener("devicechange", load);
-    return () => {
-      cancelled = true;
-      runtimeNavigator.mediaDevices?.removeEventListener("devicechange", load);
-    };
-  }, []);
-
   const chooseDevice = (kind: CallDeviceKind, deviceId: string) => {
-    const next: CallDevicePreferences =
-      kind === "camera"
-        ? { ...devicePreferences, cameraId: deviceId === "" ? null : deviceId }
-        : { ...devicePreferences, microphoneId: deviceId === "" ? null : deviceId };
+    const next={...devicePreferences,[kind==="camera"?"cameraId":"microphoneId"]:deviceId||null};
     setDevicePreferences(next);
     announceCallDevicePreferences(next);
   };
@@ -296,38 +277,13 @@ export function SettingsView({ snapshot, onBack, onSnapshot, showPhone }: Settin
 
   // Diagnostics bundle export (§62): assembled locally from live snapshot +
   // metadata — nothing leaves the machine.
-  const diagnosticBundle = useMemo(
-    () =>
-      JSON.stringify(
-        {
-          exportedAtUtcMs: Date.now(),
-          app: metadata,
-          network: snapshot.network,
-          room: {
-            role: snapshot.room.role,
-            state: snapshot.sync.roomState,
-            strictSync: snapshot.room.strictSync,
-          },
-          media: snapshot.media
-            ? { filename: snapshot.media.filename, fileSize: snapshot.media.fileSize }
-            : null,
-          provider: snapshot.provider,
-          call: {
-            mode: snapshot.call.mode,
-            status: snapshot.call.status,
-            cameraTier: snapshot.call.camera.tier,
-          },
-        },
-        null,
-        2,
-      ),
-    [metadata, snapshot],
-  );
-
+  // Construct the bounded technical export only on the owner's explicit action.
+  // Frequent room snapshots do not serialize a diagnostic bundle.
   // §62 Export Diagnostic Bundle — saved locally via the browser File
   // System API when available; otherwise the bundle is copied to the
   // clipboard (still local-only, never uploaded).
   const exportBundle = () => {
+    const diagnosticBundle=JSON.stringify(safeDiagnostic(metadata,snapshot),null,2);
     void (async () => {
       try {
         const picker = (
@@ -579,46 +535,16 @@ export function SettingsView({ snapshot, onBack, onSnapshot, showPhone }: Settin
 
           {section === "call" ? (
             <div data-testid="settings-call">
-              <Row
-                label="Camera device"
-                hint="Camera stays off until you turn it on in the room."
-              >
-                <select
-                  aria-label="Camera device"
-                  className={settingsSelectClass}
-                  value={devicePreferences.cameraId ?? ""}
-                  onChange={(event) => {
-                    chooseDevice("camera", event.target.value);
-                  }}
-                >
+              {([
+                ["camera","Camera device","Camera stays off until you turn it on in the room.","Camera",devices?.cameras,devicePreferences.cameraId],
+                ["microphone","Microphone device","Released while muted, so the OS indicator matches the UI","Microphone",devices?.microphones,devicePreferences.microphoneId],
+              ] as const).map(([kind,label,hint,fallback,options,value])=><Row key={kind} label={label} hint={hint}>
+                <select aria-label={label} className={settingsSelectClass} value={value??""} onChange={e=>{chooseDevice(kind,e.target.value);}}>
                   <option value="">System default</option>
-                  {(devices?.cameras ?? []).map((device, index) => (
-                    <option key={device.deviceId} value={device.deviceId}>
-                      {device.label || `Camera ${String(index + 1)}`}
-                    </option>
-                  ))}
+                  {(options??[]).map((d,i)=><option key={d.deviceId} value={d.deviceId}>{d.label||fallback+" "+String(i+1)}</option>)}
                 </select>
-              </Row>
-              <Row
-                label="Microphone device"
-                hint="Released while muted, so the OS indicator matches the UI"
-              >
-                <select
-                  aria-label="Microphone device"
-                  className={settingsSelectClass}
-                  value={devicePreferences.microphoneId ?? ""}
-                  onChange={(event) => {
-                    chooseDevice("microphone", event.target.value);
-                  }}
-                >
-                  <option value="">System default</option>
-                  {(devices?.microphones ?? []).map((device, index) => (
-                    <option key={device.deviceId} value={device.deviceId}>
-                      {device.label || `Microphone ${String(index + 1)}`}
-                    </option>
-                  ))}
-                </select>
-              </Row>
+              </Row>)}
+              <Row label="Call output" hint="Local call audio only"><CallOutputChoice listening={listening} inventory={devices}/></Row>
               {devices && !devices.available ? (
                 <Row label="Device list" hint="Media devices are unavailable in this runtime">
                   Unavailable

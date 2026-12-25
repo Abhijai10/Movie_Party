@@ -1,4 +1,4 @@
-import type { AppMetadataInfo } from "../backend/appRuntime";
+import type { AppMetadataInfo, AppSnapshot } from "../backend/appRuntime";
 
 /**
  * The Settings → Diagnostics metadata rows, as a pure mapping the UI can be
@@ -50,5 +50,47 @@ export function metadataDisplay(info: AppMetadataInfo | null): MetadataDisplay {
     appVersion: info.appVersion,
     build: info.gitSha.length > 0 ? info.gitSha : "—",
     protocol: `V${String(info.protocolMajor)}.${String(info.protocolMinor)}`,
+  };
+}
+
+
+/** Technical export only: no source names/URLs, addresses, private identities,
+ * arbitrary provider state, SDP, credentials or account data. */
+export function safeDiagnostic(metadata: MetadataDisplay, snapshot: AppSnapshot) {
+  const known = (value: string, allowed: string) => allowed.split(" ").includes(value) ? value : "unknown";
+  const path = snapshot.network.path.toLowerCase();
+  return {
+    exportedAtUtcMs: Date.now(),
+    app: {
+      appVersion: /^\d+\.\d+\.\d+$/.test(metadata.appVersion) ? metadata.appVersion : "unknown",
+      build: /^[a-f0-9]{7,40}$/i.test(metadata.build) ? metadata.build : "unknown",
+      protocol: /^V\d+\.\d+$/.test(metadata.protocol) ? metadata.protocol : "unknown",
+    },
+    network: {
+      transport: known(snapshot.network.transport, "QUIC"),
+      path: path.startsWith("listening on ") ? "listening" : path.includes("relay") ? "relay"
+        : path.includes("direct") ? "direct" : path.includes("authenticated") ? "authenticated"
+        : path.includes("reconnect") || path.includes("revalidat") ? "recovering"
+        : snapshot.network.connected ? "connected" : "disconnected",
+      goodputBps: snapshot.network.goodputBps,
+      rttMs: snapshot.network.rttMs,
+      connected: snapshot.network.connected,
+    },
+    room: {
+      role: known(snapshot.room.role,"HOST GUEST"),
+      state: known(snapshot.sync.roomState,"CREATED WAITINGFORGUEST LOBBY PREPARING READYCHECK PLAYING PAUSING PAUSED SEEKING BUFFERING RECONNECTING ENDED ERROR"),
+      strictSync: snapshot.room.strictSync,
+    },
+    media: snapshot.media ? { fileSize: snapshot.media.fileSize } : null,
+    provider: {
+      mode: known(snapshot.provider.mode,"LOCAL_PERFECT PROVIDER_SYNC PROVIDER_SHARED GENERIC_LINK DIRECT_VIDEO MANUAL_WEBSITE"),
+      readiness: known(snapshot.provider.readiness,"NOT_STARTED LAUNCHING LOGIN_REQUIRED READY NAVIGATING PLAYBACK_READY ACCESS_RESTRICTED UNAVAILABLE ERROR"),
+      manualSync: snapshot.provider.manualSync,
+    },
+    call: {
+      mode: known(snapshot.call.mode,"OFF VOICE_ONLY VIDEO_VOICE"),
+      status: known(snapshot.call.status,"connecting connected degraded reconnecting unavailable ended"),
+      cameraTier: known(snapshot.call.camera.tier,"A B C D"),
+    },
   };
 }

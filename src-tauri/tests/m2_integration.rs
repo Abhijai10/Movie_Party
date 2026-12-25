@@ -1618,3 +1618,82 @@ async fn test_w_guest_joins_second_room_cleanly_from_running_app() {
     host_b.leave_party();
     guest.leave_party();
 }
+
+/// M41F: Actual authenticated loopback successor. Desktop's original
+/// unscoped first-arrival IPC could modify this room after the old tap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m41f_desktop_reaction_and_grant_refuse_retired_room_first_arrival() {
+    let _env_guard = env_lock().lock().await;
+    std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", "1");
+    let host = common::isolated_runtime();
+    let guest = common::isolated_runtime();
+    let old = host
+        .create_local_party(None, false)
+        .await
+        .expect("first room");
+    let old_room = old.room.room_id.unwrap();
+    let old_generation = old.session_generation;
+    host.leave_party();
+    let current = host
+        .create_local_party(None, false)
+        .await
+        .expect("successor");
+    let room = current.room.room_id.clone().unwrap();
+    assert_ne!(old_room, room);
+    assert_ne!(old_generation, current.session_generation);
+    guest
+        .join_party(current.room.invite_code.unwrap())
+        .await
+        .expect("guest joined successor");
+    let seated = poll_host(&host, std::time::Duration::from_secs(4), |s| {
+        s.participants.len() == 2
+    })
+    .await;
+    assert!(!seated.room.shared_controls);
+    assert!(host
+        .set_shared_controls_for_room(true, &old_room, old_generation)
+        .is_err());
+    assert!(host
+        .send_reaction_for_room("👏".into(), &old_room, old_generation)
+        .await
+        .is_err());
+    assert!(!host.snapshot().room.shared_controls);
+    assert!(host.snapshot().reactions.is_empty());
+    let guest_now = guest.snapshot();
+    assert!(guest
+        .set_shared_controls_for_room(true, &room, guest_now.session_generation)
+        .is_err());
+    assert!(!host.snapshot().room.shared_controls);
+    assert!(
+        host.set_shared_controls_for_room(true, &room, seated.session_generation)
+            .unwrap()
+            .room
+            .shared_controls
+    );
+    poll_guest(&guest, std::time::Duration::from_secs(5), |s| {
+        s.room.shared_controls
+    })
+    .await;
+    assert!(
+        !host
+            .set_shared_controls_for_room(false, &room, seated.session_generation)
+            .unwrap()
+            .room
+            .shared_controls
+    );
+    poll_guest(&guest, std::time::Duration::from_secs(5), |s| {
+        !s.room.shared_controls
+    })
+    .await;
+    host.send_reaction_for_room("👏".into(), &room, seated.session_generation)
+        .await
+        .unwrap();
+    let received = poll_guest(&guest, std::time::Duration::from_secs(5), |s| {
+        s.reactions.len() == 1
+    })
+    .await;
+    assert_eq!(received.reactions[0].reaction, "👏");
+    assert_eq!(host.snapshot().reactions.len(), 1);
+    host.leave_party();
+    guest.leave_party();
+}

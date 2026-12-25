@@ -16,7 +16,7 @@ describe("M19C — the group call is wired, not just available", () => {
   it("owns exactly one room call above all views, including their playback and audio remounts", () => {
     expect(SHELL.match(/useRoomCall\(/g)).toHaveLength(1);
     expect(SHELL.match(/call=\{roomCall\}/g)).toHaveLength(3);
-    expect(SHELL).toContain("<RoomCallAudio peers={roomCall.peers} />");
+    expect(SHELL).toContain("<RoomCallAudio peers={roomCall.peers} listening={roomCall.listening} />");
     expect(HOOK).toContain("startPeerMesh(");
     expect(HOOK).toContain(".mesh.reconcile(members");
     expect(CINEMA).not.toContain("startPeerMesh(");
@@ -50,7 +50,11 @@ describe("M19C — the group call is wired, not just available", () => {
     expect(CINEMA).toContain("!isSocialHiddenMode && callPeers.length > 1 ?");
     expect(CINEMA).toContain("<GroupCallStrip");
     expect(STRIP).toContain('aria-label="Group call"');
-    expect(STRIP).toContain("element.srcObject = stream");
+    expect(STRIP).toContain("<CallVideoSurface");
+    const sharedVideo = readFileSync(new URL("../call/CallVideoSurface.tsx",import.meta.url),"utf8");
+    expect(sharedVideo).toContain("video.srcObject=stream");
+    expect(sharedVideo).toContain("video.srcObject=null");
+    expect(sharedVideo).toContain("muted autoPlay playsInline");
   });
 
   it("aborts a pending or live capture in the owned call and retains native sender guards", () => {

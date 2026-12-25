@@ -1,6 +1,8 @@
+import { useEffect,useState } from "react";
 export type CallDeviceInventory = {
   cameras: MediaDeviceInfo[];
   microphones: MediaDeviceInfo[];
+  outputs?: MediaDeviceInfo[];
   available: boolean;
   errorCode?: "MP-CALL-001" | "MP-CALL-002";
 };
@@ -250,6 +252,7 @@ export async function enumerateCallDevices(): Promise<CallDeviceInventory> {
     return {
       cameras: devices.filter((device) => device.kind === "videoinput"),
       microphones: devices.filter((device) => device.kind === "audioinput"),
+      outputs: devices.filter((device)=>device.kind==="audiooutput"),
       available: true,
     };
   } catch {
@@ -260,4 +263,19 @@ export async function enumerateCallDevices(): Promise<CallDeviceInventory> {
       errorCode: "MP-CALL-002",
     };
   }
+}
+
+
+/** Refresh only while a device picker is visible; never request capture. */
+export function useCallDeviceInventory(active:boolean){
+  const [inventory,setInventory]=useState<CallDeviceInventory|null>(null);
+  useEffect(()=>{
+    if(!active)return;
+    let live=true;
+    const refresh=()=>{void enumerateCallDevices().then(value=>{if(live)setInventory(value);});};
+    const devices=(navigator as {mediaDevices?:MediaDevices}).mediaDevices;
+    refresh();devices?.addEventListener("devicechange",refresh);
+    return()=>{live=false;devices?.removeEventListener("devicechange",refresh);};
+  },[active]);
+  return inventory;
 }

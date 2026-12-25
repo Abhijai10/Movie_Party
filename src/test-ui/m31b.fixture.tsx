@@ -47,6 +47,9 @@ let callFixture = {
   call: { ...snapshot.call, mode: "VOICE_ONLY" as const,
     microphone: { enabled: true } },
 };
+if(new URLSearchParams(location.search).get("role")==="host"){
+  callFixture={...callFixture,room:{...callFixture.room,role:"HOST"}};
+}
 let ghostBeforePrivacy = false;
 let fullscreen = false;
 mockWindows("main");
@@ -100,6 +103,13 @@ function Fixture() {
     sync: { ...snapshot.sync, roomState: "READYCHECK",
       pendingOperation: { kind: "PLAY", targetPositionMs: 0, executeAtHostMonoUs: 1, executeAtWallMs: Date.now() - 1000, committed: false } },
     player: { ...snapshot.player, state: "PAUSED" as const },
+  } : params.has("fdiag") ? {
+    ...snapshot,
+    network: { ...snapshot.network, path: "Listening on 192.0.2.42:31337" },
+    media: { filename: "/isolated/DIAGNOSTIC_PRIVATE_TITLE.mp4", fileSize: 54321 } as NonNullable<AppSnapshot["media"]>,
+    provider: { ...snapshot.provider, url: "https://fixture.invalid/DIAGNOSTIC_PRIVATE_QUERY?token=DIAGNOSTIC_PRIVATE_TOKEN" },
+    callSignals: [{ signalType: "OFFER", data: "DIAGNOSTIC_PRIVATE_SDP", createdHostTimeUs: 1 }],
+    chat: [{ id: "DIAGNOSTIC_PRIVATE_ID", sender: "DIAGNOSTIC_PRIVATE_NAME", body: "DIAGNOSTIC_PRIVATE_CHAT", createdHostTimeUs: 1 }],
   } : snapshot);
   const [note, setNote] = useState("");
   const [call, setCall] = useState({ ...createCallTileSessionState(), isHidden: true });

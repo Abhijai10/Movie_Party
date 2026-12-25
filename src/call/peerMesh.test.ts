@@ -533,6 +533,51 @@ describe("M19C group call mesh", () => {
     }
   });
 
+  it("M41F three-seat star repeats three receive-only Privacy replacements on host and guest", async()=>{
+    type Seat="host"|"guest"|"third";
+    const owners=new Map<Seat,PeerMesh>(),sent:Array<{from:Seat;to:Seat;s:MeshSignal}>=[],archive:Array<{from:Seat;to:Seat;s:MeshSignal}>=[];
+    const series: Array<{stage:string;live:number;total:number;host:number;guest:number;third:number}>=[];
+    let third=false;
+    const roster=(id:Seat)=>id==="host"?[
+      {deviceId:"guest",role:"GUEST" as const},...(third?[{deviceId:"third",role:"GUEST" as const}]:[])
+    ]:[{deviceId:"host",role:"HOST" as const}];
+    const open=async(id:Seat)=>{
+      const mesh=await startPeerMesh({selfId:id,role:id==="host"?"HOST":"GUEST",roomIdentity:"owned-f41f",
+        mode:"VIDEO_VOICE",cameraEnabled:false,microphoneEnabled:false,explicitDevices:true,
+        onSignal(to,s){const e={from:id,to:to as Seat,s};sent.push(e);archive.push(e);}});
+      owners.set(id,mesh);mesh.reconcile(roster(id));return mesh;
+    };
+    const pump=async()=>{
+      for(let i=0;i<20;i++){await settle();for(const e of sent.splice(0))owners.get(e.to)?.applySignal({...e.s,fromDeviceId:e.from,createdHostTimeUs:clock++});}
+    };
+    const evidence=(stage:string)=>{
+      const row={stage,live:FakePeerConnection.instances.filter(pc=>!pc.closed).length,total:connectionCount(),
+        host:owners.get("host")?.peers().length??0,guest:owners.get("guest")?.peers().length??0,third:owners.get("third")?.peers().length??0};
+      series.push(row);
+      expect(row.live).toBe(third?4:2);expect(row.host).toBe(third?2:1);expect(row.guest).toBe(1);expect(row.third).toBe(third?1:0);
+      for(const mesh of owners.values()){expect(mesh.localStream.getTracks()).toHaveLength(0);expect(mesh.peers().every(peer=>peer.state==="connected")).toBe(true);}
+    };
+    try{
+      let host=await open("host");await open("guest");await pump();evidence("two");
+      third=true;const oldGuestStream=host.peer("guest")?.stream;host.reconcile(roster("host"));await open("third");await pump();
+      expect(host.peer("guest")?.stream).toBe(oldGuestStream);evidence("late third");
+      for(const role of ["guest","host"] as const){
+        for(let cycle=0;cycle<3;cycle++){
+          const before=archive.slice(-8),otherStream=host.peer("third")?.stream;
+          required(owners.get(role),"current owner").close();const fresh=await open(role);if(role==="host")host=fresh;
+          await pump();evidence(role+" replacement "+String(cycle+1));
+          if(role==="guest")expect(host.peer("third")?.stream).toBe(otherStream);
+          const total=connectionCount();
+          for(const e of before)owners.get(e.to)?.applySignal({...e.s,fromDeviceId:e.from,createdHostTimeUs:clock++});
+          await pump();expect(connectionCount()).toBe(total);evidence(role+" retired replay "+String(cycle+1));
+        }
+      }
+      expect(acquireMedia).not.toHaveBeenCalled();
+      console.log("M41F synthetic per-pair lifetime series",JSON.stringify(series));
+    }finally{for(const mesh of owners.values())mesh.close();}
+    expect(FakePeerConnection.instances.every(pc=>pc.closed)).toBe(true);
+  });
+
   it("M36C overlapping offer, opposing offer and renegotiation publish only the current exchange", async () => {
     const outbound: MeshSignal[] = [];
     let unblock: (() => void) | undefined;

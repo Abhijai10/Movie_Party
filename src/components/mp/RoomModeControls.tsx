@@ -21,24 +21,33 @@ export function useRoomModes(snapshot: AppSnapshot | null, apply: (next: AppSnap
   const generation = inRoom || ghost || privacy ? snapshot?.sessionGeneration ?? null : null;
   const [pending, setPending] = useState(false);
   const [notice, setNotice] = useState("");
-  const request = useRef<number | null>(null);
+  const request = useRef<object | null>(null);
+  const liveGeneration=useRef(generation);
+  liveGeneration.current=generation;
+  useEffect(()=>{request.current=null;setPending(false);setNotice("");},[generation]);
   const change = useCallback((mode: Mode) => {
     if (generation === null || request.current !== null || (mode === "ghost" && privacy)) return;
     const entering = mode === "privacy" ? !privacy : !ghost;
     if (!inRoom && entering) return;
     const restoreListener = mode === "privacy" && entering ? suspend() : undefined;
-    request.current = generation;
+    const owned={};
+    request.current = owned;
+    const current=()=>request.current===owned&&liveGeneration.current===generation;
     setPending(true);
     setNotice("");
     const command = mode === "privacy" ? setPrivacyMode : setGhostMode;
-    void command(entering, generation).then(apply).catch(() => {
+    void command(entering, generation).then(next=>{
+      apply(next);
+      if(current()&&mode==="privacy"&&!entering&&!next.privacyMode)
+        setNotice("Privacy ended. Camera and microphone remain off.");
+    }).catch(() => {
+      if(!current())return;
       setNotice(mode === "privacy" && entering
         ? "Could not enter Privacy Mode. Your camera and microphone stay off."
         : "Could not change the mode. Try again.");
     }).finally(() => {
       restoreListener?.();
-      request.current = null;
-      setPending(false);
+      if(current()){request.current = null;setPending(false);}
     });
   }, [generation, ghost, privacy, inRoom, suspend, apply]);
 
@@ -86,22 +95,16 @@ export function RoomModeControls({ modes, fullscreen = false }: {
 
   return (
     <div className="room-mode-controls" role="group" aria-label="Display and privacy" aria-busy={pending}>
-      <button ref={showExit === "ghost" ? recovery : undefined}
-        type="button" data-testid="room-ghost-mode" disabled={pending || privacy || (!inRoom && !ghost)}
-        aria-keyshortcuts="Control+Shift+M Meta+Shift+M" aria-pressed={ghost}
-        title="Hide chat and call overlays without changing your camera or microphone"
-        aria-label={ghost ? "Exit Ghost Mode" : "Ghost Mode"}
-        onClick={() => { change("ghost"); }}>
-        <Ghost aria-hidden="true" size={17} />{ghost ? "Exit Ghost" : "Ghost"}
-      </button>
-      <button ref={showExit === "privacy" ? recovery : undefined}
-        type="button" data-testid="room-privacy-mode" disabled={pending || (!inRoom && !privacy)}
-        aria-keyshortcuts="Control+Shift+P Meta+Shift+P" aria-pressed={privacy}
-        title="Hide social overlays and switch off your camera and microphone"
-        aria-label={privacy ? "Exit Privacy Mode" : "Privacy Mode"}
-        onClick={() => { change("privacy"); }}>
-        <ShieldOff aria-hidden="true" size={17} />{privacy ? "Exit Privacy" : "Privacy"}
-      </button>
+      {([
+        ["ghost",ghost,Ghost,"M","Ghost","Hide chat and call overlays without changing your camera or microphone"],
+        ["privacy",privacy,ShieldOff,"P","Privacy","Hide social overlays and switch off your camera and microphone"],
+      ] as const).map(([mode,active,Icon,key,label,title])=><button
+        key={mode} ref={showExit===mode?recovery:undefined} type="button"
+        data-testid={"room-"+mode+"-mode"} disabled={pending||(mode==="ghost"&&privacy)||(!inRoom&&!active)}
+        aria-keyshortcuts={"Control+Shift+"+key+" Meta+Shift+"+key} aria-pressed={active}
+        title={title} aria-label={(active?"Exit ":"")+label+" Mode"} onClick={()=>{change(mode);}}>
+        <Icon aria-hidden="true" size={17}/>{active?"Exit "+label:label}
+      </button>)}
       {fullscreen && (
         <button type="button" data-testid="room-fullscreen"
           aria-label="Toggle Movie Party fullscreen" title="Toggle Movie Party fullscreen"

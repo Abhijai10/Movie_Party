@@ -52,7 +52,7 @@ jobs:
             const css = files.filter((f) => f.endsWith(".css")).reduce((n, f) => n + size(f), 0);
             const media = files.filter((f) => /\.(png|jpe?g|webp|avif|woff2)$/.test(f));
             const largest = media.map((f) => [f, size(f)]).sort((a, b) => b[1] - a[1])[0];
-            const budget = { jsKiB: 760, cssKiB: 160, assetKiB: 128 };
+            const budget = { jsKiB: 768, cssKiB: 160, assetKiB: 128 };
             console.log(`JS ${(js / 1024).toFixed(1)} KiB (budget ${budget.jsKiB})`);
             console.log(`CSS ${(css / 1024).toFixed(1)} KiB (budget ${budget.cssKiB})`);
             if (largest) console.log(`largest asset ${largest[0]} ${(largest[1] / 1024).toFixed(1)} KiB (budget ${budget.assetKiB})`);

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { authorizeCallCapture, observedCallConnection, setCameraEnabled, setMicrophoneEnabled, submitCallSignal, type AppSnapshot } from "../backend/appRuntime";
 import { callCapacityAdvice, callCapacityNote, partyCameraAllowed } from "./callCapacity";
 import { CALL_DEVICES_CHANGED_EVENT, readCallDevicePreferences, type CallDevicePreferences } from "./mediaDevices";
+import { useCallListening,idleListening } from "./listening";
 import { startPeerMesh, type MeshSignal, type PeerCallView, type PeerMesh } from "./peerMesh";
 
 type Kind = "audio" | "video";
@@ -65,6 +66,7 @@ export function useRoomCall(snapshot: AppSnapshot | null, apply: (value: AppSnap
   const failedScope = useRef("");
   const self = snapshot?.participants[0]?.id;
   const members = (snapshot?.participants ?? []).filter((p) => p.id !== self && p.connected);
+  const listening=useCallListening(scope,members.map(p=>p.id));
   const membership = members.map((p) => [p.id, p.role]).join(",");
   const capacity = snapshot?.room.partyCapacity;
   const advice = callCapacityAdvice({
@@ -321,10 +323,10 @@ export function useRoomCall(snapshot: AppSnapshot | null, apply: (value: AppSnap
     camera: !!scope && capture.scope===scope && capture.video, mic: !!scope && capture.scope===scope && capture.audio,
     pendingCamera: !!scope && (requestStatus.video || (effectiveCamera && !capture.video)),
     pendingMic: !!scope && (requestStatus.audio || (mic && !capture.audio)),
-    toggle,suspend,
+    toggle,suspend,listening,
     capacityNote: capacity == null ? null : callCapacityNote(advice, capacity.measured) };
 }
 
 export type RoomCall = ReturnType<typeof useRoomCall>;
 export const idleRoomCall: RoomCall = { peers: idle, localStream: null, notice: "", available: false,
-  camera: false, mic: false, pendingCamera:false, pendingMic:false, toggle: () => undefined, suspend: () => () => undefined, capacityNote: null };
+  camera: false, mic: false, pendingCamera:false, pendingMic:false, toggle: () => undefined, suspend: () => () => undefined, listening:idleListening,capacityNote: null };

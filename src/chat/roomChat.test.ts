@@ -23,7 +23,7 @@ describe("M31A authoritative room chat ingestion", () => {
 
   it("hides incoming content in either privacy mode while keeping unread state", () => {
     const joined = ingestRoomChat(emptyRoomChat, "1:room", [], false, 0, undefined);
-    const visible = ingestRoomChat(joined, "1:room", [entry("visible")], false, 10, "visible");
+    const visible = ingestRoomChat(joined, "1:room", [entry("visible")], false, 10, new Set(["visible"]));
     expect(visible.unread).toBe(false);
     const history = [entry("visible"), entry("suppressed")];
     const hidden = ingestRoomChat(visible, "1:room", history, true, 15, undefined);
@@ -32,6 +32,13 @@ describe("M31A authoritative room chat ingestion", () => {
     const restored = ingestRoomChat(hidden, "1:room", history, false, 20, undefined);
     expect(restored.queue.bubbles).toEqual([]);
     expect(restored.unread).toBe(true);
+  });
+
+  it("keeps multiple same-room own IDs from becoming unread when an older receipt arrives late",()=>{
+    const joined=ingestRoomChat(emptyRoomChat,"room",[],false,0,undefined);
+    const after=ingestRoomChat(joined,"room",[entry("older"),entry("newer")],false,20,new Set(["older","newer"]));
+    expect(after.unread).toBe(false);
+    expect(after.queue.bubbles.map(x=>x.id)).toEqual(["older","newer"]);
   });
 
   it("does not inherit old bubbles or unread state on rejoining the same room", () => {

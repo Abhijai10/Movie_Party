@@ -57,7 +57,7 @@ export function ChatCompose({
         {delivery !== null ? (
           <div className="chat-delivery">
             <span role="status">
-              {delivery === "sending" ? "Sending…" : delivery === "sent" ? "Sent" : "Delivery not confirmed."}
+              {delivery === "sending" ? "Sending…" : delivery === "sent" ? "Room accepted" : delivery==="refused" ? "Room refused this message." : "Delivery not confirmed."}
             </span>
             {delivery === "failed" ? (
               <button type="button" onClick={onRetry}>Retry</button>

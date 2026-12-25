@@ -193,7 +193,7 @@ function Fixture() {
         data-local={call.localStream?.id ?? ""}
       />
       {snap.screen !== "CINEMA" && <RoomModeControls modes={modes} />}
-      <RoomCallAudio peers={call.peers} />
+      <RoomCallAudio peers={call.peers} listening={call.listening} />
       {snap.screen === "LOBBY" ? (
         <LobbyView
           snapshot={snap}

@@ -1,3 +1,4 @@
+import { CallVideoSurface } from "../call/CallVideoSurface";
 import { Maximize2, MicOff, Minus, Video } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import {
@@ -74,11 +75,12 @@ export function CallTile({
       onSessionChange(next);
     }
   }, [callMode, session, onSessionChange]);
-  const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
-  const selfViewRef = useRef<HTMLVideoElement | null>(null);
   const dragOffset = useRef({ x: 0, y: 0 });
   const activePointerId = useRef<number | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const resizeCleanup=useRef<(()=>void)|null>(null);
+  useEffect(()=>()=>resizeCleanup.current?.(),[]);
+
   // §4 call-tile diet: the header toggle that shows/hides the peer's
   // video. Suppressed shows the avatar instead — the feed is still
   // attached (audio keeps playing), just not displayed.
@@ -91,33 +93,7 @@ export function CallTile({
     remoteConnected,
   );
   const showLiveRemoteVideo = remote.showVideo && !videoSuppressed;
-  // A recovered video element may mount onto the same stream object.
-  useEffect(() => {
-    const element = remoteVideoRef.current;
-    if (!element) {
-      return;
-    }
-    if (element.srcObject !== remoteStream) {
-      element.srcObject = remoteStream;
-    }
-    if (remoteStream) {
-      void element.play().catch(() => undefined);
-    }
-  }, [remoteStream, showLiveRemoteVideo]);
-
   const hasLocalVideo = (localStream?.getVideoTracks().length ?? 0) > 0;
-  useEffect(() => {
-    const element = selfViewRef.current;
-    if (!element) {
-      return;
-    }
-    if (element.srcObject !== localStream) {
-      element.srcObject = localStream;
-    }
-    if (localStream) {
-      void element.play().catch(() => undefined);
-    }
-  }, [localStream, hasLocalVideo]);
 
   const clampPosition = useCallback(
     (x: number, y: number, size?: { width: number; height: number }) => {
@@ -143,6 +119,11 @@ export function CallTile({
     },
     [onSessionChange, session],
   );
+
+  const resizeFrom=(width:number,height:number,dx:number,dy:number)=>{
+    const sizePx=clampCameraCardSize(width+dx),heightPx=clampCameraCardHeight(height+dy);
+    updateSession({sizePx,heightPx,position:clampPosition(session.position.x,session.position.y,{width:sizePx,height:heightPx})});
+  };
 
   useEffect(() => {
     if (placement === "inline") return;
@@ -261,13 +242,7 @@ export function CallTile({
             if (!horizontal && !vertical) return;
             event.preventDefault();
             event.stopPropagation();
-            const sizePx = clampCameraCardSize(session.sizePx + horizontal * COMPACT_RESIZE_STEP);
-            const heightPx = clampCameraCardHeight(session.heightPx + vertical * COMPACT_RESIZE_STEP);
-            updateSession({
-              sizePx,
-              heightPx,
-              position: clampPosition(session.position.x, session.position.y, { width: sizePx, height: heightPx }),
-            });
+            resizeFrom(session.sizePx,session.heightPx,horizontal*COMPACT_RESIZE_STEP,vertical*COMPACT_RESIZE_STEP);
           }}
           onPointerDown={(event) => {
             event.preventDefault();
@@ -276,30 +251,22 @@ export function CallTile({
             const startY = event.clientY;
             const startSize = session.sizePx;
             const startHeight = session.heightPx;
-            // Both axes resize together from the bottom-right grip: dx
-            // drives width, dy drives height. Each is clamped in its own
-            // spec range so the header always stays visible.
-            const onMove = (moveEvent: PointerEvent) => {
-              const sizePx = clampCameraCardSize(startSize + (moveEvent.clientX - startX));
-              const heightPx = clampCameraCardHeight(
-                startHeight + (moveEvent.clientY - startY),
-              );
-              // F12: growing the card must not push it over the reserved dock
-              // strip. `clampPosition` reads the live DOM rect, which still
-              // reports the PRE-resize size at this point, so clamp against the
-              // incoming dimensions instead.
-              updateSession({
-                sizePx,
-                heightPx,
-                position: clampPosition(session.position.x, session.position.y, { width: sizePx, height: heightPx }),
-              });
+            resizeCleanup.current?.();
+            const pointer=event.pointerId;
+            const onMove=(move:PointerEvent)=>{
+              if(move.pointerId===pointer)resizeFrom(startSize,startHeight,move.clientX-startX,move.clientY-startY);
             };
-            const onUp = () => {
-              window.removeEventListener("pointermove", onMove);
-              window.removeEventListener("pointerup", onUp);
+            const cleanup=()=>{
+              window.removeEventListener("pointermove",onMove);
+              window.removeEventListener("pointerup",onUp);
+              window.removeEventListener("pointercancel",onUp);
+              resizeCleanup.current=null;
             };
-            window.addEventListener("pointermove", onMove);
-            window.addEventListener("pointerup", onUp);
+            const onUp=(up:PointerEvent)=>{if(up.pointerId===pointer)cleanup();};
+            resizeCleanup.current=cleanup;
+            window.addEventListener("pointermove",onMove);
+            window.addEventListener("pointerup",onUp);
+            window.addEventListener("pointercancel",onUp);
           }}
         />
       )}
@@ -338,14 +305,7 @@ export function CallTile({
 
       <div className="camera-video-stage">
         {showLiveRemoteVideo ? (
-          <video
-            ref={remoteVideoRef}
-            className="camera-remote-video"
-            muted
-            autoPlay
-            playsInline
-            aria-label={`${peerName} video`}
-          />
+          <CallVideoSurface stream={remoteStream} className="camera-remote-video" label={`${peerName} video`}/>
         ) : (
           <div className="camera-avatar" aria-label={videoSuppressed ? `${peerName} video hidden` : `${peerName} camera off`}>
             {initials}
@@ -357,14 +317,7 @@ export function CallTile({
           </span>
         ) : null}
         {hasLocalVideo ? (
-          <video
-            ref={selfViewRef}
-            className="camera-self-view"
-            autoPlay
-            playsInline
-            muted
-            aria-label="Your camera preview"
-          />
+          <CallVideoSurface stream={localStream} className="camera-self-view" label="Your camera preview"/>
         ) : null}
         {session.isMinimized ? (
           <button

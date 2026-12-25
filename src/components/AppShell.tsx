@@ -145,7 +145,7 @@ export function AppShell() {
         roomCall={roomCall}
       />
       {degraded && snapshot && <aside className="media-recovery-banner" role="status">Reconnecting to desktop state…</aside>}
-      <RoomCallAudio peers={roomCall.peers} />
+      <RoomCallAudio peers={roomCall.peers} listening={roomCall.listening} />
       <YoutubeRuntime snapshot={snapshot} onSnapshot={setSnapshot} allowAutomatic={!isCreating} />
     </>
   );
@@ -921,8 +921,10 @@ function AppShellContent({
   };
 
   const handleToggleSharedControls = (enabled: boolean) => {
+    if (!snapshot?.room.roomId) return;
+    const {sessionGeneration, room:{roomId}} = snapshot;
     runSnapshotCommand(
-      () => setSharedControls(enabled),
+      () => setSharedControls(enabled,roomId,sessionGeneration),
       "Movie Party could not change who can control playback.",
     );
   };
@@ -1126,7 +1128,7 @@ function AppShellContent({
       <>
         <ErrorBoundary onBack={goHome}>
           <Suspense fallback={<LoadingState title="Opening settings" message="Loading your settings." />}>
-            <SettingsView snapshot={snapshot} onBack={goHome} onSnapshot={applySnapshot} showPhone={openPhoneSettings} />
+            <SettingsView snapshot={snapshot} onBack={goHome} onSnapshot={applySnapshot} showPhone={openPhoneSettings} listening={roomCall.listening} />
           </Suspense>
         </ErrorBoundary>
         {debugHudEnabled ? <DebugHud snapshot={snapshot} /> : null}

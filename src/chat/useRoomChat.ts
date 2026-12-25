@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { sendChatMessage, type AppSnapshot } from "../backend/appRuntime";
+import { BackendCommandError, sendChatMessage, type AppSnapshot } from "../backend/appRuntime";
 import { emptyBubbleQueue, pruneChatBubbles } from "./bubbleQueue";
-import { CHAT_BODY_MAX_BYTES, emptyRoomChat, ingestRoomChat, newChatMessageId } from "./roomChat";
+import { CHAT_BODY_MAX_BYTES, RECENT_CHAT_IDS, emptyRoomChat, ingestRoomChat, newChatMessageId } from "./roomChat";
 
-export type ChatDelivery = "sending" | "sent" | "failed";
+export type ChatDelivery = "sending" | "sent" | "failed" | "refused";
+export function classifyChatFailure(error:unknown):"failed"|"refused" {
+  return error instanceof BackendCommandError && /^MP-CHAT-(001|002|005|008|009|012)$/.test(error.code) ? "refused" : "failed";
+}
 type Attempt = {
   key: string;
   roomId: string;
@@ -11,6 +14,7 @@ type Attempt = {
   id: string;
   body: string;
   delivery: ChatDelivery;
+  retried?:boolean;
 };
 
 const noBubbles = emptyBubbleQueue();
@@ -31,6 +35,8 @@ export function useRoomChat(
   const attemptRef = useRef<Attempt | null>(null);
   const keyRef = useRef(key);
   keyRef.current = key;
+  const ownIds=useRef<{key:string|null;ids:Set<string>}>({key,ids:new Set()});
+  if(ownIds.current.key!==key)ownIds.current={key,ids:new Set()};
 
   useEffect(() => {
     if (attemptRef.current?.key !== key) {
@@ -39,7 +45,7 @@ export function useRoomChat(
     }
     const ownAttempt = attemptRef.current;
     const nowMs = performance.now();
-    setRoomChat((current) => ingestRoomChat(current, key, history, hidden, nowMs, ownAttempt?.id));
+    setRoomChat((current) => ingestRoomChat(current, key, history, hidden, nowMs, ownIds.current.ids));
     if (ownAttempt && ownAttempt.delivery !== "sent" &&
         history.some(({ id }) => id === ownAttempt.id)) {
       const confirmed: Attempt = { ...ownAttempt, delivery: "sent" };
@@ -51,6 +57,8 @@ export function useRoomChat(
   const dispatch = (attempt: Attempt) => {
     attemptRef.current = attempt; // synchronously consumes a double submit
     setDeliveryAttempt(attempt);
+    const ids=ownIds.current.ids;ids.add(attempt.id);
+    if(ids.size>RECENT_CHAT_IDS){const oldest=ids.values().next().value;if(oldest)ids.delete(oldest);}
     const finish = (delivery: ChatDelivery) => {
       if (keyRef.current !== attempt.key || attemptRef.current !== attempt) return;
       const next = { ...attempt, delivery };
@@ -65,7 +73,7 @@ export function useRoomChat(
         applySnapshot(next);
         finish("sent");
       },
-      () => { finish("failed"); },
+      (error:unknown) => { finish(attempt.retried?"failed":classifyChatFailure(error)); },
     );
   };
 
@@ -85,7 +93,7 @@ export function useRoomChat(
   const retry = () => {
     const prior = attemptRef.current;
     if (!hidden && prior?.key === key && prior.delivery === "failed") {
-      dispatch({ ...prior, delivery: "sending" });
+      dispatch({ ...prior, delivery: "sending", retried:true });
     }
   };
 
