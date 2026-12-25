@@ -108,6 +108,12 @@ pub struct ShareGrant {
     /// resumed.
     #[serde(default)]
     pub revoked: bool,
+    #[serde(default)]
+    pub source_id: Option<String>,
+    #[serde(default)]
+    pub actor_id: Option<String>,
+    #[serde(default)]
+    pub grant_id: String,
 }
 
 /// Which room generation a grant belongs to.
@@ -115,11 +121,23 @@ pub struct ShareGrant {
 pub struct ShareConsent {
     pub room_id: Option<String>,
     pub session_generation: u64,
+    pub source_id: Option<String>,
+    pub actor_id: Option<String>,
+}
+impl ShareConsent {
+    fn complete(&self) -> bool {
+        [&self.room_id, &self.source_id, &self.actor_id]
+            .into_iter()
+            .all(|value| value.as_ref().is_some_and(|value| !value.is_empty()))
+    }
 }
 
 impl ShareGrant {
-    fn matches(&self, consent: &ShareConsent) -> bool {
-        !self.revoked
+    pub fn matches(&self, consent: &ShareConsent) -> bool {
+        consent.complete()
+            && !self.revoked
+            && self.source_id == consent.source_id
+            && self.actor_id == consent.actor_id
             && self.session_generation == consent.session_generation
             && self.room_id == consent.room_id
     }
@@ -172,6 +190,12 @@ impl SharePolicy {
         if !media.protection.shareable() {
             return Err(ShareError::Protected);
         }
+        if !consent.complete() {
+            return Err(ShareError::StaleConsent);
+        }
+        // A new confirmation retires every previous grant, including one
+        // from the same actor and source in the same millisecond.
+        self.revoke();
         let grant = ShareGrant {
             fingerprint: media.fingerprint,
             display_name: media.display_name,
@@ -179,7 +203,13 @@ impl SharePolicy {
             room_id: consent.room_id,
             session_generation: consent.session_generation,
             revoked: false,
+            source_id: consent.source_id,
+            actor_id: consent.actor_id,
+            grant_id: uuid::Uuid::now_v7().to_string(),
         };
+        if self.state.history.len() >= 64 {
+            self.state.history.remove(0);
+        }
         self.state.history.push(grant.clone());
         self.state.active = Some(grant.clone());
         self.state.sharing = true;
@@ -195,16 +225,15 @@ impl SharePolicy {
             .history
             .iter()
             .any(|grant| grant.fingerprint == fingerprint);
-        match self.state.history.iter().find(|grant| {
-            grant.fingerprint == fingerprint && !grant.revoked && grant.matches(consent)
-        }) {
-            Some(grant) => {
-                self.state.active = Some(grant.clone());
-                self.state.sharing = true;
-                Ok(())
-            }
-            None if known_media => Err(ShareError::StaleConsent),
-            None => Err(ShareError::NoConsent),
+        if self
+            .active()
+            .is_some_and(|grant| grant.fingerprint == fingerprint && grant.matches(consent))
+        {
+            Ok(())
+        } else if known_media {
+            Err(ShareError::StaleConsent)
+        } else {
+            Err(ShareError::NoConsent)
         }
     }
 
@@ -213,24 +242,26 @@ impl SharePolicy {
     pub fn revoke(&mut self) {
         self.state.sharing = false;
         if let Some(active) = self.state.active.take() {
-            if let Some(recorded) = self.state.history.iter_mut().rev().find(|grant| {
-                grant.fingerprint == active.fingerprint
-                    && grant.granted_at_ms == active.granted_at_ms
-                    && !grant.revoked
-            }) {
+            if let Some(recorded) = self
+                .state
+                .history
+                .iter_mut()
+                .rev()
+                .find(|grant| grant.grant_id == active.grant_id && !grant.revoked)
+            {
                 recorded.revoked = true;
             }
         }
     }
 
     /// Whether this fingerprint is still covered by a live grant.
-    pub fn may_share(&self, fingerprint: &str) -> bool {
+    pub fn may_share(&self, fingerprint: &str, consent: &ShareConsent) -> bool {
         self.state.sharing
             && self
                 .state
                 .active
                 .as_ref()
-                .is_some_and(|grant| grant.fingerprint == fingerprint)
+                .is_some_and(|grant| grant.fingerprint == fingerprint && grant.matches(consent))
     }
 }
 
@@ -251,6 +282,8 @@ mod tests {
         ShareConsent {
             room_id: Some("room-1".to_string()),
             session_generation: 7,
+            source_id: Some("source-1".into()),
+            actor_id: Some("host-1".into()),
         }
     }
 
@@ -258,7 +291,7 @@ mod tests {
     fn nothing_is_shared_before_the_host_consents() {
         let mut policy = SharePolicy::new();
         assert!(!policy.state().sharing);
-        assert!(!policy.may_share("blake3-film"));
+        assert!(!policy.may_share("blake3-film", &consent()));
         assert!(policy.state().active.is_none());
         assert_eq!(
             policy.resume("blake3-film", &consent()).unwrap_err(),
@@ -298,8 +331,8 @@ mod tests {
         assert_eq!(grant.granted_at_ms, 5_000);
         assert_eq!(grant.session_generation, 7);
         assert!(policy.state().sharing);
-        assert!(policy.may_share("blake3-film"));
-        assert!(!policy.may_share("another-film"));
+        assert!(policy.may_share("blake3-film", &consent()));
+        assert!(!policy.may_share("another-film", &consent()));
     }
 
     #[test]
@@ -308,7 +341,7 @@ mod tests {
         policy.grant(local_file(), 1_000, consent()).expect("grant");
         policy.revoke();
         assert!(!policy.state().sharing);
-        assert!(!policy.may_share("blake3-film"));
+        assert!(!policy.may_share("blake3-film", &consent()));
         assert!(policy.state().active.is_none());
         assert_eq!(policy.state().history.len(), 1, "the grant stays on record");
 
@@ -318,7 +351,7 @@ mod tests {
             policy.resume("blake3-film", &consent()),
             Err(ShareError::StaleConsent)
         );
-        assert!(!policy.may_share("blake3-film"));
+        assert!(!policy.may_share("blake3-film", &consent()));
         assert_eq!(policy.state().history.len(), 1);
     }
 
@@ -329,6 +362,7 @@ mod tests {
         let later_room = ShareConsent {
             room_id: Some("room-1".to_string()),
             session_generation: 8,
+            ..consent()
         };
         assert_eq!(
             policy.resume("blake3-film", &later_room),
@@ -340,11 +374,52 @@ mod tests {
                 &ShareConsent {
                     room_id: Some("room-2".to_string()),
                     session_generation: 7,
+                    ..consent()
                 }
             ),
             Err(ShareError::StaleConsent)
         );
         assert!(policy.resume("blake3-film", &consent()).is_ok());
+    }
+
+    #[test]
+    fn m41d_duplicate_grant_same_clock_old_actor_source_and_history_bound() {
+        let mut policy = SharePolicy::new();
+        let first = policy.grant(local_file(), 1000, consent()).unwrap();
+        let second = policy.grant(local_file(), 1000, consent()).unwrap();
+        assert_ne!(first.grant_id, second.grant_id);
+        assert!(policy.state().history[0].revoked);
+        assert!(policy.active().unwrap().matches(&consent()));
+        for stale in [
+            ShareConsent {
+                source_id: Some("new-source".into()),
+                ..consent()
+            },
+            ShareConsent {
+                actor_id: Some("new-host".into()),
+                ..consent()
+            },
+        ] {
+            assert_eq!(
+                policy.resume("blake3-film", &stale),
+                Err(ShareError::StaleConsent)
+            );
+        }
+        policy.revoke();
+        assert_eq!(
+            policy.resume("blake3-film", &consent()),
+            Err(ShareError::StaleConsent)
+        );
+        for _ in 0..100 {
+            policy.grant(local_file(), 1000, consent()).unwrap();
+        }
+        assert_eq!(policy.state().history.len(), 64);
+        assert_eq!(
+            policy.state().history.iter().filter(|g| !g.revoked).count(),
+            1
+        );
+        policy.revoke();
+        assert!(policy.state().history.iter().all(|g| g.revoked));
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! Tauri app. Every method returns the whole snapshot: the panel never has to
 //! guess what the state became.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
@@ -13,20 +13,12 @@ use crate::media::player::native_surface::NativeVideoSurfaceState;
 use crate::media::quality::{
     AdvancedMode, ModeBudget, ModeGateReport, QualityMode, QualitySample, QualityTier,
 };
-use crate::media::sharing::{
-    Protection, ShareCandidate, ShareConsent, ShareError, ShareOrigin, SharePolicy,
-    SharePrivacyState,
-};
+use crate::media::sharing::SharePrivacyState;
 use crate::playback::advanced::{AdvancedCommand, AdvancedOutcome, AdvancedPlayback};
 use crate::playback::contract::AdapterKind;
 use crate::playback::measure::{self, Timing};
 use crate::playback::pip::{self, PipState, PipSupport};
 use crate::playback::subtitles::{SubtitleFormat, SubtitlePresentation, SubtitleStyle};
-
-/// A plain 1080p source, used only for the panel's own preview before a room
-/// reports what it is actually playing. Runtime decisions never use this: they
-/// read [`crate::app_runtime::AdvancedContext::source_height`].
-pub const DEFAULT_SOURCE_HEIGHT: u32 = 1080;
 
 /// A mode's budget, so the panel can tell the host what "measured" means.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -64,6 +56,8 @@ pub struct SurfaceRefusal {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackAdvancedSnapshot {
+    pub revision: u64,
+    pub quality_scope: Option<String>,
     pub quality_mode: QualityMode,
     pub quality_tier: QualityTier,
     /// 0 means "not measured yet"; the panel must say so rather than show a
@@ -98,6 +92,9 @@ pub struct PlaybackAdvancedSnapshot {
     /// The viewer is this room's host; host-only controls say why they are off.
     #[serde(default)]
     pub is_host: bool,
+    pub encoder_available: bool,
+    pub device_options: crate::app_runtime::DevicePlaybackOptions,
+    pub device_effective: Vec<(String, String)>,
     /// Guests are actually pulling bytes right now (M20B).
     #[serde(default)]
     pub transfer_active: bool,
@@ -121,6 +118,7 @@ pub struct RenditionView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TranscodeView {
+    pub request_id: String,
     pub tier: QualityTier,
     pub height: u32,
     pub percent: u8,
@@ -167,43 +165,47 @@ impl From<Timing> for TimingView {
 }
 
 struct Surfaces {
+    revision: u64,
+    route_adapter: Option<AdapterKind>,
+    quality_scope: Option<String>,
     playback: AdvancedPlayback,
-    shares: SharePolicy,
+    sharing: SharePrivacyState,
     last_refusal: Option<SurfaceRefusal>,
     effective_subtitle: Vec<(String, String)>,
     rendition: Option<RenditionView>,
     source: Option<SourceView>,
-    job: Option<TranscodeJob>,
+    job: Option<TranscodeView>,
     /// The media the drop counter belongs to; a new source resets the baseline.
-    measured_media_id: Option<String>,
+    measured_scope: Option<(u64, Option<String>, String)>,
     last_dropped_frames: Option<u64>,
     playing: bool,
     is_host: bool,
+    encoder_available: bool,
+    device_options: crate::app_runtime::DevicePlaybackOptions,
+    device_effective: Vec<(String, String)>,
     transfer_active: bool,
-}
-
-/// A running rendition encode, as far as the panel may see it.
-struct TranscodeJob {
-    tier: QualityTier,
-    height: u32,
-    cancel: Arc<std::sync::atomic::AtomicBool>,
-    progress: Arc<std::sync::atomic::AtomicU8>,
 }
 
 impl Default for Surfaces {
     fn default() -> Self {
         Self {
-            playback: AdvancedPlayback::new(DEFAULT_SOURCE_HEIGHT),
-            shares: SharePolicy::new(),
+            revision: 0,
+            route_adapter: None,
+            quality_scope: None,
+            playback: AdvancedPlayback::new(0),
+            sharing: SharePrivacyState::default(),
             last_refusal: None,
             effective_subtitle: Vec::new(),
             rendition: None,
             source: None,
             job: None,
-            measured_media_id: None,
+            measured_scope: None,
             last_dropped_frames: None,
             playing: false,
             is_host: false,
+            encoder_available: false,
+            device_options: Default::default(),
+            device_effective: Vec::new(),
             transfer_active: false,
         }
     }
@@ -221,24 +223,39 @@ impl PlaybackAdvancedState {
 
     fn snapshot_of(surfaces: &Surfaces) -> PlaybackAdvancedSnapshot {
         PlaybackAdvancedSnapshot {
+            revision: surfaces.revision,
+            quality_scope: surfaces.quality_scope.clone(),
             quality_mode: surfaces.playback.quality().mode(),
-            quality_tier: surfaces.playback.quality().current(),
+            quality_tier: surfaces
+                .rendition
+                .as_ref()
+                .map_or(QualityTier::Original, |r| r.tier),
             source_height: surfaces.playback.quality().source_height(),
-            ladder: surfaces.playback.quality().ladder().to_vec(),
+            ladder: if surfaces.encoder_available {
+                surfaces
+                    .playback
+                    .quality()
+                    .ladder()
+                    .iter()
+                    .copied()
+                    .filter(|tier| crate::media::transcode::preset_height(*tier).is_some())
+                    .collect()
+            } else {
+                Vec::new()
+            },
             subtitles: surfaces.playback.subtitles().clone(),
             effective_subtitle: surfaces.effective_subtitle.clone(),
             pip: surfaces.playback.pip().clone(),
-            sharing: surfaces.shares.state().clone(),
+            sharing: surfaces.sharing.clone(),
             rendition: surfaces.rendition.clone(),
-            transcode: surfaces.job.as_ref().map(|job| TranscodeView {
-                tier: job.tier,
-                height: job.height,
-                percent: job.progress.load(std::sync::atomic::Ordering::Relaxed),
-            }),
+            transcode: surfaces.job.clone(),
             source: surfaces.source.clone(),
             live_samples: surfaces.playback.live_samples(),
             playing: surfaces.playing,
             is_host: surfaces.is_host,
+            encoder_available: surfaces.encoder_available,
+            device_options: surfaces.device_options,
+            device_effective: surfaces.device_effective.clone(),
             transfer_active: surfaces.transfer_active,
             modes: surfaces.playback.gate().report(),
             budgets: AdvancedMode::ALL
@@ -267,116 +284,6 @@ impl PlaybackAdvancedState {
         Self::snapshot_of(&self.lock())
     }
 
-    /// Does the host's live consent cover exactly the file the runtime holds?
-    pub fn share_covers(&self, context: &crate::app_runtime::AdvancedContext) -> bool {
-        let surfaces = self.lock();
-        match (&context.media_fingerprint, surfaces.shares.active()) {
-            (Some(fingerprint), Some(grant)) => !grant.revoked && &grant.fingerprint == fingerprint,
-            _ => false,
-        }
-    }
-
-    /// Register a supervised encode so the panel can watch and cancel it.
-    ///
-    /// A switch while another encode is running is a superseded request: the
-    /// caller cancels and drops the old job rather than silently orphaning
-    /// its cancel token (M25A — an orphaned job can never be cancelled).
-    pub fn begin_transcode(
-        &self,
-        tier: QualityTier,
-        height: u32,
-    ) -> (
-        Arc<std::sync::atomic::AtomicBool>,
-        Arc<std::sync::atomic::AtomicU8>,
-    ) {
-        let _stale = self.take_transcode();
-        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let progress = Arc::new(std::sync::atomic::AtomicU8::new(0));
-        let mut surfaces = self.lock();
-        surfaces.job = Some(TranscodeJob {
-            tier,
-            height,
-            cancel: cancel.clone(),
-            progress: progress.clone(),
-        });
-        (cancel, progress)
-    }
-
-    /// Whether this token still owns the panel's encode job.
-    pub fn is_current_transcode(&self, token: &Arc<std::sync::atomic::AtomicBool>) -> bool {
-        self.lock()
-            .job
-            .as_ref()
-            .is_some_and(|job| Arc::ptr_eq(&job.cancel, token))
-    }
-
-    pub fn progress_handle(&self) -> Arc<std::sync::atomic::AtomicU8> {
-        self.lock()
-            .job
-            .as_ref()
-            .map(|job| job.progress.clone())
-            .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicU8::new(0)))
-    }
-
-    pub fn finish_transcode(&self) {
-        self.lock().job = None;
-    }
-
-    /// Clear the job only if it is still the one the caller started.
-    ///
-    /// Two switches can overlap: the earlier one is cancelled by the later
-    /// `begin_transcode`, and its fenced task must not erase the newer job's
-    /// panel row on the way out.
-    pub fn finish_transcode_owned(&self, token: &Arc<std::sync::atomic::AtomicBool>) {
-        let mut surfaces = self.lock();
-        if surfaces
-            .job
-            .as_ref()
-            .is_some_and(|job| Arc::ptr_eq(&job.cancel, token))
-        {
-            surfaces.job = None;
-        }
-    }
-
-    /// Cancel and clear the job only if it is still the caller's own.
-    pub fn take_transcode_owned(&self, token: &Arc<std::sync::atomic::AtomicBool>) {
-        let mut surfaces = self.lock();
-        if surfaces
-            .job
-            .as_ref()
-            .is_some_and(|job| Arc::ptr_eq(&job.cancel, token))
-        {
-            if let Some(job) = surfaces.job.take() {
-                job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-    }
-
-    /// Take the running job out, cancelling it. A switch that fails anywhere
-    /// after the encode began must not leave a zombie job in the panel: the
-    /// caller either finishes it (on success) or takes and drops it (on any
-    /// error path), so the panel always shows a live or absent encode.
-    pub fn take_transcode(&self) -> bool {
-        let job = self.lock().job.take();
-        match job {
-            Some(job) => {
-                job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Stop the running encode. The job itself sees the flag, kills its child
-    /// and removes the partial file.
-    pub fn cancel_transcode(&self) -> PlaybackAdvancedSnapshot {
-        let surfaces = self.lock();
-        if let Some(job) = surfaces.job.as_ref() {
-            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        Self::snapshot_of(&surfaces)
-    }
-
     /// The room told us what it is about to play — from runtime state, never
     /// from a command parameter (M20B).
     pub fn observe_source(
@@ -384,19 +291,75 @@ impl PlaybackAdvancedState {
         context: &crate::app_runtime::AdvancedContext,
     ) -> PlaybackAdvancedSnapshot {
         let mut surfaces = self.lock();
-        if surfaces.measured_media_id != context.media_id {
-            surfaces.measured_media_id = context.media_id.clone();
+        if context.revision < surfaces.revision {
+            return Self::snapshot_of(&surfaces);
+        }
+        surfaces.revision = context.revision;
+        surfaces.quality_scope = context.quality_scope.clone();
+        let scope = (
+            context.session_generation,
+            context.media_id.clone(),
+            context.actor_id.clone(),
+        );
+        if surfaces.measured_scope.as_ref() != Some(&scope) {
+            surfaces.measured_scope = Some(scope);
+            surfaces.last_refusal = None;
             surfaces.last_dropped_frames = None;
             surfaces.playback.reset_live_samples();
         }
         surfaces.playing = context.playing;
         surfaces.is_host = context.is_host;
         surfaces.transfer_active = context.transfer_active;
-        let shareable = surfaces
-            .shares
-            .active()
-            .map(|grant| Some(&grant.fingerprint) == context.media_fingerprint.as_ref())
-            .unwrap_or(false);
+        surfaces.encoder_available = context.encoder_available;
+        surfaces.device_options = context.device_options;
+        surfaces.device_effective = context.device_effective.clone();
+        surfaces.effective_subtitle = context.subtitle_effective.clone();
+        if let Some(reason) = context.presentation_notice.clone() {
+            if surfaces
+                .last_refusal
+                .as_ref()
+                .is_none_or(|r| r.code == "MP-MEDIA-012")
+            {
+                surfaces.last_refusal = Some(SurfaceRefusal {
+                    code: "MP-MEDIA-012".into(),
+                    reason,
+                });
+            }
+        } else if surfaces
+            .last_refusal
+            .as_ref()
+            .is_some_and(|r| r.code == "MP-MEDIA-012")
+        {
+            surfaces.last_refusal = None;
+        }
+        if let Some(style) = context.subtitle_style {
+            surfaces.playback.apply(
+                Some(AdapterKind::NativeLibmpv),
+                AdvancedCommand::SetSubtitleStyle(style),
+            );
+        }
+        let selected = context.player_tracks.as_ref().and_then(|tracks| {
+            tracks
+                .selected_subtitle
+                .and_then(|id| tracks.subtitles.iter().find(|t| t.id == id))
+        });
+        let format = selected
+            .and_then(|t| t.codec.as_deref())
+            .map(SubtitleFormat::from_codec);
+        surfaces.playback.note_subtitle_tracks(
+            selected.is_some(),
+            format,
+            selected.and_then(|t| t.language.clone()),
+        );
+        surfaces.sharing = context.sharing.clone();
+        surfaces.job = context.transcode.clone();
+        surfaces.rendition = context.delivered.as_ref().map(|r| RenditionView {
+            tier: r.tier,
+            media_id: r.media_id.clone(),
+            height: r.height,
+            duration_ms: r.duration_ms,
+            encoder: r.encoder.clone(),
+        });
         surfaces.source = context.media_path.as_deref().map(|path| SourceView {
             display_name: std::path::Path::new(path)
                 .file_name()
@@ -405,18 +368,19 @@ impl PlaybackAdvancedState {
                 .to_string(),
             height: context.source_height,
             provider_backed: context.provider_backed,
-            shareable: !context.provider_backed && context.media_fingerprint.is_some() && shareable,
+            shareable: context.sharing.sharing,
         });
-        if let Some(height) = context.source_height {
+        let height = context
+            .original_height
+            .or(context.source_height)
+            .unwrap_or(0);
+        if surfaces.route_adapter != Some(context.adapter) {
+            surfaces.route_adapter = Some(context.adapter);
             surfaces.playback.on_route_changed(height);
-        } else {
-            // Height unknown: the ladder must not keep tiers from a previous
-            // source, and it must not invent a cap either.
-            surfaces.playback.on_route_changed(0);
+        } else if surfaces.playback.quality().source_height() != height {
+            surfaces.playback.note_source_height(height);
         }
-        if context.lifecycle != crate::playback::PlaybackLifecycle::Playing {
-            surfaces.playback.note_playback_state(false);
-        }
+        surfaces.playback.note_playback_state(context.playing);
         Self::snapshot_of(&surfaces)
     }
 
@@ -475,51 +439,6 @@ impl PlaybackAdvancedState {
         Self::snapshot_of(&surfaces)
     }
 
-    /// A rendition was encoded, validated and switched in by the runtime.
-    /// Only now does the selected tier change.
-    pub fn note_rendition_applied(
-        &self,
-        context: &crate::app_runtime::AdvancedContext,
-        switched: crate::app_runtime::RenditionSwitch,
-    ) -> PlaybackAdvancedSnapshot {
-        let mut surfaces = self.lock();
-        surfaces.playback.on_route_changed(switched.height);
-        surfaces.playback.note_playback_state(context.playing);
-        let outcome = surfaces.playback.apply(
-            Some(context.adapter),
-            AdvancedCommand::SetQuality(switched.tier),
-        );
-        self.record(&mut surfaces, outcome);
-        surfaces.rendition = Some(RenditionView {
-            tier: switched.tier,
-            media_id: switched.media_id,
-            height: switched.height,
-            duration_ms: switched.duration_ms,
-            encoder: switched.encoder,
-        });
-        Self::snapshot_of(&surfaces)
-    }
-
-    /// The room went back to the original file (tier `original`, or a failed
-    /// switch that the runtime rolled back).
-    pub fn note_original_source(
-        &self,
-        context: &crate::app_runtime::AdvancedContext,
-    ) -> PlaybackAdvancedSnapshot {
-        let mut surfaces = self.lock();
-        if let Some(height) = context.source_height {
-            surfaces.playback.on_route_changed(height);
-        }
-        surfaces.playback.note_playback_state(context.playing);
-        let outcome = surfaces.playback.apply(
-            Some(context.adapter),
-            AdvancedCommand::SetQuality(QualityTier::Original),
-        );
-        self.record(&mut surfaces, outcome);
-        surfaces.rendition = None;
-        Self::snapshot_of(&surfaces)
-    }
-
     /// "original" (the default) or "adaptive" (honoured only with evidence).
     pub fn set_quality_mode(&self, mode: &str) -> Result<PlaybackAdvancedSnapshot, String> {
         let mode = match mode {
@@ -531,34 +450,6 @@ impl PlaybackAdvancedState {
         let outcome = surfaces.playback.subscribe_quality(mode);
         self.record(&mut surfaces, outcome);
         Ok(Self::snapshot_of(&surfaces))
-    }
-
-    /// Pick one tier explicitly; `original` returns to the file as it is.
-    ///
-    /// The host owns the source, so a guest choosing a tier is refused rather
-    /// than allowed to change only its own snapshot.
-    pub fn set_quality_tier(
-        &self,
-        context: &crate::app_runtime::AdvancedContext,
-        tier: QualityTier,
-    ) -> PlaybackAdvancedSnapshot {
-        let mut surfaces = self.lock();
-        surfaces.playback.note_playback_state(context.playing);
-        if !context.is_host {
-            surfaces.last_refusal = Some(SurfaceRefusal {
-                code: crate::playback::advanced::FAILURE_QUALITY_NOT_HOST.to_string(),
-                reason: "Only the host can change the room's media rendition.".to_string(),
-            });
-            return Self::snapshot_of(&surfaces);
-        }
-        if let Some(height) = context.source_height {
-            surfaces.playback.on_route_changed(height);
-        }
-        let outcome = surfaces
-            .playback
-            .apply(Some(context.adapter), AdvancedCommand::SetQuality(tier));
-        self.record(&mut surfaces, outcome);
-        Self::snapshot_of(&surfaces)
     }
 
     /// Apply a subtitle style on the surface that owns the picture.
@@ -616,7 +507,13 @@ impl PlaybackAdvancedState {
     /// of the panel here — otherwise it finished into a detached runtime and the
     /// quality panel kept advertising a job no room owned.
     pub fn forget_room(&self) -> PlaybackAdvancedSnapshot {
-        let _cancelled = self.take_transcode();
+        {
+            let mut s = self.lock();
+            s.job = None;
+            s.sharing = SharePrivacyState::default();
+            s.rendition = None;
+            s.source = None;
+        }
         self.forget_media_tracks()
     }
 
@@ -668,73 +565,9 @@ impl PlaybackAdvancedState {
     ) -> PlaybackAdvancedSnapshot {
         let mut surfaces = self.lock();
         surfaces.playback.note_playback_state(context.playing);
-        if !window_open && surfaces.playback.pip().active {
-            let outcome = surfaces
-                .playback
-                .apply(Some(context.adapter), AdvancedCommand::ExitPictureInPicture);
-            self.record(&mut surfaces, outcome);
-        } else if window_open && !surfaces.playback.pip().active {
-            let outcome = surfaces.playback.apply(
-                Some(context.adapter),
-                AdvancedCommand::EnterPictureInPicture,
-            );
-            self.record(&mut surfaces, outcome);
-        }
-        Self::snapshot_of(&surfaces)
-    }
-
-    /// Share the room's own loaded file with the room, or refuse and say why.
-    ///
-    /// The candidate is derived from the runtime's media identity (M20B): the
-    /// panel cannot type a fingerprint, name a different file, or claim an
-    /// unprotected one. Consent is bound to the room generation it was given
-    /// in, so a later room or a re-opened source cannot reuse it.
-    pub fn grant_share(
-        &self,
-        context: &crate::app_runtime::AdvancedContext,
-    ) -> Result<PlaybackAdvancedSnapshot, String> {
-        let mut surfaces = self.lock();
-        let candidate = match share_candidate_for(context) {
-            Ok(candidate) => candidate,
-            Err(error) => {
-                surfaces.last_refusal = Some(SurfaceRefusal {
-                    code: error.code().to_string(),
-                    reason: share_error_copy(&error).to_string(),
-                });
-                return Err(share_error_copy(&error).to_string());
-            }
-        };
-        let consent = ShareConsent {
-            room_id: context.room_id.clone(),
-            session_generation: context.session_generation,
-        };
-        match surfaces
-            .shares
-            .grant(candidate, crate::media::transcode::now_ms(), consent)
-        {
-            Ok(_) => {
-                surfaces.last_refusal = None;
-                Ok(Self::snapshot_of(&surfaces))
-            }
-            Err(error) => {
-                surfaces.last_refusal = Some(SurfaceRefusal {
-                    code: error.code().to_string(),
-                    reason: share_error_copy(&error).to_string(),
-                });
-                Err(share_error_copy(&error).to_string())
-            }
-        }
-    }
-
-    pub fn revoke_share(&self) -> PlaybackAdvancedSnapshot {
-        let mut surfaces = self.lock();
-        surfaces.shares.revoke();
-        // M25A: an encode of a film the host just stopped sharing must not
-        // keep running. The token stops it; the switch also rechecks consent
-        // after the encode in case this revoke raced the final write.
-        if let Some(job) = surfaces.job.as_ref() {
-            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
+        surfaces
+            .playback
+            .observe_native_pip_window(window_open && context.adapter == AdapterKind::NativeLibmpv);
         Self::snapshot_of(&surfaces)
     }
 
@@ -762,46 +595,6 @@ impl PlaybackAdvancedState {
             picture_in_picture: picture_in_picture.into(),
             within_budget,
         }
-    }
-}
-
-/// The only sharing candidate there is (M20B): the file the runtime has
-/// loaded, named by its content hash. Nothing here comes from the UI.
-fn share_candidate_for(
-    context: &crate::app_runtime::AdvancedContext,
-) -> Result<ShareCandidate, ShareError> {
-    if !context.is_host {
-        return Err(ShareError::NotHost);
-    }
-    if context.provider_backed {
-        return Err(ShareError::NotLocal);
-    }
-    let fingerprint = context
-        .media_fingerprint
-        .clone()
-        .filter(|fingerprint| !fingerprint.is_empty())
-        .ok_or(ShareError::NoConsent)?;
-    let path = context.media_path.as_deref().ok_or(ShareError::NoConsent)?;
-    let display_name = std::path::Path::new(path)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("This film")
-        .to_string();
-    Ok(ShareCandidate {
-        fingerprint,
-        display_name,
-        origin: ShareOrigin::LocalFile,
-        protection: Protection::Unprotected,
-    })
-}
-
-fn share_error_copy(error: &ShareError) -> &'static str {
-    match error {
-        ShareError::NoConsent => "Choose the film again and confirm sharing to continue.",
-        ShareError::Protected => "This media is protected, so it cannot be shared with the room.",
-        ShareError::NotLocal => "Only a file on this computer can be shared with the room.",
-        ShareError::NotHost => "Only the host can share the room's film.",
-        ShareError::StaleConsent => "That consent was for an earlier room. Confirm sharing again.",
     }
 }
 
@@ -877,111 +670,33 @@ pub async fn set_playback_quality_tier(
     state: tauri::State<'_, PlaybackAdvancedState>,
     runtime: tauri::State<'_, crate::app_runtime::AppRuntime>,
     tier: QualityTier,
+    scope: Option<String>,
 ) -> Result<PlaybackAdvancedSnapshot, String> {
     let runtime = runtime.inner().clone();
     drain_runtime_quality(&state, &runtime);
-    let context = runtime.advanced_context();
-    if tier == QualityTier::Original {
-        runtime.note_original_tier_selected();
-        return Ok(state.set_quality_tier(&context, tier));
-    }
     let justification = match state.lock().playback.quality().mode() {
-        crate::media::quality::QualityMode::Adaptive => {
-            crate::media::quality::SwitchJustification::BandwidthSaving
-        }
+        QualityMode::Adaptive => crate::media::quality::SwitchJustification::BandwidthSaving,
         _ => crate::media::quality::SwitchJustification::ManualDecodeCost,
     };
-    // The encode runs for as long as a film takes, so it is a supervised job
-    // with its own cancel token, not a blocking call on the UI thread. Every
-    // failure after this point takes the job back out: the panel must never
-    // show an encode that no one can cancel or finish (M25A).
-    let consent = state.share_covers(&context);
-    let prepared = match runtime.prepare_rendition(tier, consent, justification) {
-        Ok(prepared) => prepared,
-        Err(error) => return Err(error),
-    };
-    let (cancel, progress) = state.begin_transcode(tier, prepared.height);
-    let request = prepared.request.clone();
-    let encode_token = cancel.clone();
-    let encoded = match tauri::async_runtime::spawn_blocking(move || {
-        let run = crate::media::encode::EncodeRun::start(&request, encode_token)?;
-        run.wait(|percent| progress.store(percent, std::sync::atomic::Ordering::Relaxed))
+    let admission = runtime.admit_quality_request_scoped(tier, scope.as_deref())?;
+    let task = runtime.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        task.run_admitted_quality_request(admission, justification)
     })
     .await
-    {
-        Ok(Ok(encoded)) => encoded,
-        Ok(Err(error)) => {
-            state.take_transcode_owned(&cancel);
-            return Err(error.to_string());
-        }
-        Err(error) => {
-            state.take_transcode_owned(&cancel);
-            return Err(format!("MP-ENCODE-204 the encoder task failed: {error}"));
-        }
-    };
-    if !state.is_current_transcode(&cancel) {
-        // A newer switch request superseded this one while it encoded. The
-        // encode is thrown away rather than committed over the newer choice.
-        let _ = std::fs::remove_file(&encoded.path);
-        return Err(
-            "MP-ENCODE-205 this switch was superseded by a newer quality request; \
-             the newer request decides the room's rendition"
-                .to_string(),
-        );
-    }
-    if !state.share_covers(&runtime.advanced_context()) {
-        // Consent was revoked while the encode ran. The rendition of a film
-        // the host no longer shares must never be committed: discard it and
-        // leave the room on the original.
-        let _ = std::fs::remove_file(&encoded.path);
-        state.finish_transcode_owned(&cancel);
-        return Err(
-            "MP-QUALITY-001 sharing was revoked while the rendition was encoding; \
-             the rendition was discarded and the original keeps playing"
-                .to_string(),
-        );
-    }
-    // MP-118: judge the actual encoded file, not the planning estimate. A
-    // rendition that saves no meaningful bandwidth as an adaptive switch is
-    // discarded, recorded so the same tier is not encoded again, and the
-    // original keeps playing. A manually chosen decode-cost tier is allowed
-    // with explicit user-facing semantics.
-    let encoded_size = std::fs::metadata(&encoded.path)
-        .map(|metadata| metadata.len())
-        .unwrap_or(0);
-    if let Err(error) =
-        runtime.check_rendition_benefit(tier, justification, encoded_size, encoded.duration_ms)
-    {
-        let _ = std::fs::remove_file(&encoded.path);
-        state.finish_transcode_owned(&cancel);
-        return Err(error);
-    }
-    // Keep the same cancel/supersession token live through the room-wide
-    // commit, not just while the encoder subprocess is running.
-    let committing = runtime.clone();
-    let commit_token = cancel.clone();
-    let outcome = tauri::async_runtime::spawn_blocking(move || {
-        committing.apply_rendition_cancellable(
-            &prepared,
-            &encoded,
-            Some(&commit_token),
-            crate::playback::rendition::DEFAULT_PREPARE_TIMEOUT_MS,
-        )
-    })
-    .await;
-    state.finish_transcode_owned(&cancel);
-    let switched = outcome
-        .map_err(|_| "MP-QUALITY-005 The room could not settle the rendition.".to_string())??;
-    Ok(state.note_rendition_applied(&runtime.advanced_context(), switched))
+    .map_err(|_| "MP-QUALITY-005 The rendition worker failed.".to_string())??;
+    Ok(state.observe_source(&runtime.advanced_context()))
 }
 
-/// M20B: a running encode can be stopped; the original keeps playing and the
-/// partial output is removed by the supervisor.
 #[tauri::command]
 pub fn cancel_playback_transcode(
     state: tauri::State<'_, PlaybackAdvancedState>,
-) -> PlaybackAdvancedSnapshot {
-    state.cancel_transcode()
+    runtime: tauri::State<'_, crate::app_runtime::AppRuntime>,
+    scope: Option<String>,
+    request_id: Option<String>,
+) -> Result<PlaybackAdvancedSnapshot, String> {
+    runtime.cancel_quality_request_scoped(scope.as_deref(), request_id.as_deref())?;
+    Ok(state.observe_source(&runtime.advanced_context()))
 }
 
 /// M16: store the subtitle style *and* apply it to the live player.
@@ -999,34 +714,20 @@ pub fn set_playback_subtitle_style(
     let context = runtime.advanced_context();
     let snapshot = state.set_subtitle_style(&context, style);
     if context.adapter != AdapterKind::NativeLibmpv {
-        // Web players own their subtitle rendering; there is no host property.
         return Ok(snapshot);
     }
-    if !runtime.has_live_player() {
-        // Nothing is loaded yet. The caller keeps the preference and applies it
-        // when the picture starts (CinemaView does this on entry).
-        return Ok(snapshot);
-    }
-    let tracks = runtime.playback_tracks().unwrap_or_default();
-    let properties = snapshot
-        .subtitles
-        .style
-        .mpv_properties(subtitle_format(&tracks));
-    // Write, then read the same properties back: the snapshot reports what the
-    // player actually holds, not what was asked for (M20B).
-    let effective = runtime.apply_player_properties_verified(&properties)?;
-    Ok(state.note_subtitle_selection_with_readback(&tracks, effective))
+    runtime.remember_native_subtitle_style(style);
+    Ok(state.observe_source(&runtime.advanced_context()))
 }
 
-/// The format of the subtitle libmpv currently has selected, which decides how
-/// much of the style may be overridden.
-fn subtitle_format(tracks: &crate::media::player::PlayerTracks) -> SubtitleFormat {
-    tracks
-        .selected_subtitle
-        .and_then(|id| tracks.subtitles.iter().find(|track| track.id == id))
-        .and_then(|track| track.codec.as_deref())
-        .map(SubtitleFormat::from_codec)
-        .unwrap_or(SubtitleFormat::Plain)
+#[tauri::command]
+pub fn set_playback_device_options(
+    state: tauri::State<'_, PlaybackAdvancedState>,
+    runtime: tauri::State<'_, crate::app_runtime::AppRuntime>,
+    options: crate::app_runtime::DevicePlaybackOptions,
+) -> Result<PlaybackAdvancedSnapshot, String> {
+    runtime.set_device_playback_options(options)?;
+    Ok(state.observe_source(&runtime.advanced_context()))
 }
 
 /// M16: the audio and subtitle tracks the loaded movie carries, as libmpv
@@ -1114,16 +815,20 @@ pub fn playback_picture_in_picture_state(
 pub fn grant_playback_share(
     state: tauri::State<'_, PlaybackAdvancedState>,
     runtime: tauri::State<'_, crate::app_runtime::AppRuntime>,
+    scope: Option<String>,
 ) -> Result<PlaybackAdvancedSnapshot, String> {
-    let context = runtime.advanced_context();
-    state.grant_share(&context)
+    runtime.grant_rendition_share_scoped(scope.as_deref())?;
+    Ok(state.observe_source(&runtime.advanced_context()))
 }
 
 #[tauri::command]
 pub fn revoke_playback_share(
     state: tauri::State<'_, PlaybackAdvancedState>,
-) -> PlaybackAdvancedSnapshot {
-    state.revoke_share()
+    runtime: tauri::State<'_, crate::app_runtime::AppRuntime>,
+    scope: Option<String>,
+) -> Result<PlaybackAdvancedSnapshot, String> {
+    runtime.revoke_rendition_share_scoped(scope.as_deref())?;
+    Ok(state.observe_source(&runtime.advanced_context()))
 }
 
 #[tauri::command]
@@ -1149,6 +854,8 @@ mod tests {
         playing: bool,
     ) -> crate::app_runtime::AdvancedContext {
         crate::app_runtime::AdvancedContext {
+            revision: 1,
+            quality_scope: Some("fixture".into()),
             is_host,
             adapter,
             lifecycle: if playing {
@@ -1165,11 +872,23 @@ mod tests {
             media_size: Some(10),
             media_path: Some("/tmp/Film (2019).mkv".to_string()),
             source_height,
-            provider_backed: false,
+            provider_backed: adapter != AdapterKind::NativeLibmpv,
             transfer_active: false,
             goodput_bps: 0,
             buffer_ahead_ms: None,
             dropped_frames: None,
+            actor_id: if is_host { "host" } else { "guest" }.into(),
+            original_height: source_height,
+            delivered: None,
+            sharing: Default::default(),
+            transcode: None,
+            encoder_available: is_host && adapter == AdapterKind::NativeLibmpv,
+            device_options: Default::default(),
+            device_effective: Vec::new(),
+            subtitle_effective: Vec::new(),
+            player_tracks: None,
+            subtitle_style: None,
+            presentation_notice: None,
         }
     }
 
@@ -1197,6 +916,8 @@ mod tests {
         let snapshot = state().snapshot();
         assert_eq!(snapshot.quality_mode, QualityMode::Original);
         assert_eq!(snapshot.quality_tier, QualityTier::Original);
+        assert_eq!(snapshot.source_height, 0);
+        assert!(snapshot.ladder.is_empty());
         assert!(!snapshot.subtitles.active);
         assert!(!snapshot.pip.active);
         assert!(!snapshot.sharing.sharing);
@@ -1244,26 +965,31 @@ mod tests {
     }
 
     #[test]
-    fn choosing_a_tier_sets_it_and_original_returns_the_file_as_it_is() {
+    fn quality_preference_cannot_claim_the_picture_changed() {
         let state = state();
-        let host = native(Some(1080));
-        state.observe_source(&host);
-        let picked = state.set_quality_tier(&host, QualityTier::P720);
-        assert_eq!(picked.quality_tier, QualityTier::P720);
-
-        let back = state.set_quality_tier(&host, QualityTier::Original);
-        assert_eq!(back.quality_tier, QualityTier::Original);
-    }
-
-    #[test]
-    fn a_guest_cannot_choose_the_rooms_rendition() {
-        let state = state();
-        let guest = context(AdapterKind::NativeLibmpv, Some(1080), false, true);
-        let snapshot = state.set_quality_tier(&guest, QualityTier::P480);
-        assert_eq!(snapshot.quality_tier, QualityTier::Original);
+        let mut host = native(Some(1080));
         assert_eq!(
-            snapshot.last_refusal.expect("refusal").code,
-            crate::playback::advanced::FAILURE_QUALITY_NOT_HOST
+            state.observe_source(&host).quality_tier,
+            QualityTier::Original
+        );
+        host.delivered = Some(crate::app_runtime::RenditionSwitch {
+            tier: QualityTier::P720,
+            media_id: "real-rendition".into(),
+            height: 720,
+            duration_ms: 10_000,
+            encoder: "test projection".into(),
+        });
+        host.source_height = Some(720);
+        assert_eq!(state.observe_source(&host).quality_tier, QualityTier::P720);
+        assert_eq!(
+            state.set_quality_mode("original").unwrap().quality_tier,
+            QualityTier::P720,
+            "a preference alone cannot restore the file"
+        );
+        host.delivered = None;
+        assert_eq!(
+            state.observe_source(&host).quality_tier,
+            QualityTier::Original
         );
     }
 
@@ -1365,47 +1091,38 @@ mod tests {
     }
 
     #[test]
-    fn sharing_a_local_file_shows_the_indicator_and_revoking_clears_it() {
-        let state = state();
-        let host = native(Some(1080));
-        let snapshot = state.grant_share(&host).expect("share");
-        assert!(snapshot.sharing.sharing);
-        assert_eq!(snapshot.sharing.history.len(), 1);
-        assert_eq!(
-            snapshot.sharing.active.expect("active").fingerprint,
-            "blake3-film",
-            "the grant is the runtime's media identity, not a typed string"
-        );
-
-        let revoked = state.revoke_share();
-        assert!(!revoked.sharing.sharing);
-        assert_eq!(revoked.sharing.history.len(), 1);
-        assert!(!state.share_covers(&host), "a revoked grant covers nothing");
-    }
-
-    #[test]
-    fn a_guest_cannot_share_the_hosts_file() {
-        let state = state();
-        let guest = context(AdapterKind::NativeLibmpv, Some(1080), false, true);
-        let error = state.grant_share(&guest).unwrap_err();
-        assert!(error.contains("host"));
-        assert_eq!(
-            state.snapshot().last_refusal.expect("refusal").code,
-            "MP-SHARE-004"
-        );
-    }
-
-    #[test]
-    fn a_provider_page_is_never_shared_as_a_local_file() {
+    fn m41d_projection_rejects_old_source_and_same_native_pip_window_continues_when_paused() {
         let state = state();
         let mut host = native(Some(1080));
-        host.provider_backed = true;
-        let error = state.grant_share(&host).unwrap_err();
-        assert!(error.contains("Only a file"));
-        assert_eq!(
-            state.snapshot().last_refusal.expect("refusal").code,
-            "MP-SHARE-003"
-        );
+        host.revision = 10;
+        state.observe_source(&host);
+        assert!(state.sync_pip_window(&host, true).pip.active);
+        let old = host.clone();
+        host.revision = 11;
+        host.media_id = Some("next-episode".into());
+        host.source_height = Some(720);
+        host.original_height = Some(720);
+        host.playing = false;
+        // Pure pause policy exits; actual readback then reports the already
+        // existing native Window (not authorization to create a new one).
+        assert!(!state.observe_source(&host).pip.active);
+        assert!(state.sync_pip_window(&host, true).pip.active);
+        assert_eq!(state.observe_source(&old).source_height, 720);
+        host.revision = 12;
+        host.adapter = AdapterKind::YoutubeEmbed;
+        assert!(!state.observe_source(&host).pip.active);
+        assert!(!state.sync_pip_window(&host, true).pip.active);
+    }
+
+    #[test]
+    fn sharing_and_rendition_display_follow_only_runtime_projection() {
+        let state = state();
+        let mut host = native(Some(1080));
+        host.sharing.sharing = true;
+        assert!(state.observe_source(&host).sharing.sharing);
+        host.sharing = Default::default();
+        host.session_generation += 1;
+        assert!(!state.observe_source(&host).sharing.sharing);
     }
 
     #[test]
@@ -1440,7 +1157,17 @@ mod tests {
             state.observe_source(&context(AdapterKind::GenericWeb, Some(720), true, true));
         assert!(!snapshot.pip.active);
         assert_eq!(snapshot.source_height, 720);
-        assert_eq!(snapshot.ladder, vec![QualityTier::P480, QualityTier::P360]);
+        assert!(
+            snapshot.ladder.is_empty(),
+            "provider capability is not a local encoder"
+        );
+        let native = state.observe_source(&native(Some(720)));
+        assert_eq!(native.source_height, 720);
+        assert_eq!(
+            native.ladder,
+            vec![QualityTier::P480],
+            "unsupported P360 cannot appear in the real encoder ladder"
+        );
     }
 
     #[test]
@@ -1488,78 +1215,5 @@ mod tests {
         assert_eq!(gone.subtitles.language, None);
     }
 
-    // M25A: a switch while another encode is running is a superseded
-    // request, not two encoders racing for one panel row. The older token is
-    // cancelled and fenced: it can neither clear the newer job's row nor
-    // commit its own rendition.
-    #[test]
-    fn a_superseded_switch_cancels_the_older_job_and_leaves_the_newer_row_alone() {
-        let state = state();
-        let (older, _) = state.begin_transcode(QualityTier::P480, 480);
-        let (newer, _) = state.begin_transcode(QualityTier::P720, 720);
-        assert!(
-            older.load(std::sync::atomic::Ordering::Relaxed),
-            "the superseded encode must receive its cancel token"
-        );
-        assert!(
-            !state.is_current_transcode(&older),
-            "the older switch must see itself fenced out"
-        );
-        assert!(state.is_current_transcode(&newer));
-
-        state.finish_transcode_owned(&older);
-        assert_eq!(
-            state.snapshot().transcode.as_ref().map(|view| view.tier),
-            Some(QualityTier::P720),
-            "the older switch finishing must not erase the newer job"
-        );
-
-        state.finish_transcode_owned(&newer);
-        assert!(state.snapshot().transcode.is_none());
-    }
-
-    #[test]
-    fn a_cancelled_switch_takes_its_own_row_out_of_the_panel() {
-        let state = state();
-        let (token, _) = state.begin_transcode(QualityTier::P480, 480);
-        assert!(state.snapshot().transcode.is_some());
-        state.take_transcode_owned(&token);
-        assert!(state.snapshot().transcode.is_none());
-        assert!(token.load(std::sync::atomic::Ordering::Relaxed));
-    }
-
-    // M25A: consent revoked while the encode runs stops the encoder at once;
-    // the switch also refuses to commit if the write raced the revoke.
-    #[test]
-    fn revoking_share_cancels_the_running_encode() {
-        let state = state();
-        let (token, _) = state.begin_transcode(QualityTier::P480, 480);
-        state.revoke_share();
-        assert!(
-            token.load(std::sync::atomic::Ordering::Relaxed),
-            "the encoder must see the revocation as a cancel"
-        );
-    }
-
-    // M26A: ending the room is an abort, not a finish. An encode still running
-    // when the party ends used to be left in the panel and to complete into a
-    // detached runtime; it must be cancelled and taken out instead.
-    #[test]
-    fn leaving_the_room_cancels_a_running_encode_and_takes_its_row_out() {
-        let state = state();
-        let (token, _) = state.begin_transcode(QualityTier::P480, 480);
-        assert!(
-            state.snapshot().transcode.is_some(),
-            "the panel shows the encode while the room owns it"
-        );
-        state.forget_room();
-        assert!(
-            token.load(std::sync::atomic::Ordering::Relaxed),
-            "the encoder must see room teardown as a cancel"
-        );
-        assert!(
-            state.snapshot().transcode.is_none(),
-            "a job from a room that ended must not stay in the panel"
-        );
-    }
+    // Runtime job and consent negative controls live next to their canonical authority.
 }

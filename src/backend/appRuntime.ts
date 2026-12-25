@@ -1264,17 +1264,19 @@ export async function setGhostMode(enabled: boolean, sessionGeneration?: number)
  * failed `leave_party` could still navigate Home. Failure is a rejection now, so
  * it cannot be mistaken for success.
  */
-async function invokeSnapshot(
-  command: string,
-  args?: Record<string, unknown>,
-): Promise<AppSnapshot> {
-  try {
-    return await invoke<AppSnapshot>(command, args);
-  } catch (error) {
-    const commandError = toBackendCommandError(command, error);
-    console.error(commandError.message, commandError);
-    throw commandError;
+/** One identical diagnostic mapping for typed return-value commands. Omitted
+ * arguments stay omitted, preserving each existing IPC request shape. */
+async function invokeChecked<T>(command: string, ...args: [] | [Record<string,unknown>|undefined]): Promise<T> {
+  try { return await invoke<T>(command,...args); }
+  catch (error) {
+    const failure=toBackendCommandError(command,error);
+    console.error(failure.message,failure);
+    throw failure;
   }
+}
+
+function invokeSnapshot(command: string,args?: Record<string, unknown>): Promise<AppSnapshot> {
+  return invokeChecked<AppSnapshot>(command,args);
 }
 
 // ── settings, first-run, and scheduling surfaces ───────────
@@ -1391,115 +1393,57 @@ export type ContinueRecordInput = {
   roomId: string | null;
 };
 
-function resumeCommandError(command: string, error: unknown): BackendCommandError {
-  const commandError = toBackendCommandError(command, error);
-  console.error(commandError.message, commandError);
-  return commandError;
-}
-
 export async function recordContinueWatching(input: ContinueRecordInput): Promise<ResumeView[]> {
-  try {
-    return await invoke<ResumeView[]>("record_continue_watching", { input });
-  } catch (error) {
-    throw resumeCommandError("record_continue_watching", error);
-  }
+  return invokeChecked<ResumeView[]>("record_continue_watching", { input });
 }
 
 export async function refreshContinueWatching(): Promise<ResumeView[]> {
-  try {
-    return await invoke<ResumeView[]>("refresh_continue_watching");
-  } catch (error) {
-    throw resumeCommandError("refresh_continue_watching", error);
-  }
+  return invokeChecked<ResumeView[]>("refresh_continue_watching");
 }
 
 export async function dismissContinueWatching(sessionId: string): Promise<ResumeView[]> {
-  try {
-    return await invoke<ResumeView[]>("dismiss_continue_watching", { sessionId });
-  } catch (error) {
-    throw resumeCommandError("dismiss_continue_watching", error);
-  }
+  return invokeChecked<ResumeView[]>("dismiss_continue_watching", { sessionId });
 }
 
 export async function clearContinueWatching(): Promise<ResumeView[]> {
-  try {
-    return await invoke<ResumeView[]>("clear_continue_watching");
-  } catch (error) {
-    throw resumeCommandError("clear_continue_watching", error);
-  }
-}
-
-function watchlistCommandError(command: string, error: unknown): BackendCommandError {
-  const commandError = toBackendCommandError(command, error);
-  console.error(commandError.message, commandError);
-  return commandError;
+  return invokeChecked<ResumeView[]>("clear_continue_watching");
 }
 
 export async function listWatchlist(): Promise<WatchlistEntry[]> {
-  try {
-    return await invoke<WatchlistEntry[]>("list_watchlist");
-  } catch (error) {
-    throw watchlistCommandError("list_watchlist", error);
-  }
+  return invokeChecked<WatchlistEntry[]>("list_watchlist");
 }
 
 export async function addWatchlistEntry(input: WatchlistInput): Promise<WatchlistEntry[]> {
-  try {
-    return await invoke<WatchlistEntry[]>("add_watchlist_entry", { input });
-  } catch (error) {
-    throw watchlistCommandError("add_watchlist_entry", error);
-  }
+  return invokeChecked<WatchlistEntry[]>("add_watchlist_entry", { input });
 }
 
 export async function setWatchlistPriority(
   entryId: string,
   priority: number,
 ): Promise<WatchlistEntry[]> {
-  try {
-    return await invoke<WatchlistEntry[]>("set_watchlist_priority", { entryId, priority });
-  } catch (error) {
-    throw watchlistCommandError("set_watchlist_priority", error);
-  }
+  return invokeChecked<WatchlistEntry[]>("set_watchlist_priority", { entryId, priority });
 }
 
 export async function moveWatchlistEntry(
   entryId: string,
   delta: number,
 ): Promise<WatchlistEntry[]> {
-  try {
-    return await invoke<WatchlistEntry[]>("move_watchlist_entry", { entryId, delta });
-  } catch (error) {
-    throw watchlistCommandError("move_watchlist_entry", error);
-  }
+  return invokeChecked<WatchlistEntry[]>("move_watchlist_entry", { entryId, delta });
 }
 
 export async function setWatchlistWatched(
   entryId: string,
   watched: boolean,
 ): Promise<WatchlistEntry[]> {
-  try {
-    return await invoke<WatchlistEntry[]>("set_watchlist_watched", { entryId, watched });
-  } catch (error) {
-    throw watchlistCommandError("set_watchlist_watched", error);
-  }
+  return invokeChecked<WatchlistEntry[]>("set_watchlist_watched", { entryId, watched });
 }
 
 export async function removeWatchlistEntry(entryId: string): Promise<WatchlistEntry[]> {
-  try {
-    return await invoke<WatchlistEntry[]>("remove_watchlist_entry", { entryId });
-  } catch (error) {
-    throw watchlistCommandError("remove_watchlist_entry", error);
-  }
+  return invokeChecked<WatchlistEntry[]>("remove_watchlist_entry", { entryId });
 }
 
 export async function listSchedules(): Promise<StoredSchedule[]> {
-  try {
-    return await invoke<StoredSchedule[]>("list_schedules");
-  } catch (error) {
-    const commandError = toBackendCommandError("list_schedules", error);
-    console.error(commandError.message, commandError);
-    throw commandError;
-  }
+  return invokeChecked<StoredSchedule[]>("list_schedules");
 }
 
 export async function createAndBroadcastSchedule(input: {
@@ -2297,26 +2241,12 @@ export type EpisodeTransition =
   | { kind: "hold"; playlistId: null; hold: TransitionHoldReason; message: string }
   | { kind: "complete"; playlistId: string; hold: null; message: string };
 
-function socialCommandError(command: string, error: unknown): BackendCommandError {
-  const commandError = toBackendCommandError(command, error);
-  console.error(commandError.message, commandError);
-  return commandError;
-}
-
 export async function getSocialView(): Promise<SocialView> {
-  try {
-    return await invoke<SocialView>("get_social_view");
-  } catch (error) {
-    throw socialCommandError("get_social_view", error);
-  }
+  return invokeChecked<SocialView>("get_social_view");
 }
 
 export async function addRecommendation(input: RecommendationInput): Promise<SocialView> {
-  try {
-    return await invoke<SocialView>("add_recommendation", { input });
-  } catch (error) {
-    throw socialCommandError("add_recommendation", error);
-  }
+  return invokeChecked<SocialView>("add_recommendation", { input });
 }
 
 /** `value` is 1 (up), -1 (down) or 0 (withdraw). */
@@ -2324,104 +2254,60 @@ export async function voteRecommendation(
   recommendationId: string,
   value: number,
 ): Promise<SocialView> {
-  try {
-    return await invoke<SocialView>("vote_recommendation", { recommendationId, value });
-  } catch (error) {
-    throw socialCommandError("vote_recommendation", error);
-  }
+  return invokeChecked<SocialView>("vote_recommendation", { recommendationId, value });
 }
 
 export async function removeRecommendation(recommendationId: string): Promise<SocialView> {
-  try {
-    return await invoke<SocialView>("remove_recommendation", { recommendationId });
-  } catch (error) {
-    throw socialCommandError("remove_recommendation", error);
-  }
+  return invokeChecked<SocialView>("remove_recommendation", { recommendationId });
 }
 
 export async function recordWatchHistory(input: WatchHistoryInput): Promise<SocialView> {
-  try {
-    return await invoke<SocialView>("record_watch_history", { input });
-  } catch (error) {
-    throw socialCommandError("record_watch_history", error);
-  }
+  return invokeChecked<SocialView>("record_watch_history", { input });
 }
 
 export async function clearWatchHistory(): Promise<SocialView> {
-  try {
-    return await invoke<SocialView>("clear_watch_history");
-  } catch (error) {
-    throw socialCommandError("clear_watch_history", error);
-  }
+  return invokeChecked<SocialView>("clear_watch_history");
 }
 
 export async function setSocialSharePolicy(policy: SocialSharePolicy): Promise<SocialView> {
-  try {
-    return await invoke<SocialView>("set_social_share_policy", { policy });
-  } catch (error) {
-    throw socialCommandError("set_social_share_policy", error);
-  }
+  return invokeChecked<SocialView>("set_social_share_policy", { policy });
 }
 
 export async function createEpisodePlaylist(
   title: string,
   episodes: EpisodeInput[],
 ): Promise<SocialView> {
-  try {
-    return await invoke<SocialView>("create_episode_playlist", { title, episodes });
-  } catch (error) {
-    throw socialCommandError("create_episode_playlist", error);
-  }
+  return invokeChecked<SocialView>("create_episode_playlist", { title, episodes });
 }
 
 export async function addPlaylistEpisode(
   playlistId: string,
   input: EpisodeInput,
 ): Promise<SocialView> {
-  try {
-    return await invoke<SocialView>("add_playlist_episode", { playlistId, input });
-  } catch (error) {
-    throw socialCommandError("add_playlist_episode", error);
-  }
+  return invokeChecked<SocialView>("add_playlist_episode", { playlistId, input });
 }
 
 export async function removePlaylistEpisode(
   playlistId: string,
   episodeId: string,
 ): Promise<SocialView> {
-  try {
-    return await invoke<SocialView>("remove_playlist_episode", { playlistId, episodeId });
-  } catch (error) {
-    throw socialCommandError("remove_playlist_episode", error);
-  }
+  return invokeChecked<SocialView>("remove_playlist_episode", { playlistId, episodeId });
 }
 
 export async function deleteEpisodePlaylist(playlistId: string): Promise<SocialView> {
-  try {
-    return await invoke<SocialView>("delete_episode_playlist", { playlistId });
-  } catch (error) {
-    throw socialCommandError("delete_episode_playlist", error);
-  }
+  return invokeChecked<SocialView>("delete_episode_playlist", { playlistId });
 }
 
 export async function advanceEpisode(
   playlistId: string,
   currentEpisodeId: string | null,
 ): Promise<EpisodeTransition> {
-  try {
-    return await invoke<EpisodeTransition>("advance_episode", { playlistId, currentEpisodeId });
-  } catch (error) {
-    throw socialCommandError("advance_episode", error);
-  }
+  return invokeChecked<EpisodeTransition>("advance_episode", { playlistId, currentEpisodeId });
 }
 
 /** Merge with the room now (a guest pushes, a host broadcasts). */
 export async function pushLocalSocialToHost(): Promise<void> {
-  try {
-    await invoke("push_local_social_to_host");
-  } catch (error) {
-    throw socialCommandError("push_local_social_to_host", error);
-  }
+  await invokeChecked("push_local_social_to_host");
 }
 
 /** M12: which surface a search hit came from — also the facet filter. */
@@ -2450,11 +2336,7 @@ export async function searchSocial(
   kinds: SocialSearchKind[] = [],
   limit?: number,
 ): Promise<SocialSearchHit[]> {
-  try {
-    return await invoke<SocialSearchHit[]>("search_social", { query, kinds, limit });
-  } catch (error) {
-    throw socialCommandError("search_social", error);
-  }
+  return invokeChecked<SocialSearchHit[]>("search_social", { query, kinds, limit });
 }
 
 /** M15: a subtitle style as the desktop stores and applies it. */
@@ -2489,6 +2371,8 @@ export type AdvancedModeBudget = {
 
 /** M15: the whole advanced-playback state, as the panel renders it. */
 export type PlaybackAdvancedSnapshot = {
+  revision?: number;
+  qualityScope?: string | null;
   qualityMode: "original" | "adaptive" | { fixed: string };
   qualityTier: string;
   sourceHeight: number;
@@ -2535,12 +2419,15 @@ export type PlaybackAdvancedSnapshot = {
     encoder: string;
   } | null;
   /** A supervised encode in progress. */
-  transcode: { tier: string; height: number; percent: number } | null;
+  transcode: { requestId?:string; tier: string; height: number; percent: number } | null;
   /** Real pipeline samples recorded for adaptive quality (M20B). */
   liveSamples: number;
   playing: boolean;
   isHost: boolean;
   transferActive: boolean;
+  encoderAvailable?: boolean;
+  deviceOptions?: DevicePlaybackOptions;
+  deviceEffective?: Array<[string, string]>;
   /** The loaded media, as the runtime sees it. */
   source: {
     displayName: string;
@@ -2592,13 +2479,13 @@ export async function setPlaybackQualityMode(
  * switch the host's source; the promise resolves only when that rendition is
  * playing, and rejects (keeping the original) when it is not.
  */
-export async function setPlaybackQualityTier(tier: string): Promise<PlaybackAdvancedSnapshot> {
-  return invoke<PlaybackAdvancedSnapshot>("set_playback_quality_tier", { tier });
+export async function setPlaybackQualityTier(tier:string,scope?:string|null): Promise<PlaybackAdvancedSnapshot> {
+  return invoke<PlaybackAdvancedSnapshot>("set_playback_quality_tier", {tier,scope});
 }
 
 /** M20B: stop a running encode; the original keeps playing. */
-export async function cancelPlaybackTranscode(): Promise<PlaybackAdvancedSnapshot> {
-  return invoke<PlaybackAdvancedSnapshot>("cancel_playback_transcode");
+export async function cancelPlaybackTranscode(scope?:string|null,requestId?:string): Promise<PlaybackAdvancedSnapshot> {
+  return invoke<PlaybackAdvancedSnapshot>("cancel_playback_transcode",{scope,requestId});
 }
 
 /** M15: apply a subtitle style on the surface that owns the picture. */
@@ -2606,6 +2493,11 @@ export async function setPlaybackSubtitleStyle(
   style: SubtitleStyle,
 ): Promise<PlaybackAdvancedSnapshot> {
   return invoke<PlaybackAdvancedSnapshot>("set_playback_subtitle_style", { style });
+}
+
+export type DevicePlaybackOptions = {volume: number; muted: boolean; subtitleDelayMs: number; aspect: "auto" | "wide" | "classic"};
+export function setPlaybackDeviceOptions(options: DevicePlaybackOptions): Promise<PlaybackAdvancedSnapshot> {
+  return invoke("set_playback_device_options", { options });
 }
 
 /** M16: one audio or subtitle track libmpv reports for the loaded movie. */
@@ -2668,13 +2560,13 @@ export async function getPlaybackPictureInPictureState(): Promise<PlaybackAdvanc
 }
 
 /** M15/M20B: share the film the runtime has loaded with this room. */
-export async function grantPlaybackShare(): Promise<PlaybackAdvancedSnapshot> {
-  return invoke<PlaybackAdvancedSnapshot>("grant_playback_share");
+export async function grantPlaybackShare(scope?:string|null): Promise<PlaybackAdvancedSnapshot> {
+  return invoke<PlaybackAdvancedSnapshot>("grant_playback_share",{scope});
 }
 
 /** M15: stop sharing immediately; the audit trail keeps the grant. */
-export async function revokePlaybackShare(): Promise<PlaybackAdvancedSnapshot> {
-  return invoke<PlaybackAdvancedSnapshot>("revoke_playback_share");
+export async function revokePlaybackShare(scope?:string|null): Promise<PlaybackAdvancedSnapshot> {
+  return invoke<PlaybackAdvancedSnapshot>("revoke_playback_share",{scope});
 }
 
 /** M15: measure the decision paths this machine can measure. */

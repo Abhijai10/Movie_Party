@@ -262,6 +262,22 @@ impl AdvancedPlayback {
         }
     }
 
+    /// A rendition or episode on the same native surface changes source
+    /// dimensions, not the window's actual placement.
+    pub fn note_source_height(&mut self, source_height: u32) {
+        self.quality = AdaptiveQuality::new(self.quality.mode(), source_height);
+    }
+    /// Observe an already existing native window (including while paused).
+    /// It is not a new request to enter PiP or a second decoder.
+    pub fn observe_native_pip_window(&mut self, open: bool) {
+        if open {
+            self.pip.active = true;
+            self.pip.adapter = Some(AdapterKind::NativeLibmpv);
+        } else {
+            self.pip.exit();
+        }
+    }
+
     /// The room changed which adapter presents the picture. PiP closes and the
     /// quality ladder restarts at original; returns true when PiP was closed.
     pub fn on_route_changed(&mut self, source_height: u32) -> bool {

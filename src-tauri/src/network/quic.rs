@@ -1052,6 +1052,13 @@ pub struct MemberControl {
 }
 
 impl MemberControl {
+    pub(crate) fn current_seats(&self) -> std::collections::BTreeMap<String, u64> {
+        self.peers
+            .seats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
     pub(crate) fn current_seat(&self, device: &str) -> Option<u64> {
         self.peers
             .seats

@@ -821,6 +821,10 @@ impl AppRuntime {
             *switch.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
         state.rendition_benefit_guard = Default::default();
+        state.quality_owner.retire_source();
+        state.native_metrics = None;
+        state.presentation.new_episode();
+        state.rendition_offer_id = None;
         state.applied_quality_tier = crate::media::quality::QualityTier::Original;
         state.quality_samples.clear();
         state.last_quality_sample_at = None;

@@ -1,3 +1,4 @@
+import type { DevicePlaybackOptions } from "../backend/appRuntime";
 /**
  * Playback personalisation for M15, as the panel stores it.
  *
@@ -33,6 +34,7 @@ export type QualityPreference = "original" | "adaptive";
 export type PlaybackPersonalization = {
   qualityMode: QualityPreference;
   subtitleStyle: SubtitleStyle;
+  deviceOptions?: DevicePlaybackOptions;
 };
 
 export const DEFAULT_SUBTITLE_STYLE: SubtitleStyle = {
@@ -44,6 +46,7 @@ export const DEFAULT_SUBTITLE_STYLE: SubtitleStyle = {
 };
 
 /** Original quality is the product default; adaptive is opt-in only. */
+export const DEFAULT_DEVICE_OPTIONS: DevicePlaybackOptions = {volume:100, muted:false, subtitleDelayMs:0, aspect:"auto"};
 export const DEFAULT_PERSONALIZATION: PlaybackPersonalization = {
   qualityMode: "original",
   subtitleStyle: DEFAULT_SUBTITLE_STYLE,
@@ -107,8 +110,15 @@ export function parsePersonalization(raw: string | null): PlaybackPersonalizatio
   const qualityMode: QualityPreference =
     parsed.qualityMode === "adaptive" ? "adaptive" : "original";
   const style = isRecord(parsed.subtitleStyle) ? parsed.subtitleStyle : {};
+  const options = isRecord(parsed.deviceOptions) ? parsed.deviceOptions : {};
   return {
     qualityMode,
+    deviceOptions: {
+      volume: Math.round(clamp(readNumber(options,"volume",100),0,100)),
+      muted: options.muted===true,
+      subtitleDelayMs: Math.round(clamp(readNumber(options,"subtitleDelayMs",0),-10000,10000)),
+      aspect: options.aspect==="wide" || options.aspect==="classic" ? options.aspect : "auto",
+    },
     subtitleStyle: clampSubtitleStyle({
       fontScale: readNumber(style, "fontScale", DEFAULT_SUBTITLE_STYLE.fontScale),
       positionPercent: readNumber(style, "positionPercent", DEFAULT_SUBTITLE_STYLE.positionPercent),
@@ -148,6 +158,7 @@ export function savePersonalization(
       JSON.stringify({
         qualityMode: personalization.qualityMode,
         subtitleStyle: clampSubtitleStyle(personalization.subtitleStyle),
+        deviceOptions: personalization.deviceOptions ?? loadPersonalization(storage).deviceOptions,
       }),
     );
   } catch {

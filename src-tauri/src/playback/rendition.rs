@@ -25,6 +25,8 @@ pub const FAILURE_PREPARE_TIMEOUT: &str = "MP-RENDITION-005";
 pub const FAILURE_PREPARE_REJECTED: &str = "MP-RENDITION-006";
 pub const FAILURE_GUEST_OPEN_FAILED: &str = "MP-RENDITION-007";
 pub const FAILURE_RECONCILE_FAILED: &str = "MP-RENDITION-008";
+/// An intentional host cancellation is not a decoder or guest failure.
+pub const RENDITION_CANCELLED: &str = "MP-RENDITION-009";
 
 /// How many applied switches a guest remembers for idempotent commit replay.
 pub const MAX_APPLIED_RENDITION_SWITCHES: usize = 8;
@@ -193,26 +195,48 @@ fn inspect_open_local_player_with_budget(
     let duration = snapshot.duration_ms.unwrap_or(expected_duration_ms);
     let seek_target = (duration / 10).clamp(100, duration.max(100));
     let decode_ok = snapshot.state != PlayerState::Error && snapshot.duration_ms.is_some();
-    let seek_ok = player.seek(seek_target).is_ok();
-    let before = player.snapshot();
-    let play_ok = player.play().is_ok();
+    let seek_submitted = player.seek(seek_target).is_ok();
+    let mut before = player.snapshot();
+    // A decoder may still expose the old cached position/buffer while an
+    // asynchronous exact seek is pending. Observe the intended timeline
+    // before letting the readiness probe play, within the original budget.
+    let seek_observed = |s: &crate::media::player::PlayerSnapshot| {
+        s.state != PlayerState::Seeking
+            && s.state != PlayerState::Error
+            && s.error_message.is_none()
+            && s.position_ms.abs_diff(seek_target) <= 750
+    };
+    while seek_submitted
+        && !seek_observed(&before)
+        && Instant::now() < deadline
+        && before.error_message.is_none()
+        && before.state != PlayerState::Error
+    {
+        std::thread::sleep(Duration::from_millis(25));
+        before = player.snapshot();
+    }
+    let seek_ok = seek_submitted && seek_observed(&before);
+    let play_ok = seek_ok && player.play().is_ok();
     let mut after = player.snapshot();
-    while after.buffered_ahead_ms.is_none()
-        && after.position_ms <= before.position_ms
+    let buffer_observed = |s: &crate::media::player::PlayerSnapshot| {
+        !matches!(
+            s.state,
+            PlayerState::Seeking | PlayerState::Error | PlayerState::Buffering
+        ) && s.error_message.is_none()
+            && (s.buffered_ahead_ms.is_some_and(|ms| ms > 0) || s.position_ms > before.position_ms)
+    };
+    while play_ok
+        && !buffer_observed(&after)
         && Instant::now() < deadline
         && after.error_message.is_none()
+        && after.state != PlayerState::Error
     {
         std::thread::sleep(Duration::from_millis(25));
         after = player.snapshot();
     }
     let _ = player.pause();
-    let seek_ok = seek_ok
-        && after.error_message.is_none()
-        && (before.position_ms.abs_diff(seek_target) <= 750
-            || after.position_ms.abs_diff(seek_target) <= 2_000);
-    let buffer_ok = play_ok
-        && after.error_message.is_none()
-        && (after.buffered_ahead_ms.is_some() || after.position_ms > before.position_ms);
+    let seek_ok = seek_ok && after.error_message.is_none();
+    let buffer_ok = play_ok && buffer_observed(&after);
     let timeline_ms = player.duration().or(after.duration_ms);
     RenditionPreflight {
         opened: true,
@@ -777,6 +801,8 @@ mod tests {
         seek_ok: bool,
         play_ok: bool,
         advance_on_play: bool,
+        delay_seek_reads: std::cell::Cell<u8>,
+        pending_seek: Option<u64>,
     }
 
     impl FakePreflightPlayer {
@@ -796,6 +822,8 @@ mod tests {
                 seek_ok: true,
                 play_ok: true,
                 advance_on_play: true,
+                delay_seek_reads: std::cell::Cell::new(0),
+                pending_seek: None,
             }
         }
     }
@@ -811,8 +839,13 @@ mod tests {
             if !self.play_ok {
                 return Err(crate::media::player::PlayerError::NotReady);
             }
-            if self.advance_on_play {
-                self.snapshot.position_ms = self.snapshot.position_ms.saturating_add(500);
+            if self.delay_seek_reads.get() == 0 {
+                if let Some(position) = self.pending_seek.take() {
+                    self.snapshot.position_ms = position;
+                }
+                if self.advance_on_play {
+                    self.snapshot.position_ms = self.snapshot.position_ms.saturating_add(500);
+                }
             }
             Ok(())
         }
@@ -823,7 +856,11 @@ mod tests {
             if !self.seek_ok {
                 return Err(crate::media::player::PlayerError::NotReady);
             }
-            self.snapshot.position_ms = position_ms;
+            if self.delay_seek_reads.get() > 0 {
+                self.pending_seek = Some(position_ms);
+            } else {
+                self.snapshot.position_ms = position_ms;
+            }
             Ok(())
         }
         fn set_volume(&mut self, _volume: f32) -> Result<(), crate::media::player::PlayerError> {
@@ -836,7 +873,18 @@ mod tests {
             Ok(())
         }
         fn snapshot(&self) -> crate::media::player::PlayerSnapshot {
-            self.snapshot.clone()
+            let mut value = self.snapshot.clone();
+            if let Some(target) = self.pending_seek {
+                let reads = self.delay_seek_reads.get();
+                if reads > 0 {
+                    self.delay_seek_reads.set(reads - 1);
+                    value.state = crate::media::player::PlayerState::Seeking;
+                } else {
+                    value.position_ms = target;
+                    value.state = crate::media::player::PlayerState::Paused;
+                }
+            }
+            value
         }
         fn tracks(
             &mut self,
@@ -885,6 +933,44 @@ mod tests {
         assert_eq!(report.video_height, Some(720));
         assert_eq!(report.timeline_ms, Some(90_000));
         assert_eq!(validate_rendition_preflight(&report, 720, 90_000), Ok(()));
+    }
+
+    #[test]
+    fn m41d_preflight_waits_for_actual_seek_not_old_buffer_and_refuses_zero_buffer() {
+        let mut player = FakePreflightPlayer::ready();
+        player.snapshot.position_ms = 42_000;
+        player.delay_seek_reads.set(3);
+        let report = inspect_open_local_player_with_budget(
+            &mut player,
+            90_000,
+            std::time::Duration::from_millis(200),
+        );
+        assert!(
+            report.seek_ok && report.buffer_ok,
+            "the old positive buffer is not seek proof"
+        );
+        assert_eq!(player.snapshot.position_ms, 9_500);
+        let mut still_seeking = FakePreflightPlayer::ready();
+        still_seeking.snapshot.position_ms = 42_000;
+        still_seeking.delay_seek_reads.set(255);
+        let report = inspect_open_local_player_with_budget(
+            &mut still_seeking,
+            90_000,
+            std::time::Duration::from_millis(50),
+        );
+        assert!(!report.seek_ok && !report.buffer_ok);
+        let mut empty = FakePreflightPlayer::ready();
+        empty.snapshot.buffered_ahead_ms = Some(0);
+        empty.advance_on_play = false;
+        let report = inspect_open_local_player_with_budget(
+            &mut empty,
+            90_000,
+            std::time::Duration::from_millis(50),
+        );
+        assert!(
+            report.seek_ok && !report.buffer_ok,
+            "zero cached duration is not a playable buffer"
+        );
     }
 
     #[test]

@@ -103,7 +103,7 @@ const scan = (path) => {
     if (ts.isCallExpression(node)) {
       const method = node.expression.getText(source);
       const first = node.arguments[0];
-      if (isDesktopSource(rel(path)) && /^(invoke|invokeSnapshot)$/.test(method)) {
+      if (isDesktopSource(rel(path)) && /^(invoke|invokeSnapshot|invokeChecked)$/.test(method)) {
         for (const name of commandNames(first)) {
           const spot = location(node);
           const wrapper = ownerName(node);

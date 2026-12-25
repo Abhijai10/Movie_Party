@@ -13,11 +13,16 @@ import type { PlaybackAdvancedSnapshot } from "../backend/appRuntime";
 import { PlaybackPersonalizationPanel } from "../components/mp/PlaybackPersonalizationPanel";
 import "../styles.css";
 
+const params=new URLSearchParams(location.search);
 const BASE: PlaybackAdvancedSnapshot = {
+  revision:1,qualityScope: params.has("guest")?null:"fixture-scope",
+  encoderAvailable:!params.has("noencoder"),
+  deviceOptions:{volume:100,muted:false,subtitleDelayMs:0,aspect:"auto"},
+  deviceEffective:[],
   qualityMode: "original",
   qualityTier: "original",
   sourceHeight: 1080,
-  ladder: ["720p", "480p", "360p"],
+  ladder: params.has("noencoder") ? [] : ["720p", "480p"],
   subtitles: {
     active: true,
     format: "plain",
@@ -29,10 +34,10 @@ const BASE: PlaybackAdvancedSnapshot = {
   effectiveSubtitle: [],
   rendition: null,
   transcode: null,
-  source: { displayName: "Movie Party test film.mp4", height: 1080, providerBacked: false, shareable: true },
+  source: { displayName: "Movie Party test film.mp4", height: 1080, providerBacked: false, shareable: false },
   liveSamples: 0,
   playing: false,
-  isHost: true,
+  isHost: !params.has("guest"),
   transferActive: false,
   modes: [
     { mode: "adaptiveQuality", enabledByDefault: false, evidence: null },
@@ -50,6 +55,8 @@ const BASE: PlaybackAdvancedSnapshot = {
 };
 
 let view: PlaybackAdvancedSnapshot = BASE;
+let pending=0;
+const next=(change:Partial<PlaybackAdvancedSnapshot>)=>view={...view,...change,revision:(view.revision??0)+1};
 
 mockIPC((cmd, payload) => {
   const args = (payload ?? {}) as Record<string, unknown>;
@@ -78,28 +85,24 @@ mockIPC((cmd, payload) => {
       return view;
     }
     case "set_playback_quality_tier": {
-      const tier = typeof args.tier === "string" ? args.tier : "original";
-      if (tier === "original") {
-        view = { ...view, qualityTier: tier, rendition: null, lastRefusal: null };
-        return view;
-      }
-      view = {
-        ...view,
-        qualityTier: tier,
-        rendition: {
-          tier,
-          mediaId: `rendition-${tier}`,
-          height: tier === "720p" ? 720 : 480,
-          durationMs: 6_000,
-          encoder: "avconvert",
-        },
-        lastRefusal: null,
-      };
-      return view;
+      if(args.scope!==view.qualityScope||!view.isHost)throw Error("stale scope");
+      const tier=String(args.tier);
+      const id=++pending;
+      if(tier==="original")return next({qualityTier:tier,rendition:null,transcode:null,lastRefusal:null});
+      if(!view.source?.shareable)throw Error("grant required");
+      next({transcode:{requestId:String(id),tier,height:480,percent:20}});
+      return new Promise((resolve,reject)=>setTimeout(()=>{
+        if(id!==pending){reject(Error("superseded fixture request"));return;}
+        resolve(next({qualityTier:tier,transcode:null,rendition:{tier,mediaId:"fixture-rendition",height:480,durationMs:6000,encoder:"fixture"}}));
+      },3500));
     }
     case "cancel_playback_transcode":
-      view = { ...view, transcode: null };
-      return view;
+      if(args.scope!==view.qualityScope||args.requestId!==view.transcode?.requestId)throw Error("stale request");
+      ++pending;return next({transcode:null});
+    case "set_playback_device_options": {
+      const options=args.options as NonNullable<PlaybackAdvancedSnapshot["deviceOptions"]>;
+      return next({deviceOptions:options,deviceEffective:[["volume",String(options.volume)],["mute",options.muted?"yes":"no"],["sub-delay",String(options.subtitleDelayMs/1000)],["video-aspect-override",options.aspect]]});
+    }
     case "set_playback_subtitle_style": {
       const style = args.style as PlaybackAdvancedSnapshot["subtitles"]["style"];
       view = {
@@ -132,12 +135,12 @@ mockIPC((cmd, payload) => {
         sessionGeneration: 3,
         revoked: false,
       };
-      view = { ...view, sharing: { sharing: true, active, history: [active] } };
-      return view;
+      if(args.scope!==view.qualityScope||!view.source)throw Error("stale scope");
+      return next({source:{...view.source,shareable:true},qualityScope:"fixture-granted",sharing:{sharing:true,active,history:[active]}});
     }
     case "revoke_playback_share":
-      view = { ...view, sharing: { ...view.sharing, sharing: false, active: null } };
-      return view;
+      if(args.scope!==view.qualityScope||!view.source)throw Error("stale scope");
+      ++pending;return next({transcode:null,source:{...view.source,shareable:false},qualityScope:"fixture-revoked",sharing:{...view.sharing,sharing:false,active:null}});
     case "run_playback_measurement":
       return {
         quality: { samples: 2000, p95Us: 1, maxUs: 9 },

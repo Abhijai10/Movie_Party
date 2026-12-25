@@ -35,6 +35,7 @@ const scenes = [
   ["ready", ownFixture("ready"), "[data-testid=ready-back-btn]"],
   ["cinema", ownFixture("cinema"), ".reconnect-overlay"],
   ["settings", ownFixture("settings"), "[data-testid=settings-general]"],
+  ["playback-settings", "playback-personalization.html", "[data-testid=settings-playback-advanced]"],
   ["end", ownFixture("end"), "[role=dialog]"],
   ["invite", ownFixture("invite"), "[role=dialog]"],
   ["error", ownFixture("error"), "[data-testid=error-screen]"],
@@ -172,6 +173,47 @@ async function matrix(chromePath, destination) {
     assert(await deniedCheck("http://movie-party-visual.invalid/not-the-fixture"), "an external origin was accessible");
     assert(deniedConnections > externalBefore, "the external-shaped request did not reach the owned deny listener");
     console.log("M31B network fence: owned fixture rendered; non-fixture loopback and external-shaped requests refused");
+    // M41D: the actual shipped controls, isolated synthetic IPC only.
+    stage="M41D scoped playback settings";
+    await navigate("playback-settings","playback-personalization.html","[data-testid=settings-playback-advanced]");
+    await wait(()=>js("Boolean(document.querySelector('[data-testid=quality-tier]'))"),"quality projection");
+    assert(await js("document.querySelector('[data-testid=quality-tier] option[value=\"480p\"]').disabled"),"no grant means no lower tier");
+    await click("[data-testid=sharing-start]");
+    await wait(()=>js("!document.querySelector('[data-testid=quality-tier] option[value=\"480p\"]').disabled"),"current source grant");
+    await js("(() => {const s=document.querySelector('[data-testid=quality-tier]'); s.value='480p';s.dispatchEvent(new Event('change',{bubbles:true}));return true;})()");
+    await wait(()=>js("Boolean(document.querySelector('[data-testid=transcode-progress]'))"),"live encoding progress while command pending");
+    assert.equal(await js("document.querySelector('[data-testid=quality-tier]').value"),"original","preference never claims an undelivered picture");
+    await js("Array.from(document.querySelectorAll('button')).find(b=>b.textContent==='Original file').click()");
+    await wait(()=>js("!document.querySelector('[data-testid=transcode-progress]')"),"newer Original wins");
+    await sleep(3700);
+    assert(await js("!document.querySelector('[data-testid=rendition-active]') && document.querySelector('[data-testid=quality-tier]').value==='original'"),"late cancelled completion cannot replace the picture");
+    await js("(() => {const s=document.querySelector('[aria-labelledby=local-options] select');s.value='wide';s.dispatchEvent(new Event('change',{bubbles:true}));return true;})()");
+    await wait(()=>js("document.querySelector('[aria-labelledby=local-options]').innerText.includes('video-aspect-override=wide')"),"device aspect readback");
+    await click("[aria-labelledby=local-options] input[type=checkbox]");
+    await wait(()=>js("document.querySelector('[aria-labelledby=local-options]').innerText.includes('mute=yes')"),"device mute readback");
+    await js("document.querySelector('[aria-labelledby=local-options] input[type=range]').focus()");
+    await keyboard("Home","Home",36);
+    await wait(()=>js("document.querySelector('[aria-labelledby=local-options]').innerText.includes('volume=0')"),"accessible device volume readback");
+    await click("[data-testid=sharing-stop]");
+    await wait(()=>js("Boolean(document.querySelector('[data-testid=sharing-start]')) && document.querySelector('[data-testid=quality-tier] option[value=\"480p\"]').disabled"),"revoked grant readback");
+    await navigate("guest-playback","playback-personalization.html?guest=1","[data-testid=settings-playback-advanced]");
+    await wait(()=>js("Boolean(document.querySelector('[data-testid=sharing-start]'))"),"guest settings");
+    assert(await js("!document.querySelector('[data-testid=quality-tier]') && document.querySelector('[data-testid=sharing-start]').disabled"),"guest cannot mutate host quality");
+    await navigate("no-encoder","playback-personalization.html?noencoder=1","[data-testid=settings-playback-advanced]");
+    await wait(()=>js("document.querySelector('[data-testid=settings-playback-advanced]').innerText.includes('No encoder for this file/platform')"),"visible encoder limitation");
+    assert(await js("!document.querySelector('[data-testid=quality-tier]')"),"no fictitious encoder ladder");
+    console.log("M41D playback visual: scoped grant, pending Original cancellation, stale completion, local device controls, guest refusal, missing encoder passed (synthetic IPC).");
+    if(process.env.MP_D_VISUAL_ONLY==="1"){
+      const {data}=await send("Page.captureScreenshot",{format:"png",captureBeyondViewport:false});
+      await writeFile(path.join(destination,"m41d-no-encoder.png"),Buffer.from(data,"base64"));
+      await navigate("playback-settings","playback-personalization.html","[data-testid=settings-playback-advanced]");
+      await wait(()=>js("Boolean(document.querySelector('[data-testid=quality-tier]'))"),"host settings capture");
+      const host=await send("Page.captureScreenshot",{format:"png",captureBeyondViewport:false});
+      await writeFile(path.join(destination,"m41d-host-settings.png"),Buffer.from(host.data,"base64"));
+      await writeFile(path.join(destination,"m41d-targeted.json"),JSON.stringify({fixtureOnly:true,networkFence:true,scopedGrant:true,staleCompletion:true,deviceControls:true,guestRefusal:true,missingEncoder:true})+"\n");
+      return;
+    }
+
     await js("localStorage.removeItem('movie-party.theme')");
     await navigate("default", "m31b.html", "[aria-labelledby=loading-title]");
     assert.equal(await js("document.documentElement.dataset.theme"), "dark");

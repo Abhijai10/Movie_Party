@@ -31,6 +31,7 @@ use crate::playback::rendition::{
     RenditionReply, RenditionVerdict, SwitchCoordinator, FAILURE_GUEST_OPEN_FAILED,
     FAILURE_PREPARE_REJECTED, FAILURE_PREPARE_TIMEOUT, FAILURE_RECONCILE_FAILED,
     FAILURE_STALE_SWITCH, FAILURE_WRONG_RENDITION, MAX_APPLIED_RENDITION_SWITCHES,
+    RENDITION_CANCELLED,
 };
 use crate::sync::consensus::ParticipantReadiness;
 
@@ -100,7 +101,9 @@ impl AppRuntime {
         ))));
         {
             let mut state = self.lock();
-            if state.session_generation != room_generation
+            if cancel.is_some_and(|token| token.load(std::sync::atomic::Ordering::Acquire))
+                || !Self::is_host_role(&state)
+                || state.session_generation != room_generation
                 || state.session_generation != announcement.room_generation
                 || state.rendition_switch.is_some()
                 || state.media.as_ref().map(|media| &media.media_id) != source_media_id.as_ref()
@@ -116,6 +119,7 @@ impl AppRuntime {
                         path: rendition_path.to_string(),
                     });
             }
+            state.rendition_offer_id = Some(announcement.switch_id.clone());
             state.rendition_switch = Some(switch.clone());
             Self::send_host_event(
                 &mut state,
@@ -124,6 +128,8 @@ impl AppRuntime {
                 },
             );
         }
+        #[cfg(any(test, debug_assertions))]
+        self.quality_test_gate("prepare", cancel);
         let verdict = self.await_rendition_verdict(&switch, &announcement, timeout_ms, cancel);
         // M28A §2: only the switch that still owns the coordinator may clear
         // it. A superseded preparation completing late must never tear down a
@@ -161,6 +167,7 @@ impl AppRuntime {
                         &mut state,
                         announcement.switch_id.as_str(),
                         rendition_manifest.media_id.as_str(),
+                        &code,
                     );
                 }
                 Err(format!("{code} {reason}"))
@@ -244,14 +251,33 @@ impl AppRuntime {
     /// Withdraw the offered rendition. The active file was never changed.
     #[cfg(test)]
     pub(super) fn withdraw_rendition(&self, switch_id: &str, media_id: &str) {
-        Self::withdraw_rendition_locked(&mut self.lock(), switch_id, media_id);
+        Self::withdraw_rendition_locked(
+            &mut self.lock(),
+            switch_id,
+            media_id,
+            FAILURE_PREPARE_REJECTED,
+        );
     }
 
     pub(super) fn withdraw_rendition_locked(
         state: &mut AppRuntimeState,
         switch_id: &str,
         media_id: &str,
+        code: &str,
     ) {
+        if state.rendition_offer_id.as_deref() != Some(switch_id) {
+            return;
+        }
+        if state.served_rendition.as_ref().is_some_and(|handle| {
+            handle
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_ref()
+                .is_some_and(|offer| offer.media_id != media_id)
+        }) {
+            return;
+        }
+        state.rendition_offer_id = None;
         if let Some(handle) = state.served_rendition.clone() {
             let mut slot = handle.lock().unwrap_or_else(|error| error.into_inner());
             if slot
@@ -269,22 +295,34 @@ impl AppRuntime {
             state,
             QuicServerEvent::RenditionAbort {
                 switch_id: switch_id.to_string(),
-                code: FAILURE_PREPARE_REJECTED.to_string(),
-                reason: "the rendition switch did not settle; the room kept the original"
-                    .to_string(),
+                code: code.to_string(),
+                reason: if code == RENDITION_CANCELLED {
+                    "The host cancelled the quality change; the room kept the current movie."
+                } else {
+                    "The rendition switch did not settle; the room kept the current movie."
+                }
+                .to_string(),
             },
         );
         sync_room_snapshot(state);
     }
 
-    fn connected_guest_ids(&self) -> Vec<String> {
-        let state = self.lock();
+    pub(super) fn quality_seats(
+        state: &AppRuntimeState,
+    ) -> std::collections::BTreeMap<String, u64> {
+        if let Some(control) = &state.member_control {
+            return control.current_seats();
+        }
+        // Existing deterministic coordinator fixture: synthetic seats only.
         state
             .peers
             .iter()
-            .filter(|peer| peer.connected && !peer.role.eq_ignore_ascii_case("host"))
-            .map(|peer| peer.id.clone())
+            .filter(|p| p.connected && !p.role.eq_ignore_ascii_case("host"))
+            .map(|p| (p.id.clone(), 0))
             .collect()
+    }
+    fn connected_guest_ids(&self) -> Vec<String> {
+        Self::quality_seats(&self.lock()).into_keys().collect()
     }
 
     /// Host side: one guest answered the announcement.
@@ -486,9 +524,9 @@ impl AppRuntime {
             return false;
         }
         state.prepared_rendition = outcome.is_ok().then(|| announcement.clone());
-        if let Err(reason) = outcome {
-            state.error = Some(reason.clone());
-        }
+        // A speculative read can lose its offer while the authenticated
+        // cancellation is in flight. Report its outcome to the coordinator;
+        // only its terminal refusal can become an error on the current room.
         sync_room_snapshot(state);
         true
     }
@@ -792,6 +830,8 @@ impl AppRuntime {
             if state.error.as_deref().is_some_and(|value| {
                 value.starts_with(FAILURE_GUEST_OPEN_FAILED)
                     || value.starts_with(FAILURE_RECONCILE_FAILED)
+                    || value.starts_with(FAILURE_PREPARE_REJECTED)
+                    || value.starts_with(FAILURE_PREPARE_TIMEOUT)
             }) {
                 state.error = None;
             }
@@ -1065,7 +1105,9 @@ impl AppRuntime {
         state.rendition_prepare_epoch = state.rendition_prepare_epoch.wrapping_add(1);
         state.active_rendition_offer = None;
         state.prepared_rendition = None;
-        state.error = Some(format!("{code} {reason}"));
+        if code != RENDITION_CANCELLED {
+            state.error = Some(format!("{code} {reason}"));
+        }
         sync_room_snapshot(&mut state);
     }
 
@@ -1583,6 +1625,60 @@ mod tests {
                 .is_some_and(|error| error.starts_with("MP-RENDITION-006")),
             "the failure is surfaced once it concerns this device's switch"
         );
+    }
+
+    #[test]
+    fn m41d_intentional_cancellation_retires_exact_offer_without_room_error() {
+        let (runtime, control) = runtime_with_player();
+        {
+            let mut state = runtime.lock();
+            state.prepared_rendition = Some(announcement("old", "lower"));
+            state.active_rendition_offer = Some("old".into());
+            state.error = None;
+        }
+        let (generation, epoch, media) = {
+            let s = runtime.lock();
+            (
+                s.session_generation,
+                s.rendition_prepare_epoch,
+                s.media.as_ref().map(|m| m.media_id.clone()),
+            )
+        };
+        assert!(runtime.apply_guest_prepare_result(
+            generation,
+            epoch,
+            media,
+            &announcement("old", "lower"),
+            &Err("MP-RENDITION-003 retired bytes".into())
+        ));
+        assert!(
+            runtime.lock().error.is_none(),
+            "speculative failure is not room failure"
+        );
+        runtime.guest_abort_rendition("old", RENDITION_CANCELLED, "kept current");
+        {
+            let mut state = runtime.lock();
+            assert!(state.prepared_rendition.is_none());
+            assert!(state.active_rendition_offer.is_none());
+            assert!(state.error.is_none());
+            state.prepared_rendition = Some(announcement("new", "lower"));
+            state.active_rendition_offer = Some("new".into());
+            state.error = Some("unrelated connection warning".into());
+        }
+        runtime.guest_abort_rendition("old", RENDITION_CANCELLED, "late");
+        assert_eq!(
+            runtime.lock().active_rendition_offer.as_deref(),
+            Some("new")
+        );
+        runtime.guest_abort_rendition("new", RENDITION_CANCELLED, "kept current");
+        assert_eq!(
+            runtime.lock().error.as_deref(),
+            Some("unrelated connection warning")
+        );
+        let control = control.lock().unwrap();
+        assert!(control.seeks.is_empty());
+        assert_eq!(control.plays, 0);
+        assert_eq!(control.pauses, 0);
     }
 
     fn connect_guest(runtime: &AppRuntime, device_id: &str) {

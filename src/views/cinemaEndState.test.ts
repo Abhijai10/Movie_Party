@@ -219,8 +219,11 @@ describe("M16 — CinemaView track selection wiring", () => {
     expect(CINEMA).toMatch(/\{!youtube \?\s*(?:\(\s*)?<TrackMenu/);
   });
 
-  it("derives subtitlesActive from the live track list, never a constant", () => {
-    expect(CINEMA).toContain("subtitlesActive={localTracks?.selectedSubtitle != null}");
+  it("derives subtitlesActive from the authoritative current native tracks, with local menu fallback", () => {
+    expect(CINEMA).toContain("subtitlesActive={(snapshot.playerTracks ?? localTracks)?.selectedSubtitle != null}");
+    expect(CINEMA).toMatch(/<TrackMenu key=\{localMediaId\}/);
+    expect(CINEMA).toMatch(/useEffect\(\(\)=>\{setLocalTracks\(null\);\},\[localMediaId,snapshot.sessionGeneration\]\)/);
+    expect(CINEMA).not.toContain("subtitlesActive={localTracks?.selectedSubtitle != null}");
   });
 
   it("negative control: the hardcoded false this replaced is gone", () => {
@@ -229,10 +232,17 @@ describe("M16 — CinemaView track selection wiring", () => {
     expect(oldExpression("        subtitlesActive={false}\n")).toBe(true);
   });
 
-  it("re-applies the stored subtitle style once the picture starts", () => {
-    // The runtime reads the adapter itself (M20B); the command takes the style only.
-    expect(CINEMA).toContain("setPlaybackSubtitleStyle(subtitleStyle)");
-    expect(CINEMA).toContain('snapshot.player.state !== "PLAYING"');
+  it("re-applies current stored device presentation to an eligible native picture, even paused, with bounded scoped retry", () => {
+    expect(CINEMA).toContain('snapshot.playback.adapter==="nativeLibmpv" && ["PLAYING","PAUSED","READY"].includes(snapshot.player.state)');
+    expect(CINEMA).toContain("if (!nativePictureReady) return");
+    expect(CINEMA).toContain("const preferences=loadPersonalization()");
+    // The runtime still reads the adapter itself; subtitle/device commands take typed local preferences, never a claimed adapter or peer.
+    expect(CINEMA).toContain("setPlaybackSubtitleStyle(preferences.subtitleStyle)");
+    expect(CINEMA).toContain("setPlaybackDeviceOptions(preferences.deviceOptions??DEFAULT_DEVICE_OPTIONS)");
+    expect(CINEMA).toContain("!cancelled && ++attempts<3");
+    expect(CINEMA).toContain("window.setTimeout(apply,750)");
+    expect(CINEMA).toContain("cancelled=true;window.clearTimeout(timer)");
+    expect(CINEMA).toContain("},[nativePictureReady,localMediaId,snapshot.sessionGeneration])");
   });
 
   it("the menu reads and writes tracks through the two IPC commands", () => {

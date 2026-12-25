@@ -159,6 +159,7 @@ pub fn run() {
             playback::commands::set_playback_quality_mode,
             playback::commands::set_playback_quality_tier,
             playback::commands::set_playback_subtitle_style,
+            playback::commands::set_playback_device_options,
             playback::commands::playback_tracks,
             playback::commands::select_playback_track,
             playback::commands::add_external_subtitle,

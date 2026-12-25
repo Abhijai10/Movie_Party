@@ -134,8 +134,23 @@ impl EncodeRun {
     /// Validate the request, then start the process.
     pub fn start(request: &EncodeRequest, cancel: Arc<AtomicBool>) -> Result<Self, EncodeError> {
         self_check(request)?;
-        let free = free_bytes(request.output.parent().unwrap_or_else(|| Path::new(".")))
-            .unwrap_or(u64::MAX);
+        if cancel.load(Ordering::Acquire) {
+            return Err(EncodeError::Cancelled);
+        }
+        let directory = request
+            .output
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(directory)
+            .map_err(|error| EncodeError::Start(error.to_string()))?;
+        // Every quality job now uses a fresh owned UUID directory. Query
+        // that actual destination after creating it; ENOENT must never
+        // silently become unlimited free space. The caller retires only
+        // its own empty staging directory if admission fails.
+        let free = free_bytes(directory).ok_or_else(|| {
+            EncodeError::Start("Could not verify free space on the rendition destination.".into())
+        })?;
         let needed = request.min_free_bytes.unwrap_or(QUOTA_HEADROOM_BYTES);
         if free < needed {
             return Err(EncodeError::QuotaExceeded {
@@ -143,9 +158,8 @@ impl EncodeRun {
                 needed_bytes: needed,
             });
         }
-        if let Some(parent) = request.output.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| EncodeError::Start(error.to_string()))?;
+        if cancel.load(Ordering::Acquire) {
+            return Err(EncodeError::Cancelled);
         }
         let mut child = Command::new(&request.program)
             .args(&request.arguments)
@@ -279,7 +293,13 @@ impl EncodeRun {
                 "the output file is empty".to_string(),
             ));
         }
-        let probe = probe_media(&self.output)?;
+        let probe = match probe_media_cancellable(&self.output, &self.cancel) {
+            Ok(probe) => probe,
+            Err(error) => {
+                self.remove_partial();
+                return Err(error);
+            }
+        };
         let expected = self.expected_height.max(1);
         if probe.height > self.source_height && self.source_height > 0 {
             self.remove_partial();
@@ -378,24 +398,31 @@ pub struct MediaProbe {
 /// not claim a rendition it could not verify.
 #[cfg(feature = "mpv")]
 pub fn probe_media(path: &Path) -> Result<MediaProbe, EncodeError> {
+    probe_media_cancellable(path, &AtomicBool::new(false))
+}
+#[cfg(feature = "mpv")]
+pub(crate) fn probe_media_cancellable(
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Result<MediaProbe, EncodeError> {
     use crate::media::player::{LocalPlayer, MpvPlayer};
 
     let mut player = MpvPlayer::new();
-    // The software render context does not use the surface handle, but the
-    // player only loads media once a surface is attached. A non-zero
-    // placeholder therefore turns this into a real headless decode: the file
-    // is opened, paused, and its tracks are actually read.
-    player.attach_native_surface(1).map_err(|error| {
-        EncodeError::InvalidOutput(format!("could not start the decoder: {error}"))
-    })?;
+    // Open the actual paused offscreen decoder. No visible/fabricated window.
     player.open(path).map_err(|error| {
         EncodeError::InvalidOutput(format!("could not open the output: {error}"))
     })?;
+    player.prepare_native_decoder(cancel).map_err(|error| {
+        EncodeError::InvalidOutput(format!("could not observe a decoded frame: {error}"))
+    })?;
+    if !player.native_frame_proven() {
+        return Err(EncodeError::InvalidOutput("no decoded picture".into()));
+    }
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut duration_ms = 0;
     let mut width = 0;
     let mut height = 0;
-    while Instant::now() < deadline {
+    while Instant::now() < deadline && !cancel.load(Ordering::Acquire) {
         duration_ms = player.duration().unwrap_or(0);
         width = player
             .property_text("width")
@@ -413,6 +440,9 @@ pub fn probe_media(path: &Path) -> Result<MediaProbe, EncodeError> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    if cancel.load(Ordering::Acquire) {
+        return Err(EncodeError::Cancelled);
+    }
     let (audio_tracks, subtitle_tracks) = match player.tracks() {
         Ok(tracks) => (tracks.audio.len(), tracks.subtitles.len()),
         Err(_) => (0, 0),
@@ -429,7 +459,14 @@ pub fn probe_media(path: &Path) -> Result<MediaProbe, EncodeError> {
 /// Without the mpv feature there is no way to reopen the output, so the job
 /// refuses rather than trusting the encoder's exit status.
 #[cfg(not(feature = "mpv"))]
-pub fn probe_media(_path: &Path) -> Result<MediaProbe, EncodeError> {
+pub fn probe_media(path: &Path) -> Result<MediaProbe, EncodeError> {
+    probe_media_cancellable(path, &AtomicBool::new(false))
+}
+#[cfg(not(feature = "mpv"))]
+pub(crate) fn probe_media_cancellable(
+    _path: &Path,
+    _cancel: &AtomicBool,
+) -> Result<MediaProbe, EncodeError> {
     Err(EncodeError::InvalidOutput(
         "this build can not reopen an encoded file to verify it".to_string(),
     ))
@@ -653,6 +690,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn m41d_fresh_owned_output_directory_cannot_bypass_quota() {
+        let source = fixture();
+        let root = scratch();
+        let output = root.join("fresh").join("out.mp4");
+        assert!(!output.parent().unwrap().exists());
+        let original_bytes = std::fs::read(&source).unwrap();
+        let request = EncodeRequest {
+            source: source.clone(),
+            output: output.clone(),
+            program: PathBuf::from("/usr/bin/avconvert"),
+            arguments: vec![],
+            expected_quick_fingerprint: quick_fingerprint(&source).unwrap(),
+            source_height: 240,
+            expected_height: 240,
+            timeout: Duration::from_secs(1),
+            min_free_bytes: Some(u64::MAX / 2),
+        };
+        let observed = EncodeRun::start(&request, Arc::new(AtomicBool::new(false)));
+        assert!(
+            matches!(observed, Err(EncodeError::QuotaExceeded { .. })),
+            "quota must be measured even before an owned directory exists: {observed:?}"
+        );
+        assert!(!output.exists());
+        assert_eq!(std::fs::read(&source).unwrap(), original_bytes);
+        let _ = std::fs::remove_dir(output.parent().unwrap());
+        let _ = std::fs::remove_dir(root);
+    }
+
     /// macOS's XPC encoder writes intermediates into the process TMPDIR, which
     /// the harness temp directory refuses; pointing it at the build tree for
     /// the duration of an encoder test makes the child able to write. Only one
@@ -849,7 +915,7 @@ mod tests {
         let dir = scratch();
         let _tmp = TempDirOverride::set(&dir);
         let output = dir.join("cancelled.mp4");
-        let cancel = Arc::new(AtomicBool::new(true));
+        let cancel = Arc::new(AtomicBool::new(false));
         let request = EncodeRequest {
             source: source.clone(),
             output: output.clone(),
@@ -868,7 +934,14 @@ mod tests {
             timeout: Duration::from_secs(120),
             min_free_bytes: Some(0),
         };
-        let run = EncodeRun::start(&request, cancel).unwrap();
+        let refused = EncodeRun::start(&request, Arc::new(AtomicBool::new(true)))
+            .expect_err("a retired request must refuse before spawning a child");
+        assert_eq!(refused.code(), FAILURE_JOB_CANCELLED);
+        assert!(!output.exists());
+        // Keep the genuine process cancellation regression too: cancel only
+        // after the encoder successfully spawned, and require partial cleanup.
+        let run = EncodeRun::start(&request, cancel.clone()).unwrap();
+        cancel.store(true, Ordering::Release);
         let error = run.wait(|_| {}).unwrap_err();
         assert_eq!(error.code(), FAILURE_JOB_CANCELLED);
         assert!(!output.exists(), "a cancelled job leaves no partial file");

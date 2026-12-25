@@ -29,9 +29,10 @@ import {
   createLocalParty,
   pickMediaFile,
   setPlaybackSubtitleStyle,
+  setPlaybackDeviceOptions,
   type PlaybackTracks,
 } from "../backend/appRuntime";
-import { loadPersonalization } from "../playback/personalization";
+import { DEFAULT_DEVICE_OPTIONS, loadPersonalization } from "../playback/personalization";
 import { ErrorScreenView, extractMpCode } from "./ErrorScreenView";
 import {
   isMovieEnded,
@@ -113,9 +114,6 @@ export function CinemaView({
   // subtitle size into, instead of a fixed 15 % of the frame.
   const [subtitleFontScale] = useState(() => loadPersonalization().subtitleStyle.fontScale);
   const [subtitlePosition] = useState(() => loadPersonalization().subtitleStyle.positionPercent);
-  // M16: the subtitle style is a stored preference, and libmpv only exists once
-  // the picture starts. Apply it exactly once per session when playback begins.
-  const subtitleStyleApplied = useRef(false);
   const [privacyNotice, setPrivacyNotice] = useState("");
   // §66: measured movie height drives the subtitle-zone bubble offset.
   const [movieHeightPx, setMovieHeightPx] = useState(0);
@@ -439,19 +437,19 @@ export function CinemaView({
     setReconnectDismissed((current) => reconnectLatchAfter(snapshot.sync.roomState, current));
   }, [snapshot.sync.roomState]);
 
-  // M16: the saved subtitle style only reaches the picture once libmpv is
-  // running the movie. Apply it on the first PLAYING of the session; the
-  // settings panel applies later changes directly while playback is live.
-  useEffect(() => {
-    if (subtitleStyleApplied.current || snapshot.player.state !== "PLAYING") {
-      return;
-    }
-    subtitleStyleApplied.current = true;
-    const { subtitleStyle } = loadPersonalization();
-    void setPlaybackSubtitleStyle(subtitleStyle).catch((error: unknown) => {
-      console.error("set_playback_subtitle_style failed", error);
+  const nativePictureReady=snapshot.playback.adapter==="nativeLibmpv" && ["PLAYING","PAUSED","READY"].includes(snapshot.player.state);
+  useEffect(()=>{
+    if (!nativePictureReady) return;
+    const preferences=loadPersonalization();
+    let cancelled=false, timer=0, attempts=0;
+    const apply=()=>void Promise.all([setPlaybackSubtitleStyle(preferences.subtitleStyle),
+      setPlaybackDeviceOptions(preferences.deviceOptions??DEFAULT_DEVICE_OPTIONS)]).catch(()=>{
+      if(!cancelled && ++attempts<3) timer=window.setTimeout(apply,750);
     });
-  }, [snapshot.player.state]);
+    apply();
+    return()=>{cancelled=true;window.clearTimeout(timer);};
+  },[nativePictureReady,localMediaId,snapshot.sessionGeneration]);
+  useEffect(()=>{setLocalTracks(null);},[localMediaId,snapshot.sessionGeneration]);
 
   const youtube = snapshot.providerContent?.selection?.provider === "youtube";
   const controls = (
@@ -508,7 +506,7 @@ export function CinemaView({
           });
       }}
       onLeave={onLeave}
-      tracks={!youtube ? <TrackMenu visible={controlsVisible} onTracksChange={setLocalTracks} /> : null}
+      tracks={!youtube ? <TrackMenu key={localMediaId} visible={controlsVisible} onTracksChange={setLocalTracks} /> : null}
     />
   );
   const handleRemoveMember = (deviceId: string) => {
@@ -636,7 +634,7 @@ export function CinemaView({
           // M16: a subtitle is on screen when libmpv has one selected. The
           // bubble zone steps aside for the real selection instead of a
           // hardcoded `false`.
-          subtitlesActive={localTracks?.selectedSubtitle != null}
+          subtitlesActive={(snapshot.playerTracks ?? localTracks)?.selectedSubtitle != null}
           subtitleFontScale={subtitleFontScale}
           subtitlePosition={subtitlePosition}
           onPrune={chat.prune}

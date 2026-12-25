@@ -116,45 +116,51 @@ fn interrupted_candidate(
         names.extend(state.peers.iter().map(|peer| peer.display_name.clone()));
         names
     };
-    let (media_id, media_title, source_kind, source_url) = match &state.media {
-        Some(manifest) => (
-            Some(manifest.media_id.clone()),
-            manifest.filename.clone(),
-            "localFile".to_string(),
-            state.local_media_path.clone(),
-        ),
-        None if state.direct_video.is_some() => {
-            let media = state.direct_video.as_ref()?.view(false);
-            (
-                Some(media.media_id),
-                media.title.chars().take(120).collect(),
-                "directVideo".into(),
-                None,
-            )
-        }
-        None if state.provider.mode == "PROVIDER_SYNC" => {
-            let selection = AppRuntime::selected_provider(state)?;
-            (
-                None,
-                selection.title,
-                if selection.provider == "youtube" {
-                    "youtube"
-                } else {
-                    "provider"
-                }
-                .to_string(),
-                Some(selection.canonical_url),
-            )
-        }
-        None => {
-            let url = state.provider.url.clone()?;
-            let title = continue_watching::website_source(&url)
-                .and_then(|safe| url::Url::parse(&safe).ok())
-                .and_then(|safe| safe.host_str().map(|host| format!("Website · {host}")))
-                .unwrap_or_else(|| "Website playback".into());
-            (None, title, "website".to_string(), Some(url))
-        }
-    };
+    // A local rendition is disposable; Continue Watching names the actual
+    // original selected by the host, never an encoder's temporary output.
+    let original = state.quality_owner.original.as_ref();
+    let (media_id, media_title, source_kind, source_url) =
+        match original.map(|o| &o.manifest).or(state.media.as_ref()) {
+            Some(manifest) => (
+                Some(manifest.media_id.clone()),
+                manifest.filename.clone(),
+                "localFile".to_string(),
+                original
+                    .map(|o| o.path.to_string_lossy().into_owned())
+                    .or_else(|| state.local_media_path.clone()),
+            ),
+            None if state.direct_video.is_some() => {
+                let media = state.direct_video.as_ref()?.view(false);
+                (
+                    Some(media.media_id),
+                    media.title.chars().take(120).collect(),
+                    "directVideo".into(),
+                    None,
+                )
+            }
+            None if state.provider.mode == "PROVIDER_SYNC" => {
+                let selection = AppRuntime::selected_provider(state)?;
+                (
+                    None,
+                    selection.title,
+                    if selection.provider == "youtube" {
+                        "youtube"
+                    } else {
+                        "provider"
+                    }
+                    .to_string(),
+                    Some(selection.canonical_url),
+                )
+            }
+            None => {
+                let url = state.provider.url.clone()?;
+                let title = continue_watching::website_source(&url)
+                    .and_then(|safe| url::Url::parse(&safe).ok())
+                    .and_then(|safe| safe.host_str().map(|host| format!("Website · {host}")))
+                    .unwrap_or_else(|| "Website playback".into());
+                (None, title, "website".to_string(), Some(url))
+            }
+        };
     let input = RecordInput {
         media_id,
         media_title,

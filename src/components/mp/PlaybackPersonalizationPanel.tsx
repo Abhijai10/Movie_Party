@@ -1,5 +1,5 @@
 import { compactHelpClass, panelDividerClass, secondaryFieldLabelClass, compactDisabledButtonClass, compactToolButtonClass } from "./classTokens";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { startPanelPoll } from "../../playback/panelPoll";
 
 import {
@@ -14,12 +14,15 @@ import {
   setPlaybackQualityMode,
   setPlaybackQualityTier,
   setPlaybackSubtitleStyle,
+  setPlaybackDeviceOptions,
+  type DevicePlaybackOptions,
   type PlaybackAdvancedSnapshot,
   type PlaybackMeasurementReport,
   type SubtitleStyle,
 } from "../../backend/appRuntime";
 import {
   adaptiveAllowed,
+  DEFAULT_DEVICE_OPTIONS,
   clampSubtitleStyle,
   loadPersonalization,
   savePersonalization,
@@ -39,8 +42,16 @@ import {
 /** Matches `media::quality::MIN_LIVE_SAMPLES`; the runtime enforces the real one. */
 const ADAPTIVE_SAMPLES_REQUIRED = 3;
 
+function PlaybackSlider({label,value,min,max,step,change,testId}:{label:string;value:number;min:number;max:number;step:number;change:(value:number)=>void;testId?:string}) {
+  return <label className={secondaryFieldLabelClass}>{label}<input type="range" min={min} max={max} step={step} value={value} className="mt-1 w-full" data-testid={testId} onChange={e=>{change(Number(e.target.value));}}/></label>;
+}
+
 export function PlaybackPersonalizationPanel() {
-  const [snapshot, setSnapshot] = useState<PlaybackAdvancedSnapshot | null>(null);
+  const [snapshot,writeSnapshot]=useState<PlaybackAdvancedSnapshot|null>(null);
+  const setSnapshot=useCallback((next:PlaybackAdvancedSnapshot)=>{writeSnapshot(prev=>(prev?.revision??0)>(next.revision??0)?prev:next);},[]);
+  const scope=snapshot?.qualityScope;
+  const [device, setDevice] = useState(() => loadPersonalization().deviceOptions ?? DEFAULT_DEVICE_OPTIONS);
+  const tierEpoch = useRef(0);
   const [style, setStyle] = useState<SubtitleStyle>(() => loadPersonalization().subtitleStyle);
   const [measurement, setMeasurement] = useState<PlaybackMeasurementReport | null>(null);
   const [busy, setBusy] = useState(false);
@@ -59,116 +70,63 @@ export function PlaybackPersonalizationPanel() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [setSnapshot]);
 
-  const activeRead = Boolean(snapshot?.transcode || snapshot?.pip.active || (snapshot?.playing && snapshot.source));
+  const activeRead = Boolean(snapshot?.source || snapshot?.transcode || snapshot?.pip.active);
   useEffect(() => {
-    if (!activeRead || busy) return;
+    if (!activeRead) return;
     return startPanelPoll(getPlaybackAdvancedSnapshot, (next) => {
       setRefreshFailed(false);
       setSnapshot(next);
     }, () => { setRefreshFailed(true); });
-  }, [activeRead, busy]);
+  }, [activeRead,setSnapshot]);
 
-  const applyStyle = useCallback(
-    async (next: SubtitleStyle) => {
-      const clamped = clampSubtitleStyle(next);
-      setStyle(clamped);
-      savePersonalization({ qualityMode: loadPersonalization().qualityMode, subtitleStyle: clamped });
-      setBusy(true);
-      try {
-        const result = await setPlaybackSubtitleStyle(clamped);
-        setSnapshot(result);
-        setError(null);
-      } catch (cause) {
-        setError(cause instanceof Error ? cause.message : String(cause));
-      } finally {
-        setBusy(false);
-      }
-    },
-    [],
-  );
-
-  const chooseQuality = useCallback(
-    async (mode: "original" | "adaptive") => {
-      setBusy(true);
-      try {
-        const result = await setPlaybackQualityMode(mode);
-        setSnapshot(result);
-        if (!result.lastRefusal) {
-          savePersonalization({
-            qualityMode: mode,
-            subtitleStyle: loadPersonalization().subtitleStyle,
-          });
-        }
-        setError(null);
-      } catch (cause) {
-        setError(cause instanceof Error ? cause.message : String(cause));
-      } finally {
-        setBusy(false);
-      }
-    },
-    [],
-  );
+  const runSnapshot = useCallback(async (job:()=>Promise<PlaybackAdvancedSnapshot>)=>{
+    setBusy(true);
+    try {setSnapshot(await job());setError(null);}
+    catch(cause){setError(cause instanceof Error?cause.message:String(cause));}
+    finally{setBusy(false);}
+  },[setSnapshot]);
+  const applyStyle = (next:SubtitleStyle)=>{
+    const clamped=clampSubtitleStyle(next);
+    setStyle(clamped);
+    savePersonalization({...loadPersonalization(),subtitleStyle:clamped});
+    return runSnapshot(()=>setPlaybackSubtitleStyle(clamped));
+  };
+  const chooseQuality = (mode:"original"|"adaptive")=> runSnapshot(async()=>{
+    const result=await setPlaybackQualityMode(mode);
+    if(!result.lastRefusal)savePersonalization({...loadPersonalization(),qualityMode:mode});
+    return result;
+  });
 
   const chooseTier = useCallback(async (tier: string) => {
-    setBusy(true);
+    const epoch = ++tierEpoch.current;
     try {
-      setSnapshot(await setPlaybackQualityTier(tier));
-      setError(null);
+      const result=await setPlaybackQualityTier(tier,scope);
+      if (epoch===tierEpoch.current) {setSnapshot(result);setError(null);}
     } catch (cause) {
-      // The original keeps playing on a failed switch; say how it failed.
-      setError(cause instanceof Error ? cause.message : String(cause));
-      await getPlaybackAdvancedSnapshot()
-        .then(setSnapshot)
-        .catch(() => undefined);
-    } finally {
-      setBusy(false);
+      if (epoch===tierEpoch.current) {
+        setError(String(cause));
+        await getPlaybackAdvancedSnapshot().then(next=>{if(epoch===tierEpoch.current)setSnapshot(next);}).catch(()=>undefined);
+      }
     }
-  }, []);
+  }, [scope,setSnapshot]);
 
-  const stopEncoding = useCallback(async () => {
-    setSnapshot(await cancelPlaybackTranscode());
-  }, []);
+  const applyDevice = async (options: DevicePlaybackOptions) => {
+    setDevice(options);
+    savePersonalization({...loadPersonalization(),deviceOptions:options});
+    try {setSnapshot(await setPlaybackDeviceOptions(options));}
+    catch (cause) {setError(String(cause));}
+  };
 
-  const togglePip = useCallback(async () => {
-    const enabled = !(snapshot?.pip.active ?? false);
-    setBusy(true);
-    try {
-      setSnapshot(await setPlaybackPictureInPicture(enabled));
-      // The window the OS shows is the truth; read it back once more.
-      setSnapshot(await getPlaybackPictureInPictureState());
-      setError(null);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      setBusy(false);
-    }
-  }, [snapshot]);
+  const stopEncoding=()=>{++tierEpoch.current;return runSnapshot(()=>cancelPlaybackTranscode(scope,snapshot?.transcode?.requestId));};
 
-  const share = useCallback(async () => {
-    setBusy(true);
-    try {
-      setSnapshot(await grantPlaybackShare());
-      setError(null);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      setBusy(false);
-    }
-  }, []);
-
-  const stopSharing = useCallback(async () => {
-    setBusy(true);
-    try {
-      setSnapshot(await revokePlaybackShare());
-      setError(null);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      setBusy(false);
-    }
-  }, []);
+  const togglePip = () => runSnapshot(async()=>{
+    await setPlaybackPictureInPicture(!snapshot?.pip.active);
+    return getPlaybackPictureInPictureState();
+  });
+  const share=()=>runSnapshot(()=>grantPlaybackShare(scope));
+  const stopSharing=()=>runSnapshot(()=>revokePlaybackShare(scope));
 
   const measure = useCallback(async () => {
     setBusy(true);
@@ -199,8 +157,7 @@ export function PlaybackPersonalizationPanel() {
           Local media quality
         </h3>
         <p className={compactHelpClass}>
-          Original quality plays the file exactly as it is. Adaptive only drops a step while
-          measurements show a sustained shortfall, and never above the source.
+          Preference ≠ decoded picture. Adaptive requires measured savings.
         </p>
         <div className="mt-3 flex flex-wrap gap-2">
           <button
@@ -242,7 +199,7 @@ export function PlaybackPersonalizationPanel() {
               {snapshot.transcode.percent}%
             </p>
             <p className="mt-1 text-[11px] mp-text-muted">
-              The room keeps the original until the encoded file is verified.
+              Current file stays until verified.
             </p>
             <button
               type="button"
@@ -260,26 +217,39 @@ export function PlaybackPersonalizationPanel() {
             {snapshot.rendition.encoder}.
           </p>
         ) : null}
-        {snapshot && snapshot.ladder.length > 0 ? (
+        {snapshot?.source && <p className={compactHelpClass}>Decoded: {snapshot.source.height ?? "unmeasured"}{snapshot.source.height ? "p" : ""}{snapshot.isHost && !snapshot.encoderAvailable ? " · No encoder for this file/platform" : ""}</p>}
+        {snapshot?.isHost && (snapshot.ladder.length > 0 || snapshot.rendition || snapshot.transcode) ? (
           <label className="mt-3 flex items-center gap-2 text-xs mp-text-secondary">
             Hold a tier
             <select
               aria-label="Hold a quality tier"
               value={snapshot.qualityTier}
               onChange={(event) => void chooseTier(event.target.value)}
-              disabled={busy || Boolean(snapshot.transcode)}
+              disabled={!scope || !snapshot.isHost || busy}
               className="rounded-md border mp-border-border mp-bg-surface px-2 py-1 text-xs mp-text-fg disabled:opacity-40"
               data-testid="quality-tier"
             >
               <option value="original">{tierLabel("original")}</option>
               {snapshot.ladder.map((tier) => (
-                <option key={tier} value={tier}>
+                <option key={tier} value={tier} disabled={!snapshot.source?.shareable}>
                   {tierLabel(tier)}
                 </option>
               ))}
             </select>
           </label>
         ) : null}
+        {snapshot?.isHost && (snapshot.transcode || snapshot.rendition) && <button className={compactToolButtonClass} onClick={()=>void chooseTier("original")}>Original file</button>}
+      </section>
+
+      <section aria-labelledby="local-options" className={panelDividerClass}>
+        <h3 id="local-options" className="text-sm mp-text-fg">On this device</h3>
+        <p className={compactHelpClass}>Native only. Speed stays synchronized.</p>
+        {([["volume","Volume",0,100,1],["subtitleDelayMs","Subtitle delay (ms)",-10000,10000,100]] as const).map(([key,label,min,max,step])=>(
+          <PlaybackSlider key={key} label={`${label} ${String(device[key])}`} value={device[key]} min={min} max={max} step={step} change={value=>void applyDevice({...device,[key]:value})}/>
+        ))}
+        <label className={secondaryFieldLabelClass}><input type="checkbox" checked={device.muted} onChange={e=>void applyDevice({...device,muted:e.target.checked})}/> Mute movie</label>
+        <label className={secondaryFieldLabelClass}>Aspect <select className={compactToolButtonClass} value={device.aspect} onChange={e=>void applyDevice({...device,aspect:e.target.value as DevicePlaybackOptions["aspect"]})}><option value="auto">Original</option><option value="wide">16:9</option><option value="classic">4:3</option></select></label>
+        <p className={compactHelpClass}>{snapshot?.deviceEffective?.length ? "Player: "+snapshot.deviceEffective.map(([name,value])=>name+"="+value).join(", ") : "Awaiting player"}</p>
       </section>
 
       <section aria-labelledby="subtitles-heading" className={panelDividerClass}>
@@ -292,58 +262,17 @@ export function PlaybackPersonalizationPanel() {
         </p>
         {snapshot && snapshot.effectiveSubtitle.length > 0 ? (
           <p className="mt-1 text-[11px] mp-text-muted" data-testid="subtitle-readback">
-            The player reports:{" "}
+            Player:{" "}
             {snapshot.effectiveSubtitle
               .map(([name, value]) => `${name}=${value || "not applied"}`)
               .join(", ")}
           </p>
         ) : null}
         <div className="mt-3 space-y-3">
-          <label className={secondaryFieldLabelClass}>
-            Size {style.fontScale.toFixed(2)}×
-            <input
-              type="range"
-              min={0.6}
-              max={2}
-              step={0.05}
-              value={style.fontScale}
-              onChange={(event) =>
-                void applyStyle({ ...style, fontScale: Number(event.target.value) })
-              }
-              className="mt-1 w-full"
-              data-testid="subtitle-scale"
-            />
-          </label>
-          <label className={secondaryFieldLabelClass}>
-            Distance from top {Math.round(style.positionPercent)}%
-            <input
-              type="range"
-              min={60}
-              max={100}
-              step={1}
-              value={style.positionPercent}
-              onChange={(event) =>
-                void applyStyle({ ...style, positionPercent: Number(event.target.value) })
-              }
-              className="mt-1 w-full"
-              data-testid="subtitle-position"
-            />
-          </label>
-          <label className={secondaryFieldLabelClass}>
-            Backing box {Math.round(style.backgroundOpacity * 100)}%
-            <input
-              type="range"
-              min={0}
-              max={0.9}
-              step={0.05}
-              value={style.backgroundOpacity}
-              onChange={(event) =>
-                void applyStyle({ ...style, backgroundOpacity: Number(event.target.value) })
-              }
-              className="mt-1 w-full"
-              data-testid="subtitle-background"
-            />
-          </label>
+          {([["fontScale","Size "+style.fontScale.toFixed(2)+"×",0.6,2,0.05,"subtitle-scale"],
+             ["positionPercent",`Distance from top ${String(Math.round(style.positionPercent))}%`,60,100,1,"subtitle-position"],
+             ["backgroundOpacity",`Backing box ${String(Math.round(style.backgroundOpacity*100))}%`,0,0.9,0.05,"subtitle-background"]] as const).map(([key,label,min,max,step,testId])=>
+            <PlaybackSlider key={key} label={label} value={style[key]} min={min} max={max} step={step} testId={testId} change={value=>void applyStyle({...style,[key]:value})}/>)}
           <label className="flex items-center gap-2 text-xs mp-text-secondary">
             <input
               type="checkbox"
@@ -386,15 +315,12 @@ export function PlaybackPersonalizationPanel() {
           Share a local film
         </h3>
         <p className={compactHelpClass}>
-          Only a file on this computer that is not protected can be shared, and only while you keep
-          it on. Stopping is immediate.
+          Consent is room/source-specific. Revoke cancels pending encodes; the base file stays.
         </p>
         {snapshot?.sharing.sharing ? (
           <div className="mt-3 rounded-lg border mp-border-warning mp-bg-warning-wash px-3 py-2">
             <p className="text-xs mp-text-warning" data-testid="sharing-indicator">
-              {snapshot.transferActive
-                ? `Serving ${snapshot.sharing.active?.displayName ?? "a film"} to the room now`
-                : `Shared ${snapshot.sharing.active?.displayName ?? "a film"} — waiting for a guest to pull`}
+              Rendition: {snapshot.sharing.active?.displayName ?? "this film"}
             </p>
             <button
               type="button"
@@ -403,7 +329,7 @@ export function PlaybackPersonalizationPanel() {
               className="mt-2 rounded-md border mp-border-warning px-2 py-1 text-xs mp-text-warning disabled:opacity-50"
               data-testid="sharing-stop"
             >
-              Stop sharing
+              Revoke rendition consent
             </button>
           </div>
         ) : (
@@ -416,11 +342,11 @@ export function PlaybackPersonalizationPanel() {
             <button
               type="button"
               onClick={() => void share()}
-              disabled={busy || !snapshot?.source || snapshot.source.providerBacked}
+              disabled={busy || !scope || !snapshot.isHost || !snapshot.source || snapshot.source.providerBacked}
               className={compactToolButtonClass}
               data-testid="sharing-start"
             >
-              Share this film with the room
+              Allow a local rendition
             </button>
           </div>
         )}

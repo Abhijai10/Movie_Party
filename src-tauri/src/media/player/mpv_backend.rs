@@ -1455,6 +1455,12 @@ impl LocalPlayer for MpvPlayer {
         Some((surface, data, w, h, stride))
     }
 
+    // Trait-object runtime callers must query the actual libmpv property,
+    // not LocalPlayer's deliberately unsupported default.
+    fn property_text(&self, name: &str) -> Option<String> {
+        MpvPlayer::property_text(self, name)
+    }
+
     fn tracks(&mut self) -> Result<PlayerTracks, PlayerError> {
         if self.unavailable {
             return Err(PlayerError::LibMpvUnavailable);
