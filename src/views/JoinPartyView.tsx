@@ -1,4 +1,4 @@
-import { sectionEyebrowClass, backLinkClass, fieldEyebrowClass } from "../components/mp/classTokens";
+import { secondaryMonospaceClass, smallSuccessIconClass, wideEyebrowClass, mutedFineNoteClass, sectionEyebrowClass, backLinkClass, fieldEyebrowClass } from "../components/mp/classTokens";
 import { m } from "framer-motion";
 import { ArrowLeft, ArrowRight, Check, ClipboardPaste, Copy } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -113,7 +113,7 @@ export function JoinPartyView({
           transition={{ duration: 1, ease: [0.22, 1, 0.36, 1], delay: 0.1 }}
           className="col-span-12 lg:col-span-6"
         >
-          <span className="text-[11px] tracking-[0.32em] uppercase mp-text-muted">
+          <span className={wideEyebrowClass}>
             ● You've been invited
           </span>
           <h1 className="font-serif-display mp-text-fg text-[42px] md:text-[64px] leading-[0.94] tracking-tight mt-5">
@@ -159,7 +159,7 @@ export function JoinPartyView({
                 data-testid="join-copy-btn"
               >
                 {copied ? (
-                  <Check className="w-3.5 h-3.5 mp-text-success" />
+                  <Check className={smallSuccessIconClass} />
                 ) : (
                   <Copy className="w-3.5 h-3.5" />
                 )}
@@ -191,15 +191,15 @@ export function JoinPartyView({
                     {inviteExpiryCopy(preview.expiresInMs)}
                   </dd>
                   <dt>Room version</dt>
-                  <dd className="font-mono-mp mp-text-secondary">
+                  <dd className={secondaryMonospaceClass}>
                     {String(preview.protocolMajor)}.{String(preview.protocolMinor)}
                   </dd>
                   <dt>Host</dt>
-                  <dd className="font-mono-mp mp-text-secondary" data-testid="join-preview-host">
+                  <dd className={secondaryMonospaceClass} data-testid="join-preview-host">
                     {preview.hostAddress ?? "Hidden until you join"}
                   </dd>
                 </dl>
-                <p className="mt-2 text-[11px] leading-relaxed mp-text-muted">
+                <p className={mutedFineNoteClass}>
                   Joining opens a private connection to the host. Movie Party verifies the room
                   again before you enter; this preview is not a shortcut past that check.
                 </p>

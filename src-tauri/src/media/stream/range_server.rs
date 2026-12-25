@@ -167,7 +167,15 @@ impl RangeLifetime {
     }
 }
 
+/// Opaque identity for the published listener, independent of source ID
+/// reuse and transport reconnection. A retired listener cannot own work.
+#[derive(Clone)]
+pub(crate) struct RangeOwner(Arc<RangeLifetime>);
+
 pub struct RangeServerHandle {
+    manifest: Arc<MediaManifest>,
+    cache: Weak<Mutex<SparseCache>>,
+    accept_task: tokio::task::JoinHandle<()>,
     pub addr: SocketAddr,
     pub media_url: String,
     shutdown: Arc<Notify>,
@@ -185,6 +193,30 @@ impl std::fmt::Debug for RangeServerHandle {
 }
 
 impl RangeServerHandle {
+    pub(crate) fn owner(&self) -> RangeOwner {
+        RangeOwner(self.lifetime.clone())
+    }
+
+    pub(crate) fn owns_source(
+        &self,
+        manifest: &MediaManifest,
+        cache: &Arc<Mutex<SparseCache>>,
+    ) -> bool {
+        !self.lifetime.stopped()
+            && !self.accept_task.is_finished()
+            && self.manifest.as_ref() == manifest
+            && self.cache.ptr_eq(&Arc::downgrade(cache))
+    }
+
+    pub(crate) fn owns_worker(
+        &self,
+        owner: &RangeOwner,
+        manifest: &MediaManifest,
+        cache: &Arc<Mutex<SparseCache>>,
+    ) -> bool {
+        Arc::ptr_eq(&self.lifetime, &owner.0) && self.owns_source(manifest, cache)
+    }
+
     pub fn shutdown(&self) {
         // There is one accept loop. Retain a permit even if a staged
         // server is dropped before that loop starts polling.
@@ -216,6 +248,8 @@ pub async fn start_range_server(
     let media_id = config.manifest.media_id.clone();
     let manifest = Arc::new(config.manifest);
     let cache = config.cache;
+    let manifest_for_handle = manifest.clone();
+    let cache_for_handle = Arc::downgrade(&cache);
     let demand = config.demand;
     let chunk_wake = config.chunk_wake;
     let wait_timeout_ms = config.wait_timeout_ms;
@@ -230,7 +264,7 @@ pub async fn start_range_server(
         token
     );
 
-    tokio::spawn(async move {
+    let accept_task = tokio::spawn(async move {
         loop {
             tokio::select! {
                 accept_result = listener.accept() => {
@@ -274,9 +308,13 @@ pub async fn start_range_server(
                 _ = shutdown_clone.notified() => { break; }
             }
         }
+        accept_lifetime.stop();
     });
 
     Ok(RangeServerHandle {
+        manifest: manifest_for_handle,
+        cache: cache_for_handle,
+        accept_task,
         addr,
         media_url,
         shutdown,

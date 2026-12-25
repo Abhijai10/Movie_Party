@@ -63,6 +63,16 @@ fn queue_opened_invite(app: &tauri::AppHandle, raw: &str) {
     }
 }
 
+fn finish_desktop_process_shutdown(app: &tauri::AppHandle) {
+    if let Ok(directory) = app.path().app_local_data_dir() {
+        let _ = std::fs::remove_file(directory.join("companion-endpoint.json"));
+    }
+    if !crate::providers::chrome::wait_for_session_shutdown(std::time::Duration::from_secs(25)) {
+        #[cfg(unix)]
+        crate::providers::chrome::kill_live_chrome_tree();
+    }
+}
+
 pub fn run() {
     // MASTER_PRD §87: structured logs at INFO by default, local stdout only.
     // RUST_LOG overrides; nothing is ever sent to a cloud service.
@@ -113,6 +123,7 @@ pub fn run() {
             runtime.check_overdue_schedules();
             runtime.setup_real_preload_executor();
             runtime.spawn_scheduler_worker();
+            runtime.spawn_power_watch();
             // The reciprocal friend exchange: the listener is what lets another
             // device's acceptance become a friendship instead of a local claim.
             runtime.spawn_friend_exchange_listener();
@@ -344,23 +355,63 @@ pub fn run() {
 
     match result {
         Ok(app) => app.run(|app_handle, event| {
-            // Graceful teardown on app exit: close the managed Chrome
-            // session (Browser.close flushes the provider profile) before
-            // the process dies. Without this, the Chrome child is either
-            // orphaned or SIGKILL'd by the OS, leaving the dedicated
-            // profile in a dirty state — the "Chrome exits unexpectedly"
-            // symptom on the next launch.
-            if matches!(event, tauri::RunEvent::Exit) {
-                let runtime = app_handle.state::<app_runtime::AppRuntime>();
-                runtime.close_provider_session();
-                if !crate::providers::chrome::wait_for_session_shutdown(
-                    std::time::Duration::from_secs(25),
-                ) {
-                    tracing::warn!(
-                        "Managed Chrome did not finish graceful shutdown within 25 seconds"
+            // One native shutdown owner. Window close (including Alt+F4),
+            // application Quit (including Cmd+Q) and exit fallback all use
+            // the same actual room/decoder/network/history retirement.
+            use app_runtime::DesktopClose;
+            let runtime = app_handle
+                .state::<app_runtime::AppRuntime>()
+                .inner()
+                .clone();
+            let requested = match event {
+                tauri::RunEvent::WindowEvent {
+                    label,
+                    event: tauri::WindowEvent::CloseRequested { api, .. },
+                    ..
+                } if label == "main" && !runtime.desktop_shutdown_finished() => {
+                    api.prevent_close();
+                    Some((DesktopClose::Window, 0))
+                }
+                tauri::RunEvent::ExitRequested { api, code, .. }
+                    if !runtime.desktop_shutdown_finished() =>
+                {
+                    api.prevent_exit();
+                    Some((DesktopClose::Quit, code.unwrap_or(0)))
+                }
+                tauri::RunEvent::Exit if !runtime.desktop_shutdown_finished() => {
+                    // OS-directed final fallback may not grant time for a
+                    // deferred close. Best effort, never duplicate ownership.
+                    let owns = runtime.begin_desktop_shutdown();
+                    if owns {
+                        app_handle
+                            .state::<playback::commands::PlaybackAdvancedState>()
+                            .forget_room();
+                    }
+                    tauri::async_runtime::block_on(
+                        runtime.finish_desktop_shutdown(DesktopClose::ExitFallback),
                     );
-                    #[cfg(unix)]
-                    crate::providers::chrome::kill_live_chrome_tree();
+                    if owns {
+                        finish_desktop_process_shutdown(app_handle);
+                    }
+                    None
+                }
+                _ => None,
+            };
+            if let Some((reason, code)) = requested {
+                if runtime.begin_desktop_shutdown() {
+                    app_handle
+                        .state::<playback::commands::PlaybackAdvancedState>()
+                        .forget_room();
+                    let handle = app_handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        runtime.finish_desktop_shutdown(reason).await;
+                        let process = handle.clone();
+                        let _ = tauri::async_runtime::spawn_blocking(move || {
+                            finish_desktop_process_shutdown(&process);
+                        })
+                        .await;
+                        handle.exit(code);
+                    });
                 }
             }
         }),
@@ -421,8 +472,10 @@ fn get_app_snapshot(
 }
 
 #[tauri::command]
-async fn get_tailscale_readiness() -> crate::network::tailscale::TailscaleReadiness {
-    crate::network::tailscale::local_readiness().await
+async fn get_tailscale_readiness(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> Result<crate::network::tailscale::TailscaleReadiness, String> {
+    Ok(runtime.read_private_readiness().await)
 }
 
 #[tauri::command]
@@ -837,7 +890,16 @@ fn handle_failure_event(
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
     event: resilience::FailureEvent,
 ) -> app_runtime::AppSnapshot {
-    runtime.handle_failure_event(event)
+    // A renderer visibility/network event is not native suspension or
+    // authenticated transport evidence, nor can an old page retarget it.
+    match event {
+        resilience::FailureEvent::SleepWake
+        | resilience::FailureEvent::NetworkChange
+        | resilience::FailureEvent::WifiDisconnect
+        | resilience::FailureEvent::TailscaleDisconnect
+        | resilience::FailureEvent::TailscaleReconnect => runtime.snapshot(),
+        _ => runtime.handle_failure_event(event),
+    }
 }
 
 #[tauri::command]

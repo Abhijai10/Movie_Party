@@ -1,4 +1,4 @@
-import { fieldEyebrowClass } from "./classTokens";
+import { splitGroupClass, insetPanelClass, fieldEyebrowClass } from "./classTokens";
 import { Copy, Users } from "lucide-react";
 import { useEffect, useState } from "react";
 import { tailnetPeers, type StoredFriend, type TailnetPeersView } from "../../backend/appRuntime";
@@ -76,7 +76,7 @@ export function PartyInviteFriends({
   if (friends.length === 0) {
     return (
       <div
-        className="rounded-2xl border mp-border-rule mp-bg-wash p-5"
+        className={insetPanelClass}
         data-testid="lobby-invite-friends-empty"
       >
         <div className="flex items-center gap-2">
@@ -93,10 +93,10 @@ export function PartyInviteFriends({
 
   return (
     <div
-      className="rounded-2xl border mp-border-rule mp-bg-wash p-5"
+      className={insetPanelClass}
       data-testid="lobby-invite-friends"
     >
-      <div className="flex items-center justify-between gap-3">
+      <div className={splitGroupClass}>
         <div className="flex items-center gap-2">
           <Users className="w-3.5 h-3.5 mp-text-muted" />
           <span className={fieldEyebrowClass}>Invite a friend</span>
@@ -110,7 +110,7 @@ export function PartyInviteFriends({
         {friends.slice(0, 6).map((friend) => {
           const presence = presenceFor(friend, peers);
           return (
-            <div key={friend.peerKey} className="flex items-center justify-between gap-3">
+            <div key={friend.peerKey} className={splitGroupClass}>
               <span className="flex min-w-0 items-center gap-2 text-sm mp-text-secondary">
                 <span
                   aria-hidden="true"

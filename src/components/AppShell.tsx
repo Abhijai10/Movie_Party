@@ -63,10 +63,7 @@ import { RoomModeControls, useRoomModes } from "./mp/RoomModeControls";
 import { useAppSnapshot } from "../hooks/useAppSnapshot";
 import { useRoomChat } from "../chat/useRoomChat";
 import { newChatMessageId } from "../chat/roomChat";
-import {
-  usePartyRevalidation,
-  type PartyFailureEvent,
-} from "../hooks/usePartyRevalidation";
+import { usePartyRevalidation } from "../hooks/usePartyRevalidation";
 import { useUpcomingSchedules } from "../hooks/useUpcomingSchedules";
 import { parseMoviePartyInvite } from "../invites/deepLinks";
 import { useNativeInvites } from "../invites/useNativeInvites";
@@ -101,7 +98,6 @@ import { listRecentMedia, localStorageOrNull } from "../schedule/recentMedia";
 import { LoadingState } from "./LoadingState";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { ErrorBoundary } from "./ErrorBoundary";
-import { handleFailureEvent } from "../backend/appRuntime";
 import {
   createSingleFlight,
   isTailscaleReady,
@@ -136,7 +132,7 @@ const SettingsView = lazy(() => import("../views/SettingsView").then(({ Settings
 const DiscoverView = lazy(() => import("../views/DiscoverView").then(({ DiscoverView }) => ({ default: DiscoverView })));
 
 export function AppShell() {
-  const { snapshot, setSnapshot } = useAppSnapshot();
+  const { snapshot, setSnapshot, degraded } = useAppSnapshot();
   const [isCreating, setIsCreating] = useState(false);
   const roomCall = useRoomCall(snapshot, setSnapshot);
   return (
@@ -148,6 +144,7 @@ export function AppShell() {
         setIsCreating={setIsCreating}
         roomCall={roomCall}
       />
+      {degraded && snapshot && <aside className="media-recovery-banner" role="status">Reconnecting to desktop state…</aside>}
       <RoomCallAudio peers={roomCall.peers} />
       <YoutubeRuntime snapshot={snapshot} onSnapshot={setSnapshot} allowAutomatic={!isCreating} />
     </>
@@ -566,24 +563,10 @@ function AppShellContent({
     return undefined;
   }, [snapshot?.screen, closePrompt.visible]);
 
-  // ── sleep/wake + network-change revalidation hooks ────
-  // SLEEP_WAKE: the OS hiding the window (lid close, sleep) followed by a
-  // visible return after a real gap means clocks/buffers/devices must be
-  // revalidated — the modeled plan pauses playback for both and rechecks
-  // (§14: never risk desync on stale state). M3C: the listeners moved to
-  // usePartyRevalidation; this computes the in-party gate and the single
-  // revalidation callback the two effects share.
-  const inParty =
-    snapshot?.screen === "CINEMA" ||
-    snapshot?.screen === "LOBBY" ||
-    snapshot?.screen === "READY_CHECK";
-  const revalidateParty = useCallback(
-    (event: PartyFailureEvent, message: string) => {
-      runSnapshotCommand(() => handleFailureEvent(event), message);
-    },
-    [runSnapshotCommand],
-  );
-  usePartyRevalidation(inParty, revalidateParty);
+  // Visibility/online/offline are only fresh-state hints. The native runtime
+  // alone establishes actual suspension/transport discontinuity.
+  usePartyRevalidation(snapshot?.room.active ? snapshot.room.roomId : null,
+    snapshot?.sessionGeneration ?? 0, setSnapshot);
 
   const requestLeaveOrEnd = useCallback(() => {
     const isHost = snapshot?.room.role === "HOST";
@@ -991,7 +974,7 @@ function AppShellContent({
     && appScreen !== "END_PARTY_CONFIRM" && appScreen !== "CLOSE_PROMPT"
     && !isCreating && !isJoining;
   const currentRoom = snapshot && snapshot.room.roomId !== null && snapshot.room.active === true
-    ? { id: snapshot.room.roomId, generation: snapshot.sessionGeneration, isHost: snapshot.room.role === "HOST" }
+    ? { id: snapshot.room.roomId, generation: snapshot.sessionGeneration, isHost: snapshot.room.role === "HOST", reconnecting: snapshot.room.state === "RECONNECTING" }
     : null;
   const localDeviceId = snapshot?.participants[0]?.id;
   const review = showNewInvite ? describeNativeInvite(queuedInvite.url, currentRoom, localDeviceId) : null;

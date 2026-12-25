@@ -525,6 +525,9 @@ async fn s11_host_leaves_and_opens_a_new_room_immediately() {
     assert_ne!(first_invite, second_invite);
     assert!(host.snapshot().error.is_none());
 
+    if guest.snapshot().room.active {
+        guest.leave_party();
+    }
     guest
         .join_party(second_invite)
         .await

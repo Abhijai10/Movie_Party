@@ -1,4 +1,4 @@
-import { backLinkClass } from "../components/mp/classTokens";
+import { decorativeBackdropClass, mutedHelpClass, scheduleSelectClass, insetPanelClass, desktopHeaderClass, stackedPanelClass, pageTitleClass, scheduleMetadataClass, inactiveChoiceClass, selectedInfoChoiceClass, backLinkClass } from "../components/mp/classTokens";
 import { useEffect, useMemo, useState } from "react";
 import { m } from "framer-motion";
 import { ArrowLeft, CalendarClock, FolderOpen, TriangleAlert } from "lucide-react";
@@ -343,10 +343,10 @@ export function ScheduleView({
 
   return (
     <div className="relative w-full min-h-screen" data-testid="schedule-screen">
-      <div className="fixed inset-0 pointer-events-none">
+      <div className={decorativeBackdropClass}>
         <SilkBackground variant="calm" />
       </div>
-      <header className="relative z-10 flex items-center justify-between px-12 pt-8">
+      <header className={desktopHeaderClass}>
         <button
           type="button"
           onClick={onBack}
@@ -364,7 +364,7 @@ export function ScheduleView({
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.5 }}
         >
-          <h1 className="font-serif-display mp-text-fg text-4xl tracking-[-0.02em]">
+          <h1 className={pageTitleClass}>
             {editing ? "Edit the screening" : "Schedule the movie"}
           </h1>
           <p className="mt-3 text-sm mp-text-muted">
@@ -374,7 +374,7 @@ export function ScheduleView({
           </p>
 
           <div className="mt-10 schedule-form-grid" data-testid="schedule-form">
-            <div className="rounded-2xl border mp-border-rule mp-bg-wash p-5">
+            <div className={insetPanelClass}>
               <div className="grid grid-cols-2 gap-5">
                 <label className="block">
                   <span className={scheduleEyebrowClass}>Date</span>
@@ -385,7 +385,7 @@ export function ScheduleView({
                       setDateValue(event.target.value);
                     }}
                     style={{ colorScheme: "dark" }}
-                    className="mt-2 w-full mp-bg-surface border mp-border-border rounded-lg pl-3.5 pr-8 py-2.5 text-sm mp-text-fg focus:outline-none focus:mp-border-info"
+                    className={scheduleSelectClass}
                     data-testid="schedule-date-input"
                   />
                 </label>
@@ -398,7 +398,7 @@ export function ScheduleView({
                       setTimeValue(event.target.value);
                     }}
                     style={{ colorScheme: "dark" }}
-                    className="mt-2 w-full mp-bg-surface border mp-border-border rounded-lg pl-3.5 pr-8 py-2.5 text-sm mp-text-fg focus:outline-none focus:mp-border-info"
+                    className={scheduleSelectClass}
                     data-testid="schedule-time-input"
                   />
                 </label>
@@ -454,8 +454,8 @@ export function ScheduleView({
                             title={entry.path}
                             className={`max-w-full truncate px-4 py-2 rounded-full text-xs tracking-[0.12em] uppercase border transition ${
                               pickedPath === entry.path
-                                ? "mp-border-info mp-bg-info-wash mp-text-info"
-                                : "mp-border-border mp-text-secondary hover:mp-text-fg"
+                                ? selectedInfoChoiceClass
+                                : inactiveChoiceClass
                             }`}
                             data-testid={`schedule-recent-${entry.name}`}
                           >
@@ -464,7 +464,7 @@ export function ScheduleView({
                         ))}
                       </div>
                     ) : null}
-                    <p className="text-xs mp-text-muted leading-relaxed">
+                    <p className={mutedHelpClass}>
                       Or create the party first in Create Party — its chosen movie appears here
                       automatically. Picking a movie here never starts a party.
                     </p>
@@ -472,7 +472,7 @@ export function ScheduleView({
                 )}
               </div>
               {movieSource && !movieSource.fromActiveParty ? (
-                <p className="text-xs mp-text-muted leading-relaxed" data-testid="schedule-movie-note">
+                <p className={mutedHelpClass} data-testid="schedule-movie-note">
                   Saved as a plan for this time — Movie Party asks for the file again if it moves.
                   Preload starts when both devices are online at the scheduled time.
                 </p>
@@ -506,8 +506,8 @@ export function ScheduleView({
                         }
                         className={`px-4 py-2 rounded-full text-xs tracking-[0.12em] uppercase border transition ${
                           chosen
-                            ? "mp-border-info mp-bg-info-wash mp-text-info"
-                            : "mp-border-border mp-text-secondary hover:mp-text-fg"
+                            ? selectedInfoChoiceClass
+                            : inactiveChoiceClass
                         }`}
                         data-testid={`schedule-guest-${friend.displayName}`}
                       >
@@ -525,8 +525,8 @@ export function ScheduleView({
                       aria-pressed={guestChoice === "connected"}
                       className={`px-4 py-2 rounded-full text-xs tracking-[0.12em] uppercase border transition ${
                         guestChoice === "connected"
-                          ? "mp-border-info mp-bg-info-wash mp-text-info"
-                          : "mp-border-border mp-text-secondary hover:mp-text-fg"
+                          ? selectedInfoChoiceClass
+                          : inactiveChoiceClass
                       }`}
                       data-testid="schedule-guest-connected"
                     >
@@ -541,8 +541,8 @@ export function ScheduleView({
                     aria-pressed={guestChoice === "manual"}
                     className={`px-4 py-2 rounded-full text-xs tracking-[0.12em] uppercase border transition ${
                       guestChoice === "manual"
-                        ? "mp-border-info mp-bg-info-wash mp-text-info"
-                        : "mp-border-border mp-text-secondary hover:mp-text-fg"
+                        ? selectedInfoChoiceClass
+                        : inactiveChoiceClass
                     }`}
                     data-testid="schedule-guest-manual"
                   >
@@ -577,7 +577,7 @@ export function ScheduleView({
               </div>
             </div>
 
-            <fieldset className="rounded-2xl border mp-border-rule mp-bg-wash p-5">
+            <fieldset className={insetPanelClass}>
               <legend className={scheduleEyebrowClass}>
                 Call mode
               </legend>
@@ -592,8 +592,8 @@ export function ScheduleView({
                     aria-pressed={callMode === mode.id}
                     className={`px-4 py-2 rounded-full text-xs tracking-[0.12em] uppercase border transition ${
                       callMode === mode.id
-                        ? "mp-border-info mp-bg-info-wash mp-text-info"
-                        : "mp-border-border mp-text-secondary hover:mp-text-fg"
+                        ? selectedInfoChoiceClass
+                        : inactiveChoiceClass
                     }`}
                   >
                     {mode.label}
@@ -604,7 +604,7 @@ export function ScheduleView({
 
             {activeMedia && transferEstimate ? (
               <div
-                className="rounded-xl border mp-border-rule mp-bg-wash p-4 space-y-2"
+                className={stackedPanelClass}
                 data-testid="schedule-estimate"
               >
                 <p className="text-sm mp-text-fg">
@@ -618,7 +618,7 @@ export function ScheduleView({
                   )}
                 </p>
                 {recommendedPreloadUtcMs != null ? (
-                  <p className="text-sm mp-text-secondary flex items-center gap-2">
+                  <p className={scheduleMetadataClass}>
                     <CalendarClock className="w-4 h-4 mp-text-muted" strokeWidth={1.6} />
                     Recommended preload start: {formatTimeLabel(recommendedPreloadUtcMs)}
                   </p>
@@ -645,14 +645,14 @@ export function ScheduleView({
               </div>
             ) : (
               <div
-                className="rounded-xl border mp-border-rule mp-bg-wash p-4 space-y-2"
+                className={stackedPanelClass}
                 data-testid="schedule-estimate"
               >
                 <p className="text-sm mp-text-fg">
                   Transfer estimate: measured when both devices are online.
                 </p>
                 {recommendedPreloadUtcMs != null ? (
-                  <p className="text-sm mp-text-secondary flex items-center gap-2">
+                  <p className={scheduleMetadataClass}>
                     <CalendarClock className="w-4 h-4 mp-text-muted" strokeWidth={1.6} />
                     Preload begins 15 minutes before show time at the latest.
                   </p>

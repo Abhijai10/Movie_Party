@@ -1,4 +1,4 @@
-import { sectionEyebrowClass } from "../components/mp/classTokens";
+import { decorativeBackdropClass, homeNotePanelClass, homeCardFooterClass, desktopPageClass, detailRowClass, sectionEyebrowClass } from "../components/mp/classTokens";
 import { m } from "framer-motion";
 import { ArrowRight, Bookmark, CalendarDays, Film, Play, Settings, Smartphone, Sparkles, Ticket, UserPlus, Users } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
@@ -174,8 +174,8 @@ export function HomeView({
     return percent != null ? String(Math.round(percent * 100)) : "0";
   };
   return (
-    <div className="relative w-full min-h-screen flex flex-col" data-testid="home-screen">
-      <div className="fixed inset-0 pointer-events-none">
+    <div className={desktopPageClass} data-testid="home-screen">
+      <div className={decorativeBackdropClass}>
         <SilkBackground />
       </div>
 
@@ -361,16 +361,16 @@ export function HomeView({
                 {resumeCandidates.map((candidate) => (
                   <li
                     key={candidate.sessionId}
-                    className="rounded-xl border mp-border-rule mp-bg-wash px-5 py-4"
+                    className={homeNotePanelClass}
                     data-testid={`resume-card-${candidate.sessionId}`}
                   >
-                    <div className="flex items-baseline justify-between gap-4">
+                    <div className={detailRowClass}>
                       <p className="text-sm mp-text-fg truncate">{candidate.mediaTitle}</p>
                       <p className="text-xs mp-text-muted shrink-0">
                         {formatResumeClock(candidate.positionMs)} in
                       </p>
                     </div>
-                    <div className="mt-1.5 flex items-end justify-between gap-4">
+                    <div className={homeCardFooterClass}>
                       <p className="text-xs mp-text-muted">
                         {candidate.canResume
                           ? `${resumeActionCopy(candidate.sourceKind).detail}${
@@ -432,10 +432,10 @@ export function HomeView({
                 {upcoming.map((schedule) => (
                   <li
                     key={schedule.scheduleId}
-                    className="rounded-xl border mp-border-rule mp-bg-wash px-5 py-4"
+                    className={homeNotePanelClass}
                     data-testid={`upcoming-card-${schedule.scheduleId}`}
                   >
-                    <div className="flex items-baseline justify-between gap-4">
+                    <div className={detailRowClass}>
                       <p className="text-sm mp-text-fg truncate">
                         {mediaNameFor(schedule.mediaId)}
                       </p>
@@ -447,7 +447,7 @@ export function HomeView({
                         })}
                       </p>
                     </div>
-                    <div className="mt-1.5 flex items-end justify-between gap-4">
+                    <div className={homeCardFooterClass}>
                       <p className="text-xs mp-text-muted">
                         {schedule.status === "WaitingForPeer" ||
                         schedule.status === "WaitingForGuest"

@@ -1,3 +1,4 @@
+import { errorNoteGap2Class } from "./classTokens";
 import { Users, X } from "lucide-react";
 import { useState } from "react";
 import type { ParticipantSnapshot, PartyCapacity } from "../../backend/appRuntime";
@@ -95,7 +96,7 @@ export function GroupRosterPanel({
       ) : null}
 
       {error ? (
-        <p role="alert" className="mt-2 text-xs mp-text-danger" data-testid="cinema-roster-error">
+        <p role="alert" className={errorNoteGap2Class} data-testid="cinema-roster-error">
           {error}
         </p>
       ) : null}

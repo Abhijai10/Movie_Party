@@ -1,4 +1,4 @@
-import { sectionEyebrowClass } from "../components/mp/classTokens";
+import { providerStackClass, providerDetailsClass, sectionEyebrowClass } from "../components/mp/classTokens";
 import { useState } from "react";
 import {
   approveGenericSource,
@@ -42,7 +42,7 @@ export function GenericSourcePanel({
 
   if (!source) {
     return isHost ? (
-      <section aria-label="Shared page" className="space-y-2 text-sm mp-text-secondary">
+      <section aria-label="Shared page" className={providerDetailsClass}>
         <p className={sectionEyebrowClass}>Shared page</p>
         <p>
           Choose a player below to share its site, title and fingerprint.
@@ -69,7 +69,7 @@ export function GenericSourcePanel({
 
   if (isHost) {
     return (
-      <section aria-label="Shared page" className="space-y-2 text-sm mp-text-secondary">
+      <section aria-label="Shared page" className={providerDetailsClass}>
         <p className={sectionEyebrowClass}>Shared page</p>
         <p role="status">
           {source.destination.host} · {evidenceLine(source)} · revision {source.generation}
@@ -97,7 +97,7 @@ export function GenericSourcePanel({
   }
 
   return (
-    <section aria-label="Shared source" className="space-y-3 text-sm mp-text-fg">
+    <section aria-label="Shared source" className={providerStackClass}>
       <p className={sectionEyebrowClass}>Shared source</p>
       <p className="mp-text-secondary">
         The other participant is watching <span className="mp-text-fg">{source.destination.host}</span>

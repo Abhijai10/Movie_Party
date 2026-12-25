@@ -284,9 +284,14 @@ impl AppRuntime {
                 if !owns(&s) {
                     return;
                 }
-                if Self::current_ready_phase(&s) == "pending" && tokio::time::Instant::now() < end {
+                if (Self::current_ready_phase(&s) == "pending"
+                    || (s.recovery_clock_required && !s.clock_calibrated))
+                    && tokio::time::Instant::now() < end
+                {
                     None
-                } else if Self::current_ready_phase(&s) != "accepted" {
+                } else if Self::current_ready_phase(&s) != "accepted"
+                    || (s.recovery_clock_required && !s.clock_calibrated)
+                {
                     break (false, s.player_snapshot.position_ms, 0);
                 } else if Self::provider_browser_is_media(&s) || s.player.is_none() {
                     // The official player keeps its own scoped adapter proof.
@@ -509,6 +514,78 @@ impl AppRuntime {
         ParticipantReadiness::ready(s.local_participant.buffer_ahead_ms)
     }
 
+    /// Explicit canonical host retreat invalidates all prior ballots and
+    /// advances the current room's readiness round, even in an initial Lobby.
+    pub(super) fn retract_host_readiness(s: &mut AppRuntimeState) {
+        if Self::is_host_role(s) {
+            let source = Self::ballot_source(s);
+            s.ballots.clear();
+            s.local_participant.media_ready = false;
+            s.local_readiness = ParticipantReadiness::not_ready("host retracted readiness");
+            s.ready_phase = "retracted";
+            s.ready_source = None;
+            for peer in s.peers.iter_mut() {
+                peer.media_ready = false;
+            }
+            s.sync_coordinator
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retract_readiness_for(source);
+        } else {
+            s.sync_coordinator
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retract_readiness();
+        }
+    }
+
+    pub(super) fn invalidate_guest_readiness(s: &mut AppRuntimeState) {
+        if let Some(preparing) = s.native_preflight.take() {
+            preparing.cancel.store(true, Ordering::Release);
+        }
+        s.episode_ready_wait = None;
+        s.episode_cancel_revision = s.episode_cancel_revision.wrapping_add(1);
+        s.ready_revision = 0;
+        s.ready_phase = "retracted";
+        s.ready_source = None;
+        s.local_participant.media_ready = false;
+        s.local_readiness = ParticipantReadiness::not_ready("host retracted readiness");
+        s.playback_intent_epoch = s.playback_intent_epoch.wrapping_add(1);
+        s.pending_operation_id = None;
+        s.pending_operation_kind = None;
+        s.commit_scheduled_for = None;
+        if s.screen == "READY_CHECK" {
+            s.screen = "LOBBY".into();
+        }
+    }
+
+    /// Same authenticated connection and room is checked by both upstream
+    /// event and heartbeat paths. An old-source retreat cannot close a newer
+    /// source's preflight, but the latest round is still required for ballots.
+    pub(super) fn observe_readiness_round(
+        s: &mut AppRuntimeState,
+        round: &quic::ReadinessRound,
+    ) -> bool {
+        if Self::is_host_role(s)
+            || s.guest_ready_round
+                .is_some_and(|known| round.number <= known)
+        {
+            return false;
+        }
+        s.guest_ready_round = Some(round.number);
+        if round.number > 0 && round.source == Self::ballot_source(s) {
+            Self::invalidate_guest_readiness(s);
+        } else if matches!(s.ready_phase, "pending" | "accepted") {
+            // Existing receipts refer to the earlier round. Do not cancel
+            // that newer source's native decoder; require a fresh vote.
+            s.ready_revision = 0;
+            s.ready_phase = "invalidated";
+            s.local_participant.media_ready = false;
+            s.local_readiness = ParticipantReadiness::not_ready("ready round changed");
+        }
+        true
+    }
+
     pub(super) fn send_ready_locked(&self, s: &mut AppRuntimeState, ready: bool) {
         let Some(client) = s.client.clone() else {
             s.ready_phase = "invalidated";
@@ -525,6 +602,7 @@ impl AppRuntime {
         let r = Self::readiness_evidence(s);
         let b = quic::ReadinessBallot {
             revision: client.reserve_ready_revision(),
+            round: s.guest_ready_round,
             room,
             source,
             ready,
@@ -547,6 +625,7 @@ impl AppRuntime {
             let owns = |s: &AppRuntimeState| {
                 s.session_generation == gen
                     && s.ready_revision == b.revision
+                    && s.guest_ready_round == b.round
                     && s.client
                         .as_ref()
                         .is_some_and(|c| c.is_same_connection(&client))
@@ -591,7 +670,7 @@ impl AppRuntime {
                 };
                 if !ok {
                     s.local_participant.media_ready = false;
-                    s.error=Some("Host did not confirm readiness. Check your connection and try Ready again.".into());
+                    s.error=Some("Host did not confirm readiness. Check your connection or join with compatible Movie Party versions, then try Ready again.".into());
                 }
                 s.sync_coordinator
                     .lock()
@@ -625,6 +704,15 @@ impl AppRuntime {
             || Self::ballot_source(&s).as_deref() != Some(b.source.as_str())
             || (b.ready && !b.adapter_ready)
         {
+            return false;
+        }
+        let round = s
+            .sync_coordinator
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .readiness_round
+            .number;
+        if b.round.unwrap_or(0) != round {
             return false;
         }
         if let Some((g, old)) = s.ballots.get(sender) {
@@ -674,8 +762,15 @@ impl AppRuntime {
             });
             let adapter_only =
                 b.is_some_and(|b| b.adapter_ready && (b.buffer_ms.is_none() || b.complete_tail));
+            let fresh_clock = !s.recovery_clock_required
+                || s.member_control.as_ref().is_none_or(|control| {
+                    s.recovery_clock_seats
+                        .get(&m.id)
+                        .is_some_and(|seat| control.owns_seat(&m.id, *seat))
+                });
             if !m.media_ready
                 || !current
+                || !fresh_clock
                 || (!adapter_only && m.buffer_ahead_ms < READY_MINIMUM_BUFFER_MS)
             {
                 blockers.push(m.display_name.clone());
@@ -813,10 +908,8 @@ impl AppRuntime {
         s.local_participant.media_ready = false;
         s.local_readiness = ParticipantReadiness::not_ready("seek readiness not received");
         s.ballots.clear();
-        let mut coordinator = s.sync_coordinator.lock().unwrap_or_else(|e| e.into_inner());
-        coordinator.retract_readiness();
-        s.room_state = coordinator.room_state;
-        drop(coordinator);
+        Self::retract_host_readiness(s);
+        s.room_state = RoomState::Lobby;
         s.error=Some("MP-SYNC-004 A participant could not prepare the seek. Playback remains paused; retry after everyone is ready.".into());
         sync_room_snapshot(s);
     }
@@ -828,15 +921,52 @@ impl AppRuntime {
         s.pending_operation_id = None;
         s.pending_operation_kind = None;
         s.commit_scheduled_for = None;
-        let mut c = s.sync_coordinator.lock().unwrap_or_else(|e| e.into_inner());
-        c.retract_readiness();
-        s.room_state = c.room_state;
+        Self::retract_host_readiness(s);
+        s.room_state = RoomState::Lobby;
     }
 }
 
 #[cfg(test)]
 mod sparse_tail_tests {
     use super::*;
+
+    #[test]
+    fn m41c_confirmed_discontinuity_retires_pending_decoder_and_episode_authority() {
+        let runtime =
+            AppRuntime::new_with_key_store_for_test(Arc::new(crate::secure::FakeKeyStore::new()));
+        let player: Arc<Mutex<dyn LocalPlayer + Send + Sync>> =
+            Arc::new(Mutex::new(crate::media::player::LibMpvPlayer::new()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut s = runtime.lock();
+        s.player = Some(player.clone());
+        s.room_state = RoomState::Lobby;
+        s.native_preflight = Some(NativePreflight {
+            proof: NativePreflightProof {
+                source: "synthetic-pending-source".into(),
+                player: Arc::downgrade(&player),
+            },
+            cancel: cancel.clone(),
+        });
+        s.episode_ready_wait = Some(("pending-owner".into(), 5));
+        s.episode_cancel_revision = 5;
+        s.ready_revision = 12;
+        s.ready_phase = "pending";
+        s.ready_source = Some("synthetic-pending-source".into());
+        s.local_participant.media_ready = true;
+        s.pending_operation_id = Some("stale-intent".into());
+        s.pending_operation_kind = Some("PLAY".into());
+        let old_intent = s.playback_intent_epoch;
+        AppRuntime::freeze_for_transport_recovery(&mut s);
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(s.native_preflight.is_none() && s.episode_ready_wait.is_none());
+        assert_eq!(s.episode_cancel_revision, 6);
+        assert_eq!(s.ready_revision, 0);
+        assert_eq!(s.ready_phase, "invalidated");
+        assert!(s.ready_source.is_none() && !s.local_participant.media_ready);
+        assert!(s.pending_operation_id.is_none() && s.pending_operation_kind.is_none());
+        assert_ne!(s.playback_intent_epoch, old_intent);
+        assert!(Arc::ptr_eq(s.player.as_ref().unwrap(), &player));
+    }
 
     #[test]
     fn incoming_pause_does_not_wait_for_the_owned_paused_preflight_decoder() {

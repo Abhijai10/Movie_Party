@@ -779,6 +779,22 @@ impl MoviePartyDb {
         Ok(())
     }
 
+    /// Clear only the last current watched checkpoint on confirmed natural
+    /// completion, not a newer concurrent/history row for the same source.
+    pub fn delete_continue_watching_checkpoint(
+        &self,
+        session_id: &str,
+        updated_at_ms: i64,
+    ) -> Result<(), StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        conn.execute(
+            "DELETE FROM continue_watching WHERE session_id=?1 AND updated_at_ms=?2",
+            params![session_id, updated_at_ms],
+        )
+        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(())
+    }
+
     /// Every recorded session, newest first. Corrupt rows are skipped.
     pub fn list_continue_watching(
         &self,

@@ -1,3 +1,4 @@
+import { sourceBodyNoteClass } from "./classTokens";
 import { m } from "framer-motion";
 
 type SourceCardProps = {
@@ -59,7 +60,7 @@ export function SourceCard({
 
       <div>
         <h3 className="font-serif-display text-2xl mp-text-fg leading-tight">{title}</h3>
-        <p className="mt-2 mp-text-secondary text-sm leading-relaxed">{description}</p>
+        <p className={sourceBodyNoteClass}>{description}</p>
       </div>
 
       {active && (

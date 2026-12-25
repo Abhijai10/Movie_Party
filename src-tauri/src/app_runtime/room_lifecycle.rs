@@ -67,6 +67,7 @@ pub(super) fn retire_room_resources(
         state.old_transfer_task = Some(task);
     }
     state.preload_schedule_id = None;
+    state.guest_range_transport = None;
     if let Some(client) = state.client.take() {
         client.close_room_transport();
     }
@@ -170,6 +171,9 @@ pub(super) fn reset_room_projection(state: &mut AppRuntimeState) {
     state.network.path = "Not connected".into();
     state.clock_offset_to_host_us = 0;
     state.clock_calibrated = false;
+    state.recovery_clock_required = false;
+    state.recovery_clock_seats.clear();
+    state.reconnect_epoch = state.reconnect_epoch.wrapping_add(1);
     state.peer_rtt_p95_us = None;
     state.pending_operation_id = None;
     state.pending_operation_kind = None;
@@ -182,6 +186,7 @@ pub(super) fn reset_room_projection(state: &mut AppRuntimeState) {
     state.committed_playback = None;
     state.native_host_anchor = None;
     state.native_watch_observation = None;
+    state.native_watch_checkpoint = None;
     state.pending_guest_control = None;
     state.pending_guest_schedule = None;
     state.pending_preload_state = None;

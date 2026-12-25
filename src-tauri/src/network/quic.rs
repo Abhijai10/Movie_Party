@@ -212,16 +212,28 @@ pub struct AuthAccept {
     /// Authenticated host grant revision; absence on an older host is deny.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_control_stamp: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness_round: Option<u64>,
 }
 
 fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// A host-authenticated monotonic readiness retraction, scoped to the exact
+/// selected source. Initial quorum has round zero and no retraction source.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadinessRound {
+    pub number: u64,
+    pub source: Option<String>,
+}
+
 /// Public identity and a stable intent number; retries get new transport sequences.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadinessBallot {
     pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<u64>,
     pub room: String,
     pub source: String,
     pub ready: bool,
@@ -443,6 +455,8 @@ pub enum ServerResponse {
         room_state: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shared_control_stamp: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        readiness_round: Option<ReadinessRound>,
     },
     Pong {
         probe_id: u64,
@@ -627,6 +641,8 @@ pub enum ServerEvent {
         guest_ready: bool,
         coordinator_play_state: String,
         buffer_ahead_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        readiness_round: Option<ReadinessRound>,
     },
     ChatMessage {
         message_id: String,
@@ -871,6 +887,12 @@ impl ServerEvent {
 
 #[derive(Debug, Clone)]
 pub enum QuicHostEvent {
+    /// Internal runtime callback owner; not a serialized network message.
+    SeatScoped {
+        device_id: String,
+        seat: u64,
+        event: Box<QuicHostEvent>,
+    },
     ScopedReady {
         sender: String,
         seat: u64,
@@ -1024,11 +1046,68 @@ impl Drop for QuicServer {
 /// connection map with the server.
 #[derive(Clone, Debug)]
 pub struct MemberControl {
+    endpoint: Endpoint,
     peers: AuthenticatedPeers,
     live: Arc<Mutex<std::collections::BTreeMap<String, Connection>>>,
 }
 
 impl MemberControl {
+    pub(crate) fn current_seat(&self, device: &str) -> Option<u64> {
+        self.peers
+            .seats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(device)
+            .copied()
+    }
+
+    /// Confirmed local host discontinuity retires transport seats, not the
+    /// identities or explicit removal set. Match track_connection's lock
+    /// order so no new connection can enter the retired map.
+    pub(crate) fn suspend_admissions(&self) {
+        let _seats = self.peers.seats.lock().unwrap_or_else(|e| e.into_inner());
+        self.peers.accepting.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn resume_admissions(&self) {
+        let _seats = self.peers.seats.lock().unwrap_or_else(|e| e.into_inner());
+        self.peers.accepting.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn rebind_private(
+        &self,
+        ip: std::net::Ipv4Addr,
+        port: u16,
+    ) -> std::io::Result<SocketAddr> {
+        if !super::tailscale::is_usable_tailscale_ipv4(ip)
+            && !(ip.is_loopback() && (cfg!(test) || super::tailscale::dev_loopback_enabled()))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "private interface required",
+            ));
+        }
+        // Rebind the original QUIC endpoint: preserve certificate, identity,
+        // invite secret and transport ownership, never create a second server.
+        let socket = std::net::UdpSocket::bind((ip, port))?;
+        let addr = socket.local_addr()?;
+        self.endpoint.rebind(socket)?;
+        Ok(addr)
+    }
+
+    pub(crate) fn retire_connections(&self) {
+        let mut seats = self.peers.seats.lock().unwrap_or_else(|e| e.into_inner());
+        let connections = {
+            let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *live)
+        };
+        seats.clear();
+        drop(seats);
+        for (_, conn) in connections {
+            conn.close(0u32.into(), b"revalidate transport");
+        }
+    }
+
     pub(crate) fn owns_seat(&self, device: &str, seat: u64) -> bool {
         self.peers
             .seats
@@ -1220,6 +1299,7 @@ impl QuicServer {
     /// task, so membership commands (removal) can reach the live transport.
     pub fn member_control(&self) -> MemberControl {
         MemberControl {
+            endpoint: self.endpoint.clone(),
             peers: self.peers.clone(),
             live: self.live.clone(),
         }
@@ -1270,6 +1350,10 @@ impl QuicServer {
             crate::chat::ReactionRateLimiter::default(),
         )));
         while let Some(incoming) = self.endpoint.accept().await {
+            if !self.peers.accepting.load(Ordering::Acquire) {
+                incoming.refuse();
+                continue;
+            }
             // MP-19: bound the number of connection tasks. A tailnet peer can
             // open many connections; without a cap the accept loop grows the
             // task set without limit and each live connection costs buffers.
@@ -1417,6 +1501,7 @@ struct AuthenticatedPeers {
     /// `device_id -> generation` for every seated guest.
     seats: Arc<Mutex<std::collections::BTreeMap<String, u64>>>,
     next_generation: Arc<AtomicU64>,
+    accepting: Arc<AtomicBool>,
     /// How many guests this room admits (1 for the two-person default).
     capacity: usize,
     /// Guests the host removed. A removal is final for the life of the room:
@@ -1446,6 +1531,7 @@ impl AuthenticatedPeers {
         Self {
             seats: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             next_generation: Arc::new(AtomicU64::new(0)),
+            accepting: Arc::new(AtomicBool::new(true)),
             capacity: capacity.clamp(1, MAX_GUESTS),
             removed: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
         }
@@ -1464,7 +1550,9 @@ impl AuthenticatedPeers {
 
         // A reconnecting member replaces its own seat; a new member needs a free
         // one. Both decisions happen under this single lock.
-        if !seats.contains_key(device_id) && seats.len() >= self.capacity {
+        if !self.accepting.load(Ordering::Acquire)
+            || (!seats.contains_key(device_id) && seats.len() >= self.capacity)
+        {
             return None;
         }
 
@@ -1731,10 +1819,12 @@ impl QuicClient {
     /// authenticated transport replacement; it does not authorize a guest to
     /// resume playback on its own.
     pub async fn heartbeat_room_state(&self) -> Result<String, QuicError> {
-        self.heartbeat_status().await.map(|(room, _)| room)
+        self.heartbeat_status().await.map(|(room, _, _)| room)
     }
 
-    pub async fn heartbeat_status(&self) -> Result<(String, Option<u64>), QuicError> {
+    pub async fn heartbeat_status(
+        &self,
+    ) -> Result<(String, Option<u64>, Option<ReadinessRound>), QuicError> {
         let response = self
             .send_request(ClientRequest::Heartbeat {
                 seq: self.next_seq(),
@@ -1749,7 +1839,8 @@ impl QuicClient {
             ServerResponse::HeartbeatAck {
                 room_state,
                 shared_control_stamp,
-            } => Ok((room_state, shared_control_stamp)),
+                readiness_round,
+            } => Ok((room_state, shared_control_stamp, readiness_round)),
             _ => Err(QuicError::UnexpectedResponse),
         }
     }
@@ -2837,6 +2928,33 @@ async fn handle_request(
     connection: Connection,
 ) -> Result<(), QuicError> {
     let request = read_request(&mut recv).await?;
+    // In a real scoped room, an authenticated request callback can be
+    // delayed behind the room-event gate while its seat is retired. Capture
+    // the exact current seat before any request work and recheck inside the
+    // runtime. HelloAuth/disconnect already have their own seat stamp.
+    let event_callback = if authorization.require_scoped_ready
+        && !matches!(&request, ClientRequest::HelloAuth { .. })
+    {
+        let stamp = {
+            let s = lock_session(&session);
+            s.authenticated_peer
+                .as_ref()
+                .map(|peer| (peer.device_id.clone(), peer.generation))
+        };
+        event_callback
+            .zip(stamp)
+            .map(|(callback, (device_id, seat))| {
+                Arc::new(move |event| {
+                    callback(QuicHostEvent::SeatScoped {
+                        device_id: device_id.clone(),
+                        seat,
+                        event: Box::new(event),
+                    })
+                }) as Arc<dyn Fn(QuicHostEvent) + Send + Sync>
+            })
+    } else {
+        event_callback
+    };
     let response = match request {
         ClientRequest::HelloAuth { hello, auth } => {
             let authenticated_device_id = hello.device_id.clone();
@@ -2893,6 +3011,13 @@ async fn handle_request(
                                         .map(|flag| flag.load(Ordering::SeqCst));
                                 }
 
+                                accept.readiness_round = coordinator.as_ref().map(|coord| {
+                                    coord
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .readiness_round
+                                        .number
+                                });
                                 if let Some(ref cb) = event_callback {
                                     cb(QuicHostEvent::PeerAuthenticated {
                                         device_id: authenticated_device_id,
@@ -2904,7 +3029,12 @@ async fn handle_request(
                             }
                         }
                         None => ServerResponse::AuthReject {
-                            code: "SERVER_FULL".to_string(),
+                            code: if authorization.peers.accepting.load(Ordering::Acquire) {
+                                "SERVER_FULL"
+                            } else {
+                                "ROOM_REVALIDATING"
+                            }
+                            .to_string(),
                         },
                     }
                 }
@@ -2970,20 +3100,25 @@ async fn handle_request(
         },
         ClientRequest::Heartbeat { seq, sender, .. } => {
             match validate_authenticated_sequence(&session, &sender, seq) {
-                Ok(()) => ServerResponse::HeartbeatAck {
-                    room_state: coordinator
-                        .as_ref()
-                        .and_then(|coordinator| {
-                            coordinator
-                                .lock()
-                                .ok()
-                                .map(|c| format!("{:?}", c.room_state).to_ascii_uppercase())
-                        })
-                        .unwrap_or_else(|| "LOBBY".to_string()),
-                    shared_control_stamp: shared_controls
-                        .as_ref()
-                        .map(|flag| flag.load(Ordering::SeqCst)),
-                },
+                Ok(()) => {
+                    let current = coordinator.as_ref().map(|coord| {
+                        let c = coord.lock().unwrap_or_else(|e| e.into_inner());
+                        (
+                            format!("{:?}", c.room_state).to_ascii_uppercase(),
+                            c.readiness_round.clone(),
+                        )
+                    });
+                    let (room_state, readiness_round) = current
+                        .map(|(room, round)| (room, Some(round)))
+                        .unwrap_or_else(|| ("LOBBY".into(), None));
+                    ServerResponse::HeartbeatAck {
+                        room_state,
+                        shared_control_stamp: shared_controls
+                            .as_ref()
+                            .map(|flag| flag.load(Ordering::SeqCst)),
+                        readiness_round,
+                    }
+                }
                 Err(code) => ServerResponse::AuthReject { code },
             }
         }
@@ -3999,6 +4134,7 @@ fn validate_handshake(
         direct_video: None,
         manual_website: false,
         shared_control_stamp: None,
+        readiness_round: None,
     })
 }
 

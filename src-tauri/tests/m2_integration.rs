@@ -1567,7 +1567,18 @@ async fn test_w_guest_joins_second_room_cleanly_from_running_app() {
     let invite_b = snap_b.room.invite_code.clone().expect("invite B");
     assert_ne!(invite_a, invite_b, "second room must be a distinct invite");
 
-    // Running-app deep link: the guest joins room B while still in room A.
+    // Running-app deep link: even a valid new invite cannot silently replace
+    // the current room. Only explicit confirmed leave and fresh join may.
+    assert!(guest
+        .join_party(invite_b.clone())
+        .await
+        .unwrap_err()
+        .contains("MP-ROOM-017"));
+    assert_eq!(
+        guest.snapshot().room.invite_code.as_deref(),
+        Some(invite_a.as_str())
+    );
+    guest.leave_party();
     guest
         .join_party(invite_b.clone())
         .await

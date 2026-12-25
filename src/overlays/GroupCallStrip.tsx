@@ -1,3 +1,4 @@
+import { callCameraBadgeClass } from "../components/mp/classTokens";
 import { MicOff, Video, VideoOff, WifiOff } from "lucide-react";
 import { useEffect, useRef } from "react";
 import type { PeerCallState } from "../call/peerMesh";
@@ -132,10 +133,10 @@ export function GroupCallStrip({
               <MicOff className="group-call-badge" aria-label="Your microphone is off" />
             )}
             {localCameraEnabled ? (
-              <Video className="group-call-badge group-call-badge-camera" aria-hidden="true" />
+              <Video className={callCameraBadgeClass} aria-hidden="true" />
             ) : (
               <VideoOff
-                className="group-call-badge group-call-badge-camera"
+                className={callCameraBadgeClass}
                 aria-label="Your camera is off"
               />
             )}
@@ -175,7 +176,7 @@ export function GroupCallStrip({
                 )}
                 {member.cameraEnabled ? null : (
                   <VideoOff
-                    className="group-call-badge group-call-badge-camera"
+                    className={callCameraBadgeClass}
                     aria-label={`${member.displayName}'s camera is off`}
                   />
                 )}

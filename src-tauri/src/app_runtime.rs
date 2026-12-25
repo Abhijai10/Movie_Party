@@ -13,6 +13,8 @@ use manual_website::{SupplementalRoomSource, MODE as MANUAL_WEBSITE};
 pub mod friendship;
 mod guest_media_tx;
 mod guest_workers;
+mod lifecycle_watch;
+pub use lifecycle_watch::DesktopClose;
 #[cfg(test)]
 mod m33a_regressions;
 pub mod mobile;
@@ -800,6 +802,10 @@ impl PlayerSnapshot {
 struct RuntimeInner {
     state: Mutex<AppRuntimeState>,
     room_event_gate: Mutex<()>,
+    mobile_lifecycle_gate: Mutex<()>,
+    shutdown_notify: tokio::sync::Notify,
+    private_readiness:
+        tokio::sync::Mutex<Option<(Instant, crate::network::tailscale::TailscaleReadiness)>>,
     emitter: RwLock<Option<Arc<dyn SnapshotSink>>>,
     /// Device identity. Replaced by the persisted identity on startup
     /// (`init_db`), so the same device id + signing key is used for the
@@ -869,6 +875,7 @@ struct HostSession {
     bound_addr: std::net::SocketAddr,
     cert_fingerprint: String,
     invite_url: String,
+    available: bool,
 }
 
 #[derive(Clone)]
@@ -917,6 +924,7 @@ struct AppRuntimeState {
     client: Option<QuicClient>,
     ready_phase: &'static str,
     ready_revision: u64,
+    guest_ready_round: Option<u64>,
     ready_source: Option<String>,
     #[cfg(test)]
     ready_delivery_test: (bool, u64),
@@ -1164,6 +1172,7 @@ struct AppRuntimeState {
     native_host_anchor: Option<ScheduledPlayback>,
     /// Last genuine native viewing position for this exact source/decoder.
     native_watch_observation: Option<continue_watching::NativeWatchObservation>,
+    native_watch_checkpoint: Option<continue_watching::NativeWatchCheckpoint>,
     /// Bumped whenever a room play, pause or seek commit is applied to the
     /// local player. A rendition commit that finishes opening after one of
     /// those landed must follow the room's newer playback state instead of the
@@ -1195,6 +1204,8 @@ struct AppRuntimeState {
     /// Host-side p95 RTT of the peer, used for play-lead sizing (§19).
     peer_rtt_p95_us: Option<u64>,
     clock_calibrated: bool,
+    recovery_clock_required: bool,
+    recovery_clock_seats: std::collections::BTreeMap<String, u64>,
     #[allow(dead_code)]
     calibration_task: Option<tokio::task::JoinHandle<()>>,
     /// Last peer request routed to the host under Shared Controls (guest side,
@@ -1217,6 +1228,9 @@ struct AppRuntimeState {
     /// HTTP range server handle for serving cached media to the player.
     #[allow(dead_code)]
     range_server_handle: Option<RangeServerHandle>,
+    /// Current authenticated transport verified against the published exact
+    /// native range source. A new socket alone cannot acquire this authority.
+    guest_range_transport: Option<QuicClient>,
     /// M3: Guest-side sparse cache shared between range server and prefetch task.
     guest_cache: Option<Arc<tokio::sync::Mutex<crate::media::cache::SparseCache>>>,
     /// Cached player snapshot for the frontend (synced from the live player
@@ -1255,6 +1269,7 @@ struct AppRuntimeState {
     player_failure_watcher_task: Option<tokio::task::JoinHandle<()>>,
     /// Guest-only authenticated reconnect loop. Exactly one may own a party.
     reconnect_task: Option<tokio::task::JoinHandle<()>>,
+    reconnect_epoch: u64,
     /// Guest heartbeat monitor; replaced whenever the QUIC transport changes.
     heartbeat_task: Option<tokio::task::JoinHandle<()>>,
     /// Guest periodic BUFFER_STATUS reporter (PROTOCOL_SPEC §28 / MASTER_PRD
@@ -1279,6 +1294,12 @@ struct AppRuntimeState {
     cache_root: Option<PathBuf>,
     /// Background scheduler worker (M4.3). Owned so it can be aborted.
     scheduler_task: Option<tauri::async_runtime::JoinHandle<()>>,
+    power_task: Option<tauri::async_runtime::JoinHandle<()>>,
+    friend_task: Option<tauri::async_runtime::JoinHandle<()>>,
+    private_network_address: Option<Option<std::net::Ipv4Addr>>,
+    shutting_down: bool,
+    shutdown_cleanup_started: bool,
+    shutdown_finished: bool,
     // ── M6: Managed Chrome session ownership ────────────────────────────
     /// Owned Chrome child process (previously leaked via forget).
     chrome_session: Option<crate::providers::session::OwnedProviderSession>,
@@ -1434,7 +1455,7 @@ impl ProviderCommitTarget {
 }
 
 /// A scheduled control belongs to a room and to the media being controlled.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PlaybackIntentScope {
     room_generation: u64,
     media_epoch: u64,
@@ -1511,6 +1532,9 @@ enum ReconnectFailure {
 
 fn reconnect_failure(error: quic::QuicError) -> ReconnectFailure {
     match error {
+        quic::QuicError::Auth(ref code) if code == "ROOM_REVALIDATING" => {
+            ReconnectFailure::Retryable
+        }
         quic::QuicError::Auth(_)
         | quic::QuicError::Tls(_)
         | quic::QuicError::UnexpectedResponse => ReconnectFailure::Terminal(error.to_string()),
@@ -1658,6 +1682,9 @@ impl AppRuntime {
                 rendition_commit_gate: tokio::sync::Mutex::new(()),
                 guest_media_gate: tokio::sync::Mutex::new(()),
                 room_event_gate: Mutex::new(()),
+                mobile_lifecycle_gate: Mutex::new(()),
+                shutdown_notify: tokio::sync::Notify::new(),
+                private_readiness: tokio::sync::Mutex::new(None),
                 state: Mutex::new(AppRuntimeState {
                     room_creation: creation_tx::RoomCreationState::default(),
                     direct_video: None,
@@ -1676,6 +1703,7 @@ impl AppRuntime {
                     client: None,
                     ready_phase: "idle",
                     ready_revision: 0,
+                    guest_ready_round: None,
                     ready_source: None,
                     #[cfg(test)]
                     ready_delivery_test: (false, 0),
@@ -1842,6 +1870,7 @@ impl AppRuntime {
                     committed_playback: None,
                     native_host_anchor: None,
                     native_watch_observation: None,
+                    native_watch_checkpoint: None,
                     playback_commit_seq: 0,
                     presentation_epoch: 0,
                     session_generation: 0,
@@ -1850,6 +1879,8 @@ impl AppRuntime {
                     clock_offset_to_host_us: 0,
                     peer_rtt_p95_us: None,
                     clock_calibrated: false,
+                    recovery_clock_required: false,
+                    recovery_clock_seats: Default::default(),
                     calibration_task: None,
                     pending_guest_control: None,
                     pending_guest_schedule: None,
@@ -1857,6 +1888,7 @@ impl AppRuntime {
                     pending_preload_state: None,
                     player: None,
                     range_server_handle: None,
+                    guest_range_transport: None,
                     guest_cache: None,
                     player_snapshot: PlayerSnapshot::default(),
                     player_tracks: None,
@@ -1869,6 +1901,7 @@ impl AppRuntime {
                     chrome_crash_watcher_task: None,
                     player_failure_watcher_task: None,
                     reconnect_task: None,
+                    reconnect_epoch: 0,
                     heartbeat_task: None,
                     buffer_status_task: None,
                     provider_watch_task: None,
@@ -1878,6 +1911,12 @@ impl AppRuntime {
                     db: None,
                     cache_root: None,
                     scheduler_task: None,
+                    power_task: None,
+                    friend_task: None,
+                    private_network_address: None,
+                    shutting_down: false,
+                    shutdown_cleanup_started: false,
+                    shutdown_finished: false,
                     chrome_session: None,
                     camera_tier_changed_at: None,
                     camera_notice_tier: None,
@@ -4422,6 +4461,9 @@ impl AppRuntime {
         let (teardown, create_generation) = {
             let _events = self.inner.room_event_guard();
             let mut state = self.lock();
+            if state.shutting_down {
+                return Err("Movie Party is closing.".into());
+            }
             if owned.is_some_and(|attempt| {
                 !state
                     .room_creation
@@ -4613,6 +4655,7 @@ impl AppRuntime {
                                 coordinator_play_state: format!("{:?}", coord_arg.room_state)
                                     .to_ascii_uppercase(),
                                 buffer_ahead_ms: coord_arg.host_ready.buffer_ahead_ms,
+                                readiness_round: Some(coord_arg.readiness_round.clone()),
                             };
                             if let Some(context) = &coord_arg.provider_context {
                                 QuicServerEvent::ProviderPlayback {
@@ -4692,6 +4735,7 @@ impl AppRuntime {
                 bound_addr,
                 cert_fingerprint,
                 invite_url: invite_url.clone(),
+                available: true,
             });
             state.room_state = RoomState::WaitingForGuest;
             state.screen = "LOBBY".to_string();
@@ -4927,6 +4971,12 @@ impl AppRuntime {
         let (teardown, join_generation) = {
             let _events = self.inner.room_event_guard();
             let mut state = self.lock();
+            if state.shutting_down {
+                return Err("Movie Party is closing.".into());
+            }
+            if Self::has_live_room(&state) {
+                return Err("MP-ROOM-017 Review the new invitation and confirm leaving your current party first.".into());
+            }
             let teardown = room_lifecycle::retire_room_resources(&mut state, false, false);
             room_lifecycle::reset_room_projection(&mut state);
             bump_session_generation(&mut state);
@@ -5020,6 +5070,7 @@ impl AppRuntime {
             state.network.connected = true;
             state.room_state = RoomState::Lobby;
             state.screen = "LOBBY".to_string();
+            state.guest_ready_round = auth_accept.readiness_round;
             state.guest_shared_control_stamp = auth_accept.shared_control_stamp;
             state.shared_controls = auth_accept
                 .shared_control_stamp
@@ -5105,6 +5156,24 @@ impl AppRuntime {
     // M1: called by QUIC server background task when guest authenticates
     fn apply_host_event_owned(&self, generation: u64, event: QuicHostEvent) {
         let _events = self.inner.room_event_guard();
+        let event = match event {
+            QuicHostEvent::SeatScoped {
+                device_id,
+                seat,
+                event,
+            } => {
+                if !self
+                    .lock()
+                    .member_control
+                    .as_ref()
+                    .is_some_and(|control| control.owns_seat(&device_id, seat))
+                {
+                    return;
+                }
+                *event
+            }
+            event => event,
+        };
         if !room_lifecycle::owns_generation(&self.lock(), generation) {
             if let QuicHostEvent::ScopedReady { accepted, .. } = event {
                 accepted.store(false, Ordering::Release);
@@ -5116,6 +5185,7 @@ impl AppRuntime {
 
     fn apply_host_event(&self, event: QuicHostEvent) {
         match event {
+            QuicHostEvent::SeatScoped { .. } => (),
             QuicHostEvent::ScopedReady {
                 sender,
                 seat,
@@ -5164,6 +5234,7 @@ impl AppRuntime {
                     buffer_ahead_ms: 0,
                 });
                 state.ballots.remove(&device_id);
+                state.recovery_clock_seats.remove(&device_id);
                 Self::cancel_pending_play(&mut state);
                 Self::refresh_group_consensus(&mut state);
                 state.network.connected = true;
@@ -5340,10 +5411,10 @@ impl AppRuntime {
                 considered.store(ok, Ordering::Release);
             }
             QuicHostEvent::ClockResultReceived {
-                broadcaster_device_id: _,
+                broadcaster_device_id,
                 offset_to_host_us: _,
                 rtt_p95_us,
-                sample_count: _,
+                sample_count,
                 quality,
             } => {
                 let mut state = self.lock();
@@ -5357,7 +5428,21 @@ impl AppRuntime {
                         .peer_rtt_p95_us
                         .map_or(measured, |old| old.max(measured)),
                 );
-                state.clock_calibrated = true;
+                if sample_count >= 4 {
+                    if let Some(seat) = state
+                        .member_control
+                        .as_ref()
+                        .and_then(|control| control.current_seat(&broadcaster_device_id))
+                    {
+                        state
+                            .recovery_clock_seats
+                            .insert(broadcaster_device_id, seat);
+                    }
+                    state.clock_calibrated = true;
+                    if state.recovery_clock_required {
+                        Self::refresh_group_consensus(&mut state);
+                    }
+                }
                 state.network.rtt_ms = Some((measured / 1_000) as u32);
                 let snapshot = snapshot_from_state(&state);
                 drop(state);
@@ -5822,7 +5907,11 @@ impl AppRuntime {
         // across separate locks, two callers could both observe "no worker"
         // and start two loops racing on the same transport state.
         let mut state = self.lock();
-        if Self::is_host_role(&state) || state.invite.is_none() {
+        if Self::is_host_role(&state)
+            || state.invite.is_none()
+            || state.shutting_down
+            || state.private_network_address == Some(None)
+        {
             return;
         }
         if state
@@ -5836,14 +5925,23 @@ impl AppRuntime {
         tests::RECONNECT_WORKERS_SPAWNED.fetch_add(1, Ordering::SeqCst);
         let runtime = self.clone();
         let owner = guest_media_tx::RoomSource::capture(&state);
+        state.reconnect_epoch = state.reconnect_epoch.wrapping_add(1);
+        let epoch = state.reconnect_epoch;
         let task = tokio::spawn(async move {
             // A short retry gets transient path changes quickly; later attempts
             // back off and stop rather than silently retrying forever.
             const BACKOFF_MS: [u64; 6] = [250, 750, 1_500, 3_000, 5_000, 8_000];
             for delay_ms in BACKOFF_MS {
                 tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-                if !owner.owns(&runtime.lock()) {
-                    break;
+                {
+                    let s = runtime.lock();
+                    if !owner.owns(&s)
+                        || s.reconnect_epoch != epoch
+                        || s.private_network_address == Some(None)
+                        || s.shutting_down
+                    {
+                        break;
+                    }
                 }
                 match runtime.reconnect_guest_transport(&owner).await {
                     Ok(()) => break,
@@ -5859,7 +5957,7 @@ impl AppRuntime {
                 }
             }
             let mut state = runtime.lock();
-            if owner.same_room(&state) {
+            if owner.same_room(&state) && state.reconnect_epoch == epoch {
                 state.reconnect_task = None;
             }
         });
@@ -5889,14 +5987,18 @@ impl AppRuntime {
         let address = room::invite_socket_addr(&invite)
             .map_err(|error| ReconnectFailure::Terminal(error.to_string()))?;
         let credentials = room::invite_to_credentials(&invite);
-        let (client, auth_accept) = QuicClient::connect(
-            address,
-            invite.server_certificate_fingerprint.clone(),
-            credentials,
-            identity,
-            display_name,
+        let (client, auth_accept) = tokio::time::timeout(
+            Duration::from_secs(12),
+            QuicClient::connect(
+                address,
+                invite.server_certificate_fingerprint.clone(),
+                credentials,
+                identity,
+                display_name,
+            ),
         )
         .await
+        .map_err(|_| ReconnectFailure::Retryable)?
         .map_err(reconnect_failure)?;
         if auth_accept.host_device_id != invite.host_device_id {
             return Err(ReconnectFailure::Terminal(
@@ -5939,17 +6041,25 @@ impl AppRuntime {
         } else if self.lock().guest_provider.selection().is_some() {
             return Err(ReconnectFailure::Terminal("Provider selection negotiation was lost. Rejoin with compatible Movie Party versions.".into()));
         }
-        let (canonical_room_state, shared_control_stamp) =
-            client.heartbeat_status().await.map_err(reconnect_failure)?;
+        let (canonical_room_state, shared_control_stamp, readiness_round) =
+            tokio::time::timeout(HEARTBEAT_INTERVAL, client.heartbeat_status())
+                .await
+                .map_err(|_| ReconnectFailure::Retryable)?
+                .map_err(reconnect_failure)?;
         let reconnected = {
             let _events = self.inner.room_event_guard();
             let mut state = self.lock();
             if !origin.owns(&state) {
                 return Err(ReconnectFailure::Retryable);
             }
+            state.guest_range_transport = None;
             if let Some(previous) = state.client.replace(client) {
                 previous.close_room_transport();
             }
+            state.guest_ready_round = readiness_round
+                .as_ref()
+                .map(|r| r.number)
+                .or(auth_accept.readiness_round);
             // A new authenticated seat must receive a new receipt. Re-establish only a
             // previously confirmed intent for the same validated direct descriptor.
             if direct_vote.is_some() && Self::current_ready_phase(&state) == "accepted" {
@@ -6016,6 +6126,8 @@ impl AppRuntime {
             }
             state.call_signal_ledger.reset_peer(device_id);
             state.ballots.remove(device_id);
+            state.recovery_clock_seats.remove(device_id);
+            state.recovery_clock_required = true;
             state.operation_votes.1.remove(device_id);
             let remaining = state.peers.connected_count();
             if remaining == 0 {
@@ -6051,8 +6163,11 @@ impl AppRuntime {
 
     fn apply_disconnect(inner: &Arc<RuntimeInner>) -> Result<(), ()> {
         let mut state = inner.lock();
+        let provider_pause = Self::freeze_for_transport_recovery(&mut state);
+        state.guest_range_transport = None;
         state.peers.mark_all_disconnected();
         state.ballots.clear();
+        state.recovery_clock_seats.clear();
         state.operation_votes = Default::default();
         Self::cancel_pending_play(&mut state);
         state.ready_revision = 0;
@@ -6093,6 +6208,9 @@ impl AppRuntime {
         sync_room_snapshot(&mut state);
         let snapshot = snapshot_from_state(&state);
         drop(state);
+        if let Some((id, position)) = provider_pause {
+            Self::from_inner(inner).dispatch_provider_commit("PAUSE", position, &id);
+        }
         inner.emit(snapshot);
         Ok(())
     }
@@ -6823,11 +6941,24 @@ impl AppRuntime {
                     guest_ready,
                     coordinator_play_state,
                     buffer_ahead_ms: _,
+                    readiness_round,
                 } => {
                     // The host already owns the canonical coordinator; replaying a queued
                     // echo could overwrite a newer scoped retraction or room operation.
                     if Self::is_host_role(&state) {
                         return;
+                    }
+                    let legacy_round =
+                        readiness_round.is_none() && state.guest_ready_round.is_none();
+                    if readiness_round
+                        .as_ref()
+                        .is_some_and(|r| state.guest_ready_round.is_some_and(|n| r.number < n))
+                        || (readiness_round.is_none() && !legacy_round)
+                    {
+                        return;
+                    }
+                    if let Some(round) = readiness_round.as_ref() {
+                        Self::observe_readiness_round(&mut state, round);
                     }
                     if coordinator_play_state == "BUFFERING" {
                         Self::pause_native_for_starvation(&mut state);
@@ -6867,11 +6998,14 @@ impl AppRuntime {
                         state.pending_operation_kind = None;
                         state.commit_scheduled_for = None;
                     }
-                    if room_state == RoomState::Lobby && state.screen == "READY_CHECK" {
-                        state.screen = "LOBBY".to_string();
-                        state.local_participant.media_ready = false;
-                        state.pending_operation_id = None;
-                        state.pending_operation_kind = None;
+                    // Legacy hosts lacked an explicit retraction round; preserve
+                    // their older conservative behavior only. With a current
+                    // host, normal Lobby consensus cannot cancel preflight.
+                    if legacy_round
+                        && room_state == RoomState::Lobby
+                        && state.screen == "READY_CHECK"
+                    {
+                        Self::invalidate_guest_readiness(&mut state);
                     }
                     if state.sync.position_ms == 0 {
                         let host_pos = state
@@ -9854,6 +9988,7 @@ impl AppRuntime {
                     // built so the room state the frontend receives is
                     // already truthful.
                     let media_ended = Self::apply_end_of_media(&mut state, snap.state);
+                    let watch_write = runtime.watch_checkpoint(&mut state, media_ended);
                     if media_ended {
                         state.native_watch_observation = None;
                     }
@@ -9867,6 +10002,9 @@ impl AppRuntime {
                     };
                     let out = snapshot_from_state(&state);
                     drop(state);
+                    if let Some(write) = watch_write {
+                        runtime.persist_watch_checkpoint(generation, &player_arc, write);
+                    }
                     inner.emit(out);
                     if let Some((playlist_id, episode_id)) = finished_episode {
                         // M19A follow-up: at the end of an episode the room
@@ -10217,11 +10355,15 @@ impl AppRuntime {
             if let Some(preparing) = state.native_preflight.take() {
                 preparing.cancel.store(true, Ordering::Release);
             }
-            state
-                .sync_coordinator
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .retract_readiness();
+            if Self::is_host_role(&state) {
+                Self::retract_host_readiness(&mut state);
+            } else {
+                state
+                    .sync_coordinator
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .apply_coordinator_state(false, false, "LOBBY");
+            }
             state.local_participant.media_ready = false;
             if Self::is_host_role(&state) {
                 state.ready_phase = "retracted";
@@ -12191,6 +12333,7 @@ impl AppRuntime {
             return Err(Self::stale_transfer_session_error());
         }
         let media_url = range_handle.media_url.clone();
+        let range_owner = range_handle.owner();
         let phase = Arc::new(GuestTransferPhase::default());
 
         let transfer_task = {
@@ -12212,13 +12355,28 @@ impl AppRuntime {
                 let owns = |state: &AppRuntimeState| {
                     if worker_phase.published.load(Ordering::Acquire) {
                         worker_claim.origin.same_room(state)
+                            && state.media.as_ref() == Some(&manifest_worker)
                             && state
                                 .guest_cache
                                 .as_ref()
                                 .is_some_and(|cache| Arc::ptr_eq(cache, &worker_cache))
+                            && state.range_server_handle.as_ref().is_some_and(|range| {
+                                range.owns_worker(&range_owner, &manifest_worker, &worker_cache)
+                            })
                     } else {
                         worker_claim.still_preparing(state)
                     }
+                };
+                let current_transport = |state: &AppRuntimeState, client: &QuicClient| {
+                    state
+                        .client
+                        .as_ref()
+                        .is_some_and(|active| client.is_same_connection(active))
+                        && (!worker_phase.published.load(Ordering::Acquire)
+                            || state
+                                .guest_range_transport
+                                .as_ref()
+                                .is_some_and(|bound| client.is_same_connection(bound)))
                 };
                 let mut write_failures: u32 = 0;
                 let mut network_failures = 0u32;
@@ -12248,7 +12406,21 @@ impl AppRuntime {
                     };
                     let (client_opt, owns_session) = {
                         let state = inner.lock();
-                        (state.client.clone(), owns(&state))
+                        let active = if worker_phase.published.load(Ordering::Acquire) {
+                            state
+                                .guest_range_transport
+                                .as_ref()
+                                .filter(|bound| {
+                                    state
+                                        .client
+                                        .as_ref()
+                                        .is_some_and(|current| current.is_same_connection(bound))
+                                })
+                                .cloned()
+                        } else {
+                            state.client.clone()
+                        };
+                        (active, owns(&state))
                     };
                     if !owns_session {
                         demand_worker.finish_fetch(request.index);
@@ -12285,6 +12457,33 @@ impl AppRuntime {
                         client.fetch_local_media_chunk(&manifest_worker.media_id, request.index),
                     )
                     .await;
+                    // An old socket's error or success can arrive after the
+                    // canonical range is re-bound. Never let that callback
+                    // progress or mark unavailable a newer verified transport.
+                    let (still_owns, same_transport) = {
+                        let state = inner.lock();
+                        (
+                            owns(&state),
+                            state
+                                .client
+                                .as_ref()
+                                .is_some_and(|active| client.is_same_connection(active))
+                                && (!worker_phase.published.load(Ordering::Acquire)
+                                    || state
+                                        .guest_range_transport
+                                        .as_ref()
+                                        .is_some_and(|bound| client.is_same_connection(bound))),
+                        )
+                    };
+                    if !still_owns {
+                        demand_worker.finish_fetch(request.index);
+                        break;
+                    }
+                    if !same_transport {
+                        demand_worker.finish_fetch(request.index);
+                        demand_worker.request(request.index, request.priority);
+                        continue;
+                    }
                     match response
                         .ok()
                         .and_then(Result::ok)
@@ -12302,12 +12501,19 @@ impl AppRuntime {
                                 demand_worker.finish_fetch(request.index);
                                 break;
                             }
-                            if !inner
-                                .lock()
-                                .client
-                                .as_ref()
-                                .is_some_and(|active| client.is_same_connection(active))
-                            {
+                            let same_transport = {
+                                let state = inner.lock();
+                                state
+                                    .client
+                                    .as_ref()
+                                    .is_some_and(|active| client.is_same_connection(active))
+                                    && (!worker_phase.published.load(Ordering::Acquire)
+                                        || state
+                                            .guest_range_transport
+                                            .as_ref()
+                                            .is_some_and(|bound| client.is_same_connection(bound)))
+                            };
+                            if !same_transport {
                                 demand_worker.finish_fetch(request.index);
                                 demand_worker.request(request.index, request.priority);
                                 continue;
@@ -12328,6 +12534,11 @@ impl AppRuntime {
                                     .client
                                     .as_ref()
                                     .is_some_and(|active| client.is_same_connection(active))
+                                    || (worker_phase.published.load(Ordering::Acquire)
+                                        && !state
+                                            .guest_range_transport
+                                            .as_ref()
+                                            .is_some_and(|bound| client.is_same_connection(bound)))
                                 {
                                     drop(state);
                                     demand_worker.finish_fetch(request.index);
@@ -12462,6 +12673,29 @@ impl AppRuntime {
                                             demand_worker.finish_fetch(request.index);
                                             continue;
                                         }
+                                        if !current_transport(&state, &client) {
+                                            // The bytes already validated for this unchanged
+                                            // cache can wake readers, but an old transport
+                                            // cannot change the new link's metrics or errors.
+                                            drop(state);
+                                            chunk_wake_worker.notify();
+                                            // The validated bytes still belong to this
+                                            // exact range; keep established sequential
+                                            // scheduled preload demand for the rebound
+                                            // transport, without publishing stale link
+                                            // state or making a network request here.
+                                            if preload
+                                                && request.index.saturating_add(1)
+                                                    < manifest_worker.chunk_count
+                                            {
+                                                demand_worker.request(
+                                                    request.index + 1,
+                                                    ChunkPriority::Background,
+                                                );
+                                            }
+                                            demand_worker.finish_fetch(request.index);
+                                            continue;
+                                        }
                                         let elapsed_ms =
                                             started.elapsed().as_millis().max(1) as u64;
                                         let goodput_bps =
@@ -12548,6 +12782,9 @@ impl AppRuntime {
                                     let mut state = inner.lock();
                                     if !owns(&state) {
                                         break;
+                                    }
+                                    if !current_transport(&state, &client) {
+                                        continue;
                                     }
                                     state.error = Some(TRANSFER_HOST_UNAVAILABLE.into());
                                     snapshot_from_state(&state)
@@ -12743,6 +12980,7 @@ impl AppRuntime {
             }
             // Dropping the old range handle stops only its listener.
             state.range_server_handle = Some(range_handle);
+            state.guest_range_transport = claim.origin.client.clone();
             state.cache_root = Some(cache_root);
             state.guest_cache = Some(cache_arc.clone());
             state.media = Some(manifest.clone());
@@ -12950,7 +13188,9 @@ impl AppRuntime {
     /// Inject a QUIC client for testing purposes (replaces any existing).
     #[doc(hidden)]
     pub fn inject_client_for_test(&self, client: QuicClient) {
-        self.lock().client = Some(client);
+        let mut s = self.lock();
+        s.guest_range_transport = None;
+        s.client = Some(client);
     }
 
     /// Debug snapshot of the current session's owned resources.
@@ -13167,6 +13407,7 @@ fn party_capacity_snapshot(state: &AppRuntimeState) -> PartyCapacitySnapshot {
 fn bump_session_generation(state: &mut AppRuntimeState) {
     state.ready_phase = "idle";
     state.ready_revision = 0;
+    state.guest_ready_round = None;
     state.ready_source = None;
     state.ballots.clear();
     state.operation_votes = Default::default();
@@ -13388,16 +13629,13 @@ fn snapshot_from_state(state: &AppRuntimeState) -> AppSnapshot {
                 .credentials
                 .as_ref()
                 .map(|credentials| credentials.room_id.clone()),
-            invite_code: state
-                .host_session
-                .as_ref()
-                .map(|s| s.invite_url.clone())
-                .or_else(|| {
-                    state
-                        .invite
-                        .as_ref()
-                        .and_then(|i| crate::room::encode_invite(i).ok())
-                }),
+            invite_code: match state.host_session.as_ref() {
+                Some(s) => s.available.then(|| s.invite_url.clone()),
+                None => state
+                    .invite
+                    .as_ref()
+                    .and_then(|i| crate::room::encode_invite(i).ok()),
+            },
             role: state.local_participant.role.to_ascii_uppercase(),
             state: format!("{:?}", state.room_state).to_ascii_uppercase(),
             host_only_controls: !state.shared_controls,
@@ -16303,6 +16541,7 @@ mod tests {
                 guest_ready: true,
                 coordinator_play_state: "READYCHECK".to_string(),
                 buffer_ahead_ms: 8_000,
+                readiness_round: None,
             },
         };
         AppRuntime::apply_peer_event(&runtime.inner, &envelope, envelope.event.clone());
@@ -19104,57 +19343,57 @@ mod friends_tests {
     #[tokio::test]
     async fn the_signed_invite_is_well_formed_and_carries_no_credentials() {
         let (runtime, dir) = runtime_with_db();
-        match runtime.friend_invite_signed().await {
-            Ok(sent) => {
-                assert!(sent.link.starts_with("movieparty://friend/"));
-                assert!(sent.fingerprint.starts_with("MP-"));
-                assert!(sent.expires_at_ms > super::wall_now_ms());
-                let code = sent.link.trim_start_matches("movieparty://friend/");
-                assert!(!code.is_empty());
-                let bytes = crate::network::tailscale::base64url_decode(code).expect("decode");
-                let decoded = String::from_utf8(bytes).expect("utf8");
-                let value: serde_json::Value = serde_json::from_str(&decoded).expect("json");
-                let object = value.as_object().expect("object");
-                for required in [
-                    "v",
-                    "fromDeviceId",
-                    "fromPublicKey",
-                    "fromDisplayName",
-                    "fromPeerKey",
-                    "nonce",
-                    "issuedAtMs",
-                    "expiresAtMs",
-                    "signature",
-                ] {
-                    assert!(
-                        object.contains_key(required),
-                        "missing {required}: {decoded}"
-                    );
-                }
-                let lowered = decoded.to_lowercase();
-                for banned in [
-                    "authkey",
-                    "auth_key",
-                    "apikey",
-                    "api_key",
-                    "token",
-                    "secret",
-                    "password",
-                    "credential",
-                ] {
-                    assert!(
-                        !lowered.contains(banned),
-                        "invite payload must never contain {banned}: {decoded}"
-                    );
-                }
+        let _private = crate::network::tailscale::synthetic_status_for_test(
+            crate::network::tailscale::private_ready_fixture(),
+        );
+        let sent = runtime
+            .friend_invite_signed()
+            .await
+            .expect("signed synthetic private invite");
+        {
+            assert!(sent.link.starts_with("movieparty://friend/"));
+            assert!(sent.fingerprint.starts_with("MP-"));
+            assert!(sent.expires_at_ms > super::wall_now_ms());
+            let code = sent.link.trim_start_matches("movieparty://friend/");
+            assert!(!code.is_empty());
+            let bytes = crate::network::tailscale::base64url_decode(code).expect("decode");
+            let decoded = String::from_utf8(bytes).expect("utf8");
+            let value: serde_json::Value = serde_json::from_str(&decoded).expect("json");
+            let object = value.as_object().expect("object");
+            for required in [
+                "v",
+                "fromDeviceId",
+                "fromPublicKey",
+                "fromDisplayName",
+                "fromPeerKey",
+                "nonce",
+                "issuedAtMs",
+                "expiresAtMs",
+                "signature",
+            ] {
+                assert!(
+                    object.contains_key(required),
+                    "missing {required}: {decoded}"
+                );
             }
-            Err(e) => assert!(
-                e.starts_with("MP-NET-TS-")
-                    || e.starts_with("MP-STORE-001")
-                    || e.starts_with("MP-FRIEND-"),
-                "unexpected error: {e}"
-            ),
+            let lowered = decoded.to_lowercase();
+            for banned in [
+                "authkey",
+                "auth_key",
+                "apikey",
+                "api_key",
+                "token",
+                "secret",
+                "password",
+                "credential",
+            ] {
+                assert!(
+                    !lowered.contains(banned),
+                    "invite payload must never contain {banned}: {decoded}"
+                );
+            }
         }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -65,6 +65,66 @@ pub struct OutgoingInvite {
     pub expires_at_ms: i64,
 }
 
+#[derive(Default)]
+struct PrivateInterfaceObservation {
+    address: Option<std::net::Ipv4Addr>,
+    unavailable_reads: u8,
+}
+impl PrivateInterfaceObservation {
+    fn observe(
+        &mut self,
+        read: &crate::network::tailscale::TailscaleReadiness,
+    ) -> Option<std::net::Ipv4Addr> {
+        use crate::network::tailscale::{required_ipv4, TailscaleState};
+        let next = required_ipv4(read).ok();
+        // A transient CLI failure is not by itself proof of local disconnect.
+        if next.is_none()
+            && read.state == TailscaleState::DaemonUnavailable
+            && self.address.is_some()
+        {
+            self.unavailable_reads = self.unavailable_reads.saturating_add(1);
+            if self.unavailable_reads < 2 {
+                return self.address;
+            }
+        } else {
+            self.unavailable_reads = 0;
+        }
+        self.address = next;
+        next
+    }
+}
+#[derive(Default)]
+struct FriendListenerSupervisor {
+    server: Option<(
+        std::net::Ipv4Addr,
+        crate::network::friend_channel::FriendExchangeServer,
+    )>,
+}
+impl FriendListenerSupervisor {
+    async fn reconcile<
+        F: std::future::Future<
+            Output = Result<crate::network::friend_channel::FriendExchangeServer, String>,
+        >,
+    >(
+        &mut self,
+        address: Option<std::net::Ipv4Addr>,
+        bind: impl FnOnce(std::net::Ipv4Addr) -> F,
+    ) -> Result<(), String> {
+        if self
+            .server
+            .as_ref()
+            .is_some_and(|(ip, server)| Some(*ip) == address && server.running())
+        {
+            return Ok(());
+        }
+        drop(self.server.take()); // previous listener, admission gate and socket retire before replacement
+        if let Some(ip) = address {
+            self.server = Some((ip, bind(ip).await?));
+        }
+        Ok(())
+    }
+}
+
 impl AppRuntime {
     /// Issue a signed invitation. The link is an offer; only the recipient's own
     /// acceptance makes it a friendship.
@@ -544,12 +604,19 @@ impl AppRuntime {
         )))
     }
 
-    /// This device's own tailnet address, for the listener bind.
-    async fn own_tailnet_address(&self) -> Option<std::net::Ipv4Addr> {
-        crate::network::tailscale::detect_status()
-            .await
-            .ok()
-            .and_then(|status| status.local_ipv4)
+    /// One native, private-only status observation shared by desktop
+    /// readiness and endpoint reconciliation. Do not spawn duplicate CLI
+    /// probes for every UI poll; no lock on the room crosses the await.
+    pub async fn read_private_readiness(&self) -> crate::network::tailscale::TailscaleReadiness {
+        let mut cached = self.inner.private_readiness.lock().await;
+        if let Some((when, value)) = &*cached {
+            if when.elapsed() < Duration::from_secs(3) {
+                return value.clone();
+            }
+        }
+        let value = crate::network::tailscale::local_readiness().await;
+        *cached = Some((Instant::now(), value.clone()));
+        value
     }
 
     /// Answer one inbound acceptance. Called by the listener; `None` (no reply)
@@ -583,48 +650,192 @@ impl AppRuntime {
             .map_err(|error| error.to_string())
     }
 
-    /// Start the listener the app keeps for its lifetime.
-    ///
-    /// The tailnet may not be up yet at launch, so this retries binding instead of
-    /// giving up once. It is safe to call more than once: the first call wins.
+    /// One process-owned supervisor, not a global "started forever" bit.
+    /// A path change at the same private address leaves listeners untouched.
     pub fn spawn_friend_exchange_listener(&self) -> bool {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static STARTED: AtomicBool = AtomicBool::new(false);
-        if STARTED.swap(true, Ordering::SeqCst) {
+        let mut state = self.lock();
+        if state.shutting_down
+            || state
+                .friend_task
+                .as_ref()
+                .is_some_and(|task| !task.inner().is_finished())
+        {
             return false;
         }
         let runtime = self.clone();
-        tauri::async_runtime::spawn(async move {
+        state.friend_task = Some(tauri::async_runtime::spawn(async move {
+            let mut friends = FriendListenerSupervisor::default();
+            let mut observation = PrivateInterfaceObservation::default();
             loop {
-                match runtime.own_tailnet_address().await {
-                    Some(ip) => {
-                        let address = std::net::SocketAddr::from((
+                if runtime.lock().shutting_down {
+                    break;
+                }
+                let read = runtime.read_private_readiness().await;
+                let current = if crate::network::tailscale::dev_loopback_enabled() {
+                    Some(std::net::Ipv4Addr::LOCALHOST)
+                } else {
+                    observation.observe(&read)
+                };
+                runtime.reconcile_private_interface(current);
+                if let Err(_error) = friends
+                    .reconcile(current, |ip| {
+                        runtime.serve_friend_exchanges_at(std::net::SocketAddr::from((
                             ip,
                             crate::friends::exchange::EXCHANGE_PORT,
-                        ));
-                        match runtime.serve_friend_exchanges_at(address).await {
-                            Ok(server) => {
-                                tracing::info!(%address, "friend exchange listener is up");
-                                let _server = server;
-                                // The server runs its own accept loop; hold it here
-                                // so it cannot be dropped.
-                                loop {
-                                    tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
-                                }
-                            }
-                            Err(error) => {
-                                tracing::warn!(%address, %error, "friend exchange listener could not bind");
-                            }
-                        }
-                    }
-                    None => {
-                        tracing::debug!("friend exchange listener waits for a tailnet address");
-                    }
+                        )))
+                    })
+                    .await
+                {
+                    tracing::debug!("friend exchange waits for a usable private endpoint");
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
             }
-        });
+        }));
         true
+    }
+
+    /// Actual native authoritative private interface only. Never open a
+    /// listener on a LAN/public address as a recovery strategy.
+    pub(super) fn reconcile_private_interface(&self, address: Option<std::net::Ipv4Addr>) {
+        let address = address.filter(|ip| {
+            crate::network::tailscale::is_usable_tailscale_ipv4(*ip)
+                || (ip.is_loopback()
+                    && (cfg!(test) || crate::network::tailscale::dev_loopback_enabled()))
+        });
+        let events = self.inner.room_event_guard();
+        let (recover, is_guest, gained, rebind) = {
+            let mut s = self.lock();
+            if s.shutting_down {
+                return;
+            }
+            let previous = s.private_network_address.replace(address);
+            let lost = previous.is_some_and(|p| p.is_some() && p != address);
+            let gained = address.is_some() && previous != Some(address);
+            let live = Self::has_live_room(&s);
+            let guest = !Self::is_host_role(&s);
+            let host_changed = live
+                && !guest
+                && s.host_session.as_ref().is_some_and(|session| {
+                    session.available
+                        && (session.server_handle.is_finished()
+                            || address.map(std::net::IpAddr::V4) != Some(session.bound_addr.ip()))
+                });
+            if host_changed {
+                if let Some(control) = &s.member_control {
+                    control.suspend_admissions();
+                }
+                if let Some(session) = s.host_session.as_mut() {
+                    session.available = false;
+                }
+            }
+            let recover = (live && (host_changed || (guest && s.client.is_some() && lost)))
+                .then(|| PlaybackIntentScope::capture(&s));
+            let rebind = live
+                && !guest
+                && address.is_some()
+                && s.host_session
+                    .as_ref()
+                    .is_some_and(|session| !session.available);
+            (recover, guest, gained, rebind)
+        };
+        drop(events);
+        if let Some(owner) = recover {
+            self.recover_discontinuous_room(owner, FailureEvent::TailscaleDisconnect);
+        }
+        if rebind {
+            if let Some(ip) = address {
+                self.restore_private_host_address(ip);
+            }
+        }
+        if is_guest && gained {
+            let _events = self.inner.room_event_guard();
+            if self.lock().client.is_none() {
+                self.spawn_reconnect_worker();
+            }
+        }
+        // The phone lifecycle owns its own lock and rotates B's opaque
+        // listener instance. Do not hold the room lock while draining readers.
+        self.reconcile_mobile_address(address);
+    }
+
+    pub(super) fn restore_private_host_address(&self, address: std::net::Ipv4Addr) {
+        let _events = self.inner.room_event_guard();
+        let (owner, control, previous, mut invite) = {
+            let s = self.lock();
+            if s.shutting_down || s.private_network_address != Some(Some(address)) {
+                return;
+            }
+            let (Some(host), Some(control), Some(invite)) = (
+                s.host_session.as_ref(),
+                s.member_control.as_ref(),
+                s.invite.as_ref(),
+            ) else {
+                return;
+            };
+            if host.available {
+                return;
+            }
+            if host.server_handle.is_finished() {
+                drop(s);
+                self.lock().error = Some(
+                    "The room listener stopped. End this room and create a new private invitation."
+                        .into(),
+                );
+                self.inner.emit(self.snapshot());
+                return;
+            }
+            (
+                PlaybackIntentScope::capture(&s),
+                control.clone(),
+                host.bound_addr,
+                invite.clone(),
+            )
+        };
+        let next = if previous.ip() == std::net::IpAddr::V4(address) {
+            Ok(previous)
+        } else {
+            control
+                .rebind_private(address, previous.port())
+                .or_else(|_| control.rebind_private(address, 0))
+        };
+        let next = match next {
+            Ok(next) => next,
+            Err(_) => {
+                self.lock().error = Some("Waiting for a usable private room listener.".into());
+                self.inner.emit(self.snapshot());
+                return;
+            }
+        };
+        invite.host_ip = address.to_string();
+        invite.host_port = next.port();
+        let Ok(url) = crate::room::encode_invite(&invite) else {
+            return;
+        };
+        let mut s = self.lock();
+        if !owner.owns(&s) || s.private_network_address != Some(Some(address)) {
+            return;
+        }
+        let Some(host) = s.host_session.as_mut() else {
+            return;
+        };
+        host.bound_addr = next;
+        host.invite_url = url;
+        host.available = true;
+        s.invite = Some(invite);
+        control.resume_admissions();
+        s.error = None;
+        s.network.path = "Private room access restored; waiting for fresh member readiness".into();
+        if s.screen == "LOBBY" && s.peers.is_empty() {
+            s.room_state = RoomState::WaitingForGuest;
+            s.sync_coordinator
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .apply_coordinator_state(false, false, "WAITING_FOR_GUEST");
+        }
+        sync_room_snapshot(&mut s);
+        let snapshot = snapshot_from_state(&s);
+        drop(s);
+        self.inner.emit(snapshot);
     }
 
     pub fn decline_friend_invitation(&self, nonce: String) -> Result<(), String> {
@@ -1382,15 +1593,113 @@ mod tests {
         inviter
             .revoke_friend_invite(&parsed.nonce)
             .expect("revoke the cached link");
-        match inviter.friend_invite_signed().await {
-            // With Tailscale the revoked link is replaced by a fresh one.
-            Ok(fresh) => assert_ne!(
-                fresh.nonce, parsed.nonce,
-                "a revoked link must not be reused"
-            ),
-            // Without it the honest answer is that nothing can be minted offline.
-            Err(error) => assert!(error.starts_with("MP-NET-TS-"), "said: {error}"),
-        }
+        let _private = crate::network::tailscale::synthetic_status_for_test(
+            crate::network::tailscale::private_ready_fixture(),
+        );
+        let fresh = inviter
+            .friend_invite_signed()
+            .await
+            .expect("new signed synthetic private invite");
+        assert_ne!(fresh.nonce, parsed.nonce, "revoked link cannot be reused");
         std::fs::remove_dir_all(dir).ok();
+    }
+    #[tokio::test]
+    async fn m41c_private_listener_replacement_retry_same_path_and_failure() {
+        use std::{cell::Cell, net::Ipv4Addr};
+        let (issuer, recipient) = runtime_pair();
+        let issuer_db = with_db(&issuer);
+        let recipient_db = with_db(&recipient);
+        let mut observe = PrivateInterfaceObservation::default();
+        let a = Ipv4Addr::new(100, 64, 0, 41);
+        let mut read = crate::network::tailscale::readiness_from_status(
+            crate::network::tailscale::private_ready_fixture(),
+        );
+        assert_eq!(observe.observe(&read), Some(a));
+        let mut unavailable = read.clone();
+        unavailable.state = crate::network::tailscale::TailscaleState::DaemonUnavailable;
+        unavailable.ip = None;
+        assert_eq!(
+            observe.observe(&unavailable),
+            Some(a),
+            "one transient CLI failure is not confirmed outage"
+        );
+        assert_eq!(observe.observe(&unavailable), None);
+        let b = Ipv4Addr::new(100, 64, 0, 42);
+        read.ip = Some(b.to_string());
+        assert_eq!(observe.observe(&read), Some(b));
+        // Actual owned loopback binds, with synthetic logical private IPs.
+        // No OS interface alias or actual Tailscale status/network is touched.
+        let mut supervisor = FriendListenerSupervisor::default();
+        let calls = Cell::new(0);
+        let bind = |_ip| {
+            calls.set(calls.get() + 1);
+            issuer.serve_friend_exchanges_at(std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        };
+        supervisor.reconcile(None, &bind).await.unwrap();
+        assert_eq!(calls.get(), 0);
+        let preview = recipient
+            .preview_friend_invite(&link_from(&issuer, now()))
+            .unwrap();
+        let early = recipient
+            .accept_friend_invitation(preview.nonce.clone())
+            .await
+            .unwrap();
+        assert_eq!(early.status, "PENDING");
+        supervisor.reconcile(Some(a), &bind).await.unwrap();
+        let old = supervisor.server.as_ref().unwrap().1.local_addr();
+        supervisor.reconcile(Some(a), &bind).await.unwrap();
+        assert_eq!(calls.get(), 1, "direct/relay same private address");
+        supervisor.reconcile(Some(b), &bind).await.unwrap();
+        let next = supervisor.server.as_ref().unwrap().1.local_addr();
+        assert_ne!(old, next);
+        assert!(crate::network::friend_channel::exchange(
+            old,
+            "fixture stale",
+            Duration::from_millis(200)
+        )
+        .await
+        .is_err());
+        supervisor
+            .server
+            .as_ref()
+            .unwrap()
+            .1
+            .fail_accept_loop_for_test();
+        for _ in 0..20 {
+            if !supervisor.server.as_ref().unwrap().1.running() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!supervisor.server.as_ref().unwrap().1.running());
+        supervisor.reconcile(Some(b), &bind).await.unwrap();
+        assert_eq!(calls.get(), 3);
+        let current = supervisor.server.as_ref().unwrap().1.local_addr();
+        {
+            let mut seam = EXCHANGE_TEST_SEAM.lock().unwrap();
+            seam.own_peer_key = Some("fixture-recipient.fixture-tailnet.ts.net.".into());
+            seam.address = Some(current);
+        }
+        let result = recipient
+            .retry_friend_acceptance(preview.nonce.clone())
+            .await;
+        {
+            let mut seam = EXCHANGE_TEST_SEAM.lock().unwrap();
+            seam.own_peer_key = None;
+            seam.address = None;
+        }
+        let accepted = result.unwrap();
+        assert_eq!(accepted.status, "ACCEPTED");
+        assert_eq!(issuer.list_friends().len(), 1);
+        assert_eq!(recipient.list_friends().len(), 1);
+        assert!(recipient
+            .retry_friend_acceptance(preview.nonce)
+            .await
+            .is_err());
+        supervisor.reconcile(None, &bind).await.unwrap();
+        assert!(supervisor.server.is_none());
+        assert_eq!(calls.get(), 3);
+        let _ = std::fs::remove_dir_all(issuer_db);
+        let _ = std::fs::remove_dir_all(recipient_db);
     }
 }

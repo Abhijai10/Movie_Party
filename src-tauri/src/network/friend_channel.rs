@@ -102,6 +102,7 @@ pub struct FriendExchangeServer {
     local_addr: SocketAddr,
     active: Arc<AtomicUsize>,
     cancel: Arc<std::sync::atomic::AtomicBool>,
+    admission: Arc<std::sync::Mutex<()>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -121,17 +122,20 @@ impl FriendExchangeServer {
             .map_err(|error| FriendChannelError::Bind(error.to_string()))?;
         let active = Arc::new(AtomicUsize::new(0));
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let admission = Arc::new(std::sync::Mutex::new(()));
         let task = tokio::spawn(accept_loop(
             endpoint.clone(),
             handler,
             active.clone(),
             cancel.clone(),
+            admission.clone(),
         ));
         Ok(Self {
             endpoint,
             local_addr,
             active,
             cancel,
+            admission,
             task,
         })
     }
@@ -140,13 +144,23 @@ impl FriendExchangeServer {
         self.local_addr
     }
 
+    #[cfg(test)]
+    pub(crate) fn fail_accept_loop_for_test(&self) {
+        self.task.abort();
+    }
+
+    pub(crate) fn running(&self) -> bool {
+        !self.task.is_finished() && !self.cancel.load(Ordering::Acquire)
+    }
+
     /// Conversations in flight, for the diagnostics surface.
     pub fn active(&self) -> usize {
         self.active.load(Ordering::Relaxed)
     }
 
     pub fn shutdown(self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        let _gate = self.admission.lock().unwrap_or_else(|e| e.into_inner());
+        self.cancel.store(true, Ordering::Release);
         self.endpoint.close(0u32.into(), b"shutdown");
         self.task.abort();
     }
@@ -154,7 +168,8 @@ impl FriendExchangeServer {
 
 impl Drop for FriendExchangeServer {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        let _gate = self.admission.lock().unwrap_or_else(|e| e.into_inner());
+        self.cancel.store(true, Ordering::Release);
         self.endpoint.close(0u32.into(), b"shutdown");
         self.task.abort();
     }
@@ -165,6 +180,7 @@ async fn accept_loop(
     handler: Arc<dyn ExchangeHandler>,
     active: Arc<AtomicUsize>,
     cancel: Arc<std::sync::atomic::AtomicBool>,
+    admission: Arc<std::sync::Mutex<()>>,
 ) {
     while !cancel.load(Ordering::Relaxed) {
         let Some(incoming) = endpoint.accept().await else {
@@ -178,15 +194,19 @@ async fn accept_loop(
         }
         let handler = handler.clone();
         let active = active.clone();
+        let cancel = cancel.clone();
+        let admission = admission.clone();
         tokio::spawn(async move {
             let peer = incoming
                 .remote_address()
                 .to_string()
                 .parse()
                 .unwrap_or_else(|_| SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)));
-            let outcome =
-                tokio::time::timeout(EXCHANGE_DEADLINE, serve_connection(incoming, &*handler))
-                    .await;
+            let outcome = tokio::time::timeout(
+                EXCHANGE_DEADLINE,
+                serve_connection(incoming, &*handler, &cancel, &admission),
+            )
+            .await;
             if let Ok(Err(error)) = outcome {
                 tracing::debug!(error = %error, peer = %peer, "friend exchange refused");
             }
@@ -198,6 +218,8 @@ async fn accept_loop(
 async fn serve_connection(
     incoming: quinn::Incoming,
     handler: &dyn ExchangeHandler,
+    cancel: &std::sync::atomic::AtomicBool,
+    admission: &std::sync::Mutex<()>,
 ) -> Result<(), FriendChannelError> {
     let connection = incoming
         .await
@@ -209,7 +231,14 @@ async fn serve_connection(
     let request = read_frame(&mut recv).await?;
     let request = String::from_utf8(request).map_err(|_| FriendChannelError::Malformed)?;
     let peer = connection.remote_address();
-    if let Some(response) = handler.handle_acceptance(&request, peer) {
+    let response = {
+        let _gate = admission.lock().unwrap_or_else(|e| e.into_inner());
+        if cancel.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        handler.handle_acceptance(&request, peer)
+    };
+    if let Some(response) = response {
         write_frame(&mut send, response.as_bytes()).await?;
     }
     let _ = send.finish();

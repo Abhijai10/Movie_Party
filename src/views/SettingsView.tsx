@@ -1,7 +1,8 @@
-import { backLinkClass } from "../components/mp/classTokens";
+import { decorativeBackdropClass, secondaryBodyClass, desktopHeaderClass, settingsSelectClass, pageTitleClass, desktopPageClass, backLinkClass } from "../components/mp/classTokens";
 import { StreamingCredits } from "./StreamingPartySetup";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppearanceChoice, PerformanceChoice } from "../components/ThemeControl";
+import { LocalProfilePhoto } from "../components/mp/LocalProfilePhoto";
 import { DEFAULT_BROWSER, listBrowserAvailability,
   readBrowserPreferences, saveBrowserPreferences, type BrowserAvailability,
   type BrowserPreferences } from "../backend/browserPreferences";
@@ -364,13 +365,13 @@ export function SettingsView({ snapshot, onBack, onSnapshot, showPhone }: Settin
 
   return (
     <div
-      className="relative w-full min-h-screen flex flex-col"
+      className={desktopPageClass}
       data-testid="settings"
     >
-      <div className="fixed inset-0 pointer-events-none">
+      <div className={decorativeBackdropClass}>
         <SilkBackground variant="calm" />
       </div>
-      <header className="relative z-10 flex items-center justify-between px-12 pt-8">
+      <header className={desktopHeaderClass}>
         <button
           type="button"
           onClick={onBack}
@@ -384,7 +385,7 @@ export function SettingsView({ snapshot, onBack, onSnapshot, showPhone }: Settin
 
       <main className="relative z-10 max-w-[1300px] w-full mx-auto mt-6 pb-20 flex-1 settings-layout">
         <nav aria-label="Settings sections" className="settings-nav">
-          <h1 className="font-serif-display mp-text-fg text-4xl tracking-[-0.02em]">Settings</h1>
+          <h1 className={pageTitleClass}>Settings</h1>
           <div className="mt-8 rounded-2xl border mp-border-rule mp-bg-wash p-2.5">
             <ul className="space-y-1">
             {SECTIONS.map((item) => (
@@ -433,6 +434,9 @@ export function SettingsView({ snapshot, onBack, onSnapshot, showPhone }: Settin
               </Row>
               <Row label="Performance" hint="Changes decorative effects and optional call readings, not movie quality">
                 <PerformanceChoice />
+              </Row>
+              <Row label="Profile photo" hint="Only on this device. Never shared with a partner.">
+                <LocalProfilePhoto name={backendDisplayName} />
               </Row>
               <Row
                 label="Display name"
@@ -581,7 +585,7 @@ export function SettingsView({ snapshot, onBack, onSnapshot, showPhone }: Settin
               >
                 <select
                   aria-label="Camera device"
-                  className="mp-bg-wash border mp-border-rule rounded-lg px-2 py-1 text-sm mp-text-fg"
+                  className={settingsSelectClass}
                   value={devicePreferences.cameraId ?? ""}
                   onChange={(event) => {
                     chooseDevice("camera", event.target.value);
@@ -601,7 +605,7 @@ export function SettingsView({ snapshot, onBack, onSnapshot, showPhone }: Settin
               >
                 <select
                   aria-label="Microphone device"
-                  className="mp-bg-wash border mp-border-rule rounded-lg px-2 py-1 text-sm mp-text-fg"
+                  className={settingsSelectClass}
                   value={devicePreferences.microphoneId ?? ""}
                   onChange={(event) => {
                     chooseDevice("microphone", event.target.value);
@@ -681,12 +685,12 @@ export function SettingsView({ snapshot, onBack, onSnapshot, showPhone }: Settin
 
           {section === "providers" && (
             <section aria-label="Connected Services" data-testid="settings-providers" className="space-y-4">
-              <p className="mp-text-secondary text-sm">No accounts are linked. Sign in or out on each service. Browser pairing does not link a subscription.</p>
+              <p className={secondaryBodyClass}>No accounts are linked. Sign in or out on each service. Browser pairing does not link a subscription.</p>
               {!capabilities.length && <p role="status">Service availability not confirmed.</p>}
               {capabilities.map(({ id, displayName, playbackMethod }) => (
                 <article key={id} className="settings-provider-card rounded-xl border mp-border-rule mp-bg-wash" data-testid={'provider-card-' + id}>
                   <h3 className="text-base mp-text-fg">{displayName}</h3>
-                  <p className="mp-text-secondary text-sm">
+                  <p className={secondaryBodyClass}>
                     {playbackMethod === "YOUTUBE_EMBED"
                       ? "Public in-app player · no account; live verification pending."
                       : "External browser only · service manages access; no playback sync."}

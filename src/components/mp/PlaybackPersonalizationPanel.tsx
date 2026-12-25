@@ -1,3 +1,4 @@
+import { compactHelpClass, panelDividerClass, secondaryFieldLabelClass, compactDisabledButtonClass, compactToolButtonClass } from "./classTokens";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { startPanelPoll } from "../../playback/panelPoll";
 
@@ -197,7 +198,7 @@ export function PlaybackPersonalizationPanel() {
         <h3 id="quality-heading" className="text-sm mp-text-fg">
           Local media quality
         </h3>
-        <p className="mt-1 text-xs mp-text-muted">
+        <p className={compactHelpClass}>
           Original quality plays the file exactly as it is. Adaptive only drops a step while
           measurements show a sustained shortfall, and never above the source.
         </p>
@@ -222,7 +223,7 @@ export function PlaybackPersonalizationPanel() {
                 ? "Adaptive quality has measured evidence inside its budget"
                 : "Needs a measurement inside the budget and real playback samples"
             }
-            className="rounded-lg border mp-border-border px-3 py-1.5 text-xs mp-text-fg disabled:opacity-40"
+            className={compactToolButtonClass}
             data-testid="quality-adaptive"
           >
             Adaptive{adaptiveOpen ? "" : " (off until measured)"}
@@ -281,11 +282,11 @@ export function PlaybackPersonalizationPanel() {
         ) : null}
       </section>
 
-      <section aria-labelledby="subtitles-heading" className="border-t mp-border-rule pt-4">
+      <section aria-labelledby="subtitles-heading" className={panelDividerClass}>
         <h3 id="subtitles-heading" className="text-sm mp-text-fg">
           Subtitle presentation
         </h3>
-        <p className="mt-1 text-xs mp-text-muted">
+        <p className={compactHelpClass}>
           Applies to the native player. Authored ASS subtitles keep their own colour, outline and
           weight; plain subtitles take the full style.
         </p>
@@ -298,7 +299,7 @@ export function PlaybackPersonalizationPanel() {
           </p>
         ) : null}
         <div className="mt-3 space-y-3">
-          <label className="block text-xs mp-text-secondary">
+          <label className={secondaryFieldLabelClass}>
             Size {style.fontScale.toFixed(2)}×
             <input
               type="range"
@@ -313,7 +314,7 @@ export function PlaybackPersonalizationPanel() {
               data-testid="subtitle-scale"
             />
           </label>
-          <label className="block text-xs mp-text-secondary">
+          <label className={secondaryFieldLabelClass}>
             Distance from top {Math.round(style.positionPercent)}%
             <input
               type="range"
@@ -328,7 +329,7 @@ export function PlaybackPersonalizationPanel() {
               data-testid="subtitle-position"
             />
           </label>
-          <label className="block text-xs mp-text-secondary">
+          <label className={secondaryFieldLabelClass}>
             Backing box {Math.round(style.backgroundOpacity * 100)}%
             <input
               type="range"
@@ -359,11 +360,11 @@ export function PlaybackPersonalizationPanel() {
         </div>
       </section>
 
-      <section aria-labelledby="pip-heading" className="border-t mp-border-rule pt-4">
+      <section aria-labelledby="pip-heading" className={panelDividerClass}>
         <h3 id="pip-heading" className="text-sm mp-text-fg">
           Picture-in-picture
         </h3>
-        <p className="mt-1 text-xs mp-text-muted">
+        <p className={compactHelpClass}>
           On Mac, this floats the movie only. Your call and privacy controls stay
           in the main window. Close the floating window to return to the room.
           For YouTube, use Movie Party fullscreen instead.
@@ -373,18 +374,18 @@ export function PlaybackPersonalizationPanel() {
           onClick={() => void togglePip()}
           disabled={busy}
           aria-pressed={snapshot?.pip.active ?? false}
-          className="mt-3 rounded-lg border mp-border-border px-3 py-1.5 text-xs mp-text-fg disabled:opacity-50"
+          className={compactDisabledButtonClass}
           data-testid="pip-toggle"
         >
           {snapshot?.pip.active ? "Leave picture-in-picture" : "Enter picture-in-picture"}
         </button>
       </section>
 
-      <section aria-labelledby="sharing-heading" className="border-t mp-border-rule pt-4">
+      <section aria-labelledby="sharing-heading" className={panelDividerClass}>
         <h3 id="sharing-heading" className="text-sm mp-text-fg">
           Share a local film
         </h3>
-        <p className="mt-1 text-xs mp-text-muted">
+        <p className={compactHelpClass}>
           Only a file on this computer that is not protected can be shared, and only while you keep
           it on. Stopping is immediate.
         </p>
@@ -416,7 +417,7 @@ export function PlaybackPersonalizationPanel() {
               type="button"
               onClick={() => void share()}
               disabled={busy || !snapshot?.source || snapshot.source.providerBacked}
-              className="rounded-lg border mp-border-border px-3 py-1.5 text-xs mp-text-fg disabled:opacity-40"
+              className={compactToolButtonClass}
               data-testid="sharing-start"
             >
               Share this film with the room
@@ -425,11 +426,11 @@ export function PlaybackPersonalizationPanel() {
         )}
       </section>
 
-      <section aria-labelledby="measurement-heading" className="border-t mp-border-rule pt-4">
+      <section aria-labelledby="measurement-heading" className={panelDividerClass}>
         <h3 id="measurement-heading" className="text-sm mp-text-fg">
           Measurement
         </h3>
-        <p className="mt-1 text-xs mp-text-muted">
+        <p className={compactHelpClass}>
           A mode is only enabled by default once measured evidence fits its budget. Encode and
           stream cost need a real player and encoder, so those modes stay opt-in.
         </p>
@@ -437,7 +438,7 @@ export function PlaybackPersonalizationPanel() {
           type="button"
           onClick={() => void measure()}
           disabled={busy}
-          className="mt-3 rounded-lg border mp-border-border px-3 py-1.5 text-xs mp-text-fg disabled:opacity-50"
+          className={compactDisabledButtonClass}
           data-testid="run-measurement"
         >
           Run measurement

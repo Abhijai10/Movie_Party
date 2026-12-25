@@ -1,4 +1,4 @@
-import { sectionEyebrowClass } from "./classTokens";
+import { smallSuccessIconClass, lightQrCaptionClass, invitePillClass, inviteQrBoxClass, sectionEyebrowClass } from "./classTokens";
 import { useEffect, useState } from "react";
 import { Check, Copy, QrCode, X } from "lucide-react";
 import { inviteQrSvg } from "../../backend/appRuntime";
@@ -121,11 +121,11 @@ export function InviteCard({
           <div className="qi-invite__qr">
             <div className="qi-invite__qr-panel" data-testid="invite-qr">
               {qr == null ? (
-                <div className="w-40 h-40 flex items-center justify-center">
+                <div className={inviteQrBoxClass}>
                   {isFullLink ? (
                     <span className="text-xs text-black/50">Rendering…</span>
                   ) : (
-                    <span className="text-xs text-black/60 text-center px-4">
+                    <span className={lightQrCaptionClass}>
                       QR needs the full invite link
                     </span>
                   )}
@@ -203,11 +203,11 @@ export function InviteCard({
           <button
             type="button"
             onClick={() => void copy("code")}
-            className="flex items-center gap-2 px-4 py-2 rounded-full mp-bg-wash hover:mp-bg-hover border mp-border-rule transition text-xs tracking-widest uppercase mp-text-fg"
+            className={invitePillClass}
             data-testid="invite-copy-btn"
           >
             {done ? (
-              <Check className="w-3.5 h-3.5 mp-text-success" />
+              <Check className={smallSuccessIconClass} />
             ) : (
               <Copy className="w-3.5 h-3.5" />
             )}
@@ -218,11 +218,11 @@ export function InviteCard({
         <div className="mt-3 flex flex-col items-center gap-2.5">
           <div className="rounded-xl bg-white p-3" data-testid="invite-qr">
             {qr == null ? (
-              <div className="w-40 h-40 flex items-center justify-center">
+              <div className={inviteQrBoxClass}>
                 {isFullLink ? (
                   <span className="text-xs text-black/50">Rendering…</span>
                 ) : (
-                  <span className="text-xs text-black/60 text-center px-4">
+                  <span className={lightQrCaptionClass}>
                     QR needs the full invite link
                   </span>
                 )}
@@ -246,11 +246,11 @@ export function InviteCard({
             <button
               type="button"
               onClick={() => void copy("link")}
-              className="flex items-center gap-2 px-4 py-2 rounded-full mp-bg-wash hover:mp-bg-hover border mp-border-rule transition text-xs tracking-widest uppercase mp-text-fg"
+              className={invitePillClass}
               data-testid="invite-copy-link-btn"
             >
               {copied === "link" ? (
-                <Check className="w-3.5 h-3.5 mp-text-success" />
+                <Check className={smallSuccessIconClass} />
               ) : (
                 <Copy className="w-3.5 h-3.5" />
               )}

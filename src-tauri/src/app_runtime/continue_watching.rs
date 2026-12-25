@@ -77,6 +77,30 @@ impl NativeWatchObservation {
     }
 }
 
+/// A small crash-recovery checkpoint for the last proven committed native
+/// frame. It is never a pending seek, guessed clock, or restored command.
+pub(super) struct NativeWatchCheckpoint {
+    source: String,
+    session_id: String,
+    position_ms: u64,
+    updated_at_ms: i64,
+    at: Instant,
+}
+
+pub(super) enum WatchCheckpointWrite {
+    Save {
+        source: String,
+        db: Arc<MoviePartyDb>,
+        candidate: ContinueCandidate,
+    },
+    Completed {
+        source: String,
+        db: Arc<MoviePartyDb>,
+        id: String,
+        updated_at_ms: i64,
+    },
+}
+
 /// Reduce the exact observed state of an interrupted party to the record we keep.
 fn interrupted_candidate(
     state: &AppRuntimeState,
@@ -421,6 +445,96 @@ impl AppRuntime {
             position_ms: actual.position_ms,
             duration_ms,
         });
+    }
+
+    pub(super) fn watch_checkpoint(
+        &self,
+        s: &mut AppRuntimeState,
+        ended: bool,
+    ) -> Option<WatchCheckpointWrite> {
+        let source = Self::ballot_source(s)?;
+        if ended {
+            let previous = s
+                .native_watch_checkpoint
+                .take()
+                .filter(|p| p.source == source)?;
+            return Some(WatchCheckpointWrite::Completed {
+                source,
+                db: s.db.clone()?,
+                id: previous.session_id,
+                updated_at_ms: previous.updated_at_ms,
+            });
+        }
+        let observed = s
+            .native_watch_observation
+            .as_ref()
+            .filter(|o| o.matches(s))?;
+        if !matches!(s.room_state, RoomState::Playing | RoomState::Paused)
+            || s.pending_operation_id.is_some()
+            || s.shutting_down
+        {
+            return None;
+        }
+        let now = Instant::now();
+        if s.native_watch_checkpoint.as_ref().is_some_and(|p| {
+            p.source == source
+                && (p.position_ms == observed.position_ms
+                    || now.saturating_duration_since(p.at) < Duration::from_secs(5))
+        }) {
+            return None;
+        }
+        let (db, candidate) = self.interrupted_session_record(s)?;
+        s.native_watch_checkpoint = Some(NativeWatchCheckpoint {
+            source: source.clone(),
+            session_id: candidate.session_id.clone(),
+            position_ms: observed.position_ms,
+            updated_at_ms: candidate.updated_at_ms,
+            at: now,
+        });
+        Some(WatchCheckpointWrite::Save {
+            source,
+            db,
+            candidate,
+        })
+    }
+
+    pub(super) fn persist_watch_checkpoint(
+        &self,
+        generation: u64,
+        player: &Arc<Mutex<dyn LocalPlayer + Send + Sync>>,
+        write: WatchCheckpointWrite,
+    ) {
+        // Serialize only the short local durable write with room retirement;
+        // do not hold the global state/player lock during SQLite I/O.
+        let _events = self.inner.room_event_guard();
+        let source = match &write {
+            WatchCheckpointWrite::Save { source, .. }
+            | WatchCheckpointWrite::Completed { source, .. } => source,
+        };
+        {
+            let s = self.lock();
+            if s.session_generation != generation
+                || Self::ballot_source(&s).as_deref() != Some(source.as_str())
+                || !s.player.as_ref().is_some_and(|p| Arc::ptr_eq(p, player))
+            {
+                return;
+            }
+        }
+        match write {
+            WatchCheckpointWrite::Save { db, candidate, .. } => {
+                if db.upsert_continue_watching(&candidate).is_ok() {
+                    let _ = db.prune_continue_watching(MAX_RECORDED_SESSIONS);
+                }
+            }
+            WatchCheckpointWrite::Completed {
+                db,
+                id,
+                updated_at_ms,
+                ..
+            } => {
+                let _ = db.delete_continue_watching_checkpoint(&id, updated_at_ms);
+            }
+        }
     }
 
     /// Record the room being torn down, if a movie was actually underway.

@@ -111,7 +111,7 @@ impl AppRuntime {
                 match tokio::time::timeout(HEARTBEAT_INTERVAL, heartbeat_client.heartbeat_status())
                     .await
                 {
-                    Ok(Ok((_, policy))) => {
+                    Ok(Ok((_, policy, readiness_round))) => {
                         failures = 0;
                         let next = {
                             let mut state = runtime.lock();
@@ -120,6 +120,9 @@ impl AppRuntime {
                             }
                             // This existing authenticated heartbeat is the
                             // policy projection; no extra request or grant.
+                            let mut changed = readiness_round.as_ref().is_some_and(|round| {
+                                Self::observe_readiness_round(&mut state, round)
+                            });
                             if policy.is_some_and(|stamp| {
                                 state
                                     .guest_shared_control_stamp
@@ -127,10 +130,9 @@ impl AppRuntime {
                             }) {
                                 state.guest_shared_control_stamp = policy;
                                 state.shared_controls = policy.is_some_and(|stamp| stamp & 1 == 1);
-                                Some(snapshot_from_state(&state))
-                            } else {
-                                None
+                                changed = true;
                             }
+                            changed.then(|| snapshot_from_state(&state))
                         };
                         if let Some(snapshot) = next {
                             runtime.inner.emit(snapshot);
@@ -220,6 +222,12 @@ impl AppRuntime {
         let _events = self.inner.room_event_guard();
         if !owner.owns(&self.lock()) {
             return;
+        }
+        // Old accepted callbacks, clock samples and queued commands cannot
+        // outlive their transport even while the same invite is reconnecting.
+        {
+            let mut s = self.lock();
+            Self::retire_guest_connection(&mut s);
         }
         let _ = Self::apply_disconnect(&self.inner);
         self.spawn_reconnect_worker();

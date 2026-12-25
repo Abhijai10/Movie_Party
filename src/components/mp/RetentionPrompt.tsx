@@ -1,4 +1,4 @@
-import { sectionEyebrowClass } from "./classTokens";
+import { insetPanelTitleClass, sectionEyebrowClass } from "./classTokens";
 import { useRef, useState } from "react";
 import { FolderOpen, Trash2 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
@@ -84,7 +84,7 @@ export function RetentionPrompt({
         <span className={sectionEyebrowClass}>
           Movie Party · after the party
         </span>
-        <h2 className="mt-3 font-serif-display text-2xl mp-text-fg">
+        <h2 className={insetPanelTitleClass}>
           Keep <span className="italic">{filename}</span> on this device?
         </h2>
         <p className="mt-2 text-sm mp-text-secondary leading-relaxed">

@@ -4417,6 +4417,7 @@ input[type="range"].mp-range::-webkit-slider-thumb {
   color: var(--mp-text-2);
   border-color: var(--mp-border-quiet);
 }
+.settings-name-save:focus-within { outline: 2px solid var(--mp-focus); }
 .settings-name-save:disabled {
   opacity: 0.4;
   cursor: default;

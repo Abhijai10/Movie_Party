@@ -1,3 +1,4 @@
+import { partnerActionClass } from "../components/mp/classTokens";
 import { ArrowLeft, ExternalLink, RefreshCw, UsersRound } from "lucide-react";
 import { CinemaButton } from "../components/mp/CinemaButton";
 import { SilkBackground } from "../components/mp/SilkBackground";
@@ -60,7 +61,7 @@ export function PartnerConnectView({
             <button
               type="button"
               onClick={onOpenHelp}
-              className="inline-flex h-12 items-center gap-2 px-4 text-sm tracking-wide mp-text-secondary transition hover:mp-text-fg"
+              className={partnerActionClass}
             >
               <ExternalLink className="h-4 w-4" />
               Setup help
@@ -68,7 +69,7 @@ export function PartnerConnectView({
             <button
               type="button"
               onClick={onCancel}
-              className="inline-flex h-12 items-center gap-2 px-4 text-sm tracking-wide mp-text-secondary transition hover:mp-text-fg"
+              className={partnerActionClass}
               data-testid="partner-connect-cancel-btn"
             >
               Cancel and go home

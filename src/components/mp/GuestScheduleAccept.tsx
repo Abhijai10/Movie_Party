@@ -1,3 +1,4 @@
+import { errorNoteGap2Class } from "./classTokens";
 import { useState } from "react";
 import { Check, X } from "lucide-react";
 import { guestAcceptSchedule, type AppSnapshot } from "../../backend/appRuntime";
@@ -119,7 +120,7 @@ export function GuestScheduleAccept({
             recorded, instead of dismissing and losing the choice. */}
         {error ? (
           <p
-            className="mt-2 text-xs mp-text-danger"
+            className={errorNoteGap2Class}
             role="status"
             data-testid="guest-schedule-error"
           >

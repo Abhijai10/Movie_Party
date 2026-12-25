@@ -105,6 +105,11 @@ async fn replacement_create_and_join_retire_adapter_call_and_previous_room_event
     };
     // Same invitation is a fresh authenticated connection, not the previous
     // generation. Old closure must not shut down this new seat.
+    assert!(
+        guest.join_party(code.clone()).await.is_err(),
+        "same-room rejoin also requires explicit leave"
+    );
+    guest.leave_party();
     guest.join_party(code).await.unwrap();
     assert_ne!(guest.snapshot().session_generation, old_gen);
     SelfCheck::deliver(&guest, &envelope, event, &old);
@@ -140,6 +145,11 @@ async fn replacement_create_and_join_retire_adapter_call_and_previous_room_event
         .room
         .invite_code
         .unwrap();
+    assert!(
+        host.join_party(invite.clone()).await.is_err(),
+        "new invitation cannot implicitly end a host room"
+    );
+    host.leave_party();
     let joined = host.join_party(invite).await.unwrap();
     assert_eq!(joined.room.role, "GUEST");
     let state = host.lock();

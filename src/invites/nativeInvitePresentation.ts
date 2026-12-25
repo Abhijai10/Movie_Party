@@ -1,7 +1,7 @@
 import { friendErrorCopy } from "../backend/appRuntime";
 import { classifyInviteLink, routeInviteTarget } from "./linkRouting";
 
-export type LiveInviteRoom = { id: string; generation: number; isHost: boolean };
+export type LiveInviteRoom = { id: string; generation: number; isHost: boolean; reconnecting?: boolean };
 
 export function pendingInviteNotice(hasQueued: boolean, firstRunDone: boolean, tailscaleReady: boolean) {
   if (!hasQueued) return null;
@@ -22,7 +22,7 @@ export function describeNativeInvite(
   if (route.error) {
     return { title: "Invitation unavailable", description: route.error, openLabel: null, route };
   }
-  if (preview && preview.roomCode === liveRoom?.id) {
+  if (preview && preview.roomCode === liveRoom?.id && (liveRoom.isHost || !liveRoom.reconnecting)) {
     return { title: "You’re already in this party", description: "This link is for the party you already have open.", openLabel: null, route };
   }
   if (preview && localDeviceId && preview.hostDeviceId === localDeviceId) {

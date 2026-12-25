@@ -1,3 +1,5 @@
+import { participantStatusClass } from "./classTokens";
+import { localPhotoImage, storedPhoto } from "./LocalProfilePhoto";
 import { Check, Crown, Loader2, ShieldCheck, WifiOff } from "lucide-react";
 import { useState } from "react";
 import type { ParticipantSnapshot } from "../../backend/appRuntime";
@@ -147,6 +149,7 @@ export function ParticipantRoster({
   testId,
 }: ParticipantRosterProps) {
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
+  const [photo] = useState(storedPhoto);
   const rows = rosterRows(participants, buffering, sharedControls, bufferingIds);
 
   return (
@@ -183,7 +186,7 @@ export function ParticipantRoster({
                       : "0 10px 40px -10px rgba(107,70,193,0.6)",
                 }}
               >
-                {initialsOf(row.name)}
+                {you && photo ? localPhotoImage(photo) : initialsOf(row.name)}
                 <span
                   className="absolute -bottom-1 -right-1 flex h-4 w-4 items-center justify-center rounded-full border-2 mp-border-canvas"
                   style={{
@@ -230,7 +233,7 @@ export function ParticipantRoster({
             data-device-id={row.id}
           >
             <div className="relative flex h-11 w-11 shrink-0 items-center justify-center rounded-full mp-bg-accent-wash font-serif-display text-base mp-text-fg">
-              {initialsOf(row.name)}
+              {you && photo ? localPhotoImage(photo) : initialsOf(row.name)}
               <span className="absolute -right-0.5 -bottom-0.5">
                 <StateDot tone={row.tone} />
               </span>
@@ -262,7 +265,7 @@ export function ParticipantRoster({
                 }`}
                 data-testid={`roster-state-${row.id}`}
               >
-                <span className="participant-status-unit inline-flex items-center gap-1">
+                <span className={participantStatusClass}>
                 {row.tone === "offline" ? (
                   <WifiOff className="h-3 w-3" strokeWidth={1.8} aria-hidden="true" />
                 ) : (
@@ -273,7 +276,7 @@ export function ParticipantRoster({
                 {row.canControl ? (
                   <>
                     <span className="mx-1 mp-text-muted">·</span>
-                    <span className="participant-status-unit inline-flex items-center gap-1">
+                    <span className={participantStatusClass}>
                     <ShieldCheck
                       className="h-3 w-3 mp-text-muted"
                       strokeWidth={1.8}

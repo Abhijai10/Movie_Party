@@ -1,4 +1,4 @@
-import { sectionEyebrowClass, backLinkClass } from "../components/mp/classTokens";
+import { wideEyebrowClass, statusEyebrowClass, sectionEyebrowClass, backLinkClass } from "../components/mp/classTokens";
 import { DirectVideoLink } from "../components/mp/DirectVideoLink";
 import { idleRoomCall, type RoomCall } from "../call/useRoomCall";
 import { YoutubeSlot, YoutubePanel } from "../youtube/YoutubePanel";
@@ -192,7 +192,7 @@ export function LobbyView({
           transition={{ duration: 0.7 }}
           className="lobby-feature flex min-w-0 flex-col"
         >
-          <span className="text-[11px] tracking-[0.32em] uppercase mp-text-muted">
+          <span className={wideEyebrowClass}>
             Tonight's feature
           </span>
           <h1 className="font-serif-display mp-text-fg text-[44px] xl:text-[56px] leading-[0.98] tracking-tight mt-4 max-w-3xl break-words">
@@ -333,7 +333,7 @@ export function LobbyView({
 
           {isHost && !manual ? (
             <div className="flex items-center justify-between rounded-2xl p-4 mp-bg-wash border mp-border-rule">
-              <span className="text-[11px] tracking-[0.22em] uppercase mp-text-secondary">
+              <span className={statusEyebrowClass}>
                 Controls
               </span>
               <div className="flex items-center gap-2">

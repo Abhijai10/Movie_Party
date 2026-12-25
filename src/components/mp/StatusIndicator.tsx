@@ -1,3 +1,4 @@
+import { statusEyebrowClass } from "./classTokens";
 type StatusIndicatorProps = {
   state?: "ready" | "waiting" | "live" | "sync" | "idle";
   label?: string;
@@ -32,7 +33,7 @@ export function StatusIndicator({
         aria-hidden="true"
       />
       {showLabel ? (
-        <span className="text-[11px] tracking-[0.22em] uppercase mp-text-secondary">
+        <span className={statusEyebrowClass}>
           {label ?? cfg.label}
         </span>
       ) : (

@@ -38,6 +38,7 @@ pub struct ScheduledPlayback {
 #[derive(Clone, Debug)]
 pub struct LocalSyncCoordinator {
     pub provider_context: Option<crate::providers::selection::SelectionContext>,
+    pub readiness_round: crate::network::quic::ReadinessRound,
     pub room_state: RoomState,
     pub host_position_ms: u64,
     pub guest_position_ms: u64,
@@ -72,6 +73,7 @@ impl LocalSyncCoordinator {
     pub fn new() -> Self {
         Self {
             provider_context: None,
+            readiness_round: Default::default(),
             room_state: RoomState::Lobby,
             host_position_ms: 0,
             guest_position_ms: 0,
@@ -199,11 +201,23 @@ impl LocalSyncCoordinator {
     /// not-yet-fired countdown (pending_scheduled) is dropped so nothing
     /// starts playback after the users left Ready Check.
     pub fn retract_readiness(&mut self) {
+        self.retract_readiness_for(None);
+    }
+
+    pub fn retract_readiness_for(&mut self, source: Option<String>) {
+        self.readiness_round.number = self.readiness_round.number.saturating_add(1);
+        self.readiness_round.source = source;
         self.host_ready = ParticipantReadiness::not_ready("back-to-lobby");
         self.guest_ready = ParticipantReadiness::not_ready("back-to-lobby");
         self.pending_scheduled = None;
         self.paused_by_strict_sync = false;
-        self.fire_coordinator_cb(RoomState::Lobby);
+        // A real retreat needs a newer authority even if the group never left
+        // Lobby (e.g. simultaneous preflight). Ordinary Lobby has no new round.
+        self.room_state = RoomState::Lobby;
+        self.coordinator_event_seq = self.coordinator_event_seq.wrapping_add(1);
+        if let Some(broadcast_fn) = self.coordinator_broadcast_fn {
+            broadcast_fn(self, &self.coordinator_local_id, &self.coordinator_tx);
+        }
     }
 
     pub fn all_ready(&self, minimum_buffer_ms: u64) -> bool {

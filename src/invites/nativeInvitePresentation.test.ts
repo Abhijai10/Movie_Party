@@ -38,6 +38,15 @@ describe("M31A visible native invitation outcomes", () => {
     expect(markup("MOVIEPARTY://FRIEND/")).toContain("is incomplete");
   });
 
+  it("requires explicit review while watching; a disconnected guest may review its host's new endpoint", () => {
+    const watching={id:"previous",generation:2,isHost:false};
+    expect(describeNativeInvite(room(),watching,undefined,NOW).openLabel).toBe("Leave and review");
+    const same={id:ROOM_CODE,generation:2,isHost:false};
+    expect(describeNativeInvite(room(),same,undefined,NOW).openLabel).toBeNull();
+    expect(describeNativeInvite(room(),{...same,reconnecting:true},undefined,NOW).openLabel).toBe("Leave and review");
+    expect(describeNativeInvite(room(),{...same,isHost:true,reconnecting:true},undefined,NOW).openLabel).toBeNull();
+  });
+
   it("does not promise acceptance while waiting for Tailscale or first-run setup", () => {
     expect(pendingInviteNotice(true, false, false)).toContain("Connect Tailscale");
     expect(pendingInviteNotice(true, false, true)).toContain("Finish setup");

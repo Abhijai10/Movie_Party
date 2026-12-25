@@ -1,3 +1,4 @@
+import { wideEyebrowClass, fieldIntroClass } from "../components/mp/classTokens";
 import { useEffect, useState } from "react";
 import { m } from "framer-motion";
 import { Check, CircleDashed, X } from "lucide-react";
@@ -79,7 +80,7 @@ export function FirstRunView({ onContinue, inviteNotice }: FirstRunViewProps) {
           transition={{ duration: 0.7, ease: [0.22, 1, 0.36, 1] }}
           className="first-run-main"
         >
-          <span className="text-[11px] tracking-[0.32em] uppercase mp-text-muted">
+          <span className={wideEyebrowClass}>
             Welcome to Movie Party
           </span>
           <h1 className="font-serif-display mp-text-fg text-[52px] leading-[0.98] tracking-[-0.02em] mt-4">
@@ -89,7 +90,7 @@ export function FirstRunView({ onContinue, inviteNotice }: FirstRunViewProps) {
           </h1>
 
           <div className="mt-12">
-            <h2 className="text-[11px] tracking-[0.28em] uppercase mp-text-muted mb-4">
+            <h2 className={fieldIntroClass}>
               Setup
             </h2>
             {checks === null ? (

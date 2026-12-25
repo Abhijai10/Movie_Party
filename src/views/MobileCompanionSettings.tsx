@@ -171,7 +171,7 @@ export function MobileCompanionSettings() {
         )}
       </div>
 
-      {status.enabled && !canAddDevice(status) && (
+      {status.url && !canAddDevice(status) && (
         <p className="mobile-remote__note">
           {status.maxDevices} phones already have access. Remove one before pairing another.
         </p>

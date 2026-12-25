@@ -1,4 +1,4 @@
-import { sectionEyebrowClass } from "../components/mp/classTokens";
+import { providerStackClass, sectionEyebrowClass } from "../components/mp/classTokens";
 import { useState } from "react";
 import {
   openOfficialProviderSite,
@@ -37,7 +37,7 @@ export function ProviderRoomStatus({
       .finally(() => { setBusy(false); });
   };
   return (
-    <section aria-label="Provider content loading" className="space-y-3 text-sm mp-text-fg">
+    <section aria-label="Provider content loading" className={providerStackClass}>
       <p className={sectionEyebrowClass}>
         Provider content loading
       </p>

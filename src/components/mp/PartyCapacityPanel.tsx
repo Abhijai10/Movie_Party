@@ -1,3 +1,4 @@
+import { errorNoteGap2Class, smallNoteGap3Class } from "./classTokens";
 import { Gauge, Loader2 } from "lucide-react";
 import { useState, type SyntheticEvent } from "react";
 import type { PartyCapacity } from "../../backend/appRuntime";
@@ -119,7 +120,7 @@ export function PartyCapacityPanel({
         ) : null}
       </div>
 
-      <p className="mt-3 text-xs leading-relaxed mp-text-secondary" data-testid="capacity-source">
+      <p className={smallNoteGap3Class} data-testid="capacity-source">
         {provenanceLine(capacity)}
       </p>
       <p className="mt-1 text-[11px] leading-relaxed mp-text-muted" data-testid="capacity-limiting">
@@ -183,7 +184,7 @@ export function PartyCapacityPanel({
         <p
           role="alert"
           id={`${testId}-error`}
-          className="mt-2 text-xs mp-text-danger"
+          className={errorNoteGap2Class}
           data-testid="capacity-error"
         >
           {localError ?? error}

@@ -1,3 +1,4 @@
+import { decorationLayerClass } from "./classTokens";
 import { m } from "framer-motion";
 
 export function MovieReelHero() {
@@ -7,7 +8,7 @@ export function MovieReelHero() {
       data-testid="movie-reel-hero"
     >
       <div
-        className="absolute inset-0 pointer-events-none"
+        className={decorationLayerClass}
         style={{
           background:
             "radial-gradient(circle at 60% 45%, rgba(159,122,234,0.35) 0%, transparent 55%), radial-gradient(circle at 30% 70%, rgba(107,70,193,0.28) 0%, transparent 60%)",
@@ -53,7 +54,7 @@ export function MovieReelHero() {
       </m.div>
 
       <div
-        className="absolute inset-0 pointer-events-none"
+        className={decorationLayerClass}
         style={{
           background:
             "linear-gradient(135deg, rgba(255,255,255,0.06) 0%, transparent 40%, transparent 60%, rgba(255,255,255,0.02) 100%)",

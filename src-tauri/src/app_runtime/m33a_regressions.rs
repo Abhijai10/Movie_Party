@@ -382,7 +382,20 @@ async fn m36b_real_worker_caps_unavailable_host_and_resumes_on_new_connection() 
     );
     old.wait_idle().await;
     let (new, _) = connect().await.unwrap();
-    guest.inject_client_for_test(new);
+    guest.inject_client_for_test(new.clone());
+    let owner = guest.player_handle_for_test().unwrap();
+    // A new authenticated socket alone cannot acquire the old range source.
+    // The existing worker stops at four attempts until exact manifest recovery.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(guest.lock().media_chunk_fetch_attempts, 4);
+    assert!(guest.lock().guest_range_transport.is_none());
+    guest.reconcile_guest_canonical_media().await.unwrap();
+    assert_eq!(guest.player_handle_for_test(), Some(owner));
+    assert!(guest
+        .lock()
+        .guest_range_transport
+        .as_ref()
+        .is_some_and(|bound| bound.is_same_connection(&new)));
     let reply = tokio::time::timeout(Duration::from_secs(10), ask())
         .await
         .unwrap();
@@ -398,6 +411,60 @@ async fn m36b_real_worker_caps_unavailable_host_and_resumes_on_new_connection() 
         m.media_id
     );
     let _ = first.await;
+    guest.leave_party();
+    host.leave_party();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m41c_same_id_manifest_conflict_cannot_bind_new_transport() {
+    let _network = super::tests::loopback_env_lock().lock().await;
+    let _loopback = Loopback::start();
+    let dir = Scratch::new();
+    let path = dir.file("same-id-fixture.mp4", 73, 3);
+    let host = runtime(&dir.0, "conflict-host");
+    let guest = runtime(&dir.0, "conflict-guest");
+    let invited = host
+        .create_local_party(Some(path.to_string_lossy().into_owned()), false)
+        .await
+        .unwrap();
+    let invite = room::parse_invite(invited.room.invite_code.as_ref().unwrap()).unwrap();
+    guest
+        .join_party(invited.room.invite_code.unwrap())
+        .await
+        .unwrap();
+    wait_for(|| guest.lock().range_server_handle.is_some()).await;
+    let original = guest.lock().media.clone().unwrap();
+    let owner = guest.player_handle_for_test().unwrap();
+    let old_cache = guest.lock().guest_cache.clone().unwrap();
+    let (new, _) = QuicClient::connect(
+        room::invite_socket_addr(&invite).unwrap(),
+        invite.server_certificate_fingerprint.clone(),
+        room::invite_to_credentials(&invite),
+        guest.inner.identity(),
+        "Fixture participant".into(),
+    )
+    .await
+    .unwrap();
+    guest.inject_client_for_test(new.clone());
+    let mut fetched = new.fetch_local_media_manifest().await.unwrap();
+    assert_eq!(original, fetched);
+    // Adversarial typed response at the production canonical reconciliation
+    // boundary: exact media ID, contradictory payload hash.
+    fetched.full_hash = "0".repeat(64);
+    assert_ne!(original, fetched);
+    let claim = GuestMediaClaim::begin(&mut guest.lock(), true);
+    let err = guest
+        .finish_canonical_reconciliation(claim, Ok(fetched), 0, false, 0)
+        .await
+        .unwrap_err();
+    assert!(err.contains("same media ID returned a different canonical manifest"));
+    let state = guest.lock();
+    assert!(state.guest_range_transport.is_none());
+    assert!(state.guest_source_recovery_required && !state.local_participant.media_ready);
+    assert_eq!(state.media.as_ref(), Some(&original));
+    assert!(Arc::ptr_eq(state.guest_cache.as_ref().unwrap(), &old_cache));
+    drop(state);
+    assert_eq!(guest.player_handle_for_test(), Some(owner));
     guest.leave_party();
     host.leave_party();
 }
@@ -651,6 +718,7 @@ async fn m33a_play_waits_for_exact_rendition_proof_and_readiness_in_either_order
         let source = AppRuntime::ballot_source(&r.lock()).unwrap();
         let room_id = r.lock().credentials.as_ref().unwrap().room_id.clone();
         let scope = quic::ReadinessBallot {
+            round: None,
             revision: wire.reserve_ready_revision(),
             room: room_id,
             source,

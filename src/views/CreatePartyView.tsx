@@ -1,4 +1,4 @@
-import { sectionEyebrowClass, backLinkClass, fieldEyebrowClass } from "../components/mp/classTokens";
+import { displaySectionTitleClass, secondaryBodyClass, fieldIntroClass, sourceBodyNoteClass, sectionEyebrowClass, backLinkClass, fieldEyebrowClass } from "../components/mp/classTokens";
 import { AnimatePresence, m } from "framer-motion";
 import {
   AlertCircle,
@@ -251,7 +251,7 @@ export function CreatePartyView({
                   return <Icon className="w-4 h-4 mp-text-fg" strokeWidth={1.6} />;
                 })()}
               </span>
-              <p className="mp-text-secondary text-sm">
+              <p className={secondaryBodyClass}>
                 {sources.find((s) => s.key === selected)?.title ?? "Local movie"}
                 <span className="mp-text-muted"> — already chosen</span>
               </p>
@@ -319,7 +319,7 @@ export function CreatePartyView({
           transition={{ duration: 0.7, ease: "easeOut", delay: 0.15 }}
           className={`col-span-12 ${selected === "stream" ? "provider-create-panel" : "lg:col-span-5"} flex flex-col min-h-0`}
         >
-          <span className="text-[11px] tracking-[0.28em] uppercase mp-text-muted mb-4">
+          <span className={fieldIntroClass}>
             Selection
           </span>
 
@@ -389,7 +389,7 @@ export function CreatePartyView({
                         <Upload className="w-5 h-5 mp-text-fg" strokeWidth={1.5} />
                       </div>
                       <div className="text-center">
-                        <p className="font-serif-display text-2xl mp-text-fg">Select movie</p>
+                        <p className={displaySectionTitleClass}>Select movie</p>
                         <p className="mp-text-muted text-xs tracking-[0.2em] uppercase mt-2">
                           Click to browse · MP4 · MKV · MOV
                         </p>
@@ -497,7 +497,7 @@ export function CreatePartyView({
                     {directResumeId ? "Paste a fresh link for the same video." : "Choose a playback route."}
                     {" "}Direct links stay on this device.
                   </p>
-                  <p className="mt-2 mp-text-secondary text-sm leading-relaxed" data-testid="paste-link-route" role="status">
+                  <p className={sourceBodyNoteClass} data-testid="paste-link-route" role="status">
                     {linkChoice.hint}
                   </p>
                   {canCheckDirect(linkChoice) && !directResumeId && <details className="mt-2 create-advanced text-xs mp-text-muted">

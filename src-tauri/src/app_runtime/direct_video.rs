@@ -404,6 +404,186 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m41c_authenticated_readiness_round_rejects_old_ballots_and_pending_receipts() {
+        let f = FixtureDirectory::new();
+        let host = f.runtime("host-round");
+        let guest = f.runtime("guest-round");
+        host.set_party_uplink_bps(Some(200_000_000));
+        let path = f.0.join("scope.mp4");
+        std::fs::write(&path, Origin::CLIP).unwrap();
+        let invite = host
+            .create_local_party_at(Some(path.to_string_lossy().into_owned()), false, None)
+            .await
+            .unwrap()
+            .room
+            .invite_code
+            .unwrap();
+        guest.join_party(invite.clone()).await.unwrap();
+        let (client, source, room) = {
+            let s = host.lock();
+            (
+                guest.lock().client.clone().unwrap(),
+                AppRuntime::ballot_source(&s).unwrap(),
+                s.credentials.as_ref().unwrap().room_id.clone(),
+            )
+        };
+        assert_eq!(guest.lock().guest_ready_round, Some(0));
+        check("guest owns selected scoped media", || {
+            AppRuntime::ballot_source(&guest.lock()).as_ref() == Some(&source)
+        })
+        .await;
+        {
+            let mut s = guest.lock();
+            s.screen = "READY_CHECK".into();
+            s.ready_phase = "waitingForMedia";
+        }
+        let seq = {
+            let mut s = host.lock();
+            AppRuntime::send_host_event(
+                &mut s,
+                QuicServerEvent::CoordinatorStateUpdate {
+                    host_ready: false,
+                    guest_ready: false,
+                    coordinator_play_state: "LOBBY".into(),
+                    buffer_ahead_ms: 0,
+                    readiness_round: Some(quic::ReadinessRound::default()),
+                },
+            );
+            let seq = s.sync_coordinator.lock().unwrap().coordinator_event_seq;
+            seq
+        };
+        check("ordinary initial Lobby delivered", || {
+            guest
+                .lock()
+                .sync_coordinator
+                .lock()
+                .unwrap()
+                .last_peer_seq_received()
+                >= seq
+        })
+        .await;
+        assert_eq!(guest.snapshot().screen, "READY_CHECK");
+        let old = quic::ReadinessBallot {
+            revision: client.reserve_ready_revision(),
+            round: None,
+            room: room.clone(),
+            source: source.clone(),
+            ready: true,
+            adapter_ready: true,
+            buffer_ms: Some(6500),
+            complete_tail: false,
+            direct: None,
+        };
+        assert!(
+            client.send_scoped_ready(&old).await.unwrap(),
+            "old initial wire peer remains compatible"
+        );
+        host.back_to_lobby(); // actual authenticated retreat even while initially Lobby
+        check("exact explicit retreat delivered", || {
+            guest.lock().guest_ready_round == Some(1)
+        })
+        .await;
+        assert_eq!(guest.snapshot().screen, "LOBBY");
+        assert_eq!(guest.snapshot().ready_vote, "retracted");
+        assert!(!host.lock().peers.iter().next().unwrap().media_ready);
+        assert!(
+            !client.send_scoped_ready(&old).await.unwrap(),
+            "old admitted ballot receipt must not revive after retraction"
+        );
+        let unbound_late = quic::ReadinessBallot {
+            revision: client.reserve_ready_revision(),
+            ..old.clone()
+        };
+        assert!(!client.send_scoped_ready(&unbound_late).await.unwrap());
+        let prior_round_late = quic::ReadinessBallot {
+            round: Some(0),
+            revision: client.reserve_ready_revision(),
+            ..old.clone()
+        };
+        assert!(!client.send_scoped_ready(&prior_round_late).await.unwrap());
+        let fresh = quic::ReadinessBallot {
+            round: Some(1),
+            revision: client.reserve_ready_revision(),
+            ..old
+        };
+        assert!(client.send_scoped_ready(&fresh).await.unwrap());
+        assert!(
+            client.send_scoped_ready(&fresh).await.unwrap(),
+            "same current idempotent ballot"
+        );
+        assert!(host.lock().peers.iter().next().unwrap().media_ready);
+        // A late round for another source is not permission to close the
+        // actual current source's preparation. New correct round is recorded.
+        {
+            let mut s = guest.lock();
+            s.screen = "READY_CHECK".into();
+            s.ready_phase = "waitingForMedia";
+            assert!(!AppRuntime::observe_readiness_round(
+                &mut s,
+                &quic::ReadinessRound {
+                    number: 0,
+                    source: Some(source.clone())
+                }
+            ));
+            assert!(AppRuntime::observe_readiness_round(
+                &mut s,
+                &quic::ReadinessRound {
+                    number: 2,
+                    source: Some("retired-source".into())
+                }
+            ));
+            assert_eq!(s.screen, "READY_CHECK");
+            // Restore the current authenticated round through an actual new
+            // seat, not an arbitrary host grant in this fixture.
+        }
+        guest.leave_party();
+        guest.join_party(invite).await.unwrap();
+        assert_eq!(guest.lock().guest_ready_round, Some(1));
+        let new_client = guest.lock().client.clone().unwrap();
+        let prior_seat = quic::ReadinessBallot {
+            revision: client.reserve_ready_revision(),
+            ..fresh.clone()
+        };
+        assert!(!matches!(
+            client.send_scoped_ready(&prior_seat).await,
+            Ok(true)
+        ));
+        assert!(new_client
+            .send_scoped_ready(&quic::ReadinessBallot {
+                revision: new_client.reserve_ready_revision(),
+                ..fresh
+            })
+            .await
+            .unwrap());
+        // Lost first response while the real scoped Ready request was admitted:
+        // a later host retreat must fence the asynchronous retry/receipt.
+        check("replacement owns media", || {
+            AppRuntime::ballot_source(&guest.lock()).as_ref() == Some(&source)
+                && guest.player_handle_for_test().is_some()
+        })
+        .await;
+        {
+            let mut state = guest.lock();
+            state.ready_delivery_test = (true, 0);
+        }
+        guest.set_ready();
+        check("first genuine scoped Ready response withheld", || {
+            guest.lock().ready_delivery_test.1 > 0
+        })
+        .await;
+        host.back_to_lobby();
+        check("fresh authenticated retreat", || {
+            guest.lock().guest_ready_round == Some(2)
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        assert_eq!(guest.snapshot().ready_vote, "retracted");
+        assert!(!host.lock().peers.iter().next().unwrap().media_ready);
+        host.leave_party();
+        guest.leave_party();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn m36_quic_current_roster_two_three_four() {
         let f = FixtureDirectory::new();
         let host = f.runtime("host");
@@ -423,6 +603,7 @@ mod tests {
             let b = {
                 let s = host.lock();
                 quic::ReadinessBallot {
+                    round: None,
                     revision: c.reserve_ready_revision(),
                     room: s.credentials.as_ref().unwrap().room_id.clone(),
                     source: AppRuntime::ballot_source(&s).unwrap(),
@@ -436,6 +617,7 @@ mod tests {
             assert!(c.send_scoped_ready(&b).await.unwrap());
             assert_eq!(AppRuntime::roster_evidence(&host.lock()).0.len(), 1);
             let yes = quic::ReadinessBallot {
+                round: None,
                 revision: c.reserve_ready_revision(),
                 buffer_ms: Some(6350),
                 ..b.clone()
@@ -566,6 +748,7 @@ mod tests {
         assert_eq!(guest.snapshot().ready_vote, "invalidated");
         assert!(!AppRuntime::roster_evidence(&host.lock()).0.is_empty());
         let old = quic::ReadinessBallot {
+            round: None,
             room: room.clone(),
             source: old_scope,
             revision: client.reserve_ready_revision(),
@@ -866,6 +1049,7 @@ mod tests {
             AppRuntime::ballot_source(&s).unwrap()
         };
         let retry = quic::ReadinessBallot {
+            round: None,
             room: guest.lock().credentials.as_ref().unwrap().room_id.clone(),
             source: scope.clone(),
             revision: client.reserve_ready_revision(),
@@ -890,6 +1074,7 @@ mod tests {
             200
         );
         let withdrawn = quic::ReadinessBallot {
+            round: None,
             revision: client.reserve_ready_revision(),
             ready: false,
             ..retry.clone()

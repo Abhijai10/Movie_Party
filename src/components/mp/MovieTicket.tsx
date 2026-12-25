@@ -1,3 +1,4 @@
+import { ticketLabelClass } from "./classTokens";
 import { m } from "framer-motion";
 import logoMark from "../../assets/logo_mark.png";
 
@@ -43,9 +44,9 @@ export function MovieTicket({ code = "— — — — — —" }: MovieTicketPro
             <div className="flex items-center justify-between mp-text-secondary">
               <div className="flex items-center gap-2">
                 <img src={logoMark} alt="" className="w-5 h-5 rounded-full object-cover" />
-                <span className="text-[10px] tracking-[0.28em] uppercase">Movie Party</span>
+                <span className={ticketLabelClass}>Movie Party</span>
               </div>
-              <span className="text-[10px] tracking-[0.28em] uppercase">Admit One</span>
+              <span className={ticketLabelClass}>Admit One</span>
             </div>
 
           <div className="flex-1 flex flex-col items-start justify-end pb-1">

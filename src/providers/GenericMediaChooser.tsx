@@ -1,4 +1,4 @@
-import { sectionEyebrowClass } from "../components/mp/classTokens";
+import { providerStackClass, sectionEyebrowClass } from "../components/mp/classTokens";
 import { useState } from "react";
 import {
   discoverGenericMedia,
@@ -48,7 +48,7 @@ export function GenericMediaChooser({
   const websiteCopy = websiteSupportLabel(media?.website);
 
   return (
-    <section aria-label="Website playback" className="space-y-3 text-sm mp-text-fg">
+    <section aria-label="Website playback" className={providerStackClass}>
       <p className={sectionEyebrowClass}>Website playback</p>
 
       {phase === "READY" && media?.selected ? (

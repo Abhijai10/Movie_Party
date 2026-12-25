@@ -22,15 +22,17 @@ use std::time::{Duration, Instant};
 use super::guest_media_tx::{GuestMediaClaim, RoomSource};
 use super::{
     sync_room_snapshot, AppRuntime, AppRuntimeState, QuicServerEvent, RenditionCommitRecord,
+    TRANSFER_HOST_UNAVAILABLE,
 };
 use crate::media::manifest::MediaManifest;
-use crate::network::quic::PreparedRenditionMedia;
+use crate::network::quic::{self, PreparedRenditionMedia};
 use crate::playback::rendition::{
     verify_guest_rendition, AppliedRenditionSwitch, GuestSwitchCheck, RenditionAnnouncement,
     RenditionReply, RenditionVerdict, SwitchCoordinator, FAILURE_GUEST_OPEN_FAILED,
     FAILURE_PREPARE_REJECTED, FAILURE_PREPARE_TIMEOUT, FAILURE_RECONCILE_FAILED,
     FAILURE_STALE_SWITCH, FAILURE_WRONG_RENDITION, MAX_APPLIED_RENDITION_SWITCHES,
 };
+use crate::sync::consensus::ParticipantReadiness;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
@@ -831,6 +833,11 @@ impl AppRuntime {
             "the original may be missing chunks; playback paused, use Retry to recover the room's media"
         };
         state.guest_source_recovery_required = true;
+        state.guest_range_transport = None;
+        state.ready_revision = 0;
+        state.ready_phase = "invalidated";
+        state.ready_source = None;
+        state.local_readiness = ParticipantReadiness::not_ready("canonical source recovery");
         state.local_participant.media_ready = false;
         state.error = Some(format!("{code} {error}; {recovery}"));
         sync_room_snapshot(&mut state);
@@ -841,15 +848,37 @@ impl AppRuntime {
     }
 
     async fn report_unready_recovery(&self, claim: &GuestMediaClaim) {
-        let client = {
+        let request = {
             let state = self.lock();
+            if !claim.still_preparing(&state) {
+                return;
+            }
             claim
-                .still_preparing(&state)
-                .then(|| claim.origin.client.clone())
-                .flatten()
+                .origin
+                .client
+                .as_ref()
+                .zip(state.credentials.as_ref())
+                .zip(Self::ballot_source(&state))
+                .map(|((client, credentials), source)| {
+                    (
+                        client.clone(),
+                        quic::ReadinessBallot {
+                            revision: client.reserve_ready_revision(),
+                            round: state.guest_ready_round,
+                            room: credentials.room_id.clone(),
+                            source,
+                            ready: false,
+                            buffer_ms: Some(0),
+                            complete_tail: false,
+                            adapter_ready: false,
+                            direct: None,
+                        },
+                    )
+                })
         };
-        if let Some(client) = client {
-            let _ = client.send_ready_state(false, 0).await;
+        if let Some((client, ballot)) = request {
+            let _ = tokio::time::timeout(Duration::from_secs(2), client.send_scoped_ready(&ballot))
+                .await;
         }
     }
 
@@ -1076,10 +1105,17 @@ impl AppRuntime {
             )
         };
         let fetched = match claim.origin.client.as_ref() {
-            Some(client) => client
-                .fetch_local_media_manifest()
-                .await
-                .map_err(|error| error.to_string()),
+            Some(client) => match tokio::time::timeout(
+                Duration::from_secs(12),
+                client.fetch_local_media_manifest(),
+            )
+            .await
+            {
+                Ok(result) => result.map_err(|error| error.to_string()),
+                Err(_) => {
+                    Err("timed out verifying the current authenticated movie manifest".into())
+                }
+            },
             None => Err("no room connection; rejoin to recover the room's media".into()),
         };
         self.finish_canonical_reconciliation(claim, fetched, position_ms, was_playing, observed_seq)
@@ -1106,21 +1142,36 @@ impl AppRuntime {
                 return Err(format!("{FAILURE_RECONCILE_FAILED} {error}"));
             }
         };
-        let (open, canonical_offer) = {
+        let validated = manifest
+            .validate_for_guest()
+            .map_err(|error| error.to_string());
+        let (reuse, contradictory, canonical_offer) = {
             let state = self.lock();
             if !claim.still_preparing(&state) {
                 return Err(Self::stale_transfer_session_error());
             }
-            let open = claim.source_id.as_deref() != Some(&manifest.media_id)
-                || state.player.is_none()
-                || state.range_server_handle.is_none()
-                || !state.local_participant.media_ready;
+            let same_id = claim.source_id.as_deref() == Some(&manifest.media_id);
+            let same_manifest = same_id && state.media.as_ref() == Some(&manifest);
             let offer = state
                 .prepared_rendition
                 .clone()
                 .filter(|offer| offer.media_id == manifest.media_id);
-            (open, offer)
+            (
+                same_manifest && Self::reusable_guest_range(&state, &manifest),
+                same_id && !same_manifest,
+                offer,
+            )
         };
+        if validated.is_err() || contradictory {
+            let error = validated
+                .err()
+                .unwrap_or_else(|| "same media ID returned a different canonical manifest".into());
+            if self.record_guest_recovery_failure(&claim, FAILURE_RECONCILE_FAILED, &error) {
+                self.report_unready_recovery(&claim).await;
+            }
+            return Err(format!("{FAILURE_RECONCILE_FAILED} {error}"));
+        }
+        let open = !reuse;
         let expected_id = manifest.media_id.clone();
         if open {
             if let Err(error) = self
@@ -1128,7 +1179,7 @@ impl AppRuntime {
                     claim.clone(),
                     false,
                     position_ms,
-                    Some(manifest),
+                    Some(manifest.clone()),
                     canonical_offer.as_ref(),
                 )
                 .await
@@ -1139,32 +1190,74 @@ impl AppRuntime {
                 return Err(error);
             }
         }
-        let mut state = self.lock();
-        if !claim.owns(&state)
-            || state
-                .media
-                .as_ref()
-                .is_none_or(|media| media.media_id != expected_id)
-        {
-            return Err(Self::stale_transfer_session_error());
+        let still_current = {
+            let mut state = self.lock();
+            if !claim.owns(&state)
+                || state
+                    .media
+                    .as_ref()
+                    .is_none_or(|media| media.media_id != expected_id)
+            {
+                return Err(Self::stale_transfer_session_error());
+            }
+            // A new authenticated seat is not evidence of a new movie.
+            // Rebind only the still-current exact manifest/cache/listener and
+            // player, without seeking or replacing its actually paused clock.
+            if !open
+                && (!Self::reusable_guest_range(&state, &manifest)
+                    || state.media.as_ref() != Some(&manifest))
+            {
+                false
+            } else {
+                if !open {
+                    state.guest_range_transport = claim.origin.client.clone();
+                }
+                if state.error.as_deref().is_some_and(|error| {
+                    error.starts_with(FAILURE_RECONCILE_FAILED)
+                        || error.starts_with(FAILURE_GUEST_OPEN_FAILED)
+                        || error.starts_with(FAILURE_STALE_SWITCH)
+                        || error == TRANSFER_HOST_UNAVAILABLE
+                }) {
+                    state.error = None;
+                }
+                if open {
+                    Self::restore_local_playhead_locked(
+                        &mut state,
+                        position_ms,
+                        was_playing,
+                        Some(observed_seq),
+                    );
+                }
+                sync_room_snapshot(&mut state);
+                true
+            }
+        };
+        if !still_current {
+            let error = "owned local range changed during canonical recovery";
+            if self.record_guest_recovery_failure(&claim, FAILURE_RECONCILE_FAILED, error) {
+                self.report_unready_recovery(&claim).await;
+            }
+            return Err(format!("{FAILURE_RECONCILE_FAILED} {error}"));
         }
-        if state.error.as_deref().is_some_and(|error| {
-            error.starts_with(FAILURE_RECONCILE_FAILED)
-                || error.starts_with(FAILURE_GUEST_OPEN_FAILED)
-                || error.starts_with(FAILURE_STALE_SWITCH)
-        }) {
-            state.error = None;
-        }
-        if open {
-            Self::restore_local_playhead_locked(
-                &mut state,
-                position_ms,
-                was_playing,
-                Some(observed_seq),
-            );
-        }
-        sync_room_snapshot(&mut state);
         Ok(())
+    }
+
+    fn reusable_guest_range(state: &AppRuntimeState, manifest: &MediaManifest) -> bool {
+        !state.guest_source_recovery_required
+            && state.client.is_some()
+            && state.player.is_some()
+            && state.playback.has_active_adapter()
+            && state.player_snapshot.error_message.is_none()
+            && Self::native_preflight_satisfied(state)
+            && state
+                .transfer_task
+                .as_ref()
+                .is_some_and(|task| !task.is_finished())
+            && state
+                .guest_cache
+                .as_ref()
+                .zip(state.range_server_handle.as_ref())
+                .is_some_and(|(cache, range)| range.owns_source(manifest, cache))
     }
 
     #[cfg(test)]

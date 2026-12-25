@@ -1,3 +1,4 @@
+import { filmPerforationClass, heroArtworkClass, carouselIndicatorsBarClass } from "./classTokens";
 import { usePerformancePreset } from "../../app/performancePreset";
 import { useEffect, useMemo, useState } from "react";
 import { AnimatePresence, m, useReducedMotion } from "framer-motion";
@@ -133,7 +134,7 @@ export function MovieCarouselHero() {
 
       <div className="relative w-[300px] h-[420px]" style={{ perspective: 1200 }}>
         <div
-          className="mp-film-art absolute inset-0 rounded-2xl border mp-border-rule overflow-hidden"
+          className={heroArtworkClass}
           style={{
             transform: "rotate(7deg) scale(0.9) translateY(26px)",
             opacity: 0.3,
@@ -154,7 +155,7 @@ export function MovieCarouselHero() {
           ) : null}
         </div>
         <div
-          className="mp-film-art absolute inset-0 rounded-2xl border mp-border-rule overflow-hidden"
+          className={heroArtworkClass}
           style={{
             transform: "rotate(-5deg) scale(0.95) translateY(12px)",
             opacity: 0.5,
@@ -206,9 +207,9 @@ export function MovieCarouselHero() {
               />
             ) : null}
 
-            <div className="h-3 flex justify-between px-2 items-center shrink-0" aria-hidden="true">
+            <div className={carouselIndicatorsBarClass} aria-hidden="true">
               {Array.from({ length: 10 }).map((_, i) => (
-                <span key={i} className="w-2.5 h-1.5 rounded-[2px] bg-black/40" />
+                <span key={i} className={filmPerforationClass} />
               ))}
             </div>
 
@@ -240,9 +241,9 @@ export function MovieCarouselHero() {
               ) : null}
             </div>
 
-            <div className="h-3 flex justify-between px-2 items-center shrink-0" aria-hidden="true">
+            <div className={carouselIndicatorsBarClass} aria-hidden="true">
               {Array.from({ length: 10 }).map((_, i) => (
-                <span key={i} className="w-2.5 h-1.5 rounded-[2px] bg-black/40" />
+                <span key={i} className={filmPerforationClass} />
               ))}
             </div>
           </m.article>

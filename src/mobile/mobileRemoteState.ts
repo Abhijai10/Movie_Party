@@ -36,7 +36,7 @@ export function groupedPairingCode(code: string | null | undefined): string | nu
 
 export function mobileHeadline(status: MobileStatus | null): string {
   if (!status) return "Reading the remote's state…";
-  if (status.error) return "The phone remote could not start.";
+  if (status.error) return status.enabled ? "Waiting for private Tailscale." : "The phone remote could not start.";
   if (!status.enabled) return "Off. Turn it on to control this party from a phone.";
   if (status.pairingCode) return "On. One code pairs one phone.";
   return "On. No code is open — issue one to pair another phone.";
@@ -45,7 +45,7 @@ export function mobileHeadline(status: MobileStatus | null): string {
 export function mobileSubline(status: MobileStatus | null): string {
   if (!status) return "";
   if (status.error) {
-    return "Both devices need Tailscale, and Movie Party needs to be running on this desktop. Connect Tailscale, then turn the remote on again.";
+    return "Both devices need Tailscale, and Movie Party needs to be running on this desktop. Connect Tailscale to resume the remote.";
   }
   if (!status.enabled) {
     return "The desktop serves one page on its private Tailscale address. No account, no cloud, and the phone can never become the host.";
@@ -96,5 +96,5 @@ export function deviceCapabilityList(device: MobileDeviceView): string {
 
 export function canAddDevice(status: MobileStatus | null): boolean {
   if (!status) return false;
-  return status.enabled && status.devices.length < status.maxDevices;
+  return status.enabled && !!status.url && status.devices.length < status.maxDevices;
 }

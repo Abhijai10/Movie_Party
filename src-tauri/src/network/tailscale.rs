@@ -1,4 +1,6 @@
-use std::{net::Ipv4Addr, path::PathBuf, time::Duration};
+#[cfg(not(test))]
+use std::time::Duration;
+use std::{net::Ipv4Addr, path::PathBuf};
 
 use serde::{self, Deserialize, Serialize};
 
@@ -13,6 +15,7 @@ pub const DEFAULT_TAILSCALE_PORT: u16 = 47_821;
 /// the eternal "Tailscale is installed but not responding" gate. Setting any
 /// `TERM` value restores the socket/IPC path used from terminals. This is
 /// verified experimentally against Tailscale 1.102.4 on macOS.
+#[cfg(not(test))]
 const GUI_ENV_TERM: (&str, &str) = ("TERM", "dumb");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -478,6 +481,52 @@ pub fn is_wrapper_error_stdout(stdout: &[u8]) -> bool {
         .any(|prefix| trimmed.starts_with(prefix))
 }
 
+// A unit test must never discover or dial the owner's actual network.
+// Only explicit synthetic status is available to native unit tests; the
+// separate physical probe binary is a release/owner acceptance exercise.
+#[cfg(test)]
+fn synthetic_status_slot() -> &'static std::sync::Mutex<Option<TailscaleStatus>> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<TailscaleStatus>>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+#[cfg(test)]
+pub(crate) struct SyntheticTailscaleStatus(Option<TailscaleStatus>);
+#[cfg(test)]
+impl Drop for SyntheticTailscaleStatus {
+    fn drop(&mut self) {
+        *synthetic_status_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = self.0.take();
+    }
+}
+#[cfg(test)]
+pub(crate) fn synthetic_status_for_test(value: TailscaleStatus) -> SyntheticTailscaleStatus {
+    let old = synthetic_status_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(value);
+    SyntheticTailscaleStatus(old)
+}
+#[cfg(test)]
+pub(crate) fn private_ready_fixture() -> TailscaleStatus {
+    TailscaleStatus {
+        backend_state: Some("Running".into()),
+        local_ipv4: Some(Ipv4Addr::new(100, 64, 0, 41)),
+        device_name: Some("fixture-device.fixture-tailnet.ts.net.".into()),
+        peers: vec![],
+        tailnet: None,
+    }
+}
+#[cfg(test)]
+pub async fn detect_status() -> Result<TailscaleStatus, TailscaleError> {
+    synthetic_status_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or(TailscaleError::ExecutableNotFound)
+}
+#[cfg(not(test))]
 pub async fn detect_status() -> Result<TailscaleStatus, TailscaleError> {
     let mut last_error = None;
 
@@ -517,6 +566,7 @@ pub async fn detect_status() -> Result<TailscaleStatus, TailscaleError> {
     }
 }
 
+#[cfg(not(test))]
 fn first_line_of(stdout: &[u8]) -> String {
     String::from_utf8_lossy(stdout)
         .lines()
@@ -566,6 +616,11 @@ impl PeerConnectionProbe {
 ///   pong from <host> (<ip>) via <path> in <n>ms
 ///   pong from <host> (<ip>) via <path>-late in <n>ms   (relay warming up)
 ///   ping "<ip>": timed out / no reply
+#[cfg(test)]
+pub async fn verify_peer_connection(_ip: Ipv4Addr) -> PeerConnectionProbe {
+    PeerConnectionProbe::fail("Synthetic unit test adapter has no authorized peer ping.".into())
+}
+#[cfg(not(test))]
 pub async fn verify_peer_connection(ip: Ipv4Addr) -> PeerConnectionProbe {
     let mut last_error: Option<String> = None;
 
@@ -2043,4 +2098,29 @@ mod tests {
             assert_eq!(rfc3339_utc_to_ms(&text), Some(ms), "round trip of {ms}");
         }
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn m41c_unit_network_adapter_fails_closed_absent_synthetic_input() {
+    assert!(detect_status().await.is_err());
+    assert!(
+        !verify_peer_connection(Ipv4Addr::new(100, 64, 0, 99))
+            .await
+            .reachable
+    );
+    let fixture = private_ready_fixture();
+    {
+        let _scope = synthetic_status_for_test(fixture.clone());
+        let observed = detect_status().await.unwrap();
+        assert_eq!(observed.local_ipv4, fixture.local_ipv4);
+        assert_eq!(observed.device_name, fixture.device_name);
+        assert!(observed.peers.is_empty());
+        assert!(
+            !verify_peer_connection(Ipv4Addr::new(100, 64, 0, 99))
+                .await
+                .reachable
+        );
+    }
+    assert!(detect_status().await.is_err());
 }

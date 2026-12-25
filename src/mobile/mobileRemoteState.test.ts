@@ -53,9 +53,8 @@ describe("mobile remote wording", () => {
     expect(mobileHeadline({ ...base, pairingCode: null, pairingSecondsLeft: null })).toContain(
       "No code is open",
     );
-    expect(mobileHeadline({ ...base, error: "MP-MOB-002 Tailscale is not connected" })).toContain(
-      "could not start",
-    );
+    expect(mobileHeadline({ ...base, enabled: false, error: "MP-MOB-002 Tailscale is not connected" })).toContain("could not start");
+    expect(mobileHeadline({ ...base, url: null, error: "Waiting" })).toContain("Waiting");
   });
 
   it("never promises a cloud or a host takeover", () => {
@@ -110,6 +109,7 @@ describe("mobile remote wording", () => {
   it("stops offering a new code at the device limit", () => {
     expect(canAddDevice(base)).toBe(true);
     expect(canAddDevice({ ...base, enabled: false })).toBe(false);
+    expect(canAddDevice({ ...base, url: null })).toBe(false);
     const full = { ...base, devices: Array.from({ length: base.maxDevices }, () => phone) };
     expect(canAddDevice(full)).toBe(false);
   });

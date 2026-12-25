@@ -89,6 +89,8 @@ const MOBILE_REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 pub(super) struct MobileState {
     clock: std::sync::OnceLock<ProjectionClock>,
     pub listening: bool,
+    requested: bool,
+    request_epoch: u64,
     pub port: u16,
     pub address: Option<Ipv4Addr>,
     pub pairing: Option<PairingCode>,
@@ -819,38 +821,82 @@ impl AppRuntime {
     /// Turn the remote on. Idempotent: a second call reports the running
     /// server instead of opening a second listener.
     pub async fn mobile_start(&self) -> Result<MobileStatus, String> {
-        if self.lock().mobile.listening {
-            return Ok(self.mobile_status());
-        }
-        let address = if crate::network::tailscale::dev_loopback_enabled() {
-            Ipv4Addr::LOCALHOST
-        } else {
-            let readiness = crate::network::tailscale::local_readiness().await;
-            match crate::network::tailscale::required_ipv4(&readiness) {
-                Ok(ipv4) => ipv4,
-                Err(_) => {
-                    let message = format!(
-                        "{} {}",
-                        ErrorCode::NoTailnetAddress.as_str(),
-                        readiness
-                            .stable_error()
-                            .unwrap_or_else(|| ErrorCode::NoTailnetAddress.message().to_string())
-                    );
-                    self.lock().mobile.last_error = Some(message.clone());
-                    return Err(message);
-                }
+        let epoch = {
+            let mut s = self.lock();
+            if s.shutting_down {
+                return Err("Desktop is closing.".into());
             }
+            s.mobile.requested = true;
+            s.mobile.request_epoch = s.mobile.request_epoch.wrapping_add(1);
+            s.mobile.request_epoch
         };
-        self.mobile_bind(address).map_err(|error| {
-            let message = error.to_string();
-            self.lock().mobile.last_error = Some(message.clone());
-            message
-        })
+        let address = if crate::network::tailscale::dev_loopback_enabled() {
+            Some(Ipv4Addr::LOCALHOST)
+        } else {
+            let readiness = self.read_private_readiness().await;
+            crate::network::tailscale::required_ipv4(&readiness).ok()
+        };
+        self.reconcile_mobile_with(address, Some(epoch), |ip| self.mobile_bind(ip));
+        Ok(self.mobile_status())
+    }
+
+    /// Any restart retires the old listener instance and pairing code. Durable
+    /// phone grants remain, but an old tap cannot be applied on a new address.
+    pub(super) fn reconcile_mobile_address(&self, address: Option<Ipv4Addr>) {
+        self.reconcile_mobile_with(address, None, |ip| self.mobile_bind(ip));
+    }
+
+    fn reconcile_mobile_with(
+        &self,
+        address: Option<Ipv4Addr>,
+        expected: Option<u64>,
+        bind: impl FnOnce(Ipv4Addr) -> Result<MobileStatus, MobileError>,
+    ) {
+        let _lifecycle = self
+            .inner
+            .mobile_lifecycle_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        {
+            let s = self.lock();
+            if s.shutting_down
+                || !s.mobile.requested
+                || expected.is_some_and(|epoch| epoch != s.mobile.request_epoch)
+            {
+                return;
+            }
+            if s.mobile.listening
+                && s.mobile.address == address
+                && s.mobile
+                    .task
+                    .as_ref()
+                    .is_some_and(|task| !task.is_finished())
+            {
+                return;
+            }
+        }
+        if self.lock().mobile.listening {
+            self.retire_mobile_listener();
+        }
+        if let Some(ip) = address {
+            if let Err(e) = bind(ip) {
+                self.lock().mobile.last_error = Some(e.to_string());
+            }
+        } else {
+            self.lock().mobile.last_error =
+                Some("Waiting for the private Tailscale address.".into());
+        }
     }
 
     /// Bind a listener and start serving. Separate from [`Self::mobile_start`]
     /// so tests can hand in a loopback listener without a Tailscale daemon.
     pub(super) fn mobile_bind(&self, address: Ipv4Addr) -> Result<MobileStatus, MobileError> {
+        if !crate::network::tailscale::is_usable_tailscale_ipv4(address)
+            && !(address.is_loopback()
+                && (cfg!(test) || crate::network::tailscale::dev_loopback_enabled()))
+        {
+            return Err(MobileError::new(ErrorCode::NoTailnetAddress));
+        }
         let listener = TcpListener::bind((address, crate::mobile::DEFAULT_PORT)).map_err(|_| {
             MobileError::with_message(
                 ErrorCode::PortUnavailable,
@@ -938,6 +984,7 @@ impl AppRuntime {
         state.mobile.stop = Some(stop);
         state.mobile.task = Some(task);
         state.mobile.listening = true;
+        state.mobile.requested = true;
         state.mobile.port = port;
         state.mobile.address = Some(address);
         state.mobile.pairing = Some(PairingCode::new());
@@ -948,6 +995,21 @@ impl AppRuntime {
     }
 
     pub fn mobile_stop(&self) {
+        let _lifecycle = self
+            .inner
+            .mobile_lifecycle_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        {
+            let mut s = self.lock();
+            s.mobile.requested = false;
+            s.mobile.request_epoch = s.mobile.request_epoch.wrapping_add(1);
+            s.mobile.last_error = None;
+        }
+        self.retire_mobile_listener();
+    }
+
+    fn retire_mobile_listener(&self) {
         let (task, old_instance) = {
             // Drain an already-committing action before disabling the listener.
             // Queued first arrivals retain their old instance and fail closed.
@@ -2067,7 +2129,7 @@ fn mobile_status_from(state: &AppRuntimeState, now_ms: i64) -> MobileStatus {
         .as_ref()
         .filter(|pairing| !pairing.expired());
     MobileStatus {
-        enabled: state.mobile.listening,
+        enabled: state.mobile.requested || state.mobile.listening,
         address: state.mobile.address.map(|address| address.to_string()),
         port: state.mobile.port,
         url: state
@@ -4886,5 +4948,99 @@ mod tests {
                 .all(|s| s.schedule_id != "sched-del" && s.schedule_id != "sched-can"),
             "due scan excludes tombstones and cancellations"
         );
+    }
+    #[test]
+    fn m41c_private_phone_listener_rebind_preserves_grants_and_fences_old_taps() {
+        use std::cell::Cell;
+        let runtime = runtime_with_db();
+        open_fixture_room(&runtime);
+        let old_port = start_server(&runtime);
+        let (token, _) = pair(old_port, &runtime, "Fixture phone");
+        let old = tap(
+            old_port,
+            &token,
+            json!({"action":"chat","text":"old private endpoint"}),
+        );
+        runtime.reconcile_mobile_with(None, None, |_| panic!("must not bind absent interface"));
+        let waiting = runtime.mobile_status();
+        assert!(waiting.enabled && waiting.url.is_none() && waiting.pairing_code.is_none());
+        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, old_port)).is_err());
+        let binds = Cell::new(0);
+        let bind = |logical| {
+            binds.set(binds.get() + 1);
+            let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("isolated loopback");
+            runtime.mobile_serve(socket, logical)
+        };
+        let a = Ipv4Addr::new(100, 64, 0, 41);
+        let b = Ipv4Addr::new(100, 64, 0, 42);
+        runtime.reconcile_mobile_with(Some(a), None, bind);
+        let first = runtime.mobile_status();
+        assert_eq!(first.address.as_deref(), Some("100.64.0.41"));
+        assert_eq!(first.devices.len(), 1);
+        assert_eq!(
+            call(first.port, "POST", "/api/command", Some(&token), Some(&old)).0,
+            409
+        );
+        let second_old = tap(
+            first.port,
+            &token,
+            json!({"action":"chat","text":"old replacement tap"}),
+        );
+        runtime.reconcile_mobile_with(Some(a), None, bind);
+        assert_eq!(binds.get(), 1);
+        runtime.reconcile_mobile_with(Some(b), None, bind);
+        let second = runtime.mobile_status();
+        assert_eq!(second.address.as_deref(), Some("100.64.0.42"));
+        assert_eq!(binds.get(), 2);
+        assert_eq!(second.devices.len(), 1);
+        assert_eq!(
+            call(
+                second.port,
+                "POST",
+                "/api/command",
+                Some(&token),
+                Some(&second_old)
+            )
+            .0,
+            409
+        );
+        let fresh = tap(
+            second.port,
+            &token,
+            json!({"action":"chat","text":"one current effect"}),
+        );
+        assert_eq!(
+            call(
+                second.port,
+                "POST",
+                "/api/command",
+                Some(&token),
+                Some(&fresh)
+            )
+            .0,
+            200
+        );
+        assert_eq!(runtime.snapshot().chat.len(), 1);
+        // A listener failure without an IP change is also repaired once.
+        runtime
+            .lock()
+            .mobile
+            .stop
+            .as_ref()
+            .unwrap()
+            .store(true, Ordering::Release);
+        for _ in 0..30 {
+            if runtime.lock().mobile.task.as_ref().unwrap().is_finished() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        runtime.reconcile_mobile_with(Some(b), None, bind);
+        assert_eq!(binds.get(), 3);
+        let epoch = runtime.lock().mobile.request_epoch;
+        runtime.mobile_stop();
+        runtime.reconcile_mobile_with(Some(b), Some(epoch), bind);
+        assert_eq!(binds.get(), 3, "explicit off wins delayed earlier start");
+        assert!(!runtime.mobile_status().enabled);
     }
 }

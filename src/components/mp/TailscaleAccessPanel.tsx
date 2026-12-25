@@ -1,3 +1,4 @@
+import { smallNoteGap2Class, smallNoteClass, bodyNoteGap2Class, mutedFineNoteClass, fineSecondaryNoteClass, secondaryStackClass, infoPanelClass } from "./classTokens";
 import { useState, type JSX, type SyntheticEvent } from "react";
 import {
   ExternalLink,
@@ -84,7 +85,7 @@ export function TailscaleAccessPanel({
   return (
     <section className={CARD} data-testid="onboarding-access-panel">
       <span className={EYEBROW}>Tailscale access</span>
-      <p className="mt-2 text-sm leading-relaxed mp-text-secondary" data-testid="onboarding-access-summary">
+      <p className={bodyNoteGap2Class} data-testid="onboarding-access-summary">
         {matrix ? matrixSummary(matrix) : "Reading what Movie Party may automate…"}
       </p>
 
@@ -95,14 +96,14 @@ export function TailscaleAccessPanel({
       ) : null}
 
       {/* Share plan: a plan, never a write. */}
-      <div className="mt-4 rounded-lg border mp-border-rule p-3" data-testid="onboarding-share-plan">
+      <div className={infoPanelClass} data-testid="onboarding-share-plan">
         <span className={EYEBROW}>Share this machine</span>
-        <p className="mt-2 text-xs leading-relaxed mp-text-secondary">
+        <p className={smallNoteGap2Class}>
           One machine, one person, a bounded lifetime. Movie Party prepares the plan and opens
           Tailscale&apos;s page — it never creates the share itself.
         </p>
         <form className="mt-3 flex flex-wrap items-end gap-3" onSubmit={submit}>
-          <label className="flex flex-col gap-1 text-xs mp-text-secondary">
+          <label className={secondaryStackClass}>
             Their Tailscale account
             <input
               className="mp-input font-mono-mp"
@@ -117,7 +118,7 @@ export function TailscaleAccessPanel({
               placeholder="them@example.com"
             />
           </label>
-          <label className="flex flex-col gap-1 text-xs mp-text-secondary">
+          <label className={secondaryStackClass}>
             Days (max 30)
             <input
               className="mp-input font-mono-mp w-24"
@@ -145,7 +146,7 @@ export function TailscaleAccessPanel({
         {plan ? (
           <div className="mt-3 space-y-1.5" data-testid="onboarding-share-plan-result">
             {sharePlanLines(plan).map((line) => (
-              <p key={line} className="text-xs leading-relaxed mp-text-secondary">
+              <p key={line} className={smallNoteClass}>
                 {line}
               </p>
             ))}
@@ -169,7 +170,7 @@ export function TailscaleAccessPanel({
       </div>
 
       {/* Revocation state: observed, never asserted as an action taken. */}
-      <div className="mt-4 rounded-lg border mp-border-rule p-3" data-testid="onboarding-revocation">
+      <div className={infoPanelClass} data-testid="onboarding-revocation">
         <span className={EYEBROW}>Is the share still live?</span>
         <p
           className={`mt-2 text-xs leading-relaxed ${
@@ -216,7 +217,7 @@ export function TailscaleAccessPanel({
                 <Icon className="w-3.5 h-3.5 shrink-0" strokeWidth={1.6} />
                 {card.title}
               </span>
-              <p className="text-[11px] leading-relaxed mp-text-secondary">{card.effect}</p>
+              <p className={fineSecondaryNoteClass}>{card.effect}</p>
               <p className="text-[11px] leading-relaxed mp-text-muted">{card.notThis}</p>
               {isConfirming ? (
                 <div className="mt-1 space-y-2" data-testid={`onboarding-action-confirm-${card.id}`}>
@@ -276,7 +277,7 @@ export function TailscaleAccessPanel({
           </summary>
           <ul className="mt-3 space-y-2">
             {matrix.rows.map((row) => (
-              <li key={row.operation} className="text-[11px] leading-relaxed mp-text-secondary">
+              <li key={row.operation} className={fineSecondaryNoteClass}>
                 <span className="mp-text-fg">{row.operation}</span> — {capabilityLine(row)}
                 <a
                   className="ml-1 underline decoration-white/20 underline-offset-2 hover:mp-text-fg"
@@ -293,7 +294,7 @@ export function TailscaleAccessPanel({
             <ShieldCheck className="w-3.5 h-3.5 shrink-0 mt-0.5" strokeWidth={1.6} />
             {matrix.sharedWithExternalUserNote}
           </p>
-          <p className="mt-2 text-[11px] leading-relaxed mp-text-muted">
+          <p className={mutedFineNoteClass}>
             {actionCard("REVOKE_TAILSCALE_DEVICE_SHARE").notThis}
           </p>
         </details>

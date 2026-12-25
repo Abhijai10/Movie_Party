@@ -1,3 +1,4 @@
+import { decorativeBackdropClass, displaySectionTitleClass, secondaryMonospaceClass, actionGroupClass, smallMutedNoteClass, smallNoteGap3Class, bodyNoteGap3Class, smallNoteGap2Class, mutedNoteGap2Class, desktopHeaderClass, smallNoteClass, smallMutedLabelClass, bodyNoteGap2Class, smallNoteGap1Class, warningNoteClass, insetPanelTitleClass, bodyNoteClass, compactEyebrowClass } from "../components/mp/classTokens";
 import { useState, type JSX, type SyntheticEvent } from "react";
 import { m } from "framer-motion";
 import {
@@ -200,8 +201,8 @@ function IssueNotice({ issue }: { issue: WizardIssue }): JSX.Element {
         </span>
         <div className="min-w-0">
           <p className="text-sm mp-text-fg">{row.headline}</p>
-          <p className="mt-1 text-xs leading-relaxed mp-text-secondary">{row.guidance}</p>
-          <p className="mt-1 text-[10px] tracking-[0.18em] uppercase mp-text-muted">
+          <p className={smallNoteGap1Class}>{row.guidance}</p>
+          <p className={smallMutedLabelClass}>
             {row.code} · {issue.blocking ? "blocking" : "for information"}
           </p>
         </div>
@@ -221,12 +222,12 @@ function InviteStage({ view }: { view: OnboardingView }): JSX.Element {
     <div className="space-y-4">
       <div className={CARD} data-testid="onboarding-invite-explainer">
         <SectionEyebrow icon={Users}>Friendship is their decision</SectionEyebrow>
-        <p className="mt-3 text-sm leading-relaxed mp-text-secondary">
+        <p className={bodyNoteGap3Class}>
           A friendship only exists once {view.displayName} accepts your signed invitation on their
           own device. The invitation is sent from the Friends screen — this wizard never sends,
           accepts, or revokes anything for either of you.
         </p>
-        <p className="mt-2 text-xs leading-relaxed mp-text-muted">
+        <p className={mutedNoteGap2Class}>
           Once they have answered, use <span className="mp-text-secondary">Check again</span> below:
           Movie Party re-reads everything it can see and moves on only when the friendship is
           actually recorded on this device.
@@ -245,7 +246,7 @@ function InviteStage({ view }: { view: OnboardingView }): JSX.Element {
             <p className={`text-sm ${TONE_TEXT[checkRowTone(inviteCheck.state)]}`}>
               {checkRowLabel(inviteCheck.id)}
             </p>
-            <p className="mt-1 text-[10px] tracking-[0.18em] uppercase mp-text-muted">
+            <p className={smallMutedLabelClass}>
               {inviteCheck.state.toLowerCase()}
               {inviteCheck.code != null ? ` · ${inviteCheck.code}` : ""}
             </p>
@@ -269,11 +270,11 @@ function SideSwitch({
   return (
     <div className={CARD} data-testid="onboarding-side-switch">
       <SectionEyebrow icon={ShieldCheck}>Which side is this device?</SectionEyebrow>
-      <p className="mt-3 text-xs leading-relaxed mp-text-secondary">
+      <p className={smallNoteGap3Class}>
         Movie Party's {sideWord("GUEST")} is the only side that starts a connection, so which device
         was shared decides whether the direction can work at all.
       </p>
-      <div className="mt-4 flex flex-wrap gap-3">
+      <div className={actionGroupClass}>
         <CinemaButton
           variant={mySide === "HOST" ? "primary" : "neutral"}
           disabled={sideBusy}
@@ -329,11 +330,11 @@ function MethodStage({
               data-testid={`onboarding-method-${card.id}`}
               data-selected={String(card.selected)}
             >
-              <h3 className="font-serif-display text-2xl mp-text-fg">{card.title}</h3>
-              <p className="mt-2 text-sm leading-relaxed mp-text-secondary">{card.summary}</p>
+              <h3 className={displaySectionTitleClass}>{card.title}</h3>
+              <p className={bodyNoteGap2Class}>{card.summary}</p>
               <div className="mt-4">
                 <SectionEyebrow icon={Check}>What it grants</SectionEyebrow>
-                <ul className="mt-2 text-xs leading-relaxed mp-text-secondary">
+                <ul className={smallNoteGap2Class}>
                   {card.grants.map((grant) => (
                     <li key={grant} className="onboarding-bullet">
                       {grant}
@@ -343,7 +344,7 @@ function MethodStage({
               </div>
               <div className="mt-4">
                 <SectionEyebrow icon={AlertTriangle}>What it does not</SectionEyebrow>
-                <ul className="mt-2 text-xs leading-relaxed mp-text-warning">
+                <ul className={warningNoteClass}>
                   {card.limits.map((limit) => (
                     <li key={limit} className="onboarding-bullet">
                       {limit}
@@ -411,7 +412,7 @@ function ApprovalStage({
     <div className="space-y-4">
       <div className={CARD}>
         <SectionEyebrow icon={ExternalLink}>Tailscale does this part</SectionEyebrow>
-        <p className="mt-3 text-sm leading-relaxed mp-text-secondary">
+        <p className={bodyNoteGap3Class}>
           The share or invitation is created and accepted inside Tailscale, with the other person's
           own account. Movie Party opens Tailscale's page for you (the footer button) and re-reads
           what happened afterwards — it cannot create the access, and it cannot claim it for you.
@@ -446,12 +447,12 @@ function ApprovalStage({
 
       <div className={CARD} data-testid="onboarding-share-link-safety">
         <SectionEyebrow icon={ShieldCheck}>What happened to that link</SectionEyebrow>
-        <p className="mt-3 text-sm leading-relaxed mp-text-secondary">
+        <p className={bodyNoteGap3Class}>
           {shareLinkSafetyCopy(view.shareLink)}
         </p>
-        <p className="mt-2 text-xs leading-relaxed mp-text-muted">{SHARE_LINK_APPLY_NOTE}</p>
+        <p className={mutedNoteGap2Class}>{SHARE_LINK_APPLY_NOTE}</p>
         {canOpenLink ? (
-          <div className="mt-4 flex flex-wrap gap-3">
+          <div className={actionGroupClass}>
             <CinemaButton
               variant="ghost"
               disabled={openBusy}
@@ -497,7 +498,7 @@ function ReachabilityStage({ view }: { view: OnboardingView }): JSX.Element {
     <div className="space-y-4">
       <div className={CARD}>
         <SectionEyebrow icon={Users}>How the two devices sit</SectionEyebrow>
-        <p className="mt-3 text-sm leading-relaxed mp-text-secondary" data-testid="onboarding-topology">
+        <p className={bodyNoteGap3Class} data-testid="onboarding-topology">
           {topologyCopy(view.progress.topology)}
         </p>
       </div>
@@ -505,15 +506,15 @@ function ReachabilityStage({ view }: { view: OnboardingView }): JSX.Element {
       <div className={CARD} data-testid="onboarding-direction">
         <SectionEyebrow icon={AlertTriangle}>Connection direction</SectionEyebrow>
         <p
-          className="mt-3 font-serif-display text-2xl mp-text-fg"
+          className={insetPanelTitleClass}
           data-testid="onboarding-direction-headline"
         >
           {direction.headline}
         </p>
-        <p className="mt-2 text-xs leading-relaxed mp-text-secondary">{direction.detail}</p>
+        <p className={smallNoteGap2Class}>{direction.detail}</p>
         {direction.remedy != null ? (
           <p
-            className="mt-2 text-xs leading-relaxed mp-text-warning"
+            className={warningNoteClass}
             data-testid="onboarding-direction-remedy"
           >
             {direction.remedy}
@@ -561,14 +562,14 @@ function ReachabilityStage({ view }: { view: OnboardingView }): JSX.Element {
             {probe.path != null ? `path ${probe.path}` : "no path reported"}
             {probe.latencyMs != null ? ` · ${String(probe.latencyMs)} ms` : ""}
           </p>
-          <p className="mt-2 text-xs leading-relaxed mp-text-muted">
+          <p className={mutedNoteGap2Class}>
             An answer through the tunnel proves the network reached a device. It does not prove that
             device is the one Movie Party trusts — that is the next step.
           </p>
         </div>
       ) : (
         <div className={CARD}>
-          <p className="text-xs leading-relaxed mp-text-muted" data-testid="onboarding-probe-none">
+          <p className={smallMutedNoteClass} data-testid="onboarding-probe-none">
             No reachability check has run in this wizard session yet. Use{" "}
             <span className="mp-text-secondary">Check reachability</span> below, then{" "}
             <span className="mp-text-secondary">Check again</span> to re-read everything.
@@ -595,16 +596,16 @@ function IdentityStage({ view }: { view: OnboardingView }): JSX.Element {
         >
           {status.label}
         </p>
-        <p className="mt-2 text-xs leading-relaxed mp-text-secondary">{status.detail}</p>
+        <p className={smallNoteGap2Class}>{status.detail}</p>
       </div>
       <div className={CARD}>
         <p
-          className="text-sm leading-relaxed mp-text-secondary"
+          className={bodyNoteClass}
           data-testid="onboarding-handshake-evidence"
         >
           {handshakeEvidenceLine(view)}
         </p>
-        <p className="mt-2 text-xs leading-relaxed mp-text-muted">
+        <p className={mutedNoteGap2Class}>
           This step finishes when one device holds a party and the other joins it, so the room
           transport performs an authenticated handshake across the tunnel. A Tailscale status entry
           or a ping answers a different question and never completes it.
@@ -633,20 +634,20 @@ function ReadyStage({ view, isBusy }: { view: OnboardingView; isBusy: IsBusy }):
               <ShieldCheck className="h-5 w-5 mp-text-accent" strokeWidth={1.8} />
             </span>
             <div className="min-w-0">
-              <p className="font-serif-display text-2xl mp-text-fg">{status.label}</p>
-              <p className="mt-1 text-xs leading-relaxed mp-text-secondary">{status.detail}</p>
+              <p className={displaySectionTitleClass}>{status.label}</p>
+              <p className={smallNoteGap1Class}>{status.detail}</p>
             </div>
           </div>
         </div>
       ) : (
         <div className={CARD}>
-          <p className="text-sm leading-relaxed mp-text-secondary">{status.label}</p>
+          <p className={bodyNoteClass}>{status.label}</p>
           <p className="mt-1 text-xs leading-relaxed mp-text-muted">{status.detail}</p>
         </div>
       )}
       <div className={CARD} data-testid="onboarding-package-note">
         <SectionEyebrow icon={ClipboardCopy}>The invitation package</SectionEyebrow>
-        <p className="mt-3 text-xs leading-relaxed mp-text-secondary">
+        <p className={smallNoteGap3Class}>
           <span className="mp-text-secondary">Copy invitation package</span> below puts everything{" "}
           {view.displayName} needs into one message you can send yourself. It carries your signed
           friendship invitation and this wizard's facts — never the Tailscale share link — and
@@ -903,10 +904,10 @@ function StartPanel({
 
       <div className={CARD}>
         <SectionEyebrow icon={ShieldCheck}>Which side is this device?</SectionEyebrow>
-        <p className="mt-3 text-xs leading-relaxed mp-text-secondary">
+        <p className={smallNoteGap3Class}>
           You can change this later — the wizard asks again before it judges the share direction.
         </p>
-        <div className="mt-4 flex flex-wrap gap-3">
+        <div className={actionGroupClass}>
           <CinemaButton
             variant={side === "HOST" ? "primary" : "neutral"}
             disabled={startBusy}
@@ -934,7 +935,7 @@ function StartPanel({
 
       <div className={CARD}>
         <SectionEyebrow icon={ExternalLink}>What the wizard does</SectionEyebrow>
-        <p className="mt-3 text-xs leading-relaxed mp-text-secondary">
+        <p className={smallNoteGap3Class}>
           It walks from "invite a friend" to "both devices are connected and verified", for either
           way you and your friend use Tailscale, and reports what each step actually proved.
           Everything that happens inside Tailscale stays inside Tailscale: Movie Party opens its
@@ -1021,11 +1022,11 @@ export function OnboardingWizardView({
       data-testid="onboarding-wizard"
       data-active={String(isActive)}
     >
-      <div className="fixed inset-0 pointer-events-none">
+      <div className={decorativeBackdropClass}>
         <SilkBackground variant="calm" />
       </div>
 
-      <header className="relative z-10 flex items-center justify-between px-12 pt-8">
+      <header className={desktopHeaderClass}>
         <CinemaButton
           variant="ghost"
           className="onboarding-back"
@@ -1117,16 +1118,16 @@ export function OnboardingWizardView({
                   </div>
                   <dl className="grid gap-1.5 text-xs min-w-0">
                     <div className="flex flex-wrap gap-2">
-                      <dt className="tracking-[0.2em] uppercase mp-text-muted">Your identity</dt>
+                      <dt className={compactEyebrowClass}>Your identity</dt>
                       <dd
-                        className="font-mono-mp mp-text-secondary"
+                        className={secondaryMonospaceClass}
                         data-testid="onboarding-fingerprint-us"
                       >
                         {view.ourFingerprint}
                       </dd>
                     </div>
                     <div className="flex flex-wrap gap-2">
-                      <dt className="tracking-[0.2em] uppercase mp-text-muted">Theirs</dt>
+                      <dt className={compactEyebrowClass}>Theirs</dt>
                       <dd
                         className="font-mono-mp mp-text-secondary break-words"
                         data-testid="onboarding-fingerprint-them"
@@ -1139,20 +1140,20 @@ export function OnboardingWizardView({
                 </div>
                 <div className="mt-4 grid gap-1.5 border-t mp-border-rule pt-4">
                   <p
-                    className="text-xs leading-relaxed mp-text-secondary"
+                    className={smallNoteClass}
                     data-testid="onboarding-tailnet-role"
                   >
                     {roleCopy(view.tailnet?.role)}
                   </p>
                   <p
-                    className="text-xs leading-relaxed mp-text-secondary"
+                    className={smallNoteClass}
                     data-testid="onboarding-node-key"
                   >
                     {keyExpiryCopy(view.nodeKey)}
                   </p>
                   {view.tailnet == null ? (
                     <p
-                      className="text-xs leading-relaxed mp-text-muted"
+                      className={smallMutedNoteClass}
                       data-testid="onboarding-tailnet-unknown"
                     >
                       Movie Party has no tailnet reading for this device — Tailscale reported
