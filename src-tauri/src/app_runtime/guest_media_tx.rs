@@ -123,13 +123,15 @@ impl GuestStageCache {
             let Ok(lease) = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
-                .open(marker)
+                .open(&marker)
             else {
                 continue;
             };
             // Never touch a live stage (including a different app process), a
             // user directory, unmarked legacy scratch, or a permanent media slot.
-            if lease.try_lock().is_ok() {
+            if lease.try_lock().is_ok()
+                && crate::media::cache::assert_same_file(&marker, &lease).is_ok()
+            {
                 let _ = std::fs::remove_dir_all(&path);
             }
         }
@@ -141,21 +143,23 @@ impl GuestStageCache {
         // Do not expose a scavengeable name until its marker is already locked.
         let init = root.join(format!(".new-guest-stage-{unique}"));
         std::fs::create_dir(&init)?;
-        let build = (|| {
-            let f = std::fs::OpenOptions::new()
-                .create_new(true)
-                .read(true)
-                .write(true)
-                .open(init.join(Self::MARKER))?;
-            f.try_lock().map_err(std::io::Error::other)?;
-            let path = root.join(format!(".guest-stage-{unique}"));
-            std::fs::rename(&init, &path)?;
-            Ok(Self(path, f))
-        })();
-        if build.is_err() {
-            let _ = std::fs::remove_dir_all(&init);
+        let f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(init.join(Self::MARKER))?;
+        f.try_lock().map_err(std::io::Error::other)?;
+        // An unmarked initialization directory is inert. Never recursively
+        // delete a pathname that could have been replaced by another volume.
+        let path = root.join(format!(".guest-stage-{unique}"));
+        if let Err(error) = std::fs::rename(&init, &path) {
+            if crate::media::cache::assert_same_file(&init.join(Self::MARKER), &f).is_ok() {
+                let _ = std::fs::remove_dir_all(&init);
+            }
+            return Err(error);
         }
-        build
+        crate::media::cache::assert_same_file(&path.join(Self::MARKER), &f)?;
+        Ok(Self(path, f))
     }
     pub(super) fn path(&self) -> &Path {
         &self.0
@@ -165,8 +169,9 @@ impl Drop for GuestStageCache {
     fn drop(&mut self) {
         // Keep the marker locked through removal so a concurrent startup cannot
         // mistake our live stage for a crashed worker.
-        let _hold = &self.1;
-        let _ = std::fs::remove_dir_all(&self.0);
+        if crate::media::cache::assert_same_file(&self.0.join(Self::MARKER), &self.1).is_ok() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 }
 
@@ -198,6 +203,20 @@ impl RuntimeCheckpoint {
 mod crash_recovery_tests {
     use super::GuestStageCache;
     use std::{fs, path::PathBuf};
+    #[test]
+    fn m41e_displaced_stage_cannot_delete_a_replacement() {
+        let root = std::env::temp_dir().join(format!("m41e-stage-{}", uuid::Uuid::now_v7()));
+        let active = GuestStageCache::create(&root).unwrap();
+        let path = active.path().to_owned();
+        let displaced = root.join("displaced");
+        fs::rename(&path, &displaced).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("unrelated"), b"new storage").unwrap();
+        drop(active);
+        let preserved = fs::read(path.join("unrelated"));
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(preserved.unwrap(), b"new storage");
+    }
     #[test]
     fn m36b_stage_writer_child() {
         let Some(dir) = std::env::var_os("MOVIE_PARTY_OWNED_STAGE_FIXTURE") else {

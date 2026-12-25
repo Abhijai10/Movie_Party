@@ -27,6 +27,7 @@ extern "C" {
         body: *mut u8,
         body_cap: usize,
         body_len: *mut usize,
+        timeout_ms: c_int,
         cancel: *const c_void,
         is_cancelled: extern "C" fn(*const c_void) -> c_int,
     ) -> c_int;
@@ -79,6 +80,7 @@ impl Client {
         self.0.as_ptr() as usize
     }
 
+    #[cfg(test)]
     pub(super) fn request(
         &mut self,
         target: &PinnedTarget,
@@ -86,6 +88,24 @@ impl Client {
         end: u64,
         validator: Option<&str>,
         cancelled: &AtomicBool,
+    ) -> Result<RangeResponse, DirectError> {
+        self.request_bounded(
+            target,
+            start,
+            end,
+            validator,
+            cancelled,
+            Duration::from_secs(7),
+        )
+    }
+    pub(super) fn request_bounded(
+        &mut self,
+        target: &PinnedTarget,
+        start: u64,
+        end: u64,
+        validator: Option<&str>,
+        cancelled: &AtomicBool,
+        timeout: Duration,
     ) -> Result<RangeResponse, DirectError> {
         private_trust_environment()?;
         let needed = requested_bytes(start, end)?;
@@ -132,6 +152,7 @@ impl Client {
                 body.as_mut_ptr(),
                 body.len(),
                 &mut body_len,
+                timeout.as_millis().clamp(1, 7000) as c_int,
                 (cancelled as *const AtomicBool).cast(),
                 is_cancelled,
             )

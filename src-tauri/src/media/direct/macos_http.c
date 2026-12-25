@@ -118,7 +118,7 @@ int mp_direct_http_range(void *handle, const char *url, const char *resolve,
                          const char *range, const char *if_match,
                          unsigned char *headers, size_t headers_cap, size_t *headers_len,
                          unsigned char *body, size_t body_cap, size_t *body_len,
-                         const void *cancel, mp_cancelled is_cancelled) {
+                         int timeout_ms, const void *cancel, mp_cancelled is_cancelled) {
     CURL *curl = handle;
     mp_transfer transfer = {
         .headers = headers, .headers_cap = headers_cap,
@@ -158,8 +158,9 @@ int mp_direct_http_range(void *handle, const char *url, const char *resolve,
     SET(CURLOPT_SSL_VERIFYPEER, 1L);
     SET(CURLOPT_SSL_VERIFYHOST, 2L);
     SET(CURLOPT_VERBOSE, 0L);
-    SET(CURLOPT_CONNECTTIMEOUT_MS, 3000L);
-    SET(CURLOPT_TIMEOUT_MS, 7000L);
+    if (timeout_ms < 1 || timeout_ms > 7000) goto finish;
+    SET(CURLOPT_CONNECTTIMEOUT_MS, (long)(timeout_ms < 3000 ? timeout_ms : 3000));
+    SET(CURLOPT_TIMEOUT_MS, (long)timeout_ms);
     SET(CURLOPT_NOSIGNAL, 1L);
     SET(CURLOPT_OPENSOCKETFUNCTION, socket_cb);
     SET(CURLOPT_OPENSOCKETDATA, &transfer);

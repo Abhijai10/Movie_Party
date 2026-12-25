@@ -25,6 +25,7 @@ mod macos_http;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::time::{Duration, Instant};
 use url::{Host, Url};
 
 use crate::providers::destination::{
@@ -74,7 +75,7 @@ pub enum DirectError {
     #[error("MP-DIRECT-003 This is a website, not a direct video file. No browser was opened.")]
     Website,
     #[error(
-        "MP-DIRECT-004 This playlist is not a supported fixed, clear HTTPS fMP4 HLS video. Live, alternate renditions and protected streams are not supported."
+        "MP-DIRECT-004 This is not a supported clear HTTPS fMP4 HLS playlist. HLS requires Mac and mpv on both devices; live, alternate tracks, protected and oversized playlists are unsupported."
     )]
     Hls,
     #[error(
@@ -101,11 +102,11 @@ pub enum DirectError {
     Youtube,
     #[error("MP-DIRECT-014 This is a subscription provider page, not a direct media file.")]
     Provider,
-    #[error("MP-DIRECT-015 The supplied SHA-256 must be exactly 64 hexadecimal characters.")]
+    #[error("MP-DIRECT-015 Whole-file SHA-256 requires MP4 or WebM and exactly 64 hexadecimal characters; HLS uses sampled fragments.")]
     InvalidDigest,
     #[error("MP-DIRECT-016 The complete video does not match the expected SHA-256. Choose the identical authorized file.")]
     DigestMismatch,
-    #[error("MP-DIRECT-017 Checking the whole video exceeded the verification time limit. Use a faster link or start a sampled-compatibility room instead.")]
+    #[error("MP-DIRECT-017 Verification exceeded its time limit. Retry with a faster connection or the same verified file at another authorized link. No exact check was downgraded.")]
     VerificationTimeout,
 }
 
@@ -219,16 +220,18 @@ impl Destination {
 
     #[cfg(test)]
     fn pin(self, url: Url) -> Result<PinnedTarget, DirectError> {
-        self.pin_cancellable(url, &AtomicBool::new(false))
+        self.pin_cancellable(url, &AtomicBool::new(false), None)
     }
 
     fn pin_cancellable(
         self,
         url: Url,
         cancelled: &AtomicBool,
+        deadline: Option<Instant>,
     ) -> Result<PinnedTarget, DirectError> {
+        remaining_budget(deadline)?;
         self.pin_resolving(url, |name, port| {
-            resolve_with_deadline(name, port, cancelled)
+            resolve_with_deadline(name, port, cancelled, deadline)
         })
     }
 
@@ -291,6 +294,7 @@ fn resolve_with_deadline(
     name: &str,
     port: u16,
     cancelled: &AtomicBool,
+    deadline: Option<Instant>,
 ) -> Result<Vec<IpAddr>, DirectError> {
     if cancelled.load(Ordering::Relaxed) {
         return Err(DirectError::Superseded);
@@ -303,7 +307,6 @@ fn resolve_with_deadline(
         return Ok(vec![ip]);
     }
     use std::sync::{atomic::AtomicUsize, mpsc};
-    use std::time::{Duration, Instant};
     static ACTIVE: AtomicUsize = AtomicUsize::new(0);
     ACTIVE
         .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
@@ -326,13 +329,15 @@ fn resolve_with_deadline(
             let _ = tx.send(resolve_destination_addresses(&host, port));
         })
         .map_err(|_| DirectError::Connection)?;
-    let until = Instant::now() + Duration::from_secs(3);
+    let until = (Instant::now() + Duration::from_secs(3))
+        .min(deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(3)));
     loop {
         if cancelled.load(Ordering::Relaxed) {
             return Err(DirectError::Superseded);
         }
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
+            remaining_budget(deadline)?;
             return Err(DirectError::Connection);
         }
         match rx.recv_timeout(left.min(Duration::from_millis(40))) {
@@ -436,12 +441,22 @@ fn requested_bytes(start: u64, end: u64) -> Result<u64, DirectError> {
     Ok(needed)
 }
 
-#[cfg(any(not(target_os = "macos"), all(test, feature = "mpv")))]
+#[cfg(all(test, feature = "mpv"))]
 fn range_request(
     target: &PinnedTarget,
     start: u64,
     end: u64,
     validator: Option<&str>,
+) -> Result<RangeResponse, DirectError> {
+    range_request_bounded(target, start, end, validator, Duration::from_secs(7))
+}
+#[cfg(any(not(target_os = "macos"), all(test, feature = "mpv")))]
+fn range_request_bounded(
+    target: &PinnedTarget,
+    start: u64,
+    end: u64,
+    validator: Option<&str>,
+    timeout: Duration,
 ) -> Result<RangeResponse, DirectError> {
     let needed = requested_bytes(start, end)?;
     let mut cmd = crate::process::quiet_command(system_curl()?);
@@ -460,7 +475,7 @@ fn range_request(
         "--connect-timeout",
         "3",
         "--max-time",
-        "7",
+        &format!("{:.3}", timeout.as_secs_f64()),
         "--config",
         "-",
     ])
@@ -600,12 +615,52 @@ fn read_header_line(
     Ok(String::from_utf8_lossy(&line).into_owned())
 }
 
+/// Admission budgets also bound an individual in-flight range, not just the
+/// next iteration. Ordinary playback keeps its existing seven-second timeout.
+fn remaining_budget(deadline: Option<Instant>) -> Result<Duration, DirectError> {
+    let remaining = deadline.map_or(Duration::from_secs(7), |until| {
+        until.saturating_duration_since(Instant::now())
+    });
+    if remaining.as_millis() == 0 {
+        return Err(DirectError::VerificationTimeout);
+    }
+    Ok(remaining.min(Duration::from_secs(7)))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExactProgress {
+    pub total_bytes: u64,
+    pub verified_bytes: u64,
+    pub elapsed_ms: u64,
+    pub estimated_seconds: u64,
+    pub measured_bytes_per_second: u64,
+}
+
+fn exact_progress(
+    total_bytes: u64,
+    verified_bytes: u64,
+    measured_bytes: u64,
+    elapsed_ms: u64,
+) -> ExactProgress {
+    let measured_bytes_per_second = measured_bytes.saturating_mul(1000) / elapsed_ms.max(1);
+    ExactProgress {
+        total_bytes,
+        verified_bytes,
+        elapsed_ms,
+        estimated_seconds: total_bytes
+            .saturating_sub(verified_bytes)
+            .div_ceil(measured_bytes_per_second.max(1)),
+        measured_bytes_per_second,
+    }
+}
 // One serial request at a time, with a private client cache per exact
 // destination. No shared connection pool across rooms, or implicit redirects.
 struct RangeSession {
     destination: Destination,
     target: PinnedTarget,
     needs_refresh: bool,
+    deadline: Option<Instant>,
     #[cfg(target_os = "macos")]
     client: macos_http::Client,
 }
@@ -618,8 +673,9 @@ impl RangeSession {
     ) -> Result<Self, DirectError> {
         Ok(Self {
             destination,
-            target: destination.pin_cancellable(url, cancelled)?,
+            target: destination.pin_cancellable(url, cancelled, None)?,
             needs_refresh: false,
+            deadline: None,
             #[cfg(target_os = "macos")]
             client: macos_http::Client::new()?,
         })
@@ -629,9 +685,9 @@ impl RangeSession {
         // Even before a library reconnects a stale socket automatically, every
         // requested range gets a fresh all-address policy decision. A changed
         // set or a retry retires the pool before using the new validated pin.
-        let target = self
-            .destination
-            .pin_cancellable(self.target.url.clone(), cancelled)?;
+        let target =
+            self.destination
+                .pin_cancellable(self.target.url.clone(), cancelled, self.deadline)?;
         self.adopt_pin(target, force)?;
         self.needs_refresh = false;
         Ok(())
@@ -668,15 +724,17 @@ impl RangeSession {
         if cancelled.load(Ordering::Relaxed) {
             return Err(DirectError::Superseded);
         }
+        let remaining = remaining_budget(self.deadline)?;
         #[cfg(target_os = "macos")]
-        let result = self
-            .client
-            .request(&self.target, start, end, validator, cancelled);
+        let result =
+            self.client
+                .request_bounded(&self.target, start, end, validator, cancelled, remaining);
         #[cfg(not(target_os = "macos"))]
-        let result = range_request(&self.target, start, end, validator);
+        let result = range_request_bounded(&self.target, start, end, validator, remaining);
         if cancelled.load(Ordering::Relaxed) {
             return Err(DirectError::Superseded);
         }
+        remaining_budget(self.deadline)?;
         result
     }
 }
@@ -873,12 +931,24 @@ impl DirectMedia {
         Self::probe_cancellable(raw, route, None, &AtomicBool::new(false))
     }
 
+    #[cfg(test)]
     pub fn probe_cancellable(
         raw: &str,
         route: Destination,
         expected_digest: Option<&str>,
         cancelled: &AtomicBool,
     ) -> Result<Arc<Self>, DirectError> {
+        Self::probe_reporting(raw, route, expected_digest, cancelled, |_| {})
+    }
+
+    pub fn probe_reporting(
+        raw: &str,
+        route: Destination,
+        expected_digest: Option<&str>,
+        cancelled: &AtomicBool,
+        mut report: impl FnMut(ExactProgress),
+    ) -> Result<Arc<Self>, DirectError> {
+        let probing = Instant::now();
         if cancelled.load(Ordering::Relaxed) {
             return Err(DirectError::Superseded);
         }
@@ -989,7 +1059,16 @@ impl DirectMedia {
             // advertised by the fetched origin itself. A bounded sequential
             // pass uses normal validated ranges and keeps only four blocks
             // plus 32 digest bytes per 1 MiB block (at most 1 MiB of hashes).
-            let until = std::time::Instant::now() + EXACT_VERIFY_BUDGET;
+            let scan = Instant::now();
+            let until = scan + EXACT_VERIFY_BUDGET;
+            session.deadline = Some(until);
+            report(exact_progress(
+                length,
+                0,
+                response.bytes.len() as u64,
+                probing.elapsed().as_millis() as u64,
+            ));
+            let mut last_report = scan;
             let mut hash = Sha256::new();
             let mut blocks = Vec::with_capacity(length.div_ceil(BLOCK) as usize);
             for offset in (0..length).step_by(BLOCK as usize) {
@@ -1011,6 +1090,16 @@ impl DirectMedia {
                     return Err(DirectError::Changed);
                 }
                 hash.update(&bytes);
+                let checked = offset + bytes.len() as u64;
+                if checked == length || last_report.elapsed() >= Duration::from_millis(250) {
+                    report(exact_progress(
+                        length,
+                        checked,
+                        checked,
+                        scan.elapsed().as_millis() as u64,
+                    ));
+                    last_report = Instant::now();
+                }
                 blocks.push(Sha256::digest(&bytes).into());
                 cache.push_front((offset, bytes.into()));
                 cache.truncate(CACHE_BLOCKS);
@@ -1018,6 +1107,7 @@ impl DirectMedia {
             if std::time::Instant::now() >= until {
                 return Err(DirectError::VerificationTimeout);
             }
+            session.deadline = None;
             let actual = format!("{:x}", hash.finalize());
             if actual != expected {
                 return Err(DirectError::DigestMismatch);
@@ -1332,6 +1422,7 @@ mod m37a_transport_tests {
             destination: route,
             target: initial,
             needs_refresh: true,
+            deadline: None,
             client: macos_http::Client::new().unwrap(),
         };
         let first = session.client.marker();
@@ -1624,6 +1715,65 @@ pub(crate) mod fixtures {
         }
     }
 
+    // Long fixture is built from the repository's owned AVC/AAC test fragment.
+    // Change only container sequence/clock fields. No third-party media or
+    // downloaded video. All bytes and ranges remain on the synthetic origin.
+    pub(super) fn long_hls_init(drift: bool) -> Vec<u8> {
+        let mut b = include_bytes!("../../tests/fixtures/hls-clear/av/init.mp4").to_vec();
+        let mdhd = b.windows(4).position(|v| v == b"mdhd").unwrap();
+        let scale = mdhd + 16;
+        assert_eq!(&b[scale..scale + 4], &600u32.to_be_bytes());
+        if !drift {
+            b[scale..scale + 4].copy_from_slice(&601u32.to_be_bytes());
+        }
+        b
+    }
+    pub(super) fn long_hls_part(i: u32, nonzero: bool) -> Vec<u8> {
+        let mut b = include_bytes!("../../tests/fixtures/hls-clear/av/part-0.m4s").to_vec();
+        let mfhd = b.windows(4).position(|v| v == b"mfhd").unwrap();
+        let positions = b
+            .windows(4)
+            .enumerate()
+            .filter_map(|(n, k)| (k == b"tfdt").then_some(n))
+            .collect::<Vec<_>>();
+        assert_eq!(positions.len(), 2);
+        let (video, audio) = (positions[0], positions[1]);
+        assert_eq!(&b[video + 4..video + 8], &[1, 0, 0, 0]);
+        assert_eq!(&b[audio + 4..audio + 8], &[0, 0, 0, 0]);
+        b[mfhd + 8..mfhd + 12].copy_from_slice(&(i + 1).to_be_bytes());
+        let index = i + u32::from(nonzero);
+        b[video + 8..video + 16].copy_from_slice(&(600 * u64::from(index)).to_be_bytes());
+        b[audio + 8..audio + 12].copy_from_slice(&(43 * 1024 * index).to_be_bytes());
+        b
+    }
+    fn long_hls_object(path: &str) -> Option<(&'static str, Vec<u8>)> {
+        let (profile, object) = path.strip_prefix("/long-")?.split_once('/')?;
+        let (drift, nonzero) = (profile == "drift", profile == "nonzero");
+        if object == "clip.m3u8" {
+            let mut playlist=String::from("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:1\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-MAP:URI=\"init.mp4\"\n");
+            for i in 0..256u32 {
+                playlist.push_str(&format!(
+                    "#EXTINF:{},\npart-{i}.m4s\n",
+                    if drift { "1.000" } else { "0.998" }
+                ));
+            }
+            playlist.push_str("#EXT-X-ENDLIST\n");
+            return Some(("application/vnd.apple.mpegurl", playlist.into_bytes()));
+        }
+        if object == "init.mp4" {
+            return Some(("video/mp4", long_hls_init(drift)));
+        }
+        let i = object
+            .strip_prefix("part-")?
+            .strip_suffix(".m4s")?
+            .parse::<u32>()
+            .ok()?;
+        if i >= 256 {
+            return None;
+        }
+        Some(("video/iso.segment", long_hls_part(i, nonzero)))
+    }
+
     fn respond(
         mut socket: TcpStream,
         clip: &[u8],
@@ -1636,6 +1786,7 @@ pub(crate) mod fixtures {
         // Darwin inherits the acceptor's nonblocking flag. The tiny
         // synthetic origin uses blocking bounded writes before closing.
         socket.set_nonblocking(false)?;
+        socket.set_nodelay(true)?;
         socket.set_read_timeout(Some(Duration::from_secs(2)))?;
         socket.set_write_timeout(Some(Duration::from_secs(2)))?;
         let mut request = BufReader::new(socket.try_clone()?);
@@ -1671,7 +1822,12 @@ pub(crate) mod fixtures {
                     }
                 }
             }
+            if path == "/long-late/part-255.m4s" && condition.is_some() {
+                return socket.write_all(b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+            let long = long_hls_object(&path);
             let (typ, body): (&str, &[u8]) = match path.as_str() {
+            _ if long.is_some() => {let (typ,buf)=long.as_ref().unwrap();(*typ,buf.as_slice())},
             "/redirect" => return socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: /content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
             "/exp" => return socket.write_all(b"HTTP/1.1 410 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
             "/hls" => ("application/vnd.apple.mpegurl", b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nsegment.mp4\n#EXT-X-ENDLIST"),

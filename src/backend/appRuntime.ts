@@ -227,6 +227,7 @@ export type PartyCapacity = {
   seatCeiling: number;
 };
 
+export type ExactProgress = { totalBytes: number; verifiedBytes: number; estimatedSeconds: number; measuredBytesPerSecond: number; elapsedMs: number };
 export type AppSnapshot = {
   readyVote?: string;
   /** Process-lifetime ordering stamp assigned while reading the authoritative runtime. */
@@ -250,7 +251,8 @@ export type AppSnapshot = {
   };
   participants: ParticipantSnapshot[];
   media: MediaManifest | null;
-  directVideo?: { mediaId: string; title: string; durationMs: number; ready: boolean; checking: boolean } | null;
+  directVideo?: { mediaId: string; title: string; durationMs: number; ready: boolean; checking: boolean; checkId?: string; progress?: ExactProgress } | null;
+  directVerification?: ExactProgress;
   transfer: TransferProgress | null;
   buffer: {
     guestBufferAheadMs: number;
@@ -828,6 +830,7 @@ export const createOwnedParty = (requestId: string, request: PartyCreationSource
   invokeSnapshot("create_owned_party", { requestId, request });
 export const supplyDirectVideo = (url: string, manual?: boolean) =>
   invokeSnapshot(manual ? "open_manual_website" : "supply_direct_video", { url });
+export const cancelDirectCheck = (checkId: string) => invokeSnapshot("cancel_direct_check", { checkId });
 export const completeOwnedParty = (requestId: string) =>
   invokeSnapshot("complete_owned_party", { requestId });
 export const cancelOwnedParty = (requestId: string) =>

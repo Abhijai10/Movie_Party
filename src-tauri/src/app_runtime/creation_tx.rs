@@ -22,6 +22,7 @@ impl OwnedPartyCreation {
 pub(super) struct RoomCreationState {
     active: Option<(OwnedPartyCreation, u64)>,
     cancelled: VecDeque<String>,
+    direct_progress: Option<crate::media::direct::ExactProgress>,
 }
 
 impl RoomCreationState {
@@ -37,7 +38,23 @@ impl RoomCreationState {
             .is_some_and(|(current, owner)| current.0 == id && *owner == generation)
     }
 
+    pub(super) fn direct_progress(&self) -> Option<crate::media::direct::ExactProgress> {
+        self.direct_progress.clone()
+    }
+    pub(super) fn record_direct_progress(
+        &mut self,
+        attempt: &OwnedPartyCreation,
+        generation: u64,
+        progress: Option<crate::media::direct::ExactProgress>,
+    ) -> bool {
+        if !self.matches(attempt, generation) {
+            return false;
+        }
+        self.direct_progress = progress;
+        true
+    }
     pub(super) fn move_generation(&mut self, attempt: &OwnedPartyCreation, generation: u64) {
+        self.direct_progress = None;
         if let Some((previous, _)) = &self.active {
             if !Arc::ptr_eq(&previous.1, &attempt.1) {
                 previous.1.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -226,6 +243,7 @@ impl AppRuntime {
             if !state.room_creation.matches_id(id, state.session_generation) {
                 return;
             }
+            state.room_creation.direct_progress = None;
             if let Some((active, _)) = state.room_creation.active.take() {
                 active.1.store(true, std::sync::atomic::Ordering::Relaxed);
             }

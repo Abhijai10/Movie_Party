@@ -1,7 +1,10 @@
 use super::*;
 #[cfg(feature = "mpv")]
 use crate::media::direct::DirectMedia;
-use crate::media::direct::{Destination, DirectError, DirectIdentity};
+use crate::media::direct::{Destination, DirectError, DirectIdentity, ExactProgress};
+type ProgressReporter = Box<dyn Fn(ExactProgress) + Send + Sync>;
+#[cfg(feature = "mpv")]
+static DIRECT_PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -13,11 +16,17 @@ pub struct DirectVideoView {
     pub duration_ms: u64,
     pub ready: bool,
     pub checking: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ExactProgress>,
 }
 pub(super) struct DirectRoom {
     pub(super) expected: DirectIdentity,
     actual: Option<DirectIdentity>,
     probe_cancel: Option<Arc<AtomicBool>>,
+    check_id: Option<String>,
+    progress: Option<ExactProgress>,
     ticket: u64,
     checking: bool,
     pub(super) complete_local: bool,
@@ -29,6 +38,8 @@ impl DirectRoom {
             expected,
             actual: None,
             probe_cancel: None,
+            check_id: None,
+            progress: None,
             ticket: 0,
             checking: false,
             complete_local: false,
@@ -48,6 +59,8 @@ impl DirectRoom {
             duration_ms: self.expected.duration_ms,
             ready: !error && self.vote().is_some(),
             checking: self.checking,
+            check_id: self.check_id.clone(),
+            progress: self.progress.clone(),
         }
     }
 }
@@ -94,6 +107,8 @@ impl PreparedDirect {
         room.actual = Some(self.identity);
         room.complete_local = self.complete_local;
         room.probe_cancel = None;
+        room.check_id = None;
+        room.progress = None;
         room.checking = false;
         state.local_participant.media_ready = true;
         state.error = None;
@@ -106,6 +121,7 @@ async fn prepare(
     _destination: Destination,
     _resume: Option<(String, u64, u64)>,
     _cancel: Arc<AtomicBool>,
+    _progress: ProgressReporter,
 ) -> Result<PreparedDirect, String> {
     #[cfg(not(feature = "mpv"))]
     return Err(DirectError::Unsupported.to_string());
@@ -113,8 +129,7 @@ async fn prepare(
     {
         // At most two user-requested probes across the process. Blocking DNS,
         // HTTP and libmpv preparation do not hold the room's shared lock.
-        static PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-        let permit = PROBES
+        let permit = DIRECT_PROBES
             .try_acquire()
             .map_err(|_| DirectError::Superseded.to_string())?;
         tokio::task::spawn_blocking(move || {
@@ -122,12 +137,13 @@ async fn prepare(
             let expected = _resume
                 .as_ref()
                 .and_then(|(id, _, _)| DirectIdentity::exact_digest_from_media_id(id));
-            let media = DirectMedia::probe_cancellable(&_url, _destination, expected, &_cancel)
-                .inspect_err(|error| {
-                    tracing::debug!(%error, "direct source metadata refused");
-                    #[cfg(test)]
-                    eprintln!("P1 inspect: {error}");
-                })?;
+            let media =
+                DirectMedia::probe_reporting(&_url, _destination, expected, &_cancel, _progress)
+                    .inspect_err(|error| {
+                        tracing::debug!(%error, "direct source metadata refused");
+                        #[cfg(test)]
+                        eprintln!("P1 inspect: {error}");
+                    })?;
             let player = MpvPlayer::prepare_direct_cancellable(media.clone(), &_cancel)
                 .inspect_err(|error| {
                     tracing::debug!(%error, "direct source preroll refused");
@@ -187,7 +203,20 @@ impl AppRuntime {
         destination: Destination,
         resume: Option<(String, u64, u64)>,
     ) -> Result<AppSnapshot, String> {
-        let direct = prepare(url, destination, resume, attempt.cancellation()).await?;
+        let runtime = self.clone();
+        let owner = attempt.clone();
+        let direct = prepare(
+            url,
+            destination,
+            resume,
+            attempt.cancellation(),
+            Box::new(move |progress| {
+                runtime.record_creation_verification(&owner, Some(progress));
+            }),
+        )
+        .await;
+        self.record_creation_verification(attempt, None);
+        let direct = direct?;
         self.create_local_party_checked(
             None,
             false,
@@ -198,6 +227,48 @@ impl AppRuntime {
             SupplementalRoomSource::Direct(direct),
         )
         .await
+    }
+
+    fn record_creation_verification(
+        &self,
+        owner: &creation_tx::OwnedPartyCreation,
+        progress: Option<ExactProgress>,
+    ) {
+        let snap = {
+            let mut state = self.lock();
+            let generation = state.session_generation;
+            if !state
+                .room_creation
+                .record_direct_progress(owner, generation, progress)
+            {
+                return;
+            }
+            snapshot_from_state(&state)
+        };
+        self.inner.emit(snap);
+    }
+
+    pub(crate) fn cancel_direct_check(&self, check_id: &str) -> Result<AppSnapshot, String> {
+        let snap = {
+            let mut state = self.lock();
+            let direct = state
+                .direct_video
+                .as_mut()
+                .filter(|room| room.checking && room.check_id.as_deref() == Some(check_id))
+                .ok_or_else(|| DirectError::Superseded.to_string())?;
+            // Retire only this candidate; a previously verified decoder/vote
+            // continues to belong to the same room.
+            if let Some(cancel) = direct.probe_cancel.take() {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            direct.ticket = direct.ticket.wrapping_add(1);
+            direct.checking = false;
+            direct.check_id = None;
+            direct.progress = None;
+            snapshot_from_state(&state)
+        };
+        self.inner.emit(snap.clone());
+        Ok(snap)
     }
 
     pub(crate) async fn supply_direct_video(&self, url: String) -> Result<AppSnapshot, String> {
@@ -219,7 +290,13 @@ impl AppRuntime {
         prepare: F,
     ) -> Result<AppSnapshot, String>
     where
-        F: FnOnce(String, Destination, Option<(String, u64, u64)>, Arc<AtomicBool>) -> Fut,
+        F: FnOnce(
+            String,
+            Destination,
+            Option<(String, u64, u64)>,
+            Arc<AtomicBool>,
+            ProgressReporter,
+        ) -> Fut,
         Fut: std::future::Future<Output = Result<PreparedDirect, String>>,
     {
         let (room_gen, ticket, expected, position, intent, committed, cancel) = {
@@ -245,6 +322,8 @@ impl AppRuntime {
             }
             direct.ticket = direct.ticket.wrapping_add(1);
             direct.checking = true;
+            direct.check_id = Some(uuid::Uuid::now_v7().to_string());
+            direct.progress = None;
             let ticket = direct.ticket;
             let expected = direct.expected.clone();
             let cancel = Arc::new(AtomicBool::new(false));
@@ -260,6 +339,25 @@ impl AppRuntime {
                 cancel,
             )
         };
+        let runtime = self.clone();
+        let reporter = Box::new(move |progress| {
+            let snap = {
+                let mut state = runtime.lock();
+                if state.session_generation != room_gen {
+                    return;
+                }
+                let Some(room) = state
+                    .direct_video
+                    .as_mut()
+                    .filter(|room| room.checking && room.ticket == ticket)
+                else {
+                    return;
+                };
+                room.progress = Some(progress);
+                snapshot_from_state(&state)
+            };
+            runtime.inner.emit(snap);
+        });
         let prepared = prepare(
             url,
             destination,
@@ -269,6 +367,7 @@ impl AppRuntime {
                 position.min(expected.duration_ms.saturating_sub(1)),
             )),
             cancel,
+            reporter,
         )
         .await;
         let (old, replacement, recovered, snap) = {
@@ -293,6 +392,8 @@ impl AppRuntime {
             let direct = state.direct_video.as_mut().expect("current direct room");
             direct.checking = false;
             direct.probe_cancel = None;
+            direct.check_id = None;
+            direct.progress = None;
             if superseded || playing {
                 self.inner.emit(snapshot_from_state(&state));
                 return Err(DirectError::Superseded.to_string());
@@ -380,6 +481,82 @@ mod tests {
         }
     }
 
+    #[test]
+    fn m41e_registered_retention_never_removes_replacement_or_unregistered_storage() {
+        use crate::media::cache::SparseCache;
+        let f = FixtureDirectory::new();
+        let runtime = f.runtime("retention");
+        let source = f.0.join("owned.bin");
+        std::fs::write(&source, b"verified owned bytes").unwrap();
+        let manifest = crate::media::manifest::build_manifest(&source).unwrap();
+        let root = runtime.cache_root().unwrap();
+        let mut cache = SparseCache::open(&root, manifest.clone()).unwrap();
+        cache.write_chunk(0, b"verified owned bytes").unwrap();
+        runtime
+            .register_cached_media(
+                &manifest.media_id,
+                &manifest.filename,
+                manifest.file_size,
+                &manifest.full_hash,
+            )
+            .unwrap();
+        drop(cache);
+        runtime.retention_keep(&manifest.media_id).unwrap();
+        drop(runtime);
+        let runtime = f.runtime("retention");
+        assert_eq!(runtime.list_cached_media().unwrap().len(), 1);
+        let dir = root.join(&manifest.media_id);
+        let displaced = root.join("displaced-fixture");
+        std::fs::rename(&dir, &displaced).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        let sentinel = dir.join("unrelated.bin");
+        std::fs::write(&sentinel, b"unrelated replacement volume").unwrap();
+        assert!(
+            runtime.retention_remove(&manifest.media_id).is_err(),
+            "replacement directory must not be deleted"
+        );
+        assert_eq!(
+            std::fs::read(&sentinel).unwrap(),
+            b"unrelated replacement volume"
+        );
+        assert_eq!(runtime.list_cached_media().unwrap().len(), 1);
+        assert!(
+            !dir.join(".cache-writer.lock").exists(),
+            "must not write lease to unknown storage"
+        );
+        std::fs::remove_file(&sentinel).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::rename(&displaced, &dir).unwrap();
+        // Missing mount must preserve registry/bytes; after reconnect a real
+        // registered Save As works, and refuses to replace its destination.
+        let parked = f.0.join("parked-cache-volume");
+        let exported = f.0.join("saved-owner-copy.bin");
+        std::fs::rename(&root, &parked).unwrap();
+        assert!(runtime.retention_remove(&manifest.media_id).is_err());
+        assert!(runtime
+            .retention_save_as(&manifest.media_id, &exported)
+            .is_err());
+        assert!(!exported.exists());
+        assert_eq!(runtime.list_cached_media().unwrap().len(), 1);
+        std::fs::rename(parked, &root).unwrap();
+        runtime
+            .retention_save_as(&manifest.media_id, &exported)
+            .unwrap();
+        assert_eq!(std::fs::read(&exported).unwrap(), b"verified owned bytes");
+        assert!(runtime
+            .retention_save_as(&manifest.media_id, &exported)
+            .is_err());
+        let unknown = dir.join("unrelated.bin");
+        std::fs::write(&unknown, b"not part of this cache").unwrap();
+        assert!(runtime.retention_remove(&manifest.media_id).is_err());
+        assert_eq!(std::fs::read(&unknown).unwrap(), b"not part of this cache");
+        assert_eq!(runtime.list_cached_media().unwrap().len(), 1);
+        std::fs::remove_file(unknown).unwrap();
+        runtime.retention_remove(&manifest.media_id).unwrap();
+        assert!(!dir.exists());
+        assert!(runtime.list_cached_media().unwrap().is_empty());
+        assert_eq!(std::fs::read(&source).unwrap(), b"verified owned bytes");
+    }
     async fn check(label: &str, predicate: impl Fn() -> bool) {
         tokio::time::timeout(Duration::from_secs(8), async {
             while !predicate() {
@@ -390,6 +567,129 @@ mod tests {
         .unwrap_or_else(|_| panic!("did not observe {label}"));
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m41e_rapid_owned_creation_cancel_twenty_and_guest_stale_check_retires_exactly() {
+        let _guard = crate::app_runtime::tests::loopback_env_lock().lock().await;
+        let f = FixtureDirectory::new();
+        let host = f.runtime("rapid-host");
+        let guest = f.runtime("rapid-guest");
+        let bytes = crate::media::direct::performance::padded_clip();
+        use sha2::{Digest, Sha256};
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        let origin = Origin::start(bytes.clone(), r#""rapid""#, false);
+        let url = format!("{}#sha256={digest}", origin.url("/content"));
+        let begun = Instant::now();
+        let mut pending = Vec::new();
+        let mut peak = 0;
+        for i in 0..20u32 {
+            let id = format!("{i:032x}");
+            let attempt = host.begin_owned_creation(&id).unwrap();
+            let runtime = host.clone();
+            let owned_url = url.clone();
+            let route = origin.route();
+            pending.push(tokio::spawn(async move {
+                runtime
+                    .create_direct_with_destination(&attempt, owned_url, route, None)
+                    .await
+            }));
+            tokio::time::sleep(Duration::from_millis(8)).await;
+            peak = peak.max(2 - DIRECT_PROBES.available_permits());
+            host.cancel_owned_creation(&id);
+        }
+        for task in pending {
+            assert!(tokio::time::timeout(Duration::from_secs(8), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err());
+        }
+        assert!(peak <= 2 && peak > 0);
+        assert_eq!(DIRECT_PROBES.available_permits(), 2);
+        assert!(host.snapshot().direct_verification.is_none());
+        assert!(host.player_handle_for_test().is_none());
+        let clean = host.debug_session_owned();
+        assert!(
+            !clean.player_owned
+                && !clean.player_event_worker_owned
+                && !clean.transfer_worker_owned
+                && !clean.range_server_owned
+        );
+        let id = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        let attempt = host.begin_owned_creation(id).unwrap();
+        let created = host
+            .create_direct_with_destination(&attempt, url, origin.route(), None)
+            .await
+            .unwrap();
+        assert!(created.direct_video.as_ref().unwrap().ready);
+        let actual_host = host.player_handle_for_test().unwrap();
+        guest
+            .join_party(created.room.invite_code.unwrap())
+            .await
+            .unwrap();
+
+        // Keep an old candidate's last progress callback pending across its
+        // exact opaque cancellation and a genuinely verified new candidate.
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let g = guest.clone();
+        let old = tokio::spawn(async move {
+            g.supply_direct_prepared(
+                "unused://synthetic-check".into(),
+                Destination::default(),
+                move |_, _, _, cancel, report| async move {
+                    let progress = ExactProgress {
+                        total_bytes: 10,
+                        verified_bytes: 1,
+                        elapsed_ms: 1,
+                        estimated_seconds: 1,
+                        measured_bytes_per_second: 1000,
+                    };
+                    report(progress.clone());
+                    let _ = started.send(());
+                    let _ = wait.await;
+                    assert!(cancel.load(Ordering::Relaxed));
+                    report(progress);
+                    Err(DirectError::Superseded.to_string())
+                },
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        let view = guest.snapshot().direct_video.unwrap();
+        assert_eq!(view.progress.as_ref().unwrap().verified_bytes, 1);
+        assert!(guest.cancel_direct_check("not-this-id").is_err());
+        let old_id = view.check_id.unwrap();
+        guest.cancel_direct_check(&old_id).unwrap();
+        let fresh = Origin::start(bytes, r#""authorized-other-origin""#, false);
+        let verified = guest
+            .supply_direct_with_destination(fresh.url("/content"), fresh.route())
+            .await
+            .unwrap();
+        assert!(verified.direct_video.as_ref().unwrap().ready);
+        let actual_guest = guest.player_handle_for_test().unwrap();
+        assert!(guest.cancel_direct_check(&old_id).is_err());
+        release.send(()).unwrap();
+        assert!(old.await.unwrap().is_err());
+        assert_eq!(guest.player_handle_for_test(), Some(actual_guest));
+        assert!(guest.snapshot().direct_video.unwrap().progress.is_none());
+        assert_eq!(host.player_handle_for_test(), Some(actual_host));
+        assert_eq!(DIRECT_PROBES.available_permits(), 2);
+        guest.leave_party();
+        host.leave_party();
+        for app in [&host, &guest] {
+            let stopped = app.debug_session_owned();
+            assert!(
+                !stopped.player_owned
+                    && !stopped.player_event_worker_owned
+                    && !stopped.transfer_worker_owned
+                    && !stopped.range_server_owned
+            );
+        }
+        eprintln!("M41E 20 rapid actual creation probes, peak permits {peak}/2, total {}ms; exact guest cancellation/replacement retained one decoder and teardown returned zero owned workers",begun.elapsed().as_millis());
+    }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn p1_real_party_independent_origins_ready_play_pause_seek_chat_call_and_rejoin() {
         let input = std::env::var_os("MP_RENDITION_SOURCE")
@@ -819,7 +1119,7 @@ mod tests {
             app.supply_direct_prepared(
                 "unused://fixture".into(),
                 Destination::default(),
-                move |_, _, _, _| async move {
+                move |_, _, _, _, _| async move {
                     let _ = started.send(());
                     let _ = held.await;
                     Err("candidate delivery reached without supersession".into())
@@ -1109,7 +1409,7 @@ mod tests {
         })
         .await;
         let lobby_race = hold_guard(&guest).await;
-        let second = guest.supply_direct_prepared("unused://second".into(), Destination::default(), |_,_,_,_| async {
+        let second = guest.supply_direct_prepared("unused://second".into(), Destination::default(), |_,_,_,_,_| async {
             panic!("a competing candidate must be rejected before starting a second preparation");
         }).await.unwrap_err();
         assert_eq!(second, DirectError::Superseded.to_string());
@@ -1287,8 +1587,8 @@ mod tests {
         let (finish, wait) = tokio::sync::oneshot::channel();
         let swap = tokio::spawn(async move {
             replacing
-                .supply_direct_prepared(url, dest, |u, d, r, cancel| async move {
-                    let candidate = prepare(u, d, r, cancel).await;
+                .supply_direct_prepared(url, dest, |u, d, r, cancel, reporter| async move {
+                    let candidate = prepare(u, d, r, cancel, reporter).await;
                     let _ = prepared.send(());
                     let _ = wait.await;
                     candidate
@@ -1464,8 +1764,8 @@ mod tests {
         let (finish, wait) = tokio::sync::oneshot::channel();
         let swap = tokio::spawn(async move {
             replacing
-                .supply_direct_prepared(url, dest, |u, d, r, cancel| async move {
-                    let candidate = prepare(u, d, r, cancel).await;
+                .supply_direct_prepared(url, dest, |u, d, r, cancel, reporter| async move {
+                    let candidate = prepare(u, d, r, cancel, reporter).await;
                     let _ = prepared.send(());
                     let _ = wait.await;
                     candidate

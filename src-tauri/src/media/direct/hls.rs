@@ -156,7 +156,9 @@ pub(super) struct Source {
     pub duration_ms: u64,
 }
 fn activate(session: &mut RangeSession, url: Url, c: &AtomicBool) -> Result<(), DirectError> {
-    let pin = session.destination.pin_cancellable(url, c)?;
+    let pin = session
+        .destination
+        .pin_cancellable(url, c, session.deadline)?;
     session.adopt_pin(pin, false)?;
     session.needs_refresh = false;
     Ok(())
@@ -206,6 +208,7 @@ impl Source {
         }
         let plan = parse(&r.bytes, &base, s.destination)?;
         let deadline = Instant::now() + Duration::from_secs(12);
+        s.deadline = Some(deadline);
         let (r, len) = first(&mut s, plan.init, MANIFEST_LIMIT, c, deadline)?;
         if len != r.bytes.len() as u64 {
             return Err(BAD);
@@ -253,6 +256,7 @@ impl Source {
         if Instant::now() >= deadline {
             return Err(DirectError::VerificationTimeout);
         }
+        s.deadline = None;
         header.extend(boxes::sidx(
             timeline.video,
             timeline.video_clock().0,
@@ -338,6 +342,105 @@ mod tests {
     const INIT: &[u8] = include_bytes!("../../../tests/fixtures/hls-clear/init.mp4");
     const PART: &[u8] = include_bytes!("../../../tests/fixtures/hls-clear/part-0.m4s");
     const SECOND: &[u8] = include_bytes!("../../../tests/fixtures/hls-clear/part-1.m4s");
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn m41e_hls_rejects_accumulated_audio_drift_and_nonzero_start() {
+        use crate::media::direct::fixtures::Origin;
+        let o = Origin::with_reuse(Vec::new(), r#""owned-long""#, false, true);
+        let started = Instant::now();
+        let rejected = DirectMedia::probe(&o.url("/long-drift/clip.m3u8"), o.route()).err();
+        eprintln!(
+            "M41E drift verdict={rejected:?} calls={} elapsed={}ms predicted drift={}ms",
+            o.calls(),
+            started.elapsed().as_millis(),
+            256_000u64 - 256 * 43u64 * 1024 * 1000 / 44100
+        );
+        assert_eq!(
+            rejected,
+            Some(DirectError::Hls),
+            "out-of-bounds cumulative AAC clock must fail before Ready"
+        );
+        let before = o.calls();
+        assert_eq!(
+            DirectMedia::probe(&o.url("/long-nonzero/clip.m3u8"), o.route()).err(),
+            Some(DirectError::Hls)
+        );
+        assert!(o.calls() - before <= 3);
+    }
+    #[cfg(all(feature = "mpv", target_os = "macos"))]
+    #[test]
+    fn m41e_hls_256_fractional_muxed_fragments_boundary_terminal_and_late_failure() {
+        use crate::media::direct::fixtures::Origin;
+        use crate::media::player::{LocalPlayer, MpvPlayer, PlayerState};
+        let origin = Origin::with_reuse(Vec::new(), r#""owned-long""#, false, true);
+        let start = Instant::now();
+        let media =
+            DirectMedia::probe(&origin.url("/long-good/clip.m3u8"), origin.route()).unwrap();
+        let admission = start.elapsed().as_millis();
+        assert_eq!(origin.calls(), 258);
+        assert!(admission < 12_500);
+        let mut p = MpvPlayer::prepare_direct(media.clone()).unwrap();
+        p.set_volume(0.0).unwrap();
+        p.set_properties(&[("ao".into(), "null".into()), ("aid".into(), "1".into())])
+            .unwrap();
+        let duration = p.duration().unwrap();
+        assert!(media.timeline_matches(duration), "timeline {duration}");
+        assert_eq!(p.video_height(), Some(240));
+        assert_eq!(p.tracks().unwrap().audio.len(), 1);
+        let mut seek = Vec::new();
+        for pos in [998, 127_787, 250_110, duration - 300] {
+            let t = Instant::now();
+            p.verify_direct_seek(pos).unwrap();
+            let observed = p.snapshot().position_ms;
+            assert!(
+                observed.abs_diff(pos) <= 150,
+                "target {pos}, actual {observed}"
+            );
+            seek.push((pos, observed, t.elapsed().as_millis()));
+        }
+        p.verify_direct_seek(251_950).unwrap();
+        p.play().unwrap();
+        let time = Instant::now();
+        let mut frames = 0;
+        while time.elapsed() < Duration::from_millis(700) {
+            frames += usize::from(p.render_next_frame().is_some());
+            assert_ne!(p.snapshot().state, PlayerState::Error);
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(frames > 4);
+        assert_eq!(
+            p.property_text("audio-params/samplerate").as_deref(),
+            Some("44100")
+        );
+        let pos = p.snapshot().position_ms;
+        assert!(
+            (252_350..=253_150).contains(&pos),
+            "actual decoder clock {pos}"
+        );
+        assert_eq!(
+            media.read(media.length(), &mut [0; 1], &AtomicBool::new(false)),
+            Ok(0)
+        );
+        p.close();
+        eprintln!("M41E HLS 256 fractional admission {admission}ms real duration {duration}ms seek {seek:?}, video 240p AAC 44100Hz frames={frames} clock={pos}, calls={} drift structural max={}ms",
+            origin.calls(), ((256*600u64*1000/601) as i64-(256*43u64*1024*1000/44100) as i64).abs());
+        drop(p);
+        drop(media);
+        // A late object becomes unavailable only after its validated prefix.
+        // The actual decoder byte reader must refuse, without returning a
+        // partially good block or preserving a stale readiness lease.
+        let late = DirectMedia::probe(&origin.url("/long-late/clip.m3u8"), origin.route()).unwrap();
+        let mut sentinel = [0x55; 32];
+        assert_eq!(
+            late.read(late.length() - 32, &mut sentinel, &AtomicBool::new(false)),
+            Err(DirectError::Changed)
+        );
+        assert_eq!(sentinel, [0x55; 32]);
+        assert_eq!(
+            late.read(0, &mut sentinel, &AtomicBool::new(false)),
+            Err(DirectError::Changed)
+        );
+    }
     #[test]
     fn hls_profile_never_promotes_unknown_or_unbounded_manifests() {
         let base = Url::parse("https://video.example/media/vod.m3u8").unwrap();

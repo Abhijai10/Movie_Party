@@ -62,7 +62,7 @@ Optional whole-file mode: if a trusted publisher supplies a SHA-256, append
 `#sha256=<64 hexadecimal characters>` to the locally entered link. The fragment
 is not sent to the origin. Do not trust an unverified digest supplied by the
 origin itself. The explicit mode performs a sequential byte-range verification
-before Ready, stops after two minutes (+ one bounded in-flight operation), keeps
+before Ready, keeps the existing two-minute scan budget (M41E also bounds individual DNS/range waits by the remaining time), keeps
 at most the same four blocks and one 32-byte digest per MiB (up to 1 MiB of
 block digests). A later refetched block must match the verified block hash
 before decoding, not just the HTTP validator. Exact SHA-256 uses `direct-v3`

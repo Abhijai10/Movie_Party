@@ -1319,6 +1319,7 @@ function AppShellContent({
     return (
       <CreatePartyView
         isCreating={isCreating}
+        directVerification={snapshot.directVerification}
         error={createError ?? snapshot.error}
         initialSource={createSourceDefault ?? undefined}
         providerResume={providerResume}

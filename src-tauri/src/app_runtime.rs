@@ -265,6 +265,8 @@ pub struct AppSnapshot {
     pub media: Option<MediaManifest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct_video: Option<direct_video::DirectVideoView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_verification: Option<crate::media::direct::ExactProgress>,
     pub transfer: Option<TransferProgress>,
     pub buffer: BufferSnapshot,
     pub sync: SyncSnapshot,
@@ -364,6 +366,7 @@ impl Default for AppSnapshot {
             participants: vec![],
             media: None,
             direct_video: None,
+            direct_verification: None,
             transfer: None,
             watchlist: Vec::new(),
             continue_watching: Vec::new(),
@@ -4232,25 +4235,42 @@ impl AppRuntime {
         }
     }
 
-    /// Retention "Remove": delete only Movie Party's cache directory and the
-    /// matching cache metadata. Never touches the host's original source.
+    fn registered_retention_path(
+        &self,
+        media_id: &str,
+    ) -> Result<(PathBuf, crate::storage::sqlite::StoredCacheEntry), String> {
+        let dir = self.cache_dir_for(media_id)?;
+        let root = dir
+            .parent()
+            .ok_or_else(|| "MP-MEDIA-002 Missing cache root".to_string())?;
+        let entry = self
+            .list_cached_media()?
+            .into_iter()
+            .find(|e| e.media_id == media_id)
+            .ok_or_else(|| {
+                "MP-MEDIA-002 Cached movie is not registered. Reopen it before retrying."
+                    .to_string()
+            })?;
+        if Path::new(&entry.cache_root) != root
+            || !std::fs::symlink_metadata(root).is_ok_and(|m| m.is_dir())
+        {
+            return Err(
+                "MP-MEDIA-002 Reconnect the registered cache storage before retrying.".into(),
+            );
+        }
+        Ok((dir, entry))
+    }
+    /// Retention "Remove": only remove the exact registered, owned cache.
+    /// A missing/replaced volume or unknown legacy cache keeps its DB entry.
     pub fn retention_remove(&self, media_id: &str) -> Result<(), String> {
         let db = self
             .lock()
             .db
             .clone()
             .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
-        let root = self.cache_root()?;
-        let dir = self.cache_dir_for(media_id)?;
-        let data_file = dir.join(crate::media::cache::CACHE_DATA_FILE);
-        crate::storage::apply_retention_decision(
-            &root,
-            &dir,
-            &data_file,
-            crate::storage::RetentionDecision::Remove,
-            None,
-        )
-        .map_err(|e| format!("MP-MEDIA-002 {e}"))?;
+        let (dir, entry) = self.registered_retention_path(media_id)?;
+        crate::media::cache::remove_registered_cache(&dir, &entry)
+            .map_err(|e| format!("MP-MEDIA-002 {e}"))?;
         db.delete_cache_entry(media_id)
             .map_err(|e| format!("MP-STORE-001 {e}"))?;
         self.clear_retention_prompt(media_id);
@@ -4260,22 +4280,9 @@ impl AppRuntime {
     /// Retention "Save As": export the completed cached media to a chosen
     /// destination safely. Never deletes or overwrites the host source.
     pub fn retention_save_as(&self, media_id: &str, destination: &Path) -> Result<PathBuf, String> {
-        let dir = self.cache_dir_for(media_id)?;
-        let entry = self
-            .list_cached_media()?
-            .into_iter()
-            .find(|e| e.media_id == media_id)
-            .ok_or_else(|| {
-                "MP-MEDIA-002 Cached movie is not registered. Reopen it before exporting."
-                    .to_string()
-            })?;
-        let saved = crate::media::cache::export_verified(
-            &dir,
-            destination,
-            entry.file_size,
-            &entry.full_hash,
-        )
-        .map_err(|e| format!("MP-MEDIA-002 {e}"))?;
+        let (dir, entry) = self.registered_retention_path(media_id)?;
+        let saved = crate::media::cache::export_registered_cache(&dir, destination, &entry)
+            .map_err(|e| format!("MP-MEDIA-002 {e}"))?;
         self.clear_retention_prompt(media_id);
         Ok(saved)
     }
@@ -13434,6 +13441,7 @@ fn snapshot_from_state(state: &AppRuntimeState) -> AppSnapshot {
             .direct_video
             .as_ref()
             .map(|room| room.view(state.player_snapshot.error_message.is_some())),
+        direct_verification: state.room_creation.direct_progress(),
         transfer: state.transfer.clone(),
         buffer: state.buffer.clone(),
         sync: {

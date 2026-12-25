@@ -173,6 +173,27 @@ async function matrix(chromePath, destination) {
     assert(await deniedCheck("http://movie-party-visual.invalid/not-the-fixture"), "an external origin was accessible");
     assert(deniedConnections > externalBefore, "the external-shaped request did not reach the owned deny listener");
     console.log("M31B network fence: owned fixture rendered; non-fixture loopback and external-shaped requests refused");
+    // M41E: real shipped direct link component and command wrapper. Synthetic
+    // IPC deliberately replies to the old check after its exact cancellation.
+    if(process.env.MP_E_VISUAL_ONLY==="1"){
+      await navigate("direct verification","direct-verification.html","#proof");
+      await js(`(() => {
+        const input=document.querySelector('input[type=url]');
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'https://movie-party-visual.invalid/owned.mp4#sha256='+'a'.repeat(64));
+        input.dispatchEvent(new Event('input',{bubbles:true}));return true;
+      })()`);
+      await wait(()=>js("Array.from(document.querySelectorAll('button')).some(b=>b.textContent.includes('Check link')&&!b.disabled)"),"enabled direct check");
+      assert(await js("(()=>{const b=Array.from(document.querySelectorAll('button')).find(b=>b.textContent.includes('Check link'));if(!b)return false;b.click();return true;})()"));
+      await wait(()=>js("document.querySelector('#proof').dataset.started==='1' && document.body.textContent.includes('2.0') && document.body.textContent.includes('10.0') && document.body.textContent.includes('Cancel check')"),"actual scoped progress and cancellation");
+      const shot=await send("Page.captureScreenshot",{format:"png",captureBeyondViewport:false});
+      await writeFile(path.join(destination,"m41e-exact-progress.png"),Buffer.from(shot.data,"base64"));
+      assert(await js("(()=>{const b=Array.from(document.querySelectorAll('button')).find(b=>b.textContent.includes('Cancel check'));if(!b)return false;b.click();return true;})()"));
+      await wait(()=>js("document.querySelector('#proof').dataset.cancelled==='1' && document.querySelector('#proof').dataset.revision==='102' && !document.body.textContent.includes('Cancel check')"),"exact cancellation succeeded");
+      await new Promise(resolve=>setTimeout(resolve,150));
+      assert(await js("document.querySelector('#proof').dataset.revision==='102' && !document.body.textContent.includes('Cancel check')"),"late result cannot reintroduce retired check");
+      console.log("M41E actual shipped direct link click/progress/current check cancellation/stale response revision passed; synthetic IPC only");
+      return;
+    }
     // M41D: the actual shipped controls, isolated synthetic IPC only.
     stage="M41D scoped playback settings";
     await navigate("playback-settings","playback-personalization.html","[data-testid=settings-playback-advanced]");

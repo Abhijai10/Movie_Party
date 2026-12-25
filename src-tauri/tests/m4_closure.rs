@@ -682,17 +682,36 @@ fn retention_runtime_keep_remove_save_as_preserve_host_source() {
     runtime.init_db_at_path(&db_path);
     runtime.init_cache_root_for_test(root.to_path_buf());
 
-    let media_id = "ret-media";
+    // Exercise a cache actually admitted by the current sparse writer. A bare
+    // directory plus fake DB hash is intentionally rejected by M41E.
+    let fixture = root.join("owned-cache-fixture.mkv");
+    let bytes = b"cached movie bytes";
+    std::fs::write(&fixture, bytes).expect("owned cache fixture");
+    let manifest =
+        movie_party_lib::media::manifest::build_manifest(&fixture).expect("real manifest");
+    let media_id = manifest.media_id.as_str();
     let cache_dir = root.join(media_id);
-    std::fs::create_dir_all(&cache_dir).expect("cache dir");
-    std::fs::write(
-        cache_dir.join(movie_party_lib::media::cache::CACHE_DATA_FILE),
-        b"cached movie bytes",
-    )
-    .expect("cached data");
-    runtime
-        .register_cached_media(media_id, "movie.mkv", 18, "hash")
-        .expect("register");
+    let seed = || {
+        let mut cache = movie_party_lib::media::cache::SparseCache::open(root, manifest.clone())
+            .expect("owned sparse cache");
+        cache.write_chunk(0, bytes).expect("verified chunk");
+        assert_eq!(
+            cache
+                .read_range(0, bytes.len() as u64)
+                .expect("read admitted bytes"),
+            Some(bytes.to_vec())
+        );
+        drop(cache);
+        runtime
+            .register_cached_media(
+                media_id,
+                &manifest.filename,
+                manifest.file_size,
+                &manifest.full_hash,
+            )
+            .expect("register exact cache");
+    };
+    seed();
 
     // Keep: cache remains.
     runtime.retention_keep(media_id).expect("keep");
@@ -717,24 +736,9 @@ fn retention_runtime_keep_remove_save_as_preserve_host_source() {
         "cache metadata must be removed"
     );
 
-    // Save As: cache copied to destination, host source untouched.
-    std::fs::create_dir_all(&cache_dir).expect("cache dir 2");
-    std::fs::write(
-        cache_dir.join(movie_party_lib::media::cache::CACHE_DATA_FILE),
-        b"cached movie bytes",
-    )
-    .expect("cached data 2");
-    runtime
-        .register_cached_media(
-            media_id,
-            "movie.mkv",
-            18,
-            &base64::Engine::encode(
-                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-                blake3::hash(b"cached movie bytes").as_bytes(),
-            ),
-        )
-        .expect("register 2");
+    // Save As: reproduce an admitted complete cache, export exact bytes and
+    // leave the host original intact.
+    seed();
     let destination = root.join("exported.mkv");
     runtime
         .retention_save_as(media_id, &destination)

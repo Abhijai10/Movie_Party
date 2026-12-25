@@ -78,29 +78,168 @@ pub(super) fn acquire(root: &Path) -> Result<File, CacheError> {
     })?;
     Ok(f)
 }
-pub(super) fn assert_owner(root: &Path, lease: &File) -> std::io::Result<()> {
-    let active = plain(&root.join(LEASE))?.ok_or_else(|| {
+pub(crate) fn assert_same_file(path: &Path, owned: &File) -> std::io::Result<()> {
+    let changed = || {
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            "cache drive or directory is no longer available",
+            "Storage was removed or replaced; reopen the movie and retry.",
         )
-    })?;
+    };
+    let active = plain(path)?.ok_or_else(changed)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let mine = lease.metadata()?;
+        let mine = owned.metadata()?;
         if (mine.dev(), mine.ino()) != (active.dev(), active.ino()) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "cache directory was replaced; reopen the movie",
-            ));
+            return Err(changed());
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = (active, lease);
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
+        };
+        fn identity(file: &File) -> std::io::Result<(u64, [u8; 16])> {
+            let mut info = std::mem::MaybeUninit::<FILE_ID_INFO>::zeroed();
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    file.as_raw_handle(),
+                    FileIdInfo,
+                    info.as_mut_ptr().cast(),
+                    std::mem::size_of::<FILE_ID_INFO>() as u32,
+                )
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let info = unsafe { info.assume_init() };
+            Ok((info.VolumeSerialNumber, info.FileId.Identifier))
+        }
+        let _ = active;
+        let current = File::open(path)?;
+        if identity(owned)? != identity(&current)? {
+            return Err(changed());
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (active, owned);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Storage identity is not supported on this platform.",
+        ));
     }
     Ok(())
+}
+fn validate_registration(root: &Path, id: &str, size: u64, hash: &str) -> Result<(), CacheError> {
+    if !fs::symlink_metadata(root)?.is_dir()
+        || root.file_name().and_then(|n| n.to_str()) != Some(id)
+        || plain(&root.join(LEASE))?.is_none()
+    {
+        return Err(CacheError::Geometry);
+    }
+    let bytes = bounded(&root.join(HEADER), 16 * 1024)?;
+    let (kind, version, media_id, file_size, chunk_size, chunk_count, full_hash, quick): (
+        String,
+        u64,
+        String,
+        u64,
+        u64,
+        u64,
+        String,
+        crate::media::manifest::QuickFingerprint,
+    ) = serde_json::from_slice(&bytes).map_err(|_| CacheError::Geometry)?;
+    if kind != "MoviePartySparse"
+        || version != 2
+        || media_id != id
+        || file_size != size
+        || full_hash != hash
+        || chunk_size == 0
+        || chunk_size > crate::media::manifest::DEFAULT_CHUNK_SIZE_BYTES
+        || chunk_count > MAX_CHUNKS
+        || chunk_count != file_size.div_ceil(chunk_size)
+        || quick.file_size != size
+    {
+        return Err(CacheError::Geometry);
+    }
+    Ok(())
+}
+
+/// Registration is read-only until an existing owned lease is located. A
+/// replacement volume cannot acquire authority merely from a cache pathname.
+pub(super) fn registered_lease(
+    root: &Path,
+    id: &str,
+    size: u64,
+    hash: &str,
+) -> Result<File, CacheError> {
+    validate_registration(root, id, size, hash)?;
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.join(LEASE))?;
+    f.try_lock().map_err(|e| match e {
+        std::fs::TryLockError::WouldBlock => CacheError::InUse,
+        std::fs::TryLockError::Error(e) => CacheError::Io(e),
+    })?;
+    assert_owner(root, &f)?;
+    validate_registration(root, id, size, hash)?;
+    Ok(f)
+}
+pub(super) fn remove_registered(
+    root: &Path,
+    id: &str,
+    size: u64,
+    hash: &str,
+) -> Result<(), CacheError> {
+    let lease = registered_lease(root, id, size, hash)?;
+    // Verify the complete direct-child inventory before deleting anything.
+    // No recursive removal of foreign contents, symlinks or unknown files.
+    let mut owned = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            return Err(CacheError::Geometry);
+        }
+        let name = entry.file_name();
+        if !matches!(
+            name.to_str(),
+            Some(
+                CACHE_DATA_FILE
+                    | CACHE_CHUNK_MAP_FILE
+                    | HEADER
+                    | SUMS
+                    | LEASE
+                    | ".cache-manifest-v2.json.new"
+                    | ".chunk-map.bin.new"
+                    | ".legacy-digests-v2.new"
+                    | ".legacy-edge-digests-v2.new"
+            )
+        ) {
+            return Err(CacheError::Geometry);
+        }
+        if name != LEASE {
+            owned.push(entry.path());
+        }
+    }
+    assert_owner(root, &lease)?;
+    owned.sort_by_key(|path| path.file_name().is_some_and(|name| name == HEADER));
+    for path in owned {
+        assert_owner(root, &lease)?;
+        plain(&path)?;
+        fs::remove_file(path)?;
+    }
+    assert_owner(root, &lease)?;
+    fs::remove_file(root.join(LEASE))?;
+    fs::remove_dir(root)?;
+    if let Some(parent) = root.parent() {
+        fsync_dir(parent)?;
+    }
+    Ok(())
+}
+pub(super) fn assert_owner(root: &Path, lease: &File) -> std::io::Result<()> {
+    assert_same_file(&root.join(LEASE), lease)
 }
 fn geometry(m: &MediaManifest) -> bool {
     crate::media::manifest::is_safe_media_id(&m.media_id)

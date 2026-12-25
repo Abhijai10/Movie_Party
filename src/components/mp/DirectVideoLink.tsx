@@ -1,7 +1,15 @@
 import { useState } from "react";
-import { commandErrorMessage, supplyDirectVideo, type AppSnapshot } from "../../backend/appRuntime";
+import { cancelDirectCheck, commandErrorMessage, supplyDirectVideo, type AppSnapshot, type ExactProgress } from "../../backend/appRuntime";
+import { exactCost } from "../../providers/pasteLink";
 import { VideoLinkForm } from "./VideoLinkForm";
 
+export function DirectCheckProgress({ progress }: { progress?: ExactProgress }) {
+  if (!progress) return null;
+  const mb=(bytes:number)=>(bytes/1e6).toFixed(1);
+  return <p role="status" className="mp-text-muted text-xs mt-2">
+    {`${mb(progress.verifiedBytes)} / ${mb(progress.totalBytes)} MB hashed · ${mb(progress.measuredBytesPerSecond*8)} Mbps · ~${String(progress.estimatedSeconds)}s left (120s limit)`}
+  </p>;
+}
 export function DirectVideoLink({ room, onSnapshot }: {
   room?: NonNullable<AppSnapshot["directVideo"]>;
   onSnapshot: (snapshot: AppSnapshot) => void;
@@ -9,23 +17,28 @@ export function DirectVideoLink({ room, onSnapshot }: {
   const [error, setError] = useState("");
   const [checking, setChecking] = useState(false);
   const busy = checking || room?.checking === true;
+  const checkId = room?.checkId;
+  const report = (work: Promise<AppSnapshot>, fallback: string) =>
+    work.then(onSnapshot).catch((reason: unknown) => { setError(commandErrorMessage(reason, fallback)); });
   return <section className="rounded-xl border mp-border-rule mp-bg-wash px-4 py-3">
-    <VideoLinkForm busy={busy} label={room ? "Paste your video link" : "Public HTTPS page"}
+    <VideoLinkForm busy={busy} label={room ? "Your video link" : "Public HTTPS page"}
       button={busy ? "Checking…" : room ? "Check link" : "Open in my browser"}
       onLink={(url) => {
         setChecking(true);
         setError("");
-        void supplyDirectVideo(url, !room).then(onSnapshot).catch((reason: unknown) => {
-          setError(commandErrorMessage(reason, "Could not check this link."));
-        }).finally(() => { setChecking(false); });
+        void report(supplyDirectVideo(url, !room), "Link check failed.").finally(() => { setChecking(false); });
       }} />
     <p className="mp-text-muted text-xs mt-2">{room
-      ? room.mediaId.startsWith("direct-v3:") || room.mediaId.startsWith("direct-v4:")
-        ? "Use your own MP4 or WebM link. The entire file must match the verified SHA-256 before Ready."
+      ? /^direct-v[34]:/.test(room.mediaId)
+        ? "Own MP4/WebM: exact bytes. "+exactCost+" Retry faster link."
         : room.mediaId.startsWith("direct-v5:")
-          ? "Paste your own link to the same clear, on-demand playlist. Movie Party checks sampled fragments and their timing before Ready."
-          : "Use your own MP4 or WebM link for the same version. The app compares sampled bytes and the timeline, not the whole-file hash."
-      : "Video plays outside Movie Party. Verify your own access, edition and ads; sign in again if needed. Match playback by hand; chat and calls stay here."}</p>
+          ? "Own link, same clear VOD. Both Mac + mpv; sampled fragments/timing."
+          : "Same-version own MP4/WebM. Sampled bytes/timeline, not full hash."
+      : "Video plays outside Movie Party. Check access/edition/ads; sign in if needed. Manual sync; chat/calls here."}</p>
+    <DirectCheckProgress progress={room?.progress} />
+    {checkId && <button type="button" className="mp-text-muted text-xs underline" onClick={() => {
+      void report(cancelDirectCheck(checkId), "Cancellation failed.");
+    }}>Cancel check</button>}
     {error && <p role="alert" className="mp-text-danger text-sm mt-2">{error}</p>}
   </section>;
 }

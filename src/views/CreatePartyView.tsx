@@ -16,14 +16,16 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { useCallback, useEffect, useState } from "react";
 import {
   pickMediaFile,
+  type ExactProgress,
   type ProviderCapability,
   type ProviderMode,
   type ProviderResume,
 } from "../backend/appRuntime";
+import { DirectCheckProgress } from "../components/mp/DirectVideoLink";
 import { CinemaButton } from "../components/mp/CinemaButton";
 import { SilkBackground } from "../components/mp/SilkBackground";
 import { SourceCard } from "../components/mp/SourceCard";
-import { canCheckDirect, classifyPasteLink } from "../providers/pasteLink";
+import { classifyPasteLink, exactCost } from "../providers/pasteLink";
 import { StreamingPartySetup } from "./StreamingPartySetup";
 import {
   droppedPathErrorMessage,
@@ -49,6 +51,7 @@ export type CreatePartyRequest =
 
 type CreatePartyViewProps = {
   isCreating: boolean;
+  directVerification?: ExactProgress;
   error: string | null;
   /**
    * M9A: the source the user already chose on Home ("Watch a local movie" /
@@ -75,12 +78,13 @@ const sources = [
     key: "link",
     icon: Link2,
     title: "Paste video link",
-    desc: "Check a direct file, YouTube video or website route.",
+    desc: "Direct video, YouTube or website.",
   },
 ] as const;
 
 export function CreatePartyView({
   isCreating,
+  directVerification,
   error,
   initialSource,
   providerResume = null,
@@ -171,14 +175,11 @@ export function CreatePartyView({
   const hasSelection = Boolean(activeSource);
   const selectedMovieName = mediaFileNameFromPath(path);
   const linkChoice = classifyPasteLink(activeSource, directResumeId != null);
-  const linkCanConfirm = canCheckDirect(linkChoice) || linkChoice.route === "youtube";
+  const direct = linkChoice.directCandidate;
+  const linkCanConfirm = direct || linkChoice.route === "youtube";
 
   const prepare = () => {
-    if (!hasSelection) {
-      setStatus("error");
-      return;
-    }
-    if (selected === "link" && !linkCanConfirm) {
+    if (!hasSelection || (selected === "link" && !linkCanConfirm)) {
       setStatus("error");
       return;
     }
@@ -186,7 +187,7 @@ export function CreatePartyView({
     if (selected === "link") {
       if (linkChoice.route === "youtube") {
         void onCreateParty({ source: "youtube", url: activeSource });
-      } else if (canCheckDirect(linkChoice)) {
+      } else if (direct) {
         void onCreateParty({ source: "link", url: activeSource, resumeId: directResumeId ?? undefined });
       }
     } else setPreparing(true);
@@ -227,9 +228,7 @@ export function CreatePartyView({
             What are we <span className="italic">watching</span> tonight?
           </h1>
           <p className="mt-5 mp-text-secondary text-base max-w-lg leading-relaxed">
-            {sourcePinned
-              ? "Pick the movie, prepare the room, and send the invitation when everything is ready."
-              : "Choose a source, prepare the room, and send the invitation when everything is ready."}
+            {sourcePinned ? "Pick the movie" : "Choose a source"}, prepare the room, then send the invitation.
           </p>
 
           {sourcePinned && selected !== "stream" ? (
@@ -494,23 +493,24 @@ export function CreatePartyView({
                     data-testid="link-url-input"
                   />
                   <p className="mt-5 mp-text-muted text-xs leading-relaxed">
-                    {directResumeId ? "Paste a fresh link for the same video." : "Choose a playback route."}
-                    {" "}Direct links stay on this device.
+                    {directResumeId ? "Paste a fresh link for the same video." : "Pick playback route."}
+                    {" "}Direct links stay local.
                   </p>
                   <p className={sourceBodyNoteClass} data-testid="paste-link-route" role="status">
                     {linkChoice.hint}
                   </p>
-                  {canCheckDirect(linkChoice) && !directResumeId && <details className="mt-2 create-advanced text-xs mp-text-muted">
-                    <summary>Optional whole-file verification</summary>
-                    <p>Default checks sampled bytes, not the full hash. Append a trusted <code>#sha256=&lt;64 hex characters&gt;</code> to verify every byte (up to two minutes).</p>
+                  {direct && !directResumeId && <details className="mt-2 create-advanced text-xs mp-text-muted">
+                    <summary>Optional full-file check</summary>
+                    <p>MP4/WebM default: sampled. Add trusted <code>#sha256=&lt;64 hex characters&gt;</code> to check all bytes. {exactCost}</p>
                   </details>}
+                  <DirectCheckProgress progress={directVerification} />
                   {!directResumeId && (linkChoice.manualAvailable || linkChoice.route === "empty") &&
                     <CinemaButton variant="ghost" size="settings" disabled={isCreating}
                       onClick={() => void onCreateParty({ source: "manualWebsite" })}>
                       Website room (manual playback)
                     </CinemaButton>}
                   {linkChoice.manualAvailable && <p className="mp-text-muted text-xs mt-1">
-                    Website rooms play outside the app. Open the page yourself; private links are not retained.
+                    External website playback. Open yourself; private links aren't saved.
                   </p>}
                 </div>
               </m.div>

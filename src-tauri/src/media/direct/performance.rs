@@ -18,6 +18,7 @@ struct Pacing {
 }
 struct Origin {
     address: SocketAddr,
+    webm: bool,
     requests: Arc<AtomicUsize>,
     connections: Arc<AtomicUsize>,
     transferred: Arc<AtomicUsize>,
@@ -37,6 +38,7 @@ impl Origin {
         )
     }
     fn start_shaped(bytes: Vec<u8>, pacing: Pacing) -> Self {
+        let webm = bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -77,6 +79,7 @@ impl Origin {
         });
         Self {
             address,
+            webm,
             requests,
             connections,
             transferred,
@@ -86,7 +89,11 @@ impl Origin {
     }
 
     fn url(&self) -> String {
-        format!("http://{}/generated.mp4", self.address)
+        format!(
+            "http://{}/generated.{}",
+            self.address,
+            if self.webm { "webm" } else { "mp4" }
+        )
     }
     fn route(&self) -> Destination {
         Destination::fixture(self.address)
@@ -114,12 +121,19 @@ fn serve(
     socket.set_write_timeout(Some(Duration::from_secs(2)))?;
     let mut input = BufReader::new(socket.try_clone()?);
     let tag = "\"generated-immutable\"";
+    let webm = bytes.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]);
+    let typ = if webm { "video/webm" } else { "video/mp4" };
+    let request = if webm {
+        "GET /generated.webm HTTP/1.1"
+    } else {
+        "GET /generated.mp4 HTTP/1.1"
+    };
     while !retired.load(Ordering::Relaxed) {
         let mut line = String::new();
         if input.read_line(&mut line)? == 0 {
             break;
         }
-        if !line.starts_with("GET /generated.mp4 HTTP/1.1") {
+        if !line.starts_with(request) {
             return Ok(());
         }
         let mut bounds = None;
@@ -156,7 +170,7 @@ fn serve(
         let end = end.min(bytes.len() - 1);
         let data = &bytes[start..=end];
         thread::sleep(pacing.delay);
-        write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nETag: {tag}\r\nConnection: {}\r\n\r\n", data.len(), bytes.len(), if close { "close" } else { "keep-alive" })?;
+        write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Type: {typ}\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nETag: {tag}\r\nConnection: {}\r\n\r\n", data.len(), bytes.len(), if close { "close" } else { "keep-alive" })?;
         for (index, chunk) in data.chunks(64 * 1024).enumerate() {
             let start = start + index * 64 * 1024;
             if let Some((offset, _)) = pacing.flip.as_ref().filter(|(offset, flag)| {
@@ -488,4 +502,232 @@ fn m37a_identical_transport_only_comparison() {
         native = macos_http::Client::new().unwrap();
     }
     assert_eq!(results.len(), 4);
+}
+
+#[test]
+fn m41e_inflight_deadline_and_exact_progress_cancellation_retry() {
+    let slow = Origin::start(padded_clip(), Duration::from_secs(3), Duration::ZERO);
+    let cancel = AtomicBool::new(false);
+    let mut session =
+        RangeSession::new(slow.route(), parse_user_url(&slow.url()).unwrap(), &cancel).unwrap();
+    let start = Instant::now();
+    session.deadline = Some(start + Duration::from_millis(180));
+    let refused = session.request(0, SAMPLE - 1, None, &cancel).err();
+    let elapsed = start.elapsed().as_millis();
+    assert_eq!(refused, Some(DirectError::VerificationTimeout));
+    assert!(elapsed < 700, "actual bounded request {elapsed}ms");
+    assert_eq!(slow.requests.load(Ordering::Relaxed), 1);
+    eprintln!("M41E 180ms remaining in-flight budget: actual {elapsed}ms");
+    drop(session);
+    drop(slow);
+
+    let bytes = padded_clip();
+    let size = bytes.len() as u64;
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let origin = Origin::start(bytes, Duration::from_millis(100), Duration::from_millis(52));
+    let mut first = Vec::new();
+    let cancel = AtomicBool::new(false);
+    let raw = format!("{}#sha256={digest}", origin.url());
+    let result = DirectMedia::probe_reporting(&raw, origin.route(), None, &cancel, |p| {
+        first.push(p);
+        cancel.store(true, Ordering::Relaxed);
+    });
+    assert_eq!(result.err(), Some(DirectError::Superseded));
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].verified_bytes, 0);
+    assert_eq!(first[0].total_bytes, size);
+    assert!(first[0].estimated_seconds > 0);
+    assert_eq!(origin.requests.load(Ordering::Relaxed), 1);
+    cancel.store(false, Ordering::Relaxed);
+    let start = Instant::now();
+    let mut updates = Vec::new();
+    let exact =
+        DirectMedia::probe_reporting(&raw, origin.route(), None, &cancel, |p| updates.push(p))
+            .unwrap();
+    assert_eq!(exact.identity(3000).fingerprint, digest);
+    assert!(exact.identity(3000).is_exact());
+    assert_eq!(updates.first().unwrap().verified_bytes, 0);
+    assert_eq!(updates.last().unwrap().verified_bytes, size);
+    assert!(updates
+        .windows(2)
+        .all(|p| p[0].verified_bytes < p[1].verified_bytes));
+    assert!(updates.iter().all(|p| p.total_bytes == size));
+    assert!(updates.len() >= 5);
+    eprintln!(
+        "M41E exact bytes={} measured 10Mbps-shaped verification={}ms updates={updates:?}",
+        size,
+        start.elapsed().as_millis()
+    );
+    assert!(exact.cache.lock().unwrap().len() <= CACHE_BLOCKS);
+}
+
+#[test]
+fn m41e_mac_mp4_webm_matched_latency_and_actual_decode() {
+    for (format, bytes) in [
+        ("MP4", super::fixtures::Origin::CLIP),
+        ("WebM", super::fixtures::Origin::WEBM),
+    ] {
+        let child = RANGE_SUBPROCESSES.load(Ordering::Relaxed);
+        let cpu = usage(libc::RUSAGE_SELF).0;
+        let origin = Origin::start(
+            bytes.to_vec(),
+            Duration::from_millis(100),
+            Duration::from_millis(52),
+        );
+        let start = Instant::now();
+        let media = DirectMedia::probe(&origin.url(), origin.route()).unwrap();
+        let preflight = start.elapsed().as_millis();
+        let mut p = MpvPlayer::prepare_direct(media.clone()).unwrap();
+        let startup = start.elapsed().as_millis();
+        p.set_volume(0.0).unwrap();
+        p.set_properties(&[("ao".into(), "null".into()), ("aid".into(), "1".into())])
+            .unwrap();
+        assert_eq!(p.video_height(), Some(240));
+        let duration = p.duration().unwrap();
+        let t = Instant::now();
+        p.verify_direct_seek(duration / 2).unwrap();
+        let seek = t.elapsed().as_millis();
+        assert!(p.snapshot().position_ms.abs_diff(duration / 2) <= 150);
+        p.play().unwrap();
+        let run = Instant::now();
+        let mut frames = 0;
+        while run.elapsed() < Duration::from_millis(500) {
+            frames += usize::from(p.render_next_frame().is_some());
+            assert_ne!(p.snapshot().state, PlayerState::Error);
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(frames > 4);
+        p.close();
+        drop(p);
+        drop(media);
+        let count = origin.requests.load(Ordering::Relaxed);
+        let sockets = origin.connections.load(Ordering::Relaxed);
+        let transferred = origin.transferred.load(Ordering::Relaxed);
+        assert_eq!(RANGE_SUBPROCESSES.load(Ordering::Relaxed) - child, 0);
+        assert!(sockets <= 2 && count <= 8);
+        eprintln!("M41E 100ms latency + 52ms/64KiB body Mac {format} sourceBytes={} preflight={preflight}ms firstFrame={startup}ms seek={seek}ms frames={frames} requests={count} sockets={sockets} transferred={transferred} children=0 cpuDelta={:.3}s duration={duration}ms",bytes.len(),usage(libc::RUSAGE_SELF).0-cpu);
+        let teardown = Instant::now();
+        drop(origin);
+        assert!(teardown.elapsed() < Duration::from_secs(4));
+    }
+}
+
+#[test]
+#[ignore = "Explicit real 120-second owned loopback verification budget; run serially with memory headroom"]
+fn m41e_real_120_second_exact_timeout_never_downgrades_and_retries() {
+    // Existing generated AVC/AAC media with a finite standard MP4 free atom.
+    // This is a byte-verification workload, not a high-bitrate decode claim.
+    let mut bytes = super::fixtures::Origin::CLIP.to_vec();
+    let atom = 144 * BLOCK as u32;
+    bytes.extend_from_slice(&atom.to_be_bytes());
+    bytes.extend_from_slice(b"free");
+    bytes.resize(bytes.len() + atom as usize - 8, 0);
+    let size = bytes.len() as u64;
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let slow = Origin::start(
+        bytes.clone(),
+        Duration::from_millis(100),
+        Duration::from_millis(52),
+    );
+    let cancel = AtomicBool::new(false);
+    let start = Instant::now();
+    let mut seen = Vec::new();
+    let result =
+        DirectMedia::probe_reporting(&slow.url(), slow.route(), Some(&digest), &cancel, |p| {
+            seen.push(p)
+        });
+    let elapsed = start.elapsed().as_millis();
+    assert_eq!(result.err(), Some(DirectError::VerificationTimeout));
+    assert!(
+        (119_000..=121_700).contains(&elapsed),
+        "actual 120s verification plus initial header {}ms",
+        elapsed
+    );
+    assert_eq!(seen.first().unwrap().verified_bytes, 0);
+    assert!(seen.last().unwrap().verified_bytes < size);
+    assert!(seen.last().unwrap().verified_bytes > size / 2);
+    assert!(seen
+        .windows(2)
+        .all(|p| p[0].verified_bytes < p[1].verified_bytes));
+    eprintln!("M41E actual 120s budget: total={} checked={} elapsed={}ms ranges={} initial estimate={}s last estimate={}s; no result/published source",
+        size,seen.last().unwrap().verified_bytes,elapsed,slow.requests.load(Ordering::Relaxed),
+        seen.first().unwrap().estimated_seconds,seen.last().unwrap().estimated_seconds);
+    drop(slow);
+    let fast = Origin::start(bytes, Duration::ZERO, Duration::ZERO);
+    let start = Instant::now();
+    let mut final_progress = None;
+    let verified =
+        DirectMedia::probe_reporting(&fast.url(), fast.route(), Some(&digest), &cancel, |p| {
+            final_progress = Some(p)
+        })
+        .unwrap();
+    assert_eq!(verified.identity(3000).fingerprint, digest);
+    assert!(verified.identity(3000).is_exact());
+    assert_eq!(final_progress.unwrap().verified_bytes, size);
+    assert_eq!(verified.cache.lock().unwrap().len(), CACHE_BLOCKS);
+    eprintln!(
+        "M41E same exact digest retry checked {} bytes in {}ms via {} ranges; only {} cache blocks",
+        size,
+        start.elapsed().as_millis(),
+        fast.requests.load(Ordering::Relaxed),
+        CACHE_BLOCKS
+    );
+}
+
+#[test]
+#[ignore = "Explicit 45-second owned generated high-bitrate fixture, 10Mbps shaped origin"]
+fn m41e_mac_representative_10mbps_sustained_native_video() {
+    let bytes =
+        std::fs::read(std::env::var_os("MP_M37A_MEDIA").expect("owned generated clip")).unwrap();
+    let size = bytes.len();
+    assert!(size > 20 * 1024 * 1024);
+    let origin = Origin::start(bytes, Duration::from_millis(100), Duration::from_millis(52));
+    let cpu = usage(libc::RUSAGE_SELF).0;
+    let children = RANGE_SUBPROCESSES.load(Ordering::Relaxed);
+    let start = Instant::now();
+    let media = DirectMedia::probe(&origin.url(), origin.route()).unwrap();
+    let preflight = start.elapsed().as_millis();
+    let mut p = MpvPlayer::prepare_direct(media.clone()).unwrap();
+    let first_frame = start.elapsed().as_millis();
+    let duration = p.duration().unwrap();
+    assert!(duration >= 44_000);
+    assert_eq!(p.video_height(), Some(360));
+    p.set_volume(0.0).unwrap();
+    let mut seek = Vec::new();
+    for pos in [22_000, 1_000] {
+        let t = Instant::now();
+        p.verify_direct_seek(pos).unwrap();
+        seek.push(t.elapsed().as_millis());
+        assert!(p.snapshot().position_ms.abs_diff(pos) <= 150);
+    }
+    p.play().unwrap();
+    let run = Instant::now();
+    let mut frames = 0;
+    let mut stalls = 0;
+    let mut buffering = false;
+    while run.elapsed() < Duration::from_secs(20) {
+        frames += u64::from(p.render_next_frame().is_some());
+        let snap = p.snapshot();
+        assert_ne!(snap.state, PlayerState::Error);
+        let next = snap.state == PlayerState::Buffering;
+        stalls += u32::from(next && !buffering);
+        buffering = next;
+        thread::sleep(Duration::from_millis(12));
+    }
+    let observed = p.snapshot().position_ms;
+    let dropped = p.dropped_frames();
+    let cpu_after = usage(libc::RUSAGE_SELF);
+    p.close();
+    drop(p);
+    drop(media);
+    assert!(
+        frames > 20 && observed > 5_000,
+        "actual progress {observed} frames={frames}"
+    );
+    assert_eq!(RANGE_SUBPROCESSES.load(Ordering::Relaxed) - children, 0);
+    eprintln!("M41E representative MP4 sourceBytes={size} bitrateMbps={:.2} 100ms + 10Mbps-shaped preflight={preflight}ms firstFrame={first_frame}ms seeks={seek:?} 20s playback observed={observed}ms frames={frames} bufferEntries={stalls} dropped={dropped:?} requests={} connections={} transferred={} CPU={:.3}s peakRSS={} children=0",
+        size as f64*8.0/duration as f64/1000.0,origin.requests.load(Ordering::Relaxed),origin.connections.load(Ordering::Relaxed),origin.transferred.load(Ordering::Relaxed),cpu_after.0-cpu,cpu_after.1);
+    let cleanup = Instant::now();
+    drop(origin);
+    assert!(cleanup.elapsed() < Duration::from_secs(4));
 }

@@ -209,11 +209,23 @@ fn m36b_crash_writer_child() {
         return;
     }
     c.write_chunk(2, b"cccc").unwrap();
+    if std::env::var("MOVIE_PARTY_CACHE_FIXTURE_AT").is_ok_and(|v| v.ends_with("-publish")) {
+        let dest = dir.parent().unwrap().join("permanent");
+        fs::create_dir(&dest).unwrap();
+        c.publish_to(&dest).unwrap();
+    }
     panic!("expected fixture-only interruption");
 }
 #[test]
 fn m36b_abrupt_exit_between_every_publication_boundary() {
-    for point in ["data", "digest", "marker"] {
+    for point in [
+        "before-data",
+        "data",
+        "before-digest",
+        "digest",
+        "before-marker",
+        "marker",
+    ] {
         let f = Fixture::new();
         {
             let mut c = f.open();
@@ -353,4 +365,121 @@ fn m36b_marker_write_failure_never_claims_bytes_in_memory() {
     fs::rename(backup, p).unwrap();
     drop(c);
     assert_eq!(f.open().missing_chunks(), [0, 1, 2]);
+}
+
+#[test]
+fn m41e_export_volume_replacement_preserves_unowned_files_and_refuses_publication() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    let f = Fixture::new();
+    f.seeded();
+    let dir = f.path(CACHE_DATA_FILE).parent().unwrap().to_owned();
+    let volume = f.0.join("destination-volume");
+    let displaced = f.0.join("displaced-volume");
+    fs::create_dir(&volume).unwrap();
+    let dst = volume.join("chosen.mkv");
+    let expected = URL_SAFE_NO_PAD.encode(blake3::hash(b"aaaabbbbcccc").as_bytes());
+    let mut foreign = None;
+    let result = export_verified_before_publish(&dir, &dst, 12, &expected, |tmp| {
+        fs::rename(&volume, &displaced).unwrap();
+        fs::create_dir(&volume).unwrap();
+        fs::write(tmp, b"unrelated new volume contents").unwrap();
+        foreign = Some(tmp.to_owned());
+    });
+    assert!(result.is_err(), "unverified replacement got published");
+    assert!(!dst.exists());
+    assert_eq!(
+        fs::read(foreign.unwrap()).unwrap(),
+        b"unrelated new volume contents"
+    );
+    assert_eq!(fs::read_dir(displaced).unwrap().count(), 1);
+}
+
+#[test]
+fn m41e_abrupt_stage_publication_preserves_exact_verified_generation() {
+    for point in ["before-publish", "after-publish"] {
+        let f = Fixture::new();
+        {
+            let mut c = f.open();
+            c.write_chunk(0, b"aaaa").unwrap();
+        }
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "media::cache::fault_tests::m36b_crash_writer_child",
+            ])
+            .env(
+                "MOVIE_PARTY_CACHE_FIXTURE_CHILD",
+                f.0.join("accepted-movie"),
+            )
+            .env("MOVIE_PARTY_CACHE_FIXTURE_AT", point)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(86), "{point}");
+        let permanent = f.0.join("permanent");
+        let parent = if point == "before-publish" {
+            &f.0
+        } else {
+            &permanent
+        };
+        let other = if point == "before-publish" {
+            &permanent
+        } else {
+            &f.0
+        };
+        assert!(!other.join("accepted-movie").exists());
+        let mut c = SparseCache::open(parent, manifest()).unwrap();
+        assert_eq!(c.read_range(0, 4).unwrap(), Some(b"aaaa".to_vec()));
+        assert_eq!(c.read_range(8, 4).unwrap(), Some(b"cccc".to_vec()));
+        assert!(c.read_range(4, 4).unwrap().is_none());
+    }
+}
+#[test]
+fn m41e_sparse_offsets_above_four_gib_only_allocate_written_regions() {
+    let f = Fixture::new();
+    let mut m = manifest();
+    m.chunk_size = 1024 * 1024;
+    m.file_size = (1u64 << 32) + 19;
+    m.chunk_count = m.file_size.div_ceil(m.chunk_size);
+    m.quick_fingerprint.file_size = m.file_size;
+    let mut c = SparseCache::open(&f.0, m.clone()).unwrap();
+    let tail = b"ABCDEFGHIJKLMNOPQRS";
+    c.write_chunk(m.chunk_count - 1, tail).unwrap();
+    assert_eq!(c.read_range(1u64 << 32, 19).unwrap(), Some(tail.to_vec()));
+    assert_eq!(c.read_range((1u64 << 32) - 1, 20).unwrap(), None);
+    assert_eq!(c.read_range(0, 4).unwrap(), None);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(c.data_path()).unwrap();
+        eprintln!(
+            "M41E sparse logical={} actual={}",
+            meta.len(),
+            meta.blocks() * 512
+        );
+        assert!(meta.blocks() * 512 < 8 * 1024 * 1024);
+    }
+    drop(c);
+    let mut resumed = SparseCache::open(&f.0, m).unwrap();
+    assert_eq!(resumed.bytes_available(), 19);
+    assert_eq!(
+        resumed.read_range(1u64 << 32, 19).unwrap(),
+        Some(tail.to_vec())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn m41e_read_only_directory_refuses_publication_without_touching_valid_cache() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let mut c = f.open();
+    c.write_chunk(0, b"aaaa").unwrap();
+    let permanent = f.0.join("readonly");
+    fs::create_dir(&permanent).unwrap();
+    fs::set_permissions(&permanent, fs::Permissions::from_mode(0o555)).unwrap();
+    let res = c.publish_to(&permanent);
+    fs::set_permissions(&permanent, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(res.is_err());
+    assert_eq!(c.read_range(0, 4).unwrap(), Some(b"aaaa".to_vec()));
+    assert_eq!(fs::read_dir(&permanent).unwrap().count(), 0);
 }

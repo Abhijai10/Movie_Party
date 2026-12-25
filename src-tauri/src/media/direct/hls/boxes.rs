@@ -290,6 +290,20 @@ impl Timeline {
         if seen.len() != self.tracks.len() {
             return Err(BAD);
         }
+        // Per-fragment tolerance alone can accumulate enough AAC drift to
+        // lose sync over a long playlist. Compare exact rational end clocks
+        // at every boundary, without rounding each fragment's duration.
+        let video = self.tracks.iter().find(|t| t.id == self.video).ok_or(BAD)?;
+        for audio in self.tracks.iter().filter(|t| t.id != self.video) {
+            let scale = u128::from(video.scale) * u128::from(audio.scale);
+            let decode_diff = (u128::from(video.next) * u128::from(audio.scale))
+                .abs_diff(u128::from(audio.next) * u128::from(video.scale));
+            let presentation_diff = (video.presentation_end.ok_or(BAD)? * i128::from(audio.scale))
+                .abs_diff(audio.presentation_end.ok_or(BAD)? * i128::from(video.scale));
+            if decode_diff * 1000 > scale * 150 || presentation_diff * 1000 > scale * 150 {
+                return Err(BAD);
+            }
+        }
         spans.sort_unstable();
         let mut off = (n + 8) as u64;
         for (s, e) in spans {

@@ -1,4 +1,5 @@
 mod persist;
+pub(crate) use persist::assert_same_file;
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
@@ -113,8 +114,16 @@ impl SparseCache {
         persist::assert_owner(&self.root, &self.lease)?;
         let target = permanent_root.join(&self.manifest.media_id);
         let staging_parent = self.root.parent().ok_or(CacheError::Geometry)?.to_owned();
+        #[cfg(test)]
+        fault_tests::interrupt(&self.root, "before-publish")?;
         persist::publish_no_replace(&self.root, &target)?;
         self.root = target;
+        persist::assert_owner(&self.root, &self.lease)?;
+        #[cfg(test)]
+        fault_tests::interrupt(
+            &staging_parent.join(&self.manifest.media_id),
+            "after-publish",
+        )?;
         persist::sync_parent(permanent_root)?;
         persist::sync_parent(&staging_parent)?;
         Ok(())
@@ -150,6 +159,8 @@ impl SparseCache {
             self.revoke(index)?;
         }
         let digest = blake3::hash(bytes);
+        #[cfg(test)]
+        fault_tests::interrupt(&self.root, "before-data")?;
         persist::slot(
             &self.root,
             CACHE_DATA_FILE,
@@ -158,9 +169,13 @@ impl SparseCache {
         )?;
         #[cfg(test)]
         fault_tests::interrupt(&self.root, "data")?;
+        #[cfg(test)]
+        fault_tests::interrupt(&self.root, "before-digest")?;
         persist::slot(&self.root, persist::SUMS, index * 32, digest.as_bytes())?;
         #[cfg(test)]
         fault_tests::interrupt(&self.root, "digest")?;
+        #[cfg(test)]
+        fault_tests::interrupt(&self.root, "before-marker")?;
         persist::slot(&self.root, CACHE_CHUNK_MAP_FILE, index, &[1])?;
         #[cfg(test)]
         fault_tests::interrupt(&self.root, "marker")?;
@@ -277,17 +292,69 @@ pub(crate) fn retention_lease(dir: &Path) -> Result<File, CacheError> {
     persist::acquire(dir)
 }
 
+pub(crate) fn remove_registered_cache(
+    dir: &Path,
+    entry: &crate::storage::sqlite::StoredCacheEntry,
+) -> Result<(), String> {
+    persist::remove_registered(dir,&entry.media_id,entry.file_size,&entry.full_hash)
+        .map_err(|error|format!("Cache storage is unavailable, not registered, or contains unknown files. Reopen the same movie with the original storage before retrying: {error}"))
+}
+pub(crate) fn export_registered_cache(
+    dir: &Path,
+    destination: &Path,
+    entry: &crate::storage::sqlite::StoredCacheEntry,
+) -> Result<PathBuf, String> {
+    let lease = persist::registered_lease(dir,&entry.media_id,entry.file_size,&entry.full_hash)
+        .map_err(|error|format!("Cache storage is unavailable or not registered. Reopen the same movie before retrying: {error}"))?;
+    export_with_lease(
+        dir,
+        destination,
+        entry.file_size,
+        &entry.full_hash,
+        lease,
+        |_| {},
+    )
+}
+
 /// Export only a complete file matching the registered source identity.
 /// Stream once into an exclusive temporary sibling, then publish without
 /// replacing an existing destination. Never expose a partial export.
+#[cfg(test)]
 pub(crate) fn export_verified(
     dir: &Path,
     destination: &Path,
     expected_size: u64,
     expected_hash: &str,
 ) -> Result<PathBuf, String> {
+    export_verified_before_publish(dir, destination, expected_size, expected_hash, |_| {})
+}
+#[cfg(test)]
+fn export_verified_before_publish(
+    dir: &Path,
+    destination: &Path,
+    expected_size: u64,
+    expected_hash: &str,
+    before_publish: impl FnOnce(&Path),
+) -> Result<PathBuf, String> {
+    let lease = retention_lease(dir).map_err(|e| e.to_string())?;
+    export_with_lease(
+        dir,
+        destination,
+        expected_size,
+        expected_hash,
+        lease,
+        before_publish,
+    )
+}
+fn export_with_lease(
+    dir: &Path,
+    destination: &Path,
+    expected_size: u64,
+    expected_hash: &str,
+    lease: File,
+    before_publish: impl FnOnce(&Path),
+) -> Result<PathBuf, String> {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-    let _lease = retention_lease(dir).map_err(|e| e.to_string())?;
     let parent = destination
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -335,11 +402,15 @@ pub(crate) fn export_verified(
             return Err("The cached movie is incomplete or damaged. Reopen it with the host connected before exporting.".into());
         }
         out.sync_all().map_err(|e| e.to_string())?;
-        drop(out);
+        before_publish(&tmp);
+        persist::assert_owner(dir, &lease).map_err(|e| e.to_string())?;
+        assert_same_file(&tmp, &out).map_err(|e| e.to_string())?;
         persist::publish_no_replace(&tmp, destination).map_err(|e| e.to_string())?;
+        assert_same_file(destination, &out).map_err(|e| e.to_string())?;
+        persist::sync_parent(parent).map_err(|e| e.to_string())?;
         Ok(())
     })();
-    if result.is_err() {
+    if result.is_err() && assert_same_file(&tmp, &out).is_ok() {
         let _ = fs::remove_file(&tmp);
     }
     result.map(|()| destination.to_owned())

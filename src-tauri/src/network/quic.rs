@@ -7601,6 +7601,28 @@ mod provider_handshake_tests {
             .unwrap_err()
             .starts_with(crate::playback::rendition::FAILURE_WRONG_RENDITION));
 
+        // In-place edit with unchanged filename and length: an old named
+        // request must never return replacement bytes relabelled as original.
+        let mut edited = active_chunk.payload.clone();
+        edited.reverse();
+        assert_ne!(edited, active_chunk.payload);
+        std::fs::write(&original_path, &edited).unwrap();
+        assert!(client
+            .fetch_local_media_chunk(&original.media_id, 0)
+            .await
+            .is_err());
+        assert!(client
+            .fetch_local_media_manifest_for(Some(&original.media_id))
+            .await
+            .is_err());
+        let fresh = client.fetch_local_media_manifest().await.unwrap();
+        assert_ne!(fresh.media_id, original.media_id);
+        let returned = client
+            .fetch_local_media_chunk(&fresh.media_id, 0)
+            .await
+            .unwrap();
+        assert_eq!(returned.payload, edited);
+        eprintln!("M41E actual QUIC same-path same-length edit refused the old identity; new manifest and exact bytes matched");
         client.wait_idle().await;
         server_task.abort();
         std::fs::remove_dir_all(&dir).ok();

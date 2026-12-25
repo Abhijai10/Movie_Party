@@ -191,6 +191,7 @@ pub fn run() {
             create_local_party,
             create_owned_party,
             supply_direct_video,
+            cancel_direct_check,
             open_manual_website,
             complete_owned_party,
             cancel_owned_party,
@@ -687,6 +688,18 @@ async fn supply_direct_video(
         return Err("Only the main Movie Party window can check a video link.".into());
     }
     runtime.supply_direct_video(url).await
+}
+
+#[tauri::command]
+fn cancel_direct_check(
+    check_id: String,
+    window: tauri::WebviewWindow,
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> Result<app_runtime::AppSnapshot, String> {
+    if window.label() != "main" {
+        return Err("Only the main Movie Party window can cancel a video check.".into());
+    }
+    runtime.cancel_direct_check(&check_id)
 }
 
 #[tauri::command]
