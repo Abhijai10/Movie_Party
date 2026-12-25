@@ -884,6 +884,192 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m41g_current_recovery_clock_controls_the_actual_ready_projection() {
+        let _serial = crate::app_runtime::tests::loopback_env_lock().lock().await;
+        let f = FixtureDirectory::new();
+        let host = f.runtime("clock-host");
+        let guest = f.runtime("clock-guest");
+        assert!(!host.snapshot().participants[0].connected);
+        assert!(!guest.snapshot().participants[0].connected);
+        host.set_display_name("Fixture Host");
+        guest.set_display_name("Fixture Guest");
+        let path = f.0.join("clock-scope.mp4");
+        std::fs::write(&path, Origin::CLIP).unwrap();
+        let invite = host
+            .create_local_party_at(Some(path.to_string_lossy().into_owned()), false, None)
+            .await
+            .unwrap()
+            .room
+            .invite_code
+            .unwrap();
+        assert!(host.snapshot().participants[0].connected);
+        guest.join_party(invite).await.unwrap();
+        assert!(guest.snapshot().participants[0].connected);
+        // Only this synthetic guest's calibration worker is retired, so the
+        // real authenticated Ready can arrive before any new clock receipt.
+        let task = guest.lock().calibration_task.take().unwrap();
+        task.abort();
+        let _ = task.await;
+        let client = guest.lock().client.clone().unwrap();
+        let device = guest.snapshot().participants[0].id.clone();
+        let (room, source, seat) = {
+            let mut state = host.lock();
+            state.recovery_clock_required = true;
+            state.recovery_clock_seats.remove(&device);
+            (
+                state.credentials.as_ref().unwrap().room_id.clone(),
+                AppRuntime::ballot_source(&state).unwrap(),
+                state
+                    .member_control
+                    .as_ref()
+                    .unwrap()
+                    .current_seat(&device)
+                    .unwrap(),
+            )
+        };
+        host.set_ready();
+        let ballot = quic::ReadinessBallot {
+            revision: client.reserve_ready_revision(),
+            round: Some(0),
+            room,
+            source,
+            ready: true,
+            adapter_ready: true,
+            buffer_ms: Some(6500),
+            complete_tail: false,
+            direct: None,
+        };
+        assert!(client.send_scoped_ready(&ballot).await.unwrap());
+        assert_eq!(
+            AppRuntime::roster_evidence(&host.lock()).0,
+            vec!["Fixture Guest"]
+        );
+        let blocked = host.snapshot();
+        assert_eq!(blocked.ready_vote, "accepted");
+        assert_eq!(
+            blocked.participants.iter().filter(|p| p.connected).count(),
+            2
+        );
+        assert!(blocked.participants[0].media_ready);
+        assert!(
+            !blocked
+                .participants
+                .iter()
+                .find(|p| p.id == device)
+                .unwrap()
+                .media_ready,
+            "an accepted ballot without the exact recovery clock must not enable Start"
+        );
+        assert_eq!(
+            host.host_play().error.as_deref(),
+            Some("MP-SYNC-004 waiting for Fixture Guest to be ready")
+        );
+        assert!(matches!(
+            client
+                .send_clock_result(0, 100, 3, "insufficient")
+                .await
+                .unwrap(),
+            ServerResponse::ClockResultAck { accepted: false }
+        ));
+        assert!(!host.lock().recovery_clock_seats.contains_key(&device));
+        assert!(
+            !host
+                .snapshot()
+                .participants
+                .iter()
+                .find(|p| p.id == device)
+                .unwrap()
+                .media_ready
+        );
+        let mut samples = Vec::new();
+        for probe_id in 0..8 {
+            samples.push(client.clock_probe(probe_id, monotonic_us()).await.unwrap());
+        }
+        let estimate = clock::estimate_offset(&samples).unwrap();
+        assert!(matches!(
+            client
+                .send_clock_result(
+                    estimate.offset_to_host_us,
+                    clock::p95_rtt_us(&samples).unwrap(),
+                    samples.len() as u64,
+                    &format!("{:?}", estimate.quality)
+                )
+                .await
+                .unwrap(),
+            ServerResponse::ClockResultAck { accepted: true }
+        ));
+        assert_eq!(
+            host.lock().recovery_clock_seats.get(&device).copied(),
+            Some(seat)
+        );
+        assert!(AppRuntime::roster_evidence(&host.lock()).0.is_empty());
+        let current = host.snapshot();
+        assert_eq!(
+            current.participants.iter().filter(|p| p.connected).count(),
+            2
+        );
+        assert!(current.participants.iter().all(|p| p.media_ready));
+        assert!(
+            current
+                .participants
+                .iter()
+                .find(|p| p.id == device)
+                .unwrap()
+                .media_ready
+        );
+        // Verify the production guest worker too: an accepted local Ready
+        // remains pending while its transport lacks its own acknowledged
+        // clock, then turns current on the actual existing clock exchange.
+        check("guest selected playable owned source", || {
+            AppRuntime::local_media_genuinely_ready(&guest.lock())
+        })
+        .await;
+        let clock_owner = {
+            let mut s = guest.lock();
+            s.recovery_clock_required = true;
+            s.clock_calibrated = false;
+            super::super::guest_media_tx::RoomSource::capture(&s)
+        };
+        guest.set_ready();
+        check("guest ballot admitted before clock", || {
+            guest.lock().ready_phase == "accepted"
+        })
+        .await;
+        assert_eq!(guest.snapshot().ready_vote, "pending");
+        assert!(!guest.snapshot().participants[0].media_ready);
+        guest.start_guest_workers(&clock_owner);
+        check("actual current guest clock ACK", || {
+            guest.snapshot().sync.clock_calibrated && guest.snapshot().ready_vote == "accepted"
+        })
+        .await;
+        // Export only the exact synthetic projection used by ReadyCheck,
+        // never the room credentials, local paths, or raw auth material.
+        if let Some(path) = std::env::var_os("MP_G_READY_PROJECTION_CAPTURE") {
+            let project = |snapshot: &AppSnapshot| {
+                serde_json::json!({
+                    "readyVote": snapshot.ready_vote,
+                    "participants": snapshot.participants.iter().map(|p| serde_json::json!({
+                        "connected": p.connected, "mediaReady": p.media_ready,
+                        "role": p.role, "displayName": p.display_name
+                    })).collect::<Vec<_>>()
+                })
+            };
+            std::fs::write(
+                path,
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "blocked": project(&blocked), "current": project(&current)
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        host.leave_party();
+        guest.leave_party();
+        assert!(!host.snapshot().participants[0].connected);
+        assert!(!guest.snapshot().participants[0].connected);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn m36_quic_current_roster_two_three_four() {
         let f = FixtureDirectory::new();
         let host = f.runtime("host");

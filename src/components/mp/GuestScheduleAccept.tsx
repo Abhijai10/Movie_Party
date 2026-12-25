@@ -23,10 +23,12 @@ export function answerRecorded(result: unknown): boolean {
  */
 export function GuestScheduleAccept({
   scheduleId,
+  revision,
   scheduledStartUtcMs,
   onAnswered,
 }: {
   scheduleId: string;
+  revision: number;
   scheduledStartUtcMs: number;
   onAnswered: (snapshot: AppSnapshot) => void;
 }) {
@@ -36,15 +38,16 @@ export function GuestScheduleAccept({
   const answer = (accepted: boolean) => {
     setError(null);
     setAnswering(true);
-    void guestAcceptSchedule(scheduleId, accepted)
+    void guestAcceptSchedule(scheduleId, accepted, revision)
       .then((next) => {
-        if (!answerRecorded(next) || next.error || next.pendingGuestSchedule?.scheduleId === scheduleId) {
-          setError("Could not record your answer. Try again.");
+        // AppShell applies only monotonically newer native snapshots.
+        if (!answerRecorded(next) || (next.pendingGuestSchedule?.scheduleId === scheduleId&&(next.pendingGuestSchedule.revision??0)===revision)) {
+          setError("Could not confirm your answer. Try again.");
           return;
         }
         onAnswered(next);
       })
-      .catch(() => { setError("Could not confirm your answer with the host. Try again."); })
+      .catch(() => { setError("Could not confirm your answer. Try again."); })
       .finally(() => {
         setAnswering(false);
       });

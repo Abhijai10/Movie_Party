@@ -80,6 +80,26 @@ export function InviteCard({
   // The lobby's card keeps its original wording; only the paper note renames it.
   const darkCopyText = done ? "Copied" : isFullLink ? "Copy link" : "Copy invite";
 
+  const qrGraphic = qr == null ? (
+                <div className={inviteQrBoxClass}>
+                  {isFullLink ? (
+                    <span className="text-xs text-black/50">Rendering…</span>
+                  ) : (
+                    <span className={lightQrCaptionClass}>
+                      QR needs the full invite link
+                    </span>
+                  )}
+                </div>
+              ) : (
+                <div
+                  className="w-40 h-40 invite-qr-box"
+                  // The SVG is generated locally from the invite link by our
+                  // own Rust command (invite_qr_svg) — trusted content, no
+                  // remote origin. SVG injection via innerHTML is scoped to
+                  // this renderer output.
+                  dangerouslySetInnerHTML={{ __html: qr }}
+                />
+              );
   if (paper) {
     return (
       <div className="qi-invite" data-testid="invite-card">
@@ -120,26 +140,7 @@ export function InviteCard({
         ) : (
           <div className="qi-invite__qr">
             <div className="qi-invite__qr-panel" data-testid="invite-qr">
-              {qr == null ? (
-                <div className={inviteQrBoxClass}>
-                  {isFullLink ? (
-                    <span className="text-xs text-black/50">Rendering…</span>
-                  ) : (
-                    <span className={lightQrCaptionClass}>
-                      QR needs the full invite link
-                    </span>
-                  )}
-                </div>
-              ) : (
-                <div
-                  className="w-40 h-40 invite-qr-box"
-                  // The SVG is generated locally from the invite link by our
-                  // own Rust command (invite_qr_svg) — trusted content, no
-                  // remote origin. SVG injection via innerHTML is scoped to
-                  // this renderer output.
-                  dangerouslySetInnerHTML={{ __html: qr }}
-                />
-              )}
+              {qrGraphic}
             </div>
             <p className="qi-invite__hint">
               Scan with the other device's camera — it opens Movie Party straight to the join screen
@@ -217,26 +218,7 @@ export function InviteCard({
       ) : (
         <div className="mt-3 flex flex-col items-center gap-2.5">
           <div className="rounded-xl bg-white p-3" data-testid="invite-qr">
-            {qr == null ? (
-              <div className={inviteQrBoxClass}>
-                {isFullLink ? (
-                  <span className="text-xs text-black/50">Rendering…</span>
-                ) : (
-                  <span className={lightQrCaptionClass}>
-                    QR needs the full invite link
-                  </span>
-                )}
-              </div>
-            ) : (
-              <div
-                className="w-40 h-40 invite-qr-box"
-                // The SVG is generated locally from the invite link by our
-                // own Rust command (invite_qr_svg) — trusted content, no
-                // remote origin. SVG injection via innerHTML is scoped to
-                // this renderer output.
-                dangerouslySetInnerHTML={{ __html: qr }}
-              />
-            )}
+            {qrGraphic}
           </div>
           <p className="text-[10px] mp-text-muted text-center leading-relaxed max-w-[260px]">
             Scan with the other device's camera — it opens Movie Party straight to the join screen

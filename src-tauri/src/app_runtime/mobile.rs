@@ -342,6 +342,8 @@ struct CommandRequest {
     schedule_id: String,
     #[serde(default)]
     accepted: bool,
+    #[serde(default)]
+    schedule_revision: Option<u64>,
     /// The phone's own id for this attempt. A retry that lost its response
     /// reuses it, and the server applies the effect once.
     #[serde(default)]
@@ -750,7 +752,8 @@ fn canonical_command_payload(action: MobileAction, command: &CommandRequest) -> 
         MobileAction::ScheduleRespond => json!([
             "schedule.respond",
             command.schedule_id.trim(),
-            command.accepted
+            command.accepted,
+            command.schedule_revision.unwrap_or(0)
         ])
         .to_string(),
     }
@@ -1550,17 +1553,21 @@ impl AppRuntime {
                     if snapshot
                         .pending_guest_schedule
                         .as_ref()
-                        .map(|pending| pending.schedule_id.as_str())
-                        != Some(schedule_id.as_str())
+                        .is_none_or(|pending| {
+                            pending.schedule_id != schedule_id
+                                || pending.revision != command.schedule_revision.unwrap_or(0)
+                        })
                     {
                         return Err(MobileError::with_message(
                             ErrorCode::RoomRefused,
                             "That schedule invitation is no longer pending.",
                         ));
                     }
-                    tauri::async_runtime::block_on(
-                        self.guest_accept_schedule(&schedule_id, command.accepted),
-                    )
+                    tauri::async_runtime::block_on(self.guest_accept_schedule_revision(
+                        &schedule_id,
+                        command.accepted,
+                        command.schedule_revision,
+                    ))
                     .map_err(runtime_refusal)
                 }
             }
@@ -1963,6 +1970,7 @@ impl AppRuntime {
             .collect::<Vec<_>>();
         let watchlist_view = watchlist
             .iter()
+            .take(crate::watchlist::MAX_WATCHLIST_ENTRIES)
             .filter(|entry| !entry.deleted && !entry.watched)
             .take(20)
             .map(|entry| {
@@ -1996,6 +2004,7 @@ impl AppRuntime {
                     ),
                     "startsAtMs": schedule.scheduled_start_utc_ms,
                     "status": schedule.status,
+                    "canCancel":snapshot.room.role.eq_ignore_ascii_case("host")&&snapshot.participants.first().is_some_and(|p|p.id!=schedule.guest_device_id),
                 })
             })
             .collect::<Vec<_>>();
@@ -2007,6 +2016,7 @@ impl AppRuntime {
             .map(|pending| {
                 json!({
                     "scheduleId": pending.schedule_id,
+                    "revision": pending.revision,
                     "title": schedule_title(
                         &pending.media_id,
                         &watchlist,
@@ -2545,6 +2555,7 @@ mod tests {
         runtime.lock().local_participant.role = "Guest".to_string();
         runtime.lock().pending_guest_schedule = Some(PendingGuestScheduleSnapshot {
             schedule_id: "sched-g".into(),
+            revision: 0,
             media_id: "Dune.mkv".into(),
             scheduled_start_utc_ms: 1_800_000_000_000,
         });
@@ -3193,6 +3204,7 @@ mod tests {
             watched: false,
             schedule_id: String::new(),
             accepted: false,
+            schedule_revision: None,
             request_id: String::new(),
             protocol_version: PROTOCOL_VERSION,
             scope: None,
@@ -3375,6 +3387,7 @@ mod tests {
             watched: false,
             schedule_id: String::new(),
             accepted: false,
+            schedule_revision: None,
             request_id: String::new(),
             protocol_version: PROTOCOL_VERSION,
             scope: None,
@@ -3635,6 +3648,7 @@ mod tests {
             watched: true,
             schedule_id: String::new(),
             accepted: false,
+            schedule_revision: None,
             request_id: String::new(),
             protocol_version: PROTOCOL_VERSION,
             scope: None,
@@ -4900,6 +4914,182 @@ mod tests {
         host.leave_party();
         drop(_env);
         drop(guard);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn m41g_actual_phone_retimed_schedule_receipt() {
+        let guard = super::super::tests::loopback_env_lock().lock().await;
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                if let Some(old) = self.0.take() {
+                    std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", old);
+                } else {
+                    std::env::remove_var("MOVIE_PARTY_DEV_LOOPBACK");
+                }
+            }
+        }
+        let env = Restore(std::env::var_os("MOVIE_PARTY_DEV_LOOPBACK"));
+        std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", "1");
+        let scratch = std::env::temp_dir().join(format!("m41g-phone-{}", Uuid::now_v7()));
+        std::fs::create_dir(&scratch).unwrap();
+        let host = AppRuntime::new_without_emitter();
+        host.init_db_at_path(&scratch.join("host.db"));
+        let guest = AppRuntime::new_without_emitter();
+        guest.init_db_at_path(&scratch.join("guest.db"));
+        guest.init_cache_root_for_test(scratch.join("guest-cache"));
+        host.set_party_uplink_bps(Some(250_000_000));
+        let created = host.create_local_party(None, false).await.unwrap();
+        guest
+            .join_party(created.room.invite_code.unwrap())
+            .await
+            .unwrap();
+        let port = start_server(&guest);
+        let (token, _) = pair(port, &guest, "Schedule fixture phone");
+        // M41G actual current-revision invitation delivered over the same
+        // isolated authenticated host/guest room, then projected over HTTP.
+        let room = host.snapshot().room.room_id.unwrap();
+        let guest_id = guest.device_identity_for_test().device_id;
+        let now = super::super::wall_now_ms();
+        assert!(guest
+            .create_and_broadcast_schedule(
+                &room,
+                "not-host-owned",
+                now + 600000,
+                now + 300000,
+                &host.device_identity_for_test().device_id,
+                "OFF"
+            )
+            .is_err());
+        assert!(guest.list_schedules().unwrap().is_empty());
+        let schedule = host
+            .create_and_broadcast_schedule(
+                &room,
+                "synthetic-scheduled-film",
+                now + 600_000,
+                now + 300_000,
+                &guest_id,
+                "VOICE_ONLY",
+            )
+            .unwrap();
+        let wait = Instant::now() + Duration::from_secs(8);
+        while guest
+            .snapshot()
+            .pending_guest_schedule
+            .as_ref()
+            .is_none_or(|p| p.schedule_id != schedule)
+        {
+            assert!(
+                Instant::now() < wait,
+                "current addressed schedule did not arrive: room {:?}, pending {:?}, error {:?}",
+                guest.snapshot().room.role,
+                guest.snapshot().pending_guest_schedule,
+                guest.snapshot().error
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let next = host
+            .create_and_broadcast_schedule(
+                &room,
+                "second-synthetic-film",
+                now + 900_000,
+                now + 600_000,
+                &guest_id,
+                "OFF",
+            )
+            .unwrap();
+        let wait = Instant::now() + Duration::from_secs(8);
+        while !guest
+            .list_schedules()
+            .unwrap()
+            .iter()
+            .any(|r| r.schedule_id == next)
+        {
+            assert!(Instant::now() < wait);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            guest
+                .snapshot()
+                .pending_guest_schedule
+                .as_ref()
+                .unwrap()
+                .schedule_id,
+            schedule,
+            "new invitation must not hide current one"
+        );
+        host.update_and_broadcast_schedule_media(
+            &schedule,
+            "synthetic-retimed-film",
+            now + 360_000,
+            now + 660_000,
+        )
+        .unwrap();
+        let wait = Instant::now() + Duration::from_secs(8);
+        while guest
+            .snapshot()
+            .pending_guest_schedule
+            .as_ref()
+            .is_none_or(|p| p.schedule_id != schedule || p.revision != 1)
+        {
+            assert!(
+                Instant::now() < wait,
+                "current addressed schedule did not arrive: room {:?}, pending {:?}, error {:?}",
+                guest.snapshot().room.role,
+                guest.snapshot().pending_guest_schedule,
+                guest.snapshot().error
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let invite_view = projected(port, &token);
+        assert_eq!(invite_view["pendingSchedule"]["revision"], 1);
+        assert!(invite_view["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a == "schedule.respond"));
+        let stale=json!({"action":"schedule.respond","scheduleId":schedule,"scheduleRevision":0,"accepted":true}).to_string();
+        let (status, _) = call_v2(port, "POST", "/api/command", Some(&token), Some(&stale));
+        assert_eq!(status, 409);
+        let answer=json!({"action":"schedule.respond","scheduleId":schedule,"scheduleRevision":1,"accepted":true}).to_string();
+        let (status, receipt) = call_v2(port, "POST", "/api/command", Some(&token), Some(&answer));
+        assert_eq!(status, 200, "actual matching phone answer {receipt}");
+        assert_eq!(
+            guest
+                .snapshot()
+                .pending_guest_schedule
+                .as_ref()
+                .unwrap()
+                .schedule_id,
+            next
+        );
+        let second=json!({"action":"schedule.respond","scheduleId":next,"scheduleRevision":0,"accepted":false}).to_string();
+        let (status, _) = call_v2(port, "POST", "/api/command", Some(&token), Some(&second));
+        assert_eq!(status, 200);
+        assert!(guest.snapshot().pending_guest_schedule.is_none());
+        assert!(host
+            .list_schedules()
+            .unwrap()
+            .iter()
+            .any(|r| r.schedule_id == next && r.status == "Declined"));
+        assert!(host
+            .list_schedules()
+            .unwrap()
+            .iter()
+            .any(|r| r.schedule_id == schedule && r.status == "Accepted"));
+
+        save_wire_cases(
+            Some("schedule"),
+            &[json!({"name":"guest-retimed-schedule","view":invite_view,"expected":[]})],
+        );
+        guest.mobile_stop();
+        guest.leave_party();
+        host.leave_party();
+        drop(env);
+        drop(guard);
+        drop(host);
+        drop(guest);
+        std::fs::remove_dir_all(scratch).unwrap();
     }
 
     /// A Deleted or Cancelled schedule cannot win the preload claim, so a

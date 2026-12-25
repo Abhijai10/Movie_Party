@@ -25,7 +25,7 @@
           "watchlist",
           "schedule"
         ],
-        "id": "01a2aa97-7623-7253-9cf0-99aaf0188022",
+        "id": "01a2ae22-9ebe-7783-bd61-9c17926b5e46",
         "name": "Fixture phone",
         "platform": "iOS"
       },
@@ -33,7 +33,7 @@
       "participants": [
         {
           "connected": false,
-          "name": "movie-party-fixture",
+          "name": "Host",
           "ready": false,
           "role": "host"
         }
@@ -49,11 +49,11 @@
       },
       "projection": {
         "grantEpoch": 1,
-        "instance": "qNb26XfqInl-HtuZmDzfZEqWml3w8uwM7EjWIcxSC78",
-        "issuedAtMs": 154,
-        "revision": 132,
+        "instance": "_BDl4rZWz_eaQt9m8OLGl14HccMZZIQBgve7VwPwq3I",
+        "issuedAtMs": 151,
+        "revision": 47,
         "roomGeneration": 0,
-        "source": "350272f4c9f0c8982d55185d74319ab3afe7f85912adf4c8ef0ba5c70722871c"
+        "source": "0361d3b82e678931f4631a732b27ad9bf81f94366e4ff07882fb4d4ffbff132e"
       },
       "protocolVersion": 2,
       "reactions": [],
@@ -65,7 +65,7 @@
       },
       "schedules": [],
       "screen": "home",
-      "serverTimeMs": 1798158382782,
+      "serverTimeMs": 1798217834325,
       "watchlist": []
     }
   },
@@ -97,7 +97,7 @@
           "watchlist",
           "schedule"
         ],
-        "id": "01a2aa97-7623-7253-9cf0-99aaf0188022",
+        "id": "01a2ae22-9ebe-7783-bd61-9c17926b5e46",
         "name": "Fixture phone",
         "platform": "iOS"
       },
@@ -105,7 +105,7 @@
       "participants": [
         {
           "connected": false,
-          "name": "movie-party-fixture",
+          "name": "Host",
           "ready": false,
           "role": "host"
         }
@@ -121,11 +121,11 @@
       },
       "projection": {
         "grantEpoch": 1,
-        "instance": "qNb26XfqInl-HtuZmDzfZEqWml3w8uwM7EjWIcxSC78",
-        "issuedAtMs": 320,
-        "revision": 133,
+        "instance": "_BDl4rZWz_eaQt9m8OLGl14HccMZZIQBgve7VwPwq3I",
+        "issuedAtMs": 311,
+        "revision": 48,
         "roomGeneration": 1,
-        "source": "616ce674148c3f67d9adb53279d40043f6c58ab18098040eae097409edc0aa49"
+        "source": "a35ceae98a4103e754a2a29d8407f3437bff93aaaf131b77bdd237370fb305ff"
       },
       "protocolVersion": 2,
       "reactions": [],
@@ -137,7 +137,7 @@
       },
       "schedules": [],
       "screen": "cinema",
-      "serverTimeMs": 1798158382948,
+      "serverTimeMs": 1798217834485,
       "watchlist": []
     }
   },
@@ -169,7 +169,7 @@
           "watchlist",
           "schedule"
         ],
-        "id": "01a2aa97-7623-7253-9cf0-99aaf0188022",
+        "id": "01a2ae22-9ebe-7783-bd61-9c17926b5e46",
         "name": "Fixture phone",
         "platform": "iOS"
       },
@@ -177,7 +177,7 @@
       "participants": [
         {
           "connected": false,
-          "name": "movie-party-fixture",
+          "name": "Host",
           "ready": false,
           "role": "host"
         }
@@ -193,11 +193,11 @@
       },
       "projection": {
         "grantEpoch": 1,
-        "instance": "qNb26XfqInl-HtuZmDzfZEqWml3w8uwM7EjWIcxSC78",
-        "issuedAtMs": 484,
-        "revision": 134,
+        "instance": "_BDl4rZWz_eaQt9m8OLGl14HccMZZIQBgve7VwPwq3I",
+        "issuedAtMs": 462,
+        "revision": 49,
         "roomGeneration": 1,
-        "source": "fc79ad653d343ae94285b041177cb163e0260297e6b3cc50f05fb838d4318cee"
+        "source": "50cb69c79155c6f91b3c9f4a24c28c5246480f732716b9d140b0ea4d38155f1a"
       },
       "protocolVersion": 2,
       "reactions": [],
@@ -209,7 +209,7 @@
       },
       "schedules": [],
       "screen": "lobby",
-      "serverTimeMs": 1798158383112,
+      "serverTimeMs": 1798217834637,
       "watchlist": []
     }
   },
@@ -244,7 +244,7 @@
           "watchlist",
           "schedule"
         ],
-        "id": "01a2aa97-7623-7253-9cf0-99aaf0188022",
+        "id": "01a2ae22-9ebe-7783-bd61-9c17926b5e46",
         "name": "Fixture phone",
         "platform": "iOS"
       },
@@ -252,7 +252,7 @@
       "participants": [
         {
           "connected": false,
-          "name": "movie-party-fixture",
+          "name": "Host",
           "ready": false,
           "role": "host"
         }
@@ -268,11 +268,11 @@
       },
       "projection": {
         "grantEpoch": 1,
-        "instance": "qNb26XfqInl-HtuZmDzfZEqWml3w8uwM7EjWIcxSC78",
-        "issuedAtMs": 648,
-        "revision": 135,
+        "instance": "_BDl4rZWz_eaQt9m8OLGl14HccMZZIQBgve7VwPwq3I",
+        "issuedAtMs": 615,
+        "revision": 50,
         "roomGeneration": 1,
-        "source": "3d45e2d0253a7c61085699532600f25ca36b84c7d6992f0a954fae0094c06fec"
+        "source": "cd9ddad4e333835935b6a7259927aef858ed5e52fcdb3cd879630f7ab3d76ad1"
       },
       "protocolVersion": 2,
       "reactions": [],
@@ -284,7 +284,7 @@
       },
       "schedules": [],
       "screen": "cinema",
-      "serverTimeMs": 1798158383276,
+      "serverTimeMs": 1798217834790,
       "watchlist": []
     }
   },
@@ -321,7 +321,7 @@
           "watchlist",
           "schedule"
         ],
-        "id": "01a2aa97-7623-7253-9cf0-99aaf0188022",
+        "id": "01a2ae22-9ebe-7783-bd61-9c17926b5e46",
         "name": "Fixture phone",
         "platform": "iOS"
       },
@@ -329,7 +329,7 @@
       "participants": [
         {
           "connected": false,
-          "name": "movie-party-fixture",
+          "name": "Host",
           "ready": false,
           "role": "host"
         }
@@ -345,11 +345,11 @@
       },
       "projection": {
         "grantEpoch": 1,
-        "instance": "qNb26XfqInl-HtuZmDzfZEqWml3w8uwM7EjWIcxSC78",
-        "issuedAtMs": 804,
-        "revision": 136,
+        "instance": "_BDl4rZWz_eaQt9m8OLGl14HccMZZIQBgve7VwPwq3I",
+        "issuedAtMs": 776,
+        "revision": 51,
         "roomGeneration": 1,
-        "source": "9ee714838c47ee02b5307939b239c2dc00a6a891291131b1f7136f4d9b3bf7a3"
+        "source": "bf86b581feffd77774f3d1d72c4f7cedcd0a5ee07a1a67cb9424bf8a4556d25c"
       },
       "protocolVersion": 2,
       "reactions": [],
@@ -361,7 +361,7 @@
       },
       "schedules": [],
       "screen": "cinema",
-      "serverTimeMs": 1798158383432,
+      "serverTimeMs": 1798217834951,
       "watchlist": []
     }
   },
@@ -398,7 +398,7 @@
           "watchlist",
           "schedule"
         ],
-        "id": "01a2aa97-7623-7253-9cf0-99aaf0188022",
+        "id": "01a2ae22-9ebe-7783-bd61-9c17926b5e46",
         "name": "Fixture phone",
         "platform": "iOS"
       },
@@ -406,7 +406,7 @@
       "participants": [
         {
           "connected": false,
-          "name": "movie-party-fixture",
+          "name": "Host",
           "ready": false,
           "role": "host"
         }
@@ -422,11 +422,11 @@
       },
       "projection": {
         "grantEpoch": 1,
-        "instance": "qNb26XfqInl-HtuZmDzfZEqWml3w8uwM7EjWIcxSC78",
-        "issuedAtMs": 963,
-        "revision": 137,
+        "instance": "_BDl4rZWz_eaQt9m8OLGl14HccMZZIQBgve7VwPwq3I",
+        "issuedAtMs": 933,
+        "revision": 52,
         "roomGeneration": 1,
-        "source": "8a4f852478a556edad0cde38a9e977d7b2f7a763db8453420f553e31e21ff1e6"
+        "source": "9976e2421d1788726bd2e02db290866ab317417b21b505bf966fa20e5e47cb8b"
       },
       "protocolVersion": 2,
       "reactions": [],
@@ -438,7 +438,7 @@
       },
       "schedules": [],
       "screen": "cinema",
-      "serverTimeMs": 1798158383592,
+      "serverTimeMs": 1798217835107,
       "watchlist": []
     }
   },
@@ -470,7 +470,7 @@
           "watchlist",
           "schedule"
         ],
-        "id": "01a2aa97-7623-7253-9cf0-99aaf0188022",
+        "id": "01a2ae22-9ebe-7783-bd61-9c17926b5e46",
         "name": "Fixture phone",
         "platform": "iOS"
       },
@@ -478,7 +478,7 @@
       "participants": [
         {
           "connected": false,
-          "name": "movie-party-fixture",
+          "name": "Host",
           "ready": false,
           "role": "host"
         }
@@ -494,11 +494,11 @@
       },
       "projection": {
         "grantEpoch": 1,
-        "instance": "qNb26XfqInl-HtuZmDzfZEqWml3w8uwM7EjWIcxSC78",
-        "issuedAtMs": 1124,
-        "revision": 138,
+        "instance": "_BDl4rZWz_eaQt9m8OLGl14HccMZZIQBgve7VwPwq3I",
+        "issuedAtMs": 1086,
+        "revision": 53,
         "roomGeneration": 1,
-        "source": "bbda34fb2d6233b4d58b613a66938318cd9bc0d981cb87241958a3aea39edfdb"
+        "source": "b96f5ab9e40fd8dc8e27cf4e35ee603ec1e8ba2dc8acdec3ae407a2432e8e53e"
       },
       "protocolVersion": 2,
       "reactions": [],
@@ -510,7 +510,7 @@
       },
       "schedules": [],
       "screen": "cinema",
-      "serverTimeMs": 1798158383752,
+      "serverTimeMs": 1798217835260,
       "watchlist": []
     }
   },
@@ -542,7 +542,7 @@
           "watchlist",
           "schedule"
         ],
-        "id": "01a2aa97-7623-7253-9cf0-99aaf0188022",
+        "id": "01a2ae22-9ebe-7783-bd61-9c17926b5e46",
         "name": "Fixture phone",
         "platform": "iOS"
       },
@@ -550,7 +550,7 @@
       "participants": [
         {
           "connected": false,
-          "name": "movie-party-fixture",
+          "name": "Host",
           "ready": false,
           "role": "host"
         }
@@ -566,11 +566,11 @@
       },
       "projection": {
         "grantEpoch": 1,
-        "instance": "qNb26XfqInl-HtuZmDzfZEqWml3w8uwM7EjWIcxSC78",
-        "issuedAtMs": 1286,
-        "revision": 139,
+        "instance": "_BDl4rZWz_eaQt9m8OLGl14HccMZZIQBgve7VwPwq3I",
+        "issuedAtMs": 1242,
+        "revision": 54,
         "roomGeneration": 1,
-        "source": "f41b344213bc4a4941e18ce43fa5c2153e704c77e9395b8427351f689dacefe0"
+        "source": "8f8d3c5b21b3e4185a69b106f6777ef172859699012972f022c4cf426d81b9fd"
       },
       "protocolVersion": 2,
       "reactions": [],
@@ -582,7 +582,7 @@
       },
       "schedules": [],
       "screen": "cinema",
-      "serverTimeMs": 1798158383915,
+      "serverTimeMs": 1798217835416,
       "watchlist": []
     }
   },
@@ -614,7 +614,7 @@
           "watchlist",
           "schedule"
         ],
-        "id": "01a2aa97-7623-7253-9cf0-99aaf0188022",
+        "id": "01a2ae22-9ebe-7783-bd61-9c17926b5e46",
         "name": "Fixture phone",
         "platform": "iOS"
       },
@@ -622,7 +622,7 @@
       "participants": [
         {
           "connected": false,
-          "name": "movie-party-fixture",
+          "name": "Host",
           "ready": false,
           "role": "host"
         }
@@ -638,11 +638,11 @@
       },
       "projection": {
         "grantEpoch": 1,
-        "instance": "qNb26XfqInl-HtuZmDzfZEqWml3w8uwM7EjWIcxSC78",
-        "issuedAtMs": 1442,
-        "revision": 140,
+        "instance": "_BDl4rZWz_eaQt9m8OLGl14HccMZZIQBgve7VwPwq3I",
+        "issuedAtMs": 1394,
+        "revision": 55,
         "roomGeneration": 1,
-        "source": "a11891f15e9a8d9e59fc9e2e7f231be8f29df5e9aee4e5e6de190bf53b76c662"
+        "source": "5af4e39ffe6b67fe48f987a9003e2933755e41ffc32a6e44f8dd8c82753da41a"
       },
       "protocolVersion": 2,
       "reactions": [],
@@ -654,7 +654,7 @@
       },
       "schedules": [],
       "screen": "cinema",
-      "serverTimeMs": 1798158384070,
+      "serverTimeMs": 1798217835569,
       "watchlist": []
     }
   },
@@ -684,7 +684,7 @@
           "watchlist",
           "schedule"
         ],
-        "id": "01a2aa97-7623-7253-9cf0-99aaf0188022",
+        "id": "01a2ae22-9ebe-7783-bd61-9c17926b5e46",
         "name": "Fixture phone",
         "platform": "iOS"
       },
@@ -692,7 +692,7 @@
       "participants": [
         {
           "connected": false,
-          "name": "movie-party-fixture",
+          "name": "Host",
           "ready": false,
           "role": "host"
         }
@@ -708,11 +708,11 @@
       },
       "projection": {
         "grantEpoch": 1,
-        "instance": "qNb26XfqInl-HtuZmDzfZEqWml3w8uwM7EjWIcxSC78",
-        "issuedAtMs": 1600,
-        "revision": 141,
+        "instance": "_BDl4rZWz_eaQt9m8OLGl14HccMZZIQBgve7VwPwq3I",
+        "issuedAtMs": 1550,
+        "revision": 56,
         "roomGeneration": 1,
-        "source": "fad711ebfa94e954773b00f4efd9666748519b3ea12c850410b15d311047db80"
+        "source": "60273a3905da349a05982b252fa91846d9a3ef08af0956fa84bb1c8814be11eb"
       },
       "protocolVersion": 2,
       "reactions": [],
@@ -724,7 +724,7 @@
       },
       "schedules": [],
       "screen": "cinema",
-      "serverTimeMs": 1798158384228,
+      "serverTimeMs": 1798217835725,
       "watchlist": []
     }
   },
@@ -754,7 +754,7 @@
           "watchlist",
           "schedule"
         ],
-        "id": "01a2aa97-7623-7253-9cf0-99aaf0188022",
+        "id": "01a2ae22-9ebe-7783-bd61-9c17926b5e46",
         "name": "Fixture phone",
         "platform": "iOS"
       },
@@ -762,7 +762,7 @@
       "participants": [
         {
           "connected": false,
-          "name": "movie-party-fixture",
+          "name": "Host",
           "ready": false,
           "role": "host"
         }
@@ -778,11 +778,11 @@
       },
       "projection": {
         "grantEpoch": 1,
-        "instance": "qNb26XfqInl-HtuZmDzfZEqWml3w8uwM7EjWIcxSC78",
-        "issuedAtMs": 1762,
-        "revision": 142,
+        "instance": "_BDl4rZWz_eaQt9m8OLGl14HccMZZIQBgve7VwPwq3I",
+        "issuedAtMs": 1704,
+        "revision": 57,
         "roomGeneration": 1,
-        "source": "56ff00942c398df25ba2c0068b17897a3aaf897b543f9c5faf13f593f2623638"
+        "source": "66ac6a7ee082990cfda28636c4b842bccfd0f792f9b076458bac14d8e28060f0"
       },
       "protocolVersion": 2,
       "reactions": [],
@@ -794,7 +794,7 @@
       },
       "schedules": [],
       "screen": "cinema",
-      "serverTimeMs": 1798158384391,
+      "serverTimeMs": 1798217835878,
       "watchlist": []
     }
   },
@@ -826,7 +826,7 @@
           "watchlist",
           "schedule"
         ],
-        "id": "01a2aa97-7623-7253-9cf0-99aaf0188022",
+        "id": "01a2ae22-9ebe-7783-bd61-9c17926b5e46",
         "name": "Fixture phone",
         "platform": "iOS"
       },
@@ -834,7 +834,7 @@
       "participants": [
         {
           "connected": false,
-          "name": "movie-party-fixture",
+          "name": "Host",
           "ready": false,
           "role": "host"
         }
@@ -850,11 +850,11 @@
       },
       "projection": {
         "grantEpoch": 1,
-        "instance": "qNb26XfqInl-HtuZmDzfZEqWml3w8uwM7EjWIcxSC78",
-        "issuedAtMs": 1923,
-        "revision": 143,
+        "instance": "_BDl4rZWz_eaQt9m8OLGl14HccMZZIQBgve7VwPwq3I",
+        "issuedAtMs": 1858,
+        "revision": 58,
         "roomGeneration": 1,
-        "source": "492bb779d6cabfaec10162c26e93b36ff333047d86823896fe360e062037ddf5"
+        "source": "f36f0e0c404d57c85b01e193fea42564ce40eb0a37779207c6059fa3944a690e"
       },
       "protocolVersion": 2,
       "reactions": [],
@@ -866,7 +866,7 @@
       },
       "schedules": [],
       "screen": "cinema",
-      "serverTimeMs": 1798158384552,
+      "serverTimeMs": 1798217836033,
       "watchlist": []
     }
   },
@@ -898,7 +898,7 @@
           "watchlist",
           "schedule"
         ],
-        "id": "01a2aa97-7623-7253-9cf0-99aaf0188022",
+        "id": "01a2ae22-9ebe-7783-bd61-9c17926b5e46",
         "name": "Fixture phone",
         "platform": "iOS"
       },
@@ -906,7 +906,7 @@
       "participants": [
         {
           "connected": false,
-          "name": "movie-party-fixture",
+          "name": "Host",
           "ready": false,
           "role": "host"
         }
@@ -922,11 +922,11 @@
       },
       "projection": {
         "grantEpoch": 1,
-        "instance": "qNb26XfqInl-HtuZmDzfZEqWml3w8uwM7EjWIcxSC78",
-        "issuedAtMs": 2086,
-        "revision": 144,
+        "instance": "_BDl4rZWz_eaQt9m8OLGl14HccMZZIQBgve7VwPwq3I",
+        "issuedAtMs": 2019,
+        "revision": 59,
         "roomGeneration": 1,
-        "source": "f2c04cf9c0df683125ec986c129a7f13dcab516db86cfe7f1dcc504802e521c1"
+        "source": "43155c90a2bc84a371f80564f48a98715ed25ff44fe748b2c467dcfaf55d73bc"
       },
       "protocolVersion": 2,
       "reactions": [],
@@ -938,7 +938,7 @@
       },
       "schedules": [],
       "screen": "cinema",
-      "serverTimeMs": 1798158384714,
+      "serverTimeMs": 1798217836194,
       "watchlist": []
     }
   },
@@ -970,7 +970,7 @@
           "watchlist",
           "schedule"
         ],
-        "id": "01a2aa97-7623-7253-9cf0-99aaf0188022",
+        "id": "01a2ae22-9ebe-7783-bd61-9c17926b5e46",
         "name": "Fixture phone",
         "platform": "iOS"
       },
@@ -978,7 +978,7 @@
       "participants": [
         {
           "connected": false,
-          "name": "movie-party-fixture",
+          "name": "Host",
           "ready": false,
           "role": "host"
         }
@@ -994,11 +994,11 @@
       },
       "projection": {
         "grantEpoch": 1,
-        "instance": "qNb26XfqInl-HtuZmDzfZEqWml3w8uwM7EjWIcxSC78",
-        "issuedAtMs": 2238,
-        "revision": 145,
+        "instance": "_BDl4rZWz_eaQt9m8OLGl14HccMZZIQBgve7VwPwq3I",
+        "issuedAtMs": 2171,
+        "revision": 60,
         "roomGeneration": 1,
-        "source": "9e81d7cfae8daf10a65fbb00a735cfe1f271480d4db026ff1365bcde2ed267d1"
+        "source": "7cf574788df36c0827c3e2fe1d26cf228e0c7628c14f7b6b87357fc12a0d72a2"
       },
       "protocolVersion": 2,
       "reactions": [],
@@ -1010,7 +1010,7 @@
       },
       "schedules": [],
       "screen": "cinema",
-      "serverTimeMs": 1798158384866,
+      "serverTimeMs": 1798217836346,
       "watchlist": []
     }
   },
@@ -1041,7 +1041,7 @@
           "watchlist",
           "schedule"
         ],
-        "id": "01a2aa97-7623-7253-9cf0-99aaf0188022",
+        "id": "01a2ae22-9ebe-7783-bd61-9c17926b5e46",
         "name": "Fixture phone",
         "platform": "iOS"
       },
@@ -1049,7 +1049,7 @@
       "participants": [
         {
           "connected": false,
-          "name": "movie-party-fixture",
+          "name": "Host",
           "ready": false,
           "role": "guest"
         }
@@ -1065,11 +1065,11 @@
       },
       "projection": {
         "grantEpoch": 1,
-        "instance": "qNb26XfqInl-HtuZmDzfZEqWml3w8uwM7EjWIcxSC78",
-        "issuedAtMs": 2404,
-        "revision": 146,
+        "instance": "_BDl4rZWz_eaQt9m8OLGl14HccMZZIQBgve7VwPwq3I",
+        "issuedAtMs": 2334,
+        "revision": 61,
         "roomGeneration": 1,
-        "source": "aaf412f4942ec02a9f8d40bb1a012130f7c8d5bf27e305bd723545697ad9d37e"
+        "source": "00c90450de77786977c427d5d21f11526603eae7bfff5017391e9c963fc98fe0"
       },
       "protocolVersion": 2,
       "reactions": [],
@@ -1081,7 +1081,7 @@
       },
       "schedules": [],
       "screen": "cinema",
-      "serverTimeMs": 1798158385032,
+      "serverTimeMs": 1798217836508,
       "watchlist": []
     }
   },
@@ -1116,7 +1116,7 @@
           "watchlist",
           "schedule"
         ],
-        "id": "01a2aa97-6581-7493-8772-9e07fd598cfa",
+        "id": "01a2ae22-8c03-75a0-9a33-b2af1b9b2018",
         "name": "Actual native fixture phone",
         "platform": "iOS"
       },
@@ -1124,7 +1124,7 @@
       "participants": [
         {
           "connected": false,
-          "name": "movie-party-fixture",
+          "name": "Host",
           "ready": false,
           "role": "host"
         }
@@ -1140,11 +1140,11 @@
       },
       "projection": {
         "grantEpoch": 1,
-        "instance": "BtxkELhsyys1iowdcDhWYEFrFJAQPjcx4hn27vnQBMg",
-        "issuedAtMs": 153,
-        "revision": 109,
+        "instance": "tQTUD-B4tW3zpVPbAC6gf1-7zS9E7bv6ZJXwMCml-xM",
+        "issuedAtMs": 159,
+        "revision": 24,
         "roomGeneration": 1,
-        "source": "f8d96fdcb66d1d09a9971bbb900e6a96bfa6260ddcbc8fa7a1bf3b7725ff8545"
+        "source": "59cec9e17f45d32584ac240062c397f251193082efb48426be6d49d411f8b2ae"
       },
       "protocolVersion": 2,
       "reactions": [],
@@ -1156,7 +1156,7 @@
       },
       "schedules": [],
       "screen": "cinema",
-      "serverTimeMs": 1798158378523,
+      "serverTimeMs": 1798217829539,
       "watchlist": []
     }
   },
@@ -1193,7 +1193,7 @@
           "watchlist",
           "schedule"
         ],
-        "id": "01a2aa97-6581-7493-8772-9e07fd598cfa",
+        "id": "01a2ae22-8c03-75a0-9a33-b2af1b9b2018",
         "name": "Actual native fixture phone",
         "platform": "iOS"
       },
@@ -1201,7 +1201,7 @@
       "participants": [
         {
           "connected": false,
-          "name": "movie-party-fixture",
+          "name": "Host",
           "ready": false,
           "role": "host"
         }
@@ -1217,11 +1217,11 @@
       },
       "projection": {
         "grantEpoch": 1,
-        "instance": "BtxkELhsyys1iowdcDhWYEFrFJAQPjcx4hn27vnQBMg",
-        "issuedAtMs": 331,
-        "revision": 110,
+        "instance": "tQTUD-B4tW3zpVPbAC6gf1-7zS9E7bv6ZJXwMCml-xM",
+        "issuedAtMs": 333,
+        "revision": 25,
         "roomGeneration": 1,
-        "source": "f8d96fdcb66d1d09a9971bbb900e6a96bfa6260ddcbc8fa7a1bf3b7725ff8545"
+        "source": "59cec9e17f45d32584ac240062c397f251193082efb48426be6d49d411f8b2ae"
       },
       "protocolVersion": 2,
       "reactions": [],
@@ -1233,7 +1233,7 @@
       },
       "schedules": [],
       "screen": "cinema",
-      "serverTimeMs": 1798158378701,
+      "serverTimeMs": 1798217829713,
       "watchlist": []
     }
   },
@@ -1270,7 +1270,7 @@
           "watchlist",
           "schedule"
         ],
-        "id": "01a2aa97-6581-7493-8772-9e07fd598cfa",
+        "id": "01a2ae22-8c03-75a0-9a33-b2af1b9b2018",
         "name": "Actual native fixture phone",
         "platform": "iOS"
       },
@@ -1278,7 +1278,7 @@
       "participants": [
         {
           "connected": false,
-          "name": "movie-party-fixture",
+          "name": "Host",
           "ready": false,
           "role": "host"
         }
@@ -1294,11 +1294,11 @@
       },
       "projection": {
         "grantEpoch": 1,
-        "instance": "BtxkELhsyys1iowdcDhWYEFrFJAQPjcx4hn27vnQBMg",
-        "issuedAtMs": 487,
-        "revision": 111,
+        "instance": "tQTUD-B4tW3zpVPbAC6gf1-7zS9E7bv6ZJXwMCml-xM",
+        "issuedAtMs": 484,
+        "revision": 26,
         "roomGeneration": 1,
-        "source": "f8d96fdcb66d1d09a9971bbb900e6a96bfa6260ddcbc8fa7a1bf3b7725ff8545"
+        "source": "59cec9e17f45d32584ac240062c397f251193082efb48426be6d49d411f8b2ae"
       },
       "protocolVersion": 2,
       "reactions": [],
@@ -1310,7 +1310,7 @@
       },
       "schedules": [],
       "screen": "cinema",
-      "serverTimeMs": 1798158378857,
+      "serverTimeMs": 1798217829864,
       "watchlist": []
     }
   },
@@ -1341,7 +1341,7 @@
           "watchlist",
           "schedule"
         ],
-        "id": "01a2aa97-8073-7ab2-b6f6-55f37fa8f3fb",
+        "id": "01a2ae22-a8a9-7200-a000-d00ee462ddc4",
         "name": "Guest fixture phone",
         "platform": "iOS"
       },
@@ -1349,13 +1349,13 @@
       "participants": [
         {
           "connected": false,
-          "name": "movie-party-fixture",
+          "name": "Host",
           "ready": false,
           "role": "guest"
         },
         {
           "connected": true,
-          "name": "movie-party-fixture",
+          "name": "Host",
           "ready": false,
           "role": "host"
         }
@@ -1371,11 +1371,11 @@
       },
       "projection": {
         "grantEpoch": 1,
-        "instance": "y0pH6v2mSPyGYhHEo0eY4c7qJYfoXrdpIe-r2s8MSlE",
-        "issuedAtMs": 154,
-        "revision": 156,
+        "instance": "BAVMkl0UW4fjeVBYfYpRSE1M4aAndK979VvDZCdHgkI",
+        "issuedAtMs": 161,
+        "revision": 73,
         "roomGeneration": 1,
-        "source": "4b1692bfa41f36ff68e2c9d0b12be24d4f649ed93bda165ef9f12db16c45509b"
+        "source": "eba7bad0d449551ff3ace9d6a5dc1d7311e6c6feb1cde7fdc9771cc7bdabbfce"
       },
       "protocolVersion": 2,
       "reactions": [],
@@ -1387,7 +1387,7 @@
       },
       "schedules": [],
       "screen": "cinema",
-      "serverTimeMs": 1798158385422,
+      "serverTimeMs": 1798217836875,
       "watchlist": []
     }
   },
@@ -1423,7 +1423,7 @@
           "watchlist",
           "schedule"
         ],
-        "id": "01a2aa97-8073-7ab2-b6f6-55f37fa8f3fb",
+        "id": "01a2ae22-a8a9-7200-a000-d00ee462ddc4",
         "name": "Guest fixture phone",
         "platform": "iOS"
       },
@@ -1431,13 +1431,13 @@
       "participants": [
         {
           "connected": false,
-          "name": "movie-party-fixture",
+          "name": "Host",
           "ready": false,
           "role": "guest"
         },
         {
           "connected": true,
-          "name": "movie-party-fixture",
+          "name": "Host",
           "ready": false,
           "role": "host"
         }
@@ -1453,11 +1453,11 @@
       },
       "projection": {
         "grantEpoch": 1,
-        "instance": "y0pH6v2mSPyGYhHEo0eY4c7qJYfoXrdpIe-r2s8MSlE",
-        "issuedAtMs": 2018,
-        "revision": 207,
+        "instance": "BAVMkl0UW4fjeVBYfYpRSE1M4aAndK979VvDZCdHgkI",
+        "issuedAtMs": 2012,
+        "revision": 124,
         "roomGeneration": 1,
-        "source": "92332fcbd8c1590cefa86f0c6ee0e0d69af113e87a478c47ee4590f7531943b9"
+        "source": "18673ae6ea9864702d2411d15b4c36084a2c95306fa05f9c9b9cfa854e4a7e50"
       },
       "protocolVersion": 2,
       "reactions": [],
@@ -1469,7 +1469,7 @@
       },
       "schedules": [],
       "screen": "cinema",
-      "serverTimeMs": 1798158387286,
+      "serverTimeMs": 1798217838725,
       "watchlist": []
     }
   },
@@ -1500,7 +1500,7 @@
           "watchlist",
           "schedule"
         ],
-        "id": "01a2aa97-8073-7ab2-b6f6-55f37fa8f3fb",
+        "id": "01a2ae22-a8a9-7200-a000-d00ee462ddc4",
         "name": "Guest fixture phone",
         "platform": "iOS"
       },
@@ -1508,13 +1508,13 @@
       "participants": [
         {
           "connected": false,
-          "name": "movie-party-fixture",
+          "name": "Host",
           "ready": false,
           "role": "guest"
         },
         {
           "connected": true,
-          "name": "movie-party-fixture",
+          "name": "Host",
           "ready": false,
           "role": "host"
         }
@@ -1530,11 +1530,11 @@
       },
       "projection": {
         "grantEpoch": 1,
-        "instance": "y0pH6v2mSPyGYhHEo0eY4c7qJYfoXrdpIe-r2s8MSlE",
-        "issuedAtMs": 6018,
-        "revision": 283,
+        "instance": "BAVMkl0UW4fjeVBYfYpRSE1M4aAndK979VvDZCdHgkI",
+        "issuedAtMs": 6004,
+        "revision": 200,
         "roomGeneration": 1,
-        "source": "cdbc081c1008549c83a1115f7b224e0173ecbe2886ffd66db6c56e5e7857089a"
+        "source": "7f5a7d7e316a2e37c9bc7653a5ef960cefe9a0641dd992ef87454d83618bd7b5"
       },
       "protocolVersion": 2,
       "reactions": [],
@@ -1546,7 +1546,98 @@
       },
       "schedules": [],
       "screen": "cinema",
-      "serverTimeMs": 1798158391286,
+      "serverTimeMs": 1798217842718,
+      "watchlist": []
+    }
+  },
+  {
+    "expected": [],
+    "name": "guest-retimed-schedule",
+    "view": {
+      "actions": [
+        "chat",
+        "react",
+        "watchlist.watched",
+        "schedule.respond"
+      ],
+      "allowedReactions": [
+        "😂",
+        "❤️",
+        "😮",
+        "🔥",
+        "😭",
+        "👏"
+      ],
+      "chat": [],
+      "device": {
+        "capabilities": [
+          "viewRoom",
+          "controlPlayback",
+          "sendChat",
+          "react",
+          "watchlist",
+          "schedule"
+        ],
+        "id": "01a2ae22-c83c-76a2-9efe-b944c5ca7309",
+        "name": "Schedule fixture phone",
+        "platform": "iOS"
+      },
+      "error": null,
+      "participants": [
+        {
+          "connected": false,
+          "name": "Host",
+          "ready": false,
+          "role": "guest"
+        },
+        {
+          "connected": true,
+          "name": "Host",
+          "ready": false,
+          "role": "host"
+        }
+      ],
+      "pendingSchedule": {
+        "revision": 1,
+        "scheduleId": "01a2ae22-c83f-7311-91b7-3dc0be55d08c",
+        "startsAtMs": 1798218504799,
+        "title": "synthetic-retimed-film"
+      },
+      "playback": {
+        "bufferedAheadMs": null,
+        "durationMs": null,
+        "error": null,
+        "positionMs": 0,
+        "state": "stopped",
+        "transportAvailable": false
+      },
+      "projection": {
+        "grantEpoch": 1,
+        "instance": "eKM21DdB5Cmmbs5VORO7zg7dGtJ5dTMH2v12BSuqYNE",
+        "issuedAtMs": 210,
+        "revision": 241,
+        "roomGeneration": 1,
+        "source": "7caa0bf10567c7cf4a7703ff1cccec9b393577976e55fa9d2da05f688c52c6bc"
+      },
+      "protocolVersion": 2,
+      "reactions": [],
+      "room": {
+        "active": true,
+        "hostOnlyControls": true,
+        "role": "guest",
+        "state": "lobby"
+      },
+      "schedules": [
+        {
+          "canCancel": false,
+          "scheduleId": "01a2ae22-c83f-7311-91b7-3dc0be55d08c",
+          "startsAtMs": 1798218504799,
+          "status": "Planned",
+          "title": "synthetic-retimed-film"
+        }
+      ],
+      "screen": "lobby",
+      "serverTimeMs": 1798217845009,
       "watchlist": []
     }
   }

@@ -161,7 +161,7 @@ interface RoomView {
   allowedReactions: string[];
   watchlist: Array<{ entryId: string; title: string; year: number; sourceKind: string; addedBy: string }>;
   schedules: Array<{ scheduleId: string; title: string; startsAtMs: number }>;
-  pendingSchedule: null;
+  pendingSchedule: { scheduleId:string;title:string;startsAtMs:number;revision:number }|null;
   device: { id: string; capabilities: string[] };
 }
 
@@ -227,6 +227,7 @@ interface TapBody {
   protocolVersion: number;
   requestId: string;
   action: string;
+  scheduleRevision?:number;
   scope: { instance: string; grantEpoch: number; roomGeneration: number | null; roomRole: string | null; source: string | null; issuedAtMs: number };
 }
 
@@ -774,7 +775,7 @@ interface GeneratedWireCase {
 function generatedWire(): GeneratedWireCase[] {
   const fresh = process.env.MP_PHONE_WIRE_CAPTURE;
   const paths = fresh
-    ? [fresh, fresh.slice(0, -5) + ".native.json", fresh.slice(0, -5) + ".guest.json"]
+    ? [fresh, fresh.slice(0, -5) + ".native.json", fresh.slice(0, -5) + ".guest.json", fresh.slice(0,-5)+".schedule.json"]
     : ["src/test-ui/mobileWireV2.generated.json"];
   return paths.flatMap(path => JSON.parse(readFileSync(path, "utf8")) as GeneratedWireCase[]);
 }
@@ -814,6 +815,15 @@ describe("M41B generated Rust -> shipped JS contract", () => {
         phone.element("seek-forward").dispatch("click");
         await phone.flush();
         expect(phone.calls.length, name).toBe(1);
+      }
+      if(name==="guest-retimed-schedule"){
+        expect(view.pendingSchedule?.revision).toBe(1);
+        const accept=phone.element("schedule-plans").findDescendant(node=>node.textContent==="Accept");
+        expect(accept).toBeDefined();
+        accept?.dispatch("click");await phone.flush();
+        const payload=tapBody(phone,1);
+        expect(payload.action).toBe("schedule.respond");
+        expect(payload.scheduleRevision).toBe(1);
       }
       // Explicitly dispose deterministic timers; no real network.
       phone.element("unpair").dispatch("click");

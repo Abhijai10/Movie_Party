@@ -505,10 +505,12 @@
       card("INVITATION", pending.title, planTime(pending.startsAtMs), [
         actionButton("Accept", " button--primary", "schedule.respond", {
           scheduleId: pending.scheduleId,
+          scheduleRevision: pending.revision || 0,
           accepted: true,
         }),
         actionButton("Decline", " button--danger", "schedule.respond", {
           scheduleId: pending.scheduleId,
+          scheduleRevision: pending.revision || 0,
           accepted: false,
         }),
       ]);
@@ -516,14 +518,15 @@
 
     schedules.forEach(function (schedule) {
       var buttons = [];
-      if (room.role === "host") {
+      if (room.role === "host" && schedule.canCancel === true) {
         buttons.push(
           actionButton("Cancel", " button--danger", "schedule.cancel", {
             scheduleId: schedule.scheduleId,
           }),
         );
       }
-      card("PLANNED", schedule.title, planTime(schedule.startsAtMs), buttons);
+      var status = { Planned:"PLANNED", WaitingForPeer:"WAITING FOR PEER", Accepted:"ACCEPTED", Transferring:"PRELOADING" }[schedule.status] || "SCHEDULED";
+      card(status, schedule.title, planTime(schedule.startsAtMs), buttons);
     });
 
     if (!pending && !schedules.length) {

@@ -64,30 +64,51 @@ impl AppRuntime {
                     if let Some(estimate) = clock::estimate_offset(&samples) {
                         let rtt =
                             clock::p95_rtt_us(&samples).unwrap_or(estimate.rtt_us.max(0) as u64);
-                        let snapshot = {
-                            let mut state = runtime.lock();
-                            if !owner.owns(&state) {
+                        // Confirm the host has actually recorded the
+                        // current authenticated seat before publishing the
+                        // fresh clock. An absent/negative response is retried
+                        // only within this captured transport's bounded task.
+                        let quality = format!("{:?}", estimate.quality);
+                        let mut acknowledged = false;
+                        for attempt in 0..3 {
+                            if !owner.owns(&runtime.lock()) {
                                 return;
                             }
-                            state.clock_offset_to_host_us = estimate.offset_to_host_us;
-                            state.clock_calibrated = true;
-                            state.network.rtt_ms = Some((estimate.rtt_us.max(0) as u32) / 1_000);
-                            snapshot_from_state(&state)
-                        };
-                        runtime.inner.emit(snapshot);
-                        // One bounded request in this task, not an independent
-                        // unowned send. It can only use the captured transport.
-                        let quality = format!("{:?}", estimate.quality);
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(2),
-                            clock_client.send_clock_result(
-                                estimate.offset_to_host_us,
-                                rtt,
-                                samples.len() as u64,
-                                &quality,
-                            ),
-                        )
-                        .await;
+                            if matches!(
+                                tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    clock_client.send_clock_result(
+                                        estimate.offset_to_host_us,
+                                        rtt,
+                                        samples.len() as u64,
+                                        &quality,
+                                    ),
+                                )
+                                .await,
+                                Ok(Ok(quic::ServerResponse::ClockResultAck { accepted: true }))
+                            ) {
+                                acknowledged = true;
+                                break;
+                            }
+                            if attempt < 2 {
+                                tokio::time::sleep(Duration::from_millis(150 * (attempt + 1)))
+                                    .await;
+                            }
+                        }
+                        if acknowledged {
+                            let snapshot = {
+                                let mut state = runtime.lock();
+                                if !owner.owns(&state) {
+                                    return;
+                                }
+                                state.clock_offset_to_host_us = estimate.offset_to_host_us;
+                                state.clock_calibrated = true;
+                                state.network.rtt_ms =
+                                    Some((estimate.rtt_us.max(0) as u32) / 1_000);
+                                snapshot_from_state(&state)
+                            };
+                            runtime.inner.emit(snapshot);
+                        }
                     }
                 }
                 tokio::time::sleep(Duration::from_secs(30)).await;
@@ -98,6 +119,7 @@ impl AppRuntime {
         let heartbeat_client = client.clone();
         let heartbeat = tokio::spawn(async move {
             let mut failures = 0_u8;
+            let mut last_watchlist_reconciliation = Instant::now();
             let mut cadence = tokio::time::interval_at(
                 tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
                 HEARTBEAT_INTERVAL,
@@ -136,6 +158,14 @@ impl AppRuntime {
                         };
                         if let Some(snapshot) = next {
                             runtime.inner.emit(snapshot);
+                        }
+                        // Low-frequency full reconciliation recovers omitted
+                        // broadcasts and offline local pages without blocking
+                        // heartbeat/call/player work. Immediate join/rejoin or
+                        // local edits use the same bounded owner lane.
+                        if last_watchlist_reconciliation.elapsed() >= Duration::from_secs(300) {
+                            last_watchlist_reconciliation = Instant::now();
+                            runtime.push_watchlist_owned(owner.clone());
                         }
                     }
                     _ => {

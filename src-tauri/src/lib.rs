@@ -320,6 +320,8 @@ pub fn run() {
             dismiss_continue_watching,
             clear_continue_watching,
             add_watchlist_entry,
+            pick_watchlist_file,
+            resolve_watchlist_file,
             set_watchlist_priority,
             move_watchlist_entry,
             set_watchlist_watched,
@@ -2222,8 +2224,11 @@ async fn guest_accept_schedule(
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
     schedule_id: String,
     accepted: bool,
+    revision: Option<u64>,
 ) -> Result<app_runtime::AppSnapshot, String> {
-    runtime.guest_accept_schedule(&schedule_id, accepted).await
+    runtime
+        .guest_accept_schedule_revision(&schedule_id, accepted, revision)
+        .await
 }
 
 /// (UI_UX_SPEC §11): truthful prerequisite statuses for First Run.
@@ -2316,11 +2321,44 @@ fn list_watchlist(
 }
 
 #[tauri::command]
-fn add_watchlist_entry(
+async fn add_watchlist_entry(
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
     input: crate::watchlist::WatchlistInput,
+    file_choice: Option<String>,
 ) -> Result<Vec<crate::watchlist::WatchlistEntry>, String> {
-    runtime.add_watchlist_entry(input)
+    let runtime = runtime.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        runtime.add_watchlist_entry_with_choice(input, file_choice)
+    })
+    .await
+    .map_err(|_| "MP-STORE-001 Could not finish saving watchlist.".to_owned())?
+}
+
+#[tauri::command]
+async fn pick_watchlist_file(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> Result<Option<crate::watchlist::FileChoice>, String> {
+    let runtime = runtime.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || match pick_media_file() {
+        Ok(path) => runtime
+            .register_watchlist_file_choice(path.into())
+            .map(Some),
+        Err(error) if error == "File selection was cancelled" => Ok(None),
+        Err(error) => Err(error),
+    })
+    .await
+    .map_err(|_| "Could not select the movie file.".to_owned())?
+}
+
+#[tauri::command]
+async fn resolve_watchlist_file(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    entry_id: String,
+) -> Result<Option<String>, String> {
+    let runtime = runtime.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || runtime.resolve_watchlist_file(&entry_id))
+        .await
+        .map_err(|_| "Movie file could not be checked.".to_owned())?
 }
 
 #[tauri::command]

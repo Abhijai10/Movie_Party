@@ -474,6 +474,8 @@ mod tests {
         let invite = crate::room::parse_invite(&original).unwrap();
         host.reconcile_private_interface(Some(ip));
         guest.join_party(original.clone()).await.unwrap();
+        assert!(host.snapshot().participants[0].connected);
+        assert!(guest.snapshot().participants[0].connected);
         let device = guest.inner.identity().device_id;
         let (control, old_seat, generation) = {
             let s = host.lock();
@@ -485,7 +487,17 @@ mod tests {
         // unavailable interface while the original QUIC identity stays pinned.
         host.reconcile_private_interface(Some(std::net::Ipv4Addr::new(192, 0, 2, 1)));
         assert!(host.snapshot().room.invite_code.is_none());
+        assert!(!host.snapshot().participants[0].connected);
         assert!(!control.owns_seat(&device, old_seat));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while guest.snapshot().network.connected {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("actual guest transport loss");
+        assert!(!guest.snapshot().participants[0].connected);
+        let old_clock_applied = Arc::new(AtomicBool::new(false));
         host.apply_host_event_owned(
             generation,
             QuicHostEvent::SeatScoped {
@@ -493,6 +505,8 @@ mod tests {
                 seat: old_seat,
                 event: Box::new(QuicHostEvent::ClockResultReceived {
                     broadcaster_device_id: device.clone(),
+                    seat: Some(old_seat),
+                    applied: old_clock_applied.clone(),
                     offset_to_host_us: 0,
                     rtt_p95_us: 100,
                     sample_count: 20,
@@ -501,6 +515,7 @@ mod tests {
             },
         );
         assert!(!host.lock().clock_calibrated);
+        assert!(!old_clock_applied.load(Ordering::Acquire));
         assert!(control
             .rebind_private(std::net::Ipv4Addr::new(192, 0, 2, 1), 0)
             .is_err());
@@ -526,6 +541,8 @@ mod tests {
         );
         assert_eq!(parsed.join_secret, invite.join_secret);
         guest.join_party(fresh).await.unwrap();
+        assert!(host.snapshot().participants[0].connected);
+        assert!(guest.snapshot().participants[0].connected);
         assert_ne!(control.current_seat(&device), Some(old_seat));
         assert_eq!(control.seated_count(), 1);
         assert_eq!(

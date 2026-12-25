@@ -308,6 +308,92 @@ async function matrix(chromePath, destination) {
       assert.ok(data.app && data.network && data.room && data.call,"Technical status should remain exported");
       return;
     }
+    if(process.env.MP_G_READY_CLOCK_CAPTURE){
+      const evidence=JSON.parse(await readFile(process.env.MP_G_READY_CLOCK_CAPTURE,"utf8"));
+      const selector="[data-testid=enter-cinema-btn]";
+      await navigate("actual Rust recovery-ready projection",ownFixture("ready-clock"),selector);
+      const update=async(projection)=>{
+        await js("window.dispatchEvent(new CustomEvent('m41g-clock-ready-evidence',{detail:"+JSON.stringify(projection)+"}));true");
+        const expected=projection.participants.map(p=>[p.displayName,p.connected,p.mediaReady].join(":")).join("|");
+        await wait(()=>js("document.querySelector('[data-testid=m41g-clock-projected]').textContent==="+JSON.stringify(expected)),"exact rendered Rust participant projection");
+      };
+      await update(evidence.blocked);
+      assert(await js("document.querySelector("+JSON.stringify(selector)+").disabled"),"actual missing-clock roster must disable Start");
+      await click(selector);
+      assert.equal(await js("document.querySelector('[data-testid=m31b-fixture-note]').textContent"),"","disabled Start cannot submit");
+      const blocked=await send("Page.captureScreenshot",{format:"png",captureBeyondViewport:false});
+      await writeFile(path.join(destination,"m41g-clock-blocked.png"),Buffer.from(blocked.data,"base64"));
+      await update(evidence.current);
+      const current=await send("Page.captureScreenshot",{format:"png",captureBeyondViewport:false});
+      await writeFile(path.join(destination,"m41g-clock-current.png"),Buffer.from(current.data,"base64"));
+      assert.equal(await js("document.querySelector("+JSON.stringify(selector)+").disabled"),false,"the authentic current two-person roster must enable Start without an invented local presence");
+      assert.equal(await js("document.querySelector('[data-testid=m31b-fixture-note]').textContent"),"","clock receipt does not auto-submit Play");
+      await click(selector);
+      await wait(()=>js("document.querySelector('[data-testid=m31b-fixture-note]').textContent==='accepted'"),"explicit enabled Start");
+      console.log("M41G exact Rust blocked/current clock projection rendered by production ReadyCheck: disabled→enabled; no auto-play, explicit click only.");
+      return;
+    }
+    if(process.env.MP_G_VISUAL_ONLY==="1"){
+      await navigate("owned delayed watchlist","watchlist.html?m41g=1","[data-testid=watchlist-title-input]");
+      await wait(()=>js("Boolean(document.querySelector('.wl-actions .qi-icon-btn'))"),"actual row controls loaded");
+      assert(await js(`Array.from(document.querySelectorAll('.wl-actions .qi-icon-btn')).every(b=>Boolean(b.getAttribute('aria-label')))`),"all actual Watchlist icon actions retain accessible names");
+      assert(await js(`Array.from(document.querySelectorAll('button[data-testid^=watchlist-watched-]')).every(b=>['true','false'].includes(b.getAttribute('aria-pressed')))`),"actual watched controls retain pressed state");
+      const title=value=>js(`(()=>{const e=document.querySelector('[data-testid=watchlist-title-input]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,${JSON.stringify(value)});e.dispatchEvent(new Event('input',{bubbles:true}));return true})()`);
+      const complete=(q,t,ok=true)=>js(`window.gWatchlist.complete(${JSON.stringify(q)},${JSON.stringify(t)},${JSON.stringify(ok)})`);
+      await title("older query");await wait(()=>js("window.gWatchlist.requested('older query')"),"older request pending");
+      await title("newer query");await wait(()=>js("window.gWatchlist.requested('newer query')"),"newer request pending");
+      await complete("newer query","Newer fixture result");
+      await wait(()=>js("document.body.textContent.includes('Newer fixture result')"),"new result visible");
+      await complete("older query","Retired fixture result");
+      await new Promise(resolve=>setTimeout(resolve,180));
+      const observed=await js("({old:document.body.textContent.includes('Retired fixture result'),latest:document.body.textContent.includes('Newer fixture result')})");
+      const shot=await send("Page.captureScreenshot",{format:"png",captureBeyondViewport:false});
+      await writeFile(path.join(destination,"m41g-deferred-search.png"),Buffer.from(shot.data,"base64"));
+      console.log("M41G actual delayed results "+JSON.stringify(observed));
+      assert(!observed.old&&observed.latest,"an older success must never overwrite the current query");
+      const request=async q=>{await title(q);await wait(()=>js(`window.gWatchlist.requested(${JSON.stringify(q)})`),"owned deferred "+q)};
+      const textClick=label=>js(`(()=>{const b=Array.from(document.querySelectorAll('button')).find(b=>b.textContent.trim()===${JSON.stringify(label)});if(!b||b.disabled)return false;b.click();return true})()`);
+      const visible=value=>js(`document.body.textContent.includes(${JSON.stringify(value)})`);
+      const paused=()=>new Promise(resolve=>setTimeout(resolve,130));
+      await request("old failure");await request("new success");await complete("new success","Fresh fixture");
+      await wait(()=>visible("Fresh fixture"),"fresh success");
+      await complete("old failure","Unused",false);await paused();
+      assert(await visible("Fresh fixture"));assert(!(await visible("Movie search is unavailable right now")));
+      await request("old cleared");await title("");await complete("old cleared","Never after clear");await paused();
+      assert(!(await visible("Never after clear")));
+      await request("choose title");await complete("choose title","Chosen fixture");await wait(()=>visible("Chosen fixture"),"select metadata");
+      assert(await js("(()=>{document.querySelector('.wl-suggestion').click();return true;})()"));
+      await request("manual edited");assert(await textClick("I have the file"));await wait(()=>visible("dune-part-two.mkv"),"basename only");
+      await complete("manual edited","Never after attach");await paused();assert(!(await visible("Never after attach")));
+      await title("Different movie");await wait(()=>visible("Title changed. Keep this file?"),"unrelated attachment confirmation");
+      assert(await js("document.querySelector('[data-testid=watchlist-add-btn]').disabled"));
+      assert(await textClick("Keep file"));await wait(()=>js("!document.querySelector('[data-testid=watchlist-add-btn]').disabled"),"explicitly retained attachment");
+      await request("Final manual movie");await wait(()=>visible("Title changed. Keep this file?"),"second edit confirmation");
+      assert(await textClick("Keep file"));await click("[data-testid=watchlist-add-btn]");
+      await wait(()=>js("window.gWatchlist.last()?.title==='Final manual movie'"),"actual proposal payload");
+      const payload=await js("window.gWatchlist.last()");assert.equal(payload.year,null);assert.equal(payload.tmdbId,null);assert.equal(payload.mediaId,"dune-part-two.mkv");
+      await complete("Final manual movie","Never after proposal");await paused();
+      assert(!(await visible("Never after proposal")));
+      await title("Edit not submitted");await js("window.gWatchlist.delayRead()");
+      await wait(()=>js("window.gWatchlist.readHeld()"),"prior list refresh held");
+      await js("window.gWatchlist.remote('Peer visible now')");
+      await wait(()=>visible("Peer visible now"),"live snapshot subscription");
+      await js("window.gWatchlist.releaseRead()");await paused();
+      assert(await visible("Peer visible now"));assert(await js("document.querySelector('[data-testid=watchlist-title-input]').value==='Edit not submitted'"));
+      await js("window.gWatchlist.failMutation()");
+      assert(await js("(()=>{document.querySelector('[data-testid=watchlist-add-btn]').click();return true})()"));
+      await wait(()=>visible("could not be saved"),"failed save not successful");
+      assert(await js("document.querySelector('[data-testid=watchlist-title-input]').value==='Edit not submitted'"));
+      await js("window.gWatchlist.failRead()");await wait(()=>visible("could not be loaded"),"failed read distinct from empty");
+      await js("window.gWatchlist.refresh()");await wait(()=>visible("Peer visible now"),"recover read");
+      await js("window.gWatchlist.overflow()");await wait(()=>visible("Saved beyond the active 200"),"overflow retained accessible");
+      const beforeOverflowShot=await send("Page.captureScreenshot",{format:"png",captureBeyondViewport:false});
+      await writeFile(path.join(destination,"m41g-overflow.png"),Buffer.from(beforeOverflowShot.data,"base64"));
+      await request("leave pending");await click("[data-testid=watchlist-back-btn]");await wait(()=>js("!document.querySelector('[data-testid=watchlist-title-input]')"),"view retired");
+      await complete("leave pending","Never after Back");await js("window.gWatchlist.remount()");await wait(()=>js("Boolean(document.querySelector('[data-testid=watchlist-title-input]'))"),"view remounted");assert(!(await visible("Never after Back")));
+      console.log("M41G actual stale success/failure/clear/attachment/submit/Back, year reset, explicit retention, durable list live revision + late fetch, refusal vs empty, overflow UI: synthetic headless PASS.");
+      return;
+    }
     if(process.env.MP_E_VISUAL_ONLY==="1"){
       await navigate("direct verification","direct-verification.html","#proof");
       await js(`(() => {

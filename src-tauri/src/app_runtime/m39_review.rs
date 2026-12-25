@@ -72,6 +72,8 @@ async fn replacement_create_and_join_retire_adapter_call_and_previous_room_event
         first_generation,
         QuicHostEvent::ClockResultReceived {
             broadcaster_device_id: "retired-peer".into(),
+            seat: None,
+            applied: Arc::new(AtomicBool::new(false)),
             offset_to_host_us: 99000,
             rtt_p95_us: 111,
             sample_count: 20,

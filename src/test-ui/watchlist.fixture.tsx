@@ -9,10 +9,51 @@ import { MotionProvider } from "../components/mp/MotionProvider";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { useState, type JSX } from "react";
 import { WatchlistView } from "../views/WatchlistView";
-import type { WatchlistEntry } from "../backend/appRuntime";
+import type { WatchlistEntry, WatchlistInput } from "../backend/appRuntime";
 import "../styles.css";
 
 mockWindows("main");
+// Owned deferred metadata fixture only. No real token or network is used.
+const gControlled = new URLSearchParams(location.search).has("m41g");
+const gRequests = new Map<string,(value: Response)=>void>();
+const gResolved:string[]=[];
+let gNotify:()=>void=()=>{};
+let gMount:()=>void=()=>{};
+let gLast:WatchlistInput|null=null;
+let gRefuseMutation=false;
+let gRefuseRead=false;
+let gHeldRead:((entries:WatchlistEntry[])=>void)|null=null;
+let gDelayRead=false;
+let heldRows:WatchlistEntry[]=[];
+if(gControlled){
+  localStorage.setItem("mp_tmdb_token","synthetic-fixture-only");
+  window.fetch=(input)=>{
+    const raw=typeof input==="string"?input:input instanceof Request?input.url:input.href;
+    const query=new URL(raw).searchParams.get("query")??"";
+    return new Promise<Response>(resolve=>gRequests.set(query,resolve));
+  };
+  Object.assign(window,{gWatchlist:{
+    requested:(query:string)=>gRequests.has(query),
+    resolved:gResolved,
+    last:()=>gLast,
+    remote:(title:string)=>{const base=entries[0];if(!base)throw Error("fixture missing base");entries=[{...base,entryId:"peer-"+title,title,priority:500,updatedAtMs:Date.now()},...entries];gNotify();},
+    failMutation:()=>{gRefuseMutation=true;},
+    failRead:()=>{gRefuseRead=true;gNotify();},
+    refresh:()=>{gNotify();},
+    remount:()=>{gMount();},
+    delayRead:()=>{gDelayRead=true;gNotify();},
+    readHeld:()=>gHeldRead!==null,
+    releaseRead:()=>{gHeldRead?.(heldRows);gHeldRead=null;},
+    overflow:()=>{const base=entries[0];if(!base)throw Error("fixture missing base");entries=Array.from({length:201},(_,i)=>({...base,entryId:"full-"+String(i),title:"Fixture movie "+String(i),priority:300-i,watched:false}));gNotify();},
+    complete:(query:string,title:string,ok=true)=>{
+      const resolve=gRequests.get(query);
+      if(!resolve)throw Error("missing owned deferred query");
+      gRequests.delete(query);gResolved.push(query);
+      resolve(new Response(JSON.stringify({results:[{id:9000+gResolved.length,title,release_date:"2001-01-01",poster_path:null}]}),{status:ok?200:503}));
+    },
+  }});
+}
+
 
 const now = Date.now();
 
@@ -80,18 +121,25 @@ function stamp(entry: WatchlistEntry): WatchlistEntry {
 
 mockIPC((command, payload) => {
   switch (command) {
-    case "list_watchlist":
+    case "list_watchlist": {
+      if(gControlled&&gRefuseRead){gRefuseRead=false;return Promise.reject(new Error("MP-STORE-001 synthetic refusal"));}
+      if(gControlled&&gDelayRead){
+        gDelayRead=false;heldRows=[...live()];
+        return new Promise<WatchlistEntry[]>(resolve=>{gHeldRead=resolve;});
+      }
       return [...live()];
+    }
     case "add_watchlist_entry": {
-      const input = (payload as { input: { title: string; year: number | null } }).input;
+      const input = (payload as { input: WatchlistInput }).input;
+      if(gControlled){gLast=input;if(gRefuseMutation){gRefuseMutation=false;return Promise.reject(new Error("MP-STORE-001 synthetic refusal"));}}
       const created: WatchlistEntry = {
         entryId: `new-${String(Date.now())}`,
         title: input.title,
         year: input.year,
-        tmdbId: null,
-        posterPath: null,
-        sourceKind: "online",
-        mediaId: null,
+        tmdbId: input.tmdbId,
+        posterPath: input.posterPath,
+        sourceKind: input.sourceKind,
+        mediaId: input.mediaId,
         priority: live().length + 1,
         watched: false,
         addedByDeviceId: "device-a",
@@ -134,8 +182,10 @@ mockIPC((command, payload) => {
       }
       return [...live()];
     }
-    case "pick_media_file":
-      return "/Users/example/Movies/dune-part-two.mkv";
+    case "pick_watchlist_file":
+      return {choiceId:"synthetic-local-choice",basename:"dune-part-two.mkv"};
+    case "resolve_watchlist_file":
+      return null;
     default:
       return null;
   }
@@ -143,16 +193,21 @@ mockIPC((command, payload) => {
 
 function Fixture(): JSX.Element {
   const [note, setNote] = useState("");
+  const [revision,setRevision]=useState(1);
+  const [visible,setVisible]=useState(true);
+  gNotify=()=>{setRevision(n=>n+1);};
+  gMount=()=>{setVisible(true);};
   return (
     <div>
-      <WatchlistView
+      {visible&&<WatchlistView
+        liveRevision={revision}
         onBack={() => {
-          setNote("back");
+          setNote("back");if(gControlled)setVisible(false);
         }}
         onSchedule={(entry) => {
           setNote(`schedule:${entry.entryId}`);
         }}
-      />
+      />}
       <output data-testid="fixture-note" className="sr-only">
         {note}
       </output>

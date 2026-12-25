@@ -115,6 +115,42 @@ pub struct EventEnvelope {
     pub event: ServerEvent,
 }
 
+/// Conservative integer overhead uses max u64, not JSON guesses.
+pub(crate) fn watchlist_request_pages(
+    sender: &str,
+    entries: &[crate::watchlist::WatchlistEntry],
+) -> Result<Vec<Vec<crate::watchlist::WatchlistEntry>>, crate::watchlist::WatchlistError> {
+    let base = ClientRequest::WatchlistSync {
+        seq: u64::MAX,
+        sender: sender.into(),
+        entries: vec![],
+    };
+    let bytes = serde_json::to_vec(&base)
+        .map_err(|_| crate::watchlist::WatchlistError::InvalidPage)?
+        .len();
+    crate::watchlist::sync_pages(entries, bytes)
+}
+
+pub(crate) fn watchlist_event_pages(
+    room: &str,
+    sender: &str,
+    entries: &[crate::watchlist::WatchlistEntry],
+) -> Result<Vec<Vec<crate::watchlist::WatchlistEntry>>, crate::watchlist::WatchlistError> {
+    let base = EventEnvelope {
+        v_major: ENVELOPE_V_MAJOR,
+        v_minor: ENVELOPE_V_MINOR,
+        room_id: room.into(),
+        seq: u64::MAX,
+        sender: sender.into(),
+        sent_mono_us: u64::MAX,
+        event: ServerEvent::WatchlistSync { entries: vec![] },
+    };
+    let bytes = serde_json::to_vec(&base)
+        .map_err(|_| crate::watchlist::WatchlistError::InvalidPage)?
+        .len();
+    crate::watchlist::sync_pages(entries, bytes)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoomCredentials {
     pub room_id: String,
@@ -430,6 +466,8 @@ pub enum ClientRequest {
         sender: String,
         schedule_id: String,
         accepted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<u64>,
     },
 }
 
@@ -502,10 +540,12 @@ pub enum ServerResponse {
     ChatAccepted {
         message_id: String,
     },
-    /// M9B: the host took the watchlist sync (it merges and rebroadcasts the
-    /// converged list as a `ServerEvent::WatchlistSync`).
+    /// Old hosts acknowledged enqueue only. A new host sets committed only
+    /// after the exact authenticated page has durably merged.
     WatchlistAck {
         accepted: bool,
+        #[serde(default)]
+        committed: bool,
     },
     /// M12: the host took the social sync (it merges and rebroadcasts the
     /// converged state as a `ServerEvent::SocialSync`).
@@ -535,6 +575,8 @@ pub enum ServerResponse {
     ScheduleAcceptAck {
         schedule_id: String,
         accepted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<u64>,
     },
     /// M3: Host sends the media manifest to the guest.
     ManifestResponse {
@@ -731,6 +773,8 @@ pub enum ServerEvent {
     /// for scheduled movie time — playback sync stays monotonic, §16).
     ScheduleCreate {
         schedule_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<u64>,
         // Additive wire target: only the intended authenticated guest receives
         // this event. Old frames still parse, but are not new trusted offers.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -745,6 +789,8 @@ pub enum ServerEvent {
     /// confirmed on both sides.
     ScheduleAccept {
         schedule_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<u64>,
         // Additive wire target: only the intended authenticated guest receives
         // this event. Old frames still parse, but are not new trusted offers.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -755,6 +801,8 @@ pub enum ServerEvent {
     /// guest so its persisted copy stays truthful.
     ScheduleUpdate {
         schedule_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<u64>,
         // Additive wire target: only the intended authenticated guest receives
         // this event. Old frames still parse, but are not new trusted offers.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -766,6 +814,8 @@ pub enum ServerEvent {
     /// §56: a cancelled schedule never fires notifications on either side.
     ScheduleCancel {
         schedule_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<u64>,
         // Additive wire target: only the intended authenticated guest receives
         // this event. Old frames still parse, but are not new trusted offers.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -774,6 +824,8 @@ pub enum ServerEvent {
     /// §57: host preload progress for a schedule the guest accepted.
     PreloadState {
         schedule_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<u64>,
         // Additive wire target: only the intended authenticated guest receives
         // this event. Old frames still parse, but are not new trusted offers.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -893,6 +945,10 @@ pub enum QuicHostEvent {
         seat: u64,
         event: Box<QuicHostEvent>,
     },
+    GuestWatchlist {
+        entries: Vec<crate::watchlist::WatchlistEntry>,
+        applied: Arc<AtomicBool>,
+    },
     ScopedReady {
         sender: String,
         seat: u64,
@@ -948,14 +1004,17 @@ pub enum QuicHostEvent {
         broadcaster_device_id: String,
         schedule_id: String,
         accepted: bool,
+        revision: Option<u64>,
         applied: Arc<AtomicBool>,
     },
     ClockResultReceived {
         broadcaster_device_id: String,
+        seat: Option<u64>,
         offset_to_host_us: i64,
         rtt_p95_us: u64,
         sample_count: u64,
         quality: String,
+        applied: Arc<AtomicBool>,
     },
     /// M19B: the host observed its own send rate while serving real media
     /// bytes to a guest. `bits_per_second` is measured from that transfer, not
@@ -1059,6 +1118,7 @@ impl MemberControl {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+    #[cfg(test)]
     pub(crate) fn current_seat(&self, device: &str) -> Option<u64> {
         self.peers
             .seats
@@ -1352,6 +1412,7 @@ impl QuicServer {
         coordinator_handle: Option<Arc<Mutex<crate::sync::local::LocalSyncCoordinator>>>,
     ) -> Result<(), QuicError> {
         let recent_guest_chat = Arc::new(Mutex::new(crate::chat::RecentRoomChat::default()));
+        let watchlist_slots = Arc::new(tokio::sync::Semaphore::new(MAX_GUESTS.max(1)));
         let recent_reactions = Arc::new(Mutex::new((
             crate::chat::RecentRoomChat::default(),
             crate::chat::ReactionRateLimiter::default(),
@@ -1385,6 +1446,7 @@ impl QuicServer {
                 provider_room: self.provider_room.clone(),
                 recent_guest_chat: recent_guest_chat.clone(),
                 recent_reactions: recent_reactions.clone(),
+                watchlist_slots: watchlist_slots.clone(),
             };
             let event_callback = self.event_callback.clone();
             let local_media = self.local_media.clone();
@@ -1642,6 +1704,7 @@ struct HostAuthorization {
     direct_video: Option<DirectIdentity>,
     provider_room: Arc<Mutex<ProviderRoomAuthority>>,
     recent_guest_chat: Arc<Mutex<crate::chat::RecentRoomChat>>,
+    watchlist_slots: Arc<tokio::sync::Semaphore>,
     recent_reactions: Arc<
         Mutex<(
             crate::chat::RecentRoomChat,
@@ -1671,6 +1734,7 @@ impl HostAuthorization {
             host_device_id: host_device_id.to_owned(),
             recent_guest_chat: Default::default(),
             recent_reactions: Default::default(),
+            watchlist_slots: Arc::new(tokio::sync::Semaphore::new(MAX_GUESTS.max(1))),
             manual_website: false,
             direct_video: None,
             invite_expires_at_ms: None,
@@ -1994,11 +2058,22 @@ impl QuicClient {
         schedule_id: String,
         accepted: bool,
     ) -> Result<ServerResponse, QuicError> {
+        self.send_schedule_accept_revision(schedule_id, accepted, None)
+            .await
+    }
+
+    pub async fn send_schedule_accept_revision(
+        &self,
+        schedule_id: String,
+        accepted: bool,
+        revision: Option<u64>,
+    ) -> Result<ServerResponse, QuicError> {
         self.send_control(ClientRequest::ScheduleAccept {
             seq: self.next_seq(),
             sender: self.identity.device_id.clone(),
             schedule_id,
             accepted,
+            revision,
         })
         .await
     }
@@ -2117,6 +2192,13 @@ impl QuicClient {
             created_host_time_us,
         })
         .await
+    }
+
+    pub fn watchlist_pages(
+        &self,
+        entries: &[crate::watchlist::WatchlistEntry],
+    ) -> Result<Vec<Vec<crate::watchlist::WatchlistEntry>>, crate::watchlist::WatchlistError> {
+        watchlist_request_pages(&self.identity.device_id, entries)
     }
 
     /// M9B: push this device's watchlist to the host for merging.
@@ -3391,23 +3473,38 @@ async fn handle_request(
             quality,
         } => match validate_authenticated_sequence(&session, &sender, seq) {
             Ok(()) => {
-                {
+                let seat = {
                     let mut session = lock_session(&session);
                     session.guest_clock_offset_to_host_us = offset_to_host_us;
                     session.guest_clock_rtt_p95_us = rtt_us;
                     session.guest_clock_sample_count = sample_count;
                     session.guest_clock_quality = quality.clone();
-                }
+                    session
+                        .authenticated_peer
+                        .as_ref()
+                        .map(|peer| peer.generation)
+                };
+                let applied = Arc::new(AtomicBool::new(false));
                 if let Some(ref cb) = event_callback {
                     cb(QuicHostEvent::ClockResultReceived {
                         broadcaster_device_id: sender,
+                        seat,
                         offset_to_host_us,
                         rtt_p95_us: rtt_us,
                         sample_count,
                         quality,
+                        applied: applied.clone(),
                     });
                 }
-                ServerResponse::ClockResultAck { accepted: true }
+                // An existing receipt now confirms the actual current-seat
+                // effect in scoped rooms, not just transport admission.
+                ServerResponse::ClockResultAck {
+                    accepted: if authorization.require_scoped_ready {
+                        applied.load(Ordering::Acquire)
+                    } else {
+                        sample_count >= 4
+                    },
+                }
             }
             Err(code) => ServerResponse::AuthReject { code },
         },
@@ -3566,18 +3663,35 @@ async fn handle_request(
             entries,
         } => match validate_authenticated_sequence(&session, &sender, seq) {
             Ok(()) => {
-                // M9B: relay the guest's list to the room; the host's event
-                // loop merges it under last-writer-wins and rebroadcasts the
-                // converged list. Oversized or malformed entries are dropped
-                // by the merge validator on the host side, not here.
-                broadcast_guest_event(
-                    &event_tx,
-                    seq,
-                    &sender,
-                    &credentials.room_id,
-                    ServerEvent::WatchlistSync { entries },
-                );
-                ServerResponse::WatchlistAck { accepted: true }
+                // Bound DB admission work independently of media and call
+                // callbacks. No raw proposal is fanned out to other guests.
+                // Old unscoped test servers cannot claim a durable merge.
+                let applied = Arc::new(AtomicBool::new(false));
+                let mut callback_finished = false;
+                if authorization.require_scoped_ready {
+                    if let (Some(cb), Ok(slot)) = (
+                        event_callback.clone(),
+                        authorization.watchlist_slots.clone().try_acquire_owned(),
+                    ) {
+                        let acknowledged = applied.clone();
+                        let task = tokio::task::spawn_blocking(move || {
+                            let _slot = slot;
+                            cb(QuicHostEvent::GuestWatchlist {
+                                entries,
+                                applied: acknowledged,
+                            });
+                        });
+                        // A timed-out task can still own a committed local row;
+                        // report not confirmed, never claim a refusal undid it.
+                        let complete = tokio::time::timeout(Duration::from_secs(8), task).await;
+                        callback_finished = matches!(complete, Ok(Ok(())));
+                    }
+                }
+                let committed = callback_finished && applied.load(Ordering::Acquire);
+                ServerResponse::WatchlistAck {
+                    accepted: committed,
+                    committed,
+                }
             }
             Err(code) => ServerResponse::AuthReject { code },
         },
@@ -3780,24 +3894,44 @@ async fn handle_request(
             sender,
             schedule_id,
             accepted,
+            revision,
         } => match validate_authenticated_sequence(&session, &sender, seq) {
             Err(code) => ServerResponse::AuthReject { code },
             Ok(()) => {
                 let applied = Arc::new(AtomicBool::new(false));
+                let mut callback_finished = false;
                 if schedule_id.len() <= 128 {
                     if let Some(ref cb) = event_callback {
-                        cb(QuicHostEvent::GuestScheduleAccept {
-                            broadcaster_device_id: sender,
-                            schedule_id: schedule_id.clone(),
-                            accepted,
-                            applied: applied.clone(),
-                        });
+                        let applied_to_task = applied.clone();
+                        let cb = cb.clone();
+                        let id = schedule_id.clone();
+                        // Same independent bounded admission lane as other
+                        // durable social requests; room events never await DB.
+                        if let Ok(slot) = authorization.watchlist_slots.clone().try_acquire_owned()
+                        {
+                            let task = tokio::task::spawn_blocking(move || {
+                                let _slot = slot;
+                                cb(QuicHostEvent::GuestScheduleAccept {
+                                    broadcaster_device_id: sender,
+                                    schedule_id: id,
+                                    accepted,
+                                    revision,
+                                    applied: applied_to_task,
+                                });
+                            });
+                            // The exact ACK is only read after completion.
+                            callback_finished = matches!(
+                                tokio::time::timeout(Duration::from_secs(8), task).await,
+                                Ok(Ok(()))
+                            );
+                        }
                     }
                 }
-                if applied.load(Ordering::Acquire) {
+                if callback_finished && applied.load(Ordering::Acquire) {
                     ServerResponse::ScheduleAcceptAck {
                         schedule_id,
                         accepted,
+                        revision,
                     }
                 } else {
                     ServerResponse::AuthReject {
@@ -5940,6 +6074,7 @@ mod tests {
         envelope.sender = "host".into();
         assert!(event_for_guest(&envelope, "host", "guest-b"));
         envelope.event = ServerEvent::ScheduleCancel {
+            revision: None,
             recipient: Some("guest-b".into()),
             schedule_id: "plan".into(),
         };
@@ -5952,6 +6087,7 @@ mod tests {
         let events = vec![
             (
                 ServerEvent::ScheduleCreate {
+                    revision: None,
                     recipient: None,
                     schedule_id: "sched-1".to_string(),
                     scheduled_start_utc_ms: 1_786_811_400_000,
@@ -5963,6 +6099,7 @@ mod tests {
             ),
             (
                 ServerEvent::ScheduleAccept {
+                    revision: None,
                     recipient: None,
                     schedule_id: "sched-1".to_string(),
                     accepted: true,
@@ -5971,6 +6108,7 @@ mod tests {
             ),
             (
                 ServerEvent::ScheduleUpdate {
+                    revision: None,
                     recipient: None,
                     schedule_id: "sched-1".to_string(),
                     media_id: "media-2".to_string(),
@@ -5981,6 +6119,7 @@ mod tests {
             ),
             (
                 ServerEvent::ScheduleCancel {
+                    revision: None,
                     recipient: None,
                     schedule_id: "sched-1".to_string(),
                 },
@@ -5988,6 +6127,7 @@ mod tests {
             ),
             (
                 ServerEvent::PreloadState {
+                    revision: None,
                     recipient: None,
                     schedule_id: "sched-1".to_string(),
                     state: "TRANSFERRING".to_string(),
@@ -6011,6 +6151,7 @@ mod tests {
     #[test]
     fn preload_state_progress_is_bounded_on_the_wire() {
         let event = ServerEvent::PreloadState {
+            revision: None,
             recipient: None,
             schedule_id: "s".to_string(),
             state: "TRANSFERRING".to_string(),
@@ -6127,6 +6268,70 @@ mod tests {
     // ── MP-16: invite expiry at the host authorization boundary ──────────
 
     #[test]
+    fn m41g_unicode_watchlist_pages_fit_actual_serialized_request_and_event_envelope() {
+        use crate::watchlist::{WatchlistEntry, MAX_SYNC_ENTRIES};
+        let rows = (0..201)
+            .map(|i| WatchlistEntry {
+                entry_id: format!("row-{i}"),
+                title: "🎬".repeat(200),
+                year: Some(2025),
+                tmdb_id: None,
+                poster_path: None,
+                source_kind: "localFile".into(),
+                media_id: Some("映".repeat(512)),
+                priority: i,
+                watched: false,
+                added_by_device_id: "actor".into(),
+                added_by_name: "🎭".repeat(80),
+                created_at_ms: 1000,
+                updated_at_ms: 2000,
+                updated_by_device_id: "actor".into(),
+                deleted: false,
+            })
+            .collect::<Vec<_>>();
+        for pages in [
+            super::watchlist_request_pages("actor", &rows).unwrap(),
+            super::watchlist_event_pages("room", "actor", &rows).unwrap(),
+        ] {
+            assert!(pages.len() > 1);
+            assert_eq!(pages.iter().flatten().cloned().collect::<Vec<_>>(), rows);
+            for page in pages {
+                assert!(page.len() <= MAX_SYNC_ENTRIES);
+                let request = super::ClientRequest::WatchlistSync {
+                    seq: u64::MAX,
+                    sender: "actor".into(),
+                    entries: page.clone(),
+                };
+                assert!(
+                    serde_json::to_vec(&request).unwrap().len()
+                        <= crate::protocol::MAX_CONTROL_MESSAGE_BYTES
+                );
+            }
+        }
+        let pages = super::watchlist_event_pages("room", "actor", &rows).unwrap();
+        let sizes = pages
+            .into_iter()
+            .map(|entries| {
+                serde_json::to_vec(&super::EventEnvelope {
+                    v_major: super::ENVELOPE_V_MAJOR,
+                    v_minor: super::ENVELOPE_V_MINOR,
+                    room_id: "room".into(),
+                    seq: u64::MAX,
+                    sender: "actor".into(),
+                    sent_mono_us: u64::MAX,
+                    event: super::ServerEvent::WatchlistSync { entries },
+                })
+                .unwrap()
+                .len()
+            })
+            .collect::<Vec<_>>();
+        assert!(sizes
+            .iter()
+            .all(|n| *n <= crate::protocol::MAX_CONTROL_MESSAGE_BYTES));
+        println!("M41G actual Unicode event wire page byte lengths {sizes:?}");
+    }
+
+    #[test]
     fn mp16_expiry_is_decided_at_the_host_authorization_boundary() {
         let credentials = RoomCredentials::new_for_tests();
         let identity = test_identity();
@@ -6135,6 +6340,7 @@ mod tests {
             let authorization = super::HostAuthorization {
                 host_device_id: TEST_DEVICE_ID.to_string(),
                 require_scoped_ready: false,
+                watchlist_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(5)),
                 recent_guest_chat: Default::default(),
                 recent_reactions: Default::default(),
                 invite_expires_at_ms: expires_at_ms,

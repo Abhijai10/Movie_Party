@@ -1,8 +1,8 @@
-import { displaySectionTitleClass, secondaryBodyClass, fieldIntroClass, sourceBodyNoteClass, sectionEyebrowClass, backLinkClass, fieldEyebrowClass } from "../components/mp/classTokens";
+import { DesktopBackButton } from "../components/mp/DesktopPageHeader";
+import { displaySectionTitleClass, secondaryBodyClass, fieldIntroClass, sourceBodyNoteClass, sectionEyebrowClass, fieldEyebrowClass } from "../components/mp/classTokens";
 import { AnimatePresence, m } from "framer-motion";
 import {
   AlertCircle,
-  ArrowLeft,
   ArrowRight,
   CheckCircle2,
   Film,
@@ -202,14 +202,7 @@ export function CreatePartyView({
       <SilkBackground variant="calm" />
 
       <header className="create-header relative z-10 flex items-center justify-between px-12 pt-8">
-        <button
-          type="button"
-          onClick={onBack}
-          className={backLinkClass}
-          data-testid="create-back-btn"
-        >
-          <ArrowLeft className="w-4 h-4" strokeWidth={1.6} /> Back
-        </button>
+        <DesktopBackButton onBack={onBack} testId="create-back-btn"/>
         <span className={sectionEyebrowClass}>
           Step 01 · Prepare the room
         </span>

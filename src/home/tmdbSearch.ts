@@ -81,7 +81,7 @@ export type SuggestionOutcome =
  */
 export async function searchTmdbMovies(
   query: string,
-  deps?: { storage?: TmdbStorage | null; fetchImpl?: typeof fetch },
+  deps?: { storage?: TmdbStorage | null; fetchImpl?: typeof fetch; signal?: AbortSignal },
 ): Promise<SuggestionOutcome> {
   const trimmed = query.trim();
   if (trimmed.length === 0) return { kind: "empty-query" };
@@ -92,6 +92,9 @@ export async function searchTmdbMovies(
   if (fetchImpl == null) return { kind: "network" };
 
   const controller = new AbortController();
+  const stop = () => {controller.abort();};
+  if (deps?.signal?.aborted) return { kind: "network" };
+  deps?.signal?.addEventListener("abort", stop, { once: true });
   const timer = setTimeout(() => {
     controller.abort();
   }, FETCH_TIMEOUT_MS);
@@ -114,5 +117,6 @@ export async function searchTmdbMovies(
     return { kind: "network" };
   } finally {
     clearTimeout(timer);
+    deps?.signal?.removeEventListener("abort", stop);
   }
 }

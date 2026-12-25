@@ -1,4 +1,5 @@
-import { decorativeBackdropClass, secondaryBodyClass, desktopHeaderClass, settingsSelectClass, pageTitleClass, desktopPageClass, backLinkClass } from "../components/mp/classTokens";
+import { DesktopPageHeader } from "../components/mp/DesktopPageHeader";
+import { secondaryBodyClass, settingsSelectClass, pageTitleClass, desktopPageClass } from "../components/mp/classTokens";
 import { StreamingCredits } from "./StreamingPartySetup";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AppearanceChoice, PerformanceChoice } from "../components/ThemeControl";
@@ -7,7 +8,7 @@ import { DEFAULT_BROWSER, listBrowserAvailability,
   readBrowserPreferences, saveBrowserPreferences, type BrowserAvailability,
   type BrowserPreferences } from "../backend/browserPreferences";
 import { m } from "framer-motion";
-import { ArrowLeft, Download } from "lucide-react";
+import { Download } from "lucide-react";
 import { CinemaButton } from "../components/mp/CinemaButton";
 import { CompanionSettings } from "./CompanionSettings";
 import { MobileCompanionSettings } from "./MobileCompanionSettings";
@@ -21,8 +22,6 @@ import {
 } from "../call/mediaDevices";
 import { CallOutputChoice } from "../call/RoomCallAudio";
 import { idleListening,type Listening } from "../call/listening";
-import { SilkBackground } from "../components/mp/SilkBackground";
-import { StatusIndicator } from "../components/mp/StatusIndicator";
 import {
   commandErrorMessage,
   getAppMetadataInfo,
@@ -324,20 +323,7 @@ export function SettingsView({ snapshot, onBack, onSnapshot, showPhone,listening
       className={desktopPageClass}
       data-testid="settings"
     >
-      <div className={decorativeBackdropClass}>
-        <SilkBackground variant="calm" />
-      </div>
-      <header className={desktopHeaderClass}>
-        <button
-          type="button"
-          onClick={onBack}
-          className={backLinkClass}
-          data-testid="settings-back-btn"
-        >
-          <ArrowLeft className="w-4 h-4" strokeWidth={1.6} /> Back
-        </button>
-        <StatusIndicator state="sync" label="Strict Sync" />
-      </header>
+      <DesktopPageHeader onBack={onBack} testId="settings-back-btn"/>
 
       <main className="relative z-10 max-w-[1300px] w-full mx-auto mt-6 pb-20 flex-1 settings-layout">
         <nav aria-label="Settings sections" className="settings-nav">

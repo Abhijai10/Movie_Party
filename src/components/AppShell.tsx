@@ -458,21 +458,18 @@ function AppShellContent({
   // this only reads them back (and hides ones the user removed).
   const [resumeCandidates, setResumeCandidates] = useState<ResumeView[]>([]);
   const [resumingSessionId, setResumingSessionId] = useState<string | null>(null);
+  const resumeRead=useRef(0);
+  const readResume=useCallback((request:Promise<ResumeView[]>)=>{
+    const version=++resumeRead.current;
+    void request.then(items=>{if(version===resumeRead.current)setResumeCandidates(items);})
+      .catch(()=>{if(version===resumeRead.current)setCommandError("Continue Watching could not be saved or read. Try again.");});
+  },[]);
+  const retireResume=useCallback(()=>{resumeRead.current++;},[]);
   useEffect(() => {
     if (!isHomeVisible) return;
-    let cancelled = false;
-    void refreshContinueWatching()
-      .then((views) => {
-        if (!cancelled) setResumeCandidates(views);
-      })
-      .catch(() => {
-        // An empty shelf is the honest fallback: nothing to offer.
-        if (!cancelled) setResumeCandidates([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [isHomeVisible]);
+    readResume(refreshContinueWatching());
+    return retireResume;
+  }, [isHomeVisible,readResume,retireResume]);
 
   const resumeCandidate = useCallback(
     (candidate: ResumeView) => {
@@ -528,18 +525,12 @@ function AppShellContent({
   );
 
   const dismissResumeCandidate = useCallback((sessionId: string) => {
-    setResumeCandidates((current) => current.filter((item) => item.sessionId !== sessionId));
-    void dismissContinueWatching(sessionId).catch(() => {
-      // Re-adding the card on the next refresh is the worst case.
-    });
-  }, []);
+    readResume(dismissContinueWatching(sessionId));
+  }, [readResume]);
 
   const clearResumeCandidates = useCallback(() => {
-    setResumeCandidates([]);
-    void clearContinueWatching().catch(() => {
-      // Re-adding the cards on the next refresh is the worst case.
-    });
-  }, []);
+    readResume(clearContinueWatching());
+  }, [readResume]);
 
   // §69: window-close-during-party prompt. In a party, closing asks first —
   // Leave vs End-For-Everyone (host) vs just Leave (guest). The Tauri
@@ -1082,13 +1073,13 @@ function AppShellContent({
     );
   }
 
-  if (appScreen === "HOME")
-    return (
-      <>
-        <HomeView
+  // One identical Home projection for the ordinary and post-party retention routes.
+  const renderHome=()=>(
+    <HomeView
           onCreate={goCreateParty}
           onJoin={goJoinParty}
           upcoming={upcoming}
+          localDeviceId={snapshot.participants[0]?.id}
           preloadProgress={preloadProgress}
           mediaNameById={mediaNameFor}
           onOpenSettings={() => { goSettings(); }}
@@ -1113,9 +1104,9 @@ function AppShellContent({
           onDismissResume={dismissResumeCandidate}
           onClearResume={clearResumeCandidates}
         />
-        {debugHudEnabled ? <DebugHud snapshot={snapshot} /> : null}
-      </>
-    );
+  );
+  if (appScreen === "HOME")
+    return <>{renderHome()}{debugHudEnabled ? <DebugHud snapshot={snapshot} /> : null}</>;
 
   // (§10/§11): First Run — one-time welcome + truthful checks.
   if (appScreen === "FIRST_RUN") {
@@ -1209,13 +1200,12 @@ function AppShellContent({
       <>
         <WatchlistView
           onBack={goHome}
-          onSchedule={(entry) => {
-            // M19A: carry the entry the user tapped into the schedule form.
-            // Only a local media id is a usable movie reference; an online
-            // entry has none, so it opens the form unprefilled as before.
-            goSchedule(
-              entry.mediaId ? { ref: entry.mediaId, label: entry.title } : null,
-            );
+          liveRevision={snapshot.watchlistRevision}
+          syncNotice={snapshot.watchlistSyncNotice}
+          onSchedule={(entry, localFile) => {
+            // A peer basename is only advisory. Preserve the chosen title,
+            // require a real resolved local file or an explicit new pick.
+            goSchedule({ref:localFile??"",label:entry.title});
           }}
         />
         {debugHudEnabled ? <DebugHud snapshot={snapshot} /> : null}
@@ -1375,7 +1365,9 @@ function AppShellContent({
         {movieRetry}
         {pendingGuestSchedule != null ? (
           <GuestScheduleAccept
+            key={pendingGuestSchedule.scheduleId+":"+String(pendingGuestSchedule.revision??0)}
             scheduleId={pendingGuestSchedule.scheduleId}
+            revision={pendingGuestSchedule.revision??0}
             scheduledStartUtcMs={pendingGuestSchedule.scheduledStartUtcMs}
             onAnswered={applySnapshot}
           />
@@ -1446,34 +1438,7 @@ function AppShellContent({
   // over and the cache decision is owed. (devScreen HOME is handled above.)
   return (
     <>
-      <HomeView
-        onCreate={goCreateParty}
-        onJoin={goJoinParty}
-        upcoming={upcoming}
-        preloadProgress={preloadProgress}
-        mediaNameById={mediaNameFor}
-        onOpenSettings={() => { goSettings(); }}
-        onOpenPhone={() => { goSettings(true); }}
-        onOpenSchedule={() => {
-          goSchedule();
-        }}
-        onOpenFriends={goFriends}
-        onOpenWatchlist={goWatchlist}
-        onOpenDiscover={goDiscover}
-        onCancelSchedule={(id) => { void runScheduleAction(id, "cancel"); }}
-        upcomingState={upcomingState}
-        onRefreshUpcoming={() => { void refreshUpcoming(); }}
-        scheduleNotice={scheduleNotice}
-        commandError={commandError}
-        scheduleActionBusy={scheduleActionBusy}
-        onEditSchedule={editSchedule}
-        onDeleteSchedule={(id) => { void runScheduleAction(id, "delete"); }}
-        resumeCandidates={resumeCandidates}
-        resumingSessionId={resumingSessionId}
-        onResume={resumeCandidate}
-        onDismissResume={dismissResumeCandidate}
-        onClearResume={clearResumeCandidates}
-      />
+      {renderHome()}
       {debugHudEnabled ? <DebugHud snapshot={snapshot} /> : null}
       {retentionPrompt != null ? (
         <RetentionPrompt

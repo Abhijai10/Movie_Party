@@ -105,6 +105,11 @@ export function MovieCarouselHero() {
   const hasTmdbArt = feature.posterUrl != null || feature.backdropUrl != null;
   const featurePoster = feature.posterUrl !== failedPoster ? feature.posterUrl : null;
 
+  const perforations = <div className={carouselIndicatorsBarClass} aria-hidden="true">
+              {Array.from({ length: 10 }).map((_, i) => (
+                <span key={i} className={filmPerforationClass} />
+              ))}
+            </div>;
   return (
     <div
       className="relative w-full h-full flex flex-col items-center justify-center"
@@ -207,11 +212,7 @@ export function MovieCarouselHero() {
               />
             ) : null}
 
-            <div className={carouselIndicatorsBarClass} aria-hidden="true">
-              {Array.from({ length: 10 }).map((_, i) => (
-                <span key={i} className={filmPerforationClass} />
-              ))}
-            </div>
+            {perforations}
 
             <div className="flex-1 flex flex-col items-center justify-end pb-10 px-6 text-center relative">
               {!featurePoster && (
@@ -241,11 +242,7 @@ export function MovieCarouselHero() {
               ) : null}
             </div>
 
-            <div className={carouselIndicatorsBarClass} aria-hidden="true">
-              {Array.from({ length: 10 }).map((_, i) => (
-                <span key={i} className={filmPerforationClass} />
-              ))}
-            </div>
+            {perforations}
           </m.article>
         </AnimatePresence>
       </div>

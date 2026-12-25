@@ -447,6 +447,15 @@ impl AppRuntime {
             && s.ready_source != Self::ballot_source(s)
         {
             "invalidated"
+        } else if !Self::is_host_role(s)
+            && s.ready_phase == "accepted"
+            && s.recovery_clock_required
+            && !s.clock_calibrated
+        {
+            // A ballot receipt is not a fresh transport clock. Keep the
+            // guest's existing explicit Ready intent pending until its
+            // current authenticated clock is acknowledged.
+            "pending"
         } else {
             s.ready_phase
         }
@@ -749,6 +758,45 @@ impl AppRuntime {
         true
     }
 
+    /// Project only the same current-source, exact-seat readiness that
+    /// the host's Play gate uses. The stored ballot remains independent of
+    /// clock arrival order; nobody must repeat a valid Ready after a clock
+    /// result, and no pending clock can appear as a playable quorum.
+    pub(super) fn roster_member_evidence(
+        s: &AppRuntimeState,
+        m: &ParticipantSnapshot,
+        source: Option<&String>,
+    ) -> (bool, bool) {
+        let b = s
+            .ballots
+            .get(&m.id)
+            .filter(|(seat, _)| {
+                s.member_control
+                    .as_ref()
+                    .is_none_or(|c| c.owns_seat(&m.id, *seat))
+            })
+            .map(|(_, b)| b);
+        let current = b.map_or(s.member_control.is_none(), |b| {
+            Some(&b.source) == source && b.ready
+        });
+        let adapter_only =
+            b.is_some_and(|b| b.adapter_ready && (b.buffer_ms.is_none() || b.complete_tail));
+        let fresh_clock = !s.recovery_clock_required
+            || s.member_control.as_ref().is_none_or(|control| {
+                s.recovery_clock_seats
+                    .get(&m.id)
+                    .is_some_and(|seat| control.owns_seat(&m.id, *seat))
+            });
+        (
+            m.connected
+                && m.media_ready
+                && current
+                && fresh_clock
+                && (adapter_only || m.buffer_ahead_ms >= READY_MINIMUM_BUFFER_MS),
+            adapter_only,
+        )
+    }
+
     pub(super) fn roster_evidence(s: &AppRuntimeState) -> (Vec<String>, ParticipantReadiness) {
         let source = Self::ballot_source(s);
         let mut blockers = vec![];
@@ -756,23 +804,8 @@ impl AppRuntime {
         let mut any = false;
         for m in s.peers.iter().filter(|p| p.connected) {
             any = true;
-            let b = s.ballots.get(&m.id).map(|(_, b)| b);
-            let current = b.map_or(s.member_control.is_none(), |b| {
-                Some(&b.source) == source.as_ref() && b.ready
-            });
-            let adapter_only =
-                b.is_some_and(|b| b.adapter_ready && (b.buffer_ms.is_none() || b.complete_tail));
-            let fresh_clock = !s.recovery_clock_required
-                || s.member_control.as_ref().is_none_or(|control| {
-                    s.recovery_clock_seats
-                        .get(&m.id)
-                        .is_some_and(|seat| control.owns_seat(&m.id, *seat))
-                });
-            if !m.media_ready
-                || !current
-                || !fresh_clock
-                || (!adapter_only && m.buffer_ahead_ms < READY_MINIMUM_BUFFER_MS)
-            {
+            let (ready, adapter_only) = Self::roster_member_evidence(s, m, source.as_ref());
+            if !ready {
                 blockers.push(m.display_name.clone());
             }
             if !adapter_only {

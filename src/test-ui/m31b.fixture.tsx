@@ -97,7 +97,14 @@ mockIPC((name, args) => {
 function Fixture() {
   const params = new URLSearchParams(window.location.search);
   const view = params.get("view");
-  const [state, setState] = useState(view === "call-modes" ? callFixture : view === "ready-countdown" ? {
+  const [state, setState] = useState(view === "call-modes" ? callFixture : view === "ready-clock" ? {
+    ...snapshot, screen: "READY_CHECK", readyVote: "pending",
+    room: { ...snapshot.room, role: "HOST" as const, state: "PAUSED" as const },
+    media: { mediaId: "owned-clock-fixture", filename: "clock-scope.mp4", fileSize: 32768, container: "mp4", fullHash: "fixture", chunkSize: 32768, chunkCount: 1 },
+    provider: { ...snapshot.provider, mode: "LOCAL_PERFECT" as const },
+    sync: { ...snapshot.sync, roomState: "PAUSED" as const },
+    player: { ...snapshot.player, state: "PAUSED" as const },
+  } : view === "ready-countdown" ? {
     ...snapshot, screen: "READY_CHECK",
     provider: { ...snapshot.provider, mode: "LOCAL_PERFECT" as const },
     sync: { ...snapshot.sync, roomState: "READYCHECK",
@@ -141,6 +148,18 @@ function Fixture() {
     window.addEventListener("m40a-countdown-evidence", evidence);
     return () => { window.removeEventListener("m40a-countdown-evidence", evidence); };
   }, [view]);
+  useEffect(() => {
+    if (view !== "ready-clock") return;
+    type Projection = { readyVote: string; participants: Array<Pick<AppSnapshot["participants"][number],
+      "connected" | "mediaReady" | "role" | "displayName">> };
+    const evidence = (event: Event) => {
+      const projection = (event as CustomEvent<Projection>).detail;
+      setState(current => ({ ...current, readyVote: projection.readyVote,
+        participants: current.participants.map((participant, index) => ({ ...participant, ...projection.participants[index] })) }));
+    };
+    window.addEventListener("m41g-clock-ready-evidence", evidence);
+    return () => { window.removeEventListener("m41g-clock-ready-evidence", evidence); };
+  }, [view]);
   const onBack = () => { setNote("back"); };
   const onAction = () => { setNote("accepted"); };
   let page;
@@ -166,6 +185,7 @@ function Fixture() {
         onStarted={() => { setNote((previous) => previous + "entered"); }}
         onBack={onBack} callTileSession={call} onCallTileSessionChange={setCall} />;
       break;
+    case "ready-clock":
     case "ready":
       page = <ReadyCheckView snapshot={state} onRequestCountdown={onAction} onStarted={onAction}
         onBack={onBack} callTileSession={call} onCallTileSessionChange={setCall} />;
@@ -203,7 +223,8 @@ function Fixture() {
     default:
       page = <LoadingState title="Preparing your cinema" message="Movie Party is getting the room ready." />;
   }
-  return <>{page}<output className="sr-only" data-testid="m31b-fixture-note">{note}</output></>;
+  return <>{page}<output className="sr-only" data-testid="m31b-fixture-note">{note}</output>
+    {view === "ready-clock" && <output className="sr-only" data-testid="m41g-clock-projected">{state.participants.map(p => [p.displayName, p.connected, p.mediaReady].join(":")).join("|")}</output>}</>;
 }
 const root = document.getElementById("root");
 if (root) createRoot(root).render(<MotionProvider><Fixture /></MotionProvider>);

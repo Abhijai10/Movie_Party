@@ -17,6 +17,8 @@ pub mod friendship;
 mod guest_media_tx;
 mod guest_workers;
 mod lifecycle_watch;
+mod schedule_sync;
+mod watchlist_sync;
 pub use lifecycle_watch::DesktopClose;
 #[cfg(test)]
 mod m33a_regressions;
@@ -282,6 +284,10 @@ pub struct AppSnapshot {
     /// M9B: the shared watchlist (live entries, highest priority first).
     #[serde(default)]
     pub watchlist: Vec<crate::watchlist::WatchlistEntry>,
+    #[serde(default)]
+    pub watchlist_revision: u64,
+    #[serde(default)]
+    pub watchlist_sync_notice: Option<String>,
     /// M9B: interrupted parties that can be resumed, newest first.
     #[serde(default)]
     pub continue_watching: Vec<crate::continue_watching::ResumeView>,
@@ -314,6 +320,8 @@ pub struct AppSnapshot {
 #[serde(rename_all = "camelCase")]
 pub struct PendingGuestScheduleSnapshot {
     pub schedule_id: String,
+    #[serde(default)]
+    pub revision: u64,
     pub media_id: String,
     pub scheduled_start_utc_ms: i64,
 }
@@ -324,6 +332,7 @@ impl From<&crate::storage::sqlite::StoredSchedule> for PendingGuestScheduleSnaps
             schedule_id: schedule.schedule_id.clone(),
             media_id: schedule.media_id.clone(),
             scheduled_start_utc_ms: schedule.scheduled_start_utc_ms,
+            revision: 0,
         }
     }
 }
@@ -369,6 +378,8 @@ impl Default for AppSnapshot {
             direct_verification: None,
             transfer: None,
             watchlist: Vec::new(),
+            watchlist_revision: 0,
+            watchlist_sync_notice: None,
             continue_watching: Vec::new(),
             buffer: BufferSnapshot {
                 guest_buffer_ahead_ms: 0,
@@ -835,6 +846,15 @@ impl PlayerSnapshot {
 struct RuntimeInner {
     state: Mutex<AppRuntimeState>,
     room_event_gate: Mutex<()>,
+    watchlist_gate: Mutex<()>,
+    watchlist_file_choice: Mutex<Option<crate::watchlist::FileSelection>>,
+    schedule_gate: Mutex<()>,
+    history_gate: Mutex<()>,
+    history_epoch: AtomicU64,
+    history_queue: Mutex<continue_watching::HistoryQueue>,
+    schedule_inbox: Mutex<schedule_sync::ScheduleInbox>,
+    watchlist_inbox: Mutex<watchlist_sync::WatchlistInbox>,
+    watchlist_outbox: Mutex<watchlist_sync::WatchlistOutbox>,
     mobile_lifecycle_gate: Mutex<()>,
     shutdown_notify: tokio::sync::Notify,
     private_readiness:
@@ -1031,6 +1051,9 @@ struct AppRuntimeState {
     /// M9B: the shared watchlist as last read or merged, so the UI sees peer
     /// proposals the moment they arrive.
     watchlist: Vec<crate::watchlist::WatchlistEntry>,
+    watchlist_digest: [u8; 32],
+    watchlist_revision: u64,
+    watchlist_sync_notice: Option<String>,
     /// M12: shared recommendations (live, ranked) as last read or merged.
     recommendations: Vec<crate::social::Recommendation>,
     /// M12: this device's watch history, newest first.
@@ -1210,6 +1233,8 @@ struct AppRuntimeState {
     /// Last genuine native viewing position for this exact source/decoder.
     native_watch_observation: Option<continue_watching::NativeWatchObservation>,
     native_watch_checkpoint: Option<continue_watching::NativeWatchCheckpoint>,
+    provider_watch_observation: Option<continue_watching::ProviderWatchObservation>,
+    dismissed_watch_scope: Option<(u64, String)>,
     /// Bumped whenever a room play, pause or seek commit is applied to the
     /// local player. A rendition commit that finishes opening after one of
     /// those landed must follow the room's newer playback state instead of the
@@ -1719,6 +1744,15 @@ impl AppRuntime {
                 rendition_commit_gate: tokio::sync::Mutex::new(()),
                 guest_media_gate: tokio::sync::Mutex::new(()),
                 room_event_gate: Mutex::new(()),
+                watchlist_gate: Mutex::new(()),
+                watchlist_file_choice: Mutex::new(None),
+                schedule_gate: Mutex::new(()),
+                history_gate: Mutex::new(()),
+                history_epoch: AtomicU64::new(0),
+                history_queue: Mutex::new(Default::default()),
+                schedule_inbox: Mutex::new(schedule_sync::ScheduleInbox::default()),
+                watchlist_inbox: Mutex::new(watchlist_sync::WatchlistInbox::default()),
+                watchlist_outbox: Mutex::new(watchlist_sync::WatchlistOutbox::default()),
                 mobile_lifecycle_gate: Mutex::new(()),
                 shutdown_notify: tokio::sync::Notify::new(),
                 private_readiness: tokio::sync::Mutex::new(None),
@@ -1876,6 +1910,9 @@ impl AppRuntime {
                     recent_chat: RecentRoomChat::default(),
                     reactions: Vec::new(),
                     watchlist: Vec::new(),
+                    watchlist_digest: [0; 32],
+                    watchlist_revision: 0,
+                    watchlist_sync_notice: None,
                     continue_watching: Vec::new(),
                     ghost_mode: false,
                     ghost_mode_before_privacy: false,
@@ -1912,6 +1949,8 @@ impl AppRuntime {
                     native_host_anchor: None,
                     native_watch_observation: None,
                     native_watch_checkpoint: None,
+                    provider_watch_observation: None,
+                    dismissed_watch_scope: None,
                     playback_commit_seq: 0,
                     presentation_epoch: 0,
                     session_generation: 0,
@@ -2039,14 +2078,14 @@ impl AppRuntime {
         }
         // M9B: load the persisted watchlist so Home and the Watchlist screen
         // show it immediately after a restart, before any sync happens.
-        let watchlist = db
-            .list_watchlist_entries()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|entry| !entry.deleted)
-            .collect();
+        let watchlist = db.list_watchlist_entries_checked();
         self.lock().db = Some(Arc::new(db));
-        self.lock().watchlist = watchlist;
+        match watchlist {
+            Ok(entries) => self.commit_watchlist_projection(&entries),
+            Err(_) => {
+                self.lock().watchlist_sync_notice = Some("Watchlist could not be loaded.".into())
+            }
+        }
     }
 
     fn current_display_name(&self) -> String {
@@ -3041,14 +3080,21 @@ impl AppRuntime {
             Err(_) => return false,
         };
         let mut detected = false;
-        for _ in &overdue {
+        for schedule in &overdue {
             detected = true;
-            let result = self.inner.notifier.notify(
-                "Movie Party — Overdue Preload",
-                "A scheduled session needs preloading. Open Movie Party for details.",
-            );
-            if let Err(error) = result {
-                eprintln!("MovieParty: notification failed (recoverable): {error}");
+            let _gate = self
+                .inner
+                .schedule_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if matches!(
+                db.claim_schedule_reminder(schedule, "preload-start"),
+                Ok(true)
+            ) {
+                let _ = self.inner.notifier.notify(
+                    "Movie Party — Overdue Preload",
+                    "A scheduled session needs preloading. Open Movie Party for details.",
+                );
             }
             // IMPORTANT: this scan is notification-only. It must NEVER
             // change the schedule status — the scheduler worker is the only
@@ -3111,6 +3157,25 @@ impl AppRuntime {
         planned_preload_utc_ms: i64,
         guest_device_id: &str,
     ) -> Result<String, String> {
+        self.create_schedule_with_mode(
+            room_id,
+            media_id,
+            scheduled_start_utc_ms,
+            planned_preload_utc_ms,
+            guest_device_id,
+            None,
+        )
+        .map(|row| row.schedule_id)
+    }
+    fn create_schedule_with_mode(
+        &self,
+        room_id: &str,
+        media_id: &str,
+        scheduled_start_utc_ms: i64,
+        planned_preload_utc_ms: i64,
+        guest_device_id: &str,
+        mode: Option<&str>,
+    ) -> Result<crate::storage::sqlite::StoredSchedule, String> {
         let db = self
             .lock()
             .db
@@ -3133,12 +3198,17 @@ impl AppRuntime {
         let planned_preload_utc_ms = {
             let state = self.lock();
             match (&state.media, &state.transfer) {
-                (Some(media), Some(transfer)) => adaptive_preload_deadline(
-                    planned_preload_utc_ms,
-                    media.file_size.saturating_sub(transfer.bytes_available),
-                    state.network.goodput_bps,
-                    scheduled_start_utc_ms,
-                ),
+                (Some(media), Some(transfer))
+                    if media.media_id == media_id
+                        || state.local_media_path.as_deref() == Some(media_id) =>
+                {
+                    adaptive_preload_deadline(
+                        planned_preload_utc_ms,
+                        media.file_size.saturating_sub(transfer.bytes_available),
+                        state.network.goodput_bps,
+                        scheduled_start_utc_ms,
+                    )
+                }
                 _ => planned_preload_utc_ms,
             }
         };
@@ -3154,9 +3224,9 @@ impl AppRuntime {
             status: "Planned".to_string(),
             created_at_ms: now_ms,
         };
-        db.insert_schedule(&schedule)
+        db.insert_schedule_with_mode(&schedule, mode)
             .map_err(|e| format!("MP-STORE-001 {e}"))?;
-        Ok(schedule_id)
+        Ok(schedule)
     }
 
     /// List persisted schedules (ordered by scheduled start).
@@ -3169,248 +3239,7 @@ impl AppRuntime {
         db.list_schedules().map_err(|e| format!("MP-STORE-001 {e}"))
     }
 
-    // ── M9B: shared watchlist ──────────────────────────────────────────────
-
-    /// The persisted watchlist in display order, tombstones excluded.
-    pub fn list_watchlist(&self) -> Result<Vec<WatchlistEntry>, String> {
-        let db = self
-            .lock()
-            .db
-            .clone()
-            .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
-        let entries = db
-            .list_watchlist_entries()
-            .map_err(|e| format!("MP-STORE-001 {e}"))?;
-        Ok(entries.into_iter().filter(|entry| !entry.deleted).collect())
-    }
-
-    /// Propose a movie. Re-proposing a title that is already on the list
-    /// returns the existing entry instead of creating a duplicate row.
-    pub fn add_watchlist_entry(
-        &self,
-        input: WatchlistInput,
-    ) -> Result<Vec<WatchlistEntry>, String> {
-        let (db, identity, display_name, now_ms) = {
-            let state = self.lock();
-            let db = state
-                .db
-                .clone()
-                .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
-            (
-                db,
-                self.inner.identity(),
-                state.local_participant.display_name.clone(),
-                wall_now_ms(),
-            )
-        };
-        let existing = db
-            .list_watchlist_entries()
-            .map_err(|e| format!("MP-STORE-001 {e}"))?;
-        if crate::watchlist::find_duplicate(&existing, &input).is_some() {
-            return Ok(existing
-                .into_iter()
-                .filter(|entry| !entry.deleted)
-                .collect());
-        }
-        let entry = crate::watchlist::new_entry(
-            input,
-            &identity.device_id,
-            &display_name,
-            now_ms,
-            &existing,
-        )
-        .map_err(|error| error.to_string())?;
-        let mut list = existing;
-        list.insert(0, entry.clone());
-        db.upsert_watchlist_entry(&entry)
-            .map_err(|e| format!("MP-STORE-001 {e}"))?;
-        self.broadcast_watchlist(&list);
-        Ok(list.into_iter().filter(|entry| !entry.deleted).collect())
-    }
-
-    /// Set an explicit rank. Lower priority numbers sort further down.
-    pub fn set_watchlist_priority(
-        &self,
-        entry_id: &str,
-        priority: u32,
-    ) -> Result<Vec<WatchlistEntry>, String> {
-        self.mutate_watchlist_entry(entry_id, |entry| entry.priority = priority)
-    }
-
-    /// Move one slot up or down in the shared order.
-    pub fn move_watchlist_entry(
-        &self,
-        entry_id: &str,
-        delta: i32,
-    ) -> Result<Vec<WatchlistEntry>, String> {
-        let (db, identity) = self.watchlist_store_and_identity()?;
-        let mut entries = db
-            .list_watchlist_entries()
-            .map_err(|e| format!("MP-STORE-001 {e}"))?;
-        let before = entries.clone();
-        crate::watchlist::reorder(
-            &mut entries,
-            entry_id,
-            delta,
-            &identity.device_id,
-            wall_now_ms(),
-        )
-        .map_err(|error| error.to_string())?;
-        self.persist_watchlist_changes(&db, &before, &entries)?;
-        self.broadcast_watchlist(&entries);
-        Ok(entries.into_iter().filter(|entry| !entry.deleted).collect())
-    }
-
-    /// Mark a movie watched (or put it back on the list).
-    pub fn set_watchlist_watched(
-        &self,
-        entry_id: &str,
-        watched: bool,
-    ) -> Result<Vec<WatchlistEntry>, String> {
-        self.mutate_watchlist_entry(entry_id, |entry| entry.watched = watched)
-    }
-
-    /// Remove a movie from the list. The row becomes a tombstone so peers
-    /// learn about the removal; retention cleanup deletes it later.
-    pub fn remove_watchlist_entry(&self, entry_id: &str) -> Result<Vec<WatchlistEntry>, String> {
-        self.mutate_watchlist_entry(entry_id, |entry| entry.deleted = true)
-    }
-
-    /// Merge a peer's list into the local one (called from the sync event
-    /// path and from tests). Returns the converged live list.
-    pub fn merge_peer_watchlist(
-        &self,
-        incoming: Vec<WatchlistEntry>,
-    ) -> Result<Vec<WatchlistEntry>, String> {
-        let (db, _identity) = self.watchlist_store_and_identity()?;
-        let merged = db
-            .merge_watchlist_entries(&incoming)
-            .map_err(|e| format!("MP-STORE-001 {e}"))?;
-        let expired: Vec<String> = merged
-            .iter()
-            .filter(|e| {
-                e.deleted
-                    && wall_now_ms().saturating_sub(e.updated_at_ms)
-                        >= crate::watchlist::TOMBSTONE_RETENTION_MS
-            })
-            .map(|e| e.entry_id.clone())
-            .collect();
-        if !expired.is_empty() {
-            db.delete_watchlist_entries_by_ids(&expired)
-                .map_err(|e| format!("MP-STORE-001 {e}"))?;
-        }
-        Ok(merged.into_iter().filter(|entry| !entry.deleted).collect())
-    }
-
-    /// Broadcast the current list to a joining guest and merge whatever the
-    /// guest already has. Called when a party connection is established.
-    pub fn sync_watchlist_with_peer(&self) -> AppSnapshot {
-        let entries = match self.watchlist_store_and_identity() {
-            Ok((db, _)) => db.list_watchlist_entries().unwrap_or_default(),
-            Err(_) => Vec::new(),
-        };
-        let mut state = self.lock();
-        Self::send_host_event(
-            &mut state,
-            QuicServerEvent::WatchlistSync {
-                entries: entries.clone(),
-            },
-        );
-        state.watchlist = entries;
-        snapshot_from_state(&state)
-    }
-
-    fn watchlist_store_and_identity(
-        &self,
-    ) -> Result<(Arc<crate::storage::sqlite::MoviePartyDb>, DeviceIdentity), String> {
-        let state = self.lock();
-        let db = state
-            .db
-            .clone()
-            .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
-        Ok((db, self.inner.identity()))
-    }
-
-    /// Shared body of the single-entry mutations: bump the stamp, persist only
-    /// what changed, prune expired tombstones and push the list to peers.
-    fn mutate_watchlist_entry(
-        &self,
-        entry_id: &str,
-        mutate: impl FnOnce(&mut WatchlistEntry),
-    ) -> Result<Vec<WatchlistEntry>, String> {
-        let (db, identity) = self.watchlist_store_and_identity()?;
-        let mut entries = db
-            .list_watchlist_entries()
-            .map_err(|e| format!("MP-STORE-001 {e}"))?;
-        let index = entries
-            .iter()
-            .position(|entry| entry.entry_id == entry_id && !entry.deleted)
-            .ok_or_else(|| crate::watchlist::WatchlistError::UnknownEntry.to_string())?;
-        let before = entries.clone();
-        let now_ms = wall_now_ms();
-        mutate(&mut entries[index]);
-        crate::watchlist::touch(&mut entries[index], &identity.device_id, now_ms);
-        self.persist_watchlist_changes(&db, &before, &entries)?;
-        self.broadcast_watchlist(&entries);
-        Ok(entries.into_iter().filter(|entry| !entry.deleted).collect())
-    }
-
-    fn persist_watchlist_changes(
-        &self,
-        db: &crate::storage::sqlite::MoviePartyDb,
-        before: &[WatchlistEntry],
-        after: &[WatchlistEntry],
-    ) -> Result<(), String> {
-        for entry in after {
-            let unchanged = before.iter().any(|previous| previous == entry);
-            if unchanged {
-                continue;
-            }
-            db.upsert_watchlist_entry(entry)
-                .map_err(|e| format!("MP-STORE-001 {e}"))?;
-        }
-        // Retention: tombstones older than the retention window are only kept
-        // so peers can learn about the removal; once expired they are dropped.
-        let now_ms = wall_now_ms();
-        let expired: Vec<String> = after
-            .iter()
-            .filter(|entry| {
-                entry.deleted
-                    && now_ms.saturating_sub(entry.updated_at_ms)
-                        >= crate::watchlist::TOMBSTONE_RETENTION_MS
-            })
-            .map(|entry| entry.entry_id.clone())
-            .collect();
-        if !expired.is_empty() {
-            db.delete_watchlist_entries_by_ids(&expired)
-                .map_err(|e| format!("MP-STORE-001 {e}"))?;
-        }
-        Ok(())
-    }
-
-    fn broadcast_watchlist(&self, entries: &[WatchlistEntry]) {
-        let mut state = self.lock();
-        state.watchlist = entries.iter().filter(|e| !e.deleted).cloned().collect();
-        if let Some(client) = state.client.clone() {
-            let payload = entries.to_vec();
-            tokio::spawn(async move {
-                for chunk in payload.chunks(crate::watchlist::MAX_SYNC_ENTRIES) {
-                    if client.send_watchlist_sync(chunk.to_vec()).await.is_err() {
-                        break;
-                    }
-                }
-            });
-        } else {
-            for chunk in entries.chunks(crate::watchlist::MAX_SYNC_ENTRIES) {
-                Self::send_host_event(
-                    &mut state,
-                    QuicServerEvent::WatchlistSync {
-                        entries: chunk.to_vec(),
-                    },
-                );
-            }
-        }
-    }
+    // M41G: shared watchlist durable ownership is in watchlist_sync.rs.
 
     /// (§55): host creates a schedule AND broadcasts it so the
     /// guest persists it + registers reminders (§56). Runs the canonical
@@ -3424,25 +3253,78 @@ impl AppRuntime {
         guest_device_id: &str,
         call_mode: &str,
     ) -> Result<String, String> {
-        let schedule_id = self.create_schedule(
+        {
+            let state = self.lock();
+            if state
+                .credentials
+                .as_ref()
+                .is_some_and(|room| room.room_id == room_id)
+                && !Self::is_host_role(&state)
+            {
+                return Err("MP-SCHEDULE-005 Only the host can schedule this active room.".into());
+            }
+        }
+        // Saved-friend chooser supplies the private MagicDNS key. Resolve
+        // only a recorded trusted cryptographic Movie Party device, not the
+        // peer's address or a guessed identity; manual device IDs still work.
+        let db = self.lock().db.clone().ok_or("MP-STORE-001 no database")?;
+        let selected = db
+            .friend_identity_for_peer(guest_device_id)
+            .map_err(|e| format!("MP-STORE-001 {e}"))?;
+        let listed = db
+            .list_friends()
+            .map_err(|e| format!("MP-STORE-001 {e}"))?
+            .iter()
+            .any(|f| f.peer_key == guest_device_id);
+        let mapped = match selected {
+            Some((device, _))
+                if db
+                    .friendship_state(guest_device_id)
+                    .map_err(|e| format!("MP-STORE-001 {e}"))?
+                    .is_some_and(|s| s.is_trusted()) =>
+            {
+                Some(device)
+            }
+            _ if listed => {
+                return Err("MP-SCHEDULE-005 Verify the invited friend's device first.".into())
+            }
+            _ => None,
+        };
+        let guest_device_id = mapped.as_deref().unwrap_or(guest_device_id);
+        if scheduled_start_utc_ms <= wall_now_ms()
+            || guest_device_id == self.inner.identity().device_id
+        {
+            return Err("MP-SCHEDULE-002 choose a future session and another device".into());
+        }
+        let _gate = self
+            .inner
+            .schedule_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mode = schedule_sync::canonical_call_mode(call_mode)
+            .ok_or("MP-SCHEDULE-002 Unknown call mode.")?;
+        let persisted = self.create_schedule_with_mode(
             room_id,
             media_id,
             scheduled_start_utc_ms,
             planned_preload_utc_ms,
             guest_device_id,
+            Some(mode),
         )?;
+        let schedule_id = persisted.schedule_id.clone();
         let mut state = self.lock();
         let public_media = Self::schedule_public_media(&state, media_id);
         Self::send_schedule_event(
             &mut state,
             room_id,
             QuicServerEvent::ScheduleCreate {
+                revision: Some(0),
                 recipient: Some(guest_device_id.to_owned()),
                 schedule_id: schedule_id.clone(),
                 scheduled_start_utc_ms,
                 media_id: public_media,
-                call_mode: call_mode.to_string(),
-                planned_preload_utc_ms,
+                call_mode: mode.to_owned(),
+                planned_preload_utc_ms: persisted.planned_preload_utc_ms,
             },
         );
         Ok(schedule_id)
@@ -3456,18 +3338,29 @@ impl AppRuntime {
         schedule_id: &str,
         accepted: bool,
     ) -> Result<AppSnapshot, String> {
+        self.guest_accept_schedule_revision(schedule_id, accepted, None)
+            .await
+    }
+
+    pub async fn guest_accept_schedule_revision(
+        &self,
+        schedule_id: &str,
+        accepted: bool,
+        revision: Option<u64>,
+    ) -> Result<AppSnapshot, String> {
+        let expected = revision.unwrap_or(0);
         let (origin, room, guest, db, client) = {
             let state = self.lock();
-            if mobile::stale_room(&state) || Self::is_host_role(&state) {
-                return Err("MP-SCHEDULE-005 The schedule invitation changed.".into());
-            }
-            if state
-                .pending_guest_schedule
-                .as_ref()
-                .is_none_or(|pending| pending.schedule_id != schedule_id)
+            if mobile::stale_room(&state)
+                || Self::is_host_role(&state)
+                || state.pending_guest_schedule.as_ref().is_none_or(|p| {
+                    p.schedule_id != schedule_id
+                        || p.revision != expected
+                        || p.scheduled_start_utc_ms <= wall_now_ms()
+                })
             {
                 return Err(
-                    "MP-SCHEDULE-005 That schedule invitation is no longer pending.".into(),
+                    "MP-SCHEDULE-005 That invitation changed. Review the current plan.".into(),
                 );
             }
             let room = state
@@ -3476,65 +3369,103 @@ impl AppRuntime {
                 .ok_or("MP-SCHEDULE-005 Not connected to the scheduling host.")?
                 .room_id
                 .clone();
-            let client = state
-                .client
-                .clone()
-                .ok_or("MP-SCHEDULE-005 Not connected to the scheduling host.")?;
-            let db = state.db.clone().ok_or("MP-STORE-001 no database")?;
             (
                 guest_media_tx::RoomSource::capture(&state),
                 room,
                 state.local_participant.id.clone(),
-                db,
-                client,
+                state.db.clone().ok_or("MP-STORE-001 no database")?,
+                state
+                    .client
+                    .clone()
+                    .ok_or("MP-SCHEDULE-005 Not connected to the scheduling host.")?,
             )
         };
         let reply = tokio::time::timeout(
-            Duration::from_secs(5),
-            client.send_schedule_accept(schedule_id.to_owned(), accepted),
+            Duration::from_secs(10),
+            client.send_schedule_accept_revision(schedule_id.to_owned(), accepted, revision),
         )
         .await;
-        let mut state = self.lock();
-        if !origin.owns(&state) {
-            return Err(
-                "MP-SCHEDULE-005 The party changed before that answer was confirmed.".into(),
-            );
-        }
-        let exact_ack = matches!(reply, Ok(Ok(quic::ServerResponse::ScheduleAcceptAck { schedule_id: id, accepted: value })) if id == schedule_id && value == accepted);
-        let desired = if accepted { "Accepted" } else { "Declined" };
-        // An authoritative echo may already have durably recorded the exact
-        // outcome even if the response stream was lost. Never infer success
-        // from mere transport or a different room/schedule/answer.
-        let exact_echo = db
-            .schedule_route(schedule_id)
-            .map_err(|e| format!("MP-STORE-001 {e}"))?
-            .is_some_and(|route| route == (room.clone(), guest.clone()))
-            && db
-                .schedule_status(schedule_id)
+        let exact_ack = matches!(reply,Ok(Ok(quic::ServerResponse::ScheduleAcceptAck{schedule_id:id,accepted:value,revision:answer})) if id==schedule_id&&value==accepted&&answer.unwrap_or(0)==expected);
+        let runtime = self.clone();
+        let schedule_id = schedule_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _gate = runtime
+                .inner
+                .schedule_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // A durable echo may already have advanced to the next pending
+            // invitation. Exact room and revision bind this original receipt.
+            let owns = || origin.owns(&runtime.lock());
+            if !owns()
+                || db
+                    .schedule_revision(&schedule_id)
+                    .map_err(|e| format!("MP-STORE-001 {e}"))?
+                    != Some(expected)
+            {
+                return Err(
+                    "MP-SCHEDULE-005 That invitation changed. Review the current plan.".into(),
+                );
+            }
+            let desired = if accepted { "Accepted" } else { "Declined" };
+            let exact_echo = db
+                .schedule_route(&schedule_id)
                 .map_err(|e| format!("MP-STORE-001 {e}"))?
-                .as_deref()
-                == Some(desired);
-        if !exact_ack && !exact_echo {
-            return Err("MP-SCHEDULE-005 The host did not confirm your answer. Try again.".into());
-        }
-        if !db
-            .record_schedule_answer(schedule_id, &room, &guest, accepted)
-            .map_err(|e| format!("MP-STORE-001 {e}"))?
-        {
-            return Err("MP-SCHEDULE-005 The schedule is no longer awaiting this answer.".into());
-        }
-        if state
-            .pending_guest_schedule
-            .as_ref()
-            .is_some_and(|pending| pending.schedule_id == schedule_id)
-        {
-            state.pending_guest_schedule = None;
-        }
-        state.error = None;
-        let snapshot = snapshot_from_state(&state);
-        drop(state);
-        self.inner.emit(snapshot.clone());
-        Ok(snapshot)
+                == Some((room.clone(), guest.clone()))
+                && db
+                    .schedule_answer(&schedule_id)
+                    .map_err(|e| format!("MP-STORE-001 {e}"))?
+                    .as_deref()
+                    == Some(desired);
+            if !exact_ack && !exact_echo {
+                return Err(
+                    "MP-SCHEDULE-005 The host did not confirm your answer. Try again.".into(),
+                );
+            }
+            if !db
+                .record_schedule_answer_revision(
+                    &schedule_id,
+                    &room,
+                    &guest,
+                    accepted,
+                    revision,
+                    owns,
+                )
+                .map_err(|e| format!("MP-STORE-001 {e}"))?
+            {
+                return Err(
+                    "MP-SCHEDULE-005 The schedule is no longer awaiting this answer.".into(),
+                );
+            }
+            if !owns() {
+                return Err(
+                    "MP-SCHEDULE-005 The party changed before the answer was confirmed.".into(),
+                );
+            }
+            let preferred = runtime
+                .lock()
+                .pending_guest_schedule
+                .as_ref()
+                .map(|p| p.schedule_id.clone());
+            let pending =
+                schedule_sync::next_pending_schedule(&db, &room, &guest, preferred.as_deref())
+                    .map_err(|e| format!("MP-STORE-001 {e}"))?;
+            let snapshot = {
+                let mut state = runtime.lock();
+                if !origin.owns(&state) {
+                    return Err("MP-SCHEDULE-005 The party changed.".into());
+                }
+                if state.pending_guest_schedule != pending {
+                    state.pending_preload_state = None;
+                }
+                state.pending_guest_schedule = pending;
+                snapshot_from_state(&state)
+            };
+            runtime.inner.emit(snapshot.clone());
+            Ok(snapshot)
+        })
+        .await
+        .map_err(|_| "MP-SCHEDULE-005 Could not confirm the answer".to_owned())?
     }
 
     // Keep host-only paths and chosen source file names private. The active
@@ -3555,24 +3486,6 @@ impl AppRuntime {
             .chars()
             .take(180)
             .collect()
-    }
-
-    fn guest_schedule_owned(
-        state: &mut AppRuntimeState,
-        db: &crate::storage::sqlite::MoviePartyDb,
-        room: &str,
-        schedule: &str,
-    ) -> bool {
-        match db.schedule_route(schedule) {
-            Ok(route) => route == Some((room.to_owned(), state.local_participant.id.clone())),
-            Err(error) => {
-                state.error = Some(storage_failure_message(
-                    "could not verify the scheduled invitation",
-                    &error,
-                ));
-                false
-            }
-        }
     }
 
     fn send_schedule_event(state: &mut AppRuntimeState, room_id: &str, event: QuicServerEvent) {
@@ -3605,6 +3518,14 @@ impl AppRuntime {
         if media_id.trim().is_empty() {
             return Err("MP-SCHEDULE-002 media id must not be empty".to_string());
         }
+        if scheduled_start_utc_ms <= wall_now_ms() {
+            return Err("MP-SCHEDULE-002 choose a future screening".into());
+        }
+        let _gate = self
+            .inner
+            .schedule_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if planned_preload_utc_ms > scheduled_start_utc_ms {
             return Err(
                 "MP-SCHEDULE-002 preload deadline must precede scheduled start".to_string(),
@@ -3622,6 +3543,15 @@ impl AppRuntime {
         let route = db
             .schedule_route(schedule_id)
             .map_err(|e| format!("MP-STORE-001 {e}"))?;
+        if route
+            .as_ref()
+            .is_some_and(|(_, guest)| guest == &self.inner.identity().device_id)
+        {
+            return Err("MP-SCHEDULE-005 Only the scheduling host can edit the invitation.".into());
+        }
+        let old_revision = db
+            .schedule_revision(schedule_id)
+            .map_err(|e| format!("MP-STORE-001 {e}"))?;
         let changed = db
             .edit_schedule(
                 schedule_id,
@@ -3635,21 +3565,20 @@ impl AppRuntime {
                 "MP-SCHEDULE-004 schedule {schedule_id} no longer exists or is finished"
             ));
         }
-        let mut state = self.lock();
-        if let Some(pending) = state
-            .pending_guest_schedule
-            .as_mut()
-            .filter(|pending| pending.schedule_id == schedule_id)
-        {
-            pending.media_id = media_id.to_owned();
-            pending.scheduled_start_utc_ms = scheduled_start_utc_ms;
+        let revision = db
+            .schedule_revision(schedule_id)
+            .map_err(|e| format!("MP-STORE-001 {e}"))?;
+        if old_revision != revision {
+            self.cancel_preload_for_schedule(schedule_id);
         }
+        let mut state = self.lock();
         if let Some((room_id, recipient)) = route {
             let public_media = Self::schedule_public_media(&state, media_id);
             Self::send_schedule_event(
                 &mut state,
                 &room_id,
                 QuicServerEvent::ScheduleUpdate {
+                    revision,
                     recipient: Some(recipient),
                     schedule_id: schedule_id.to_string(),
                     media_id: public_media,
@@ -3666,29 +3595,44 @@ impl AppRuntime {
     /// (between the scheduler's claim and this call) must still win, so the
     /// row is re-checked after ownership is recorded and a worker whose
     /// schedule went terminal in the meantime is stopped here.
-    fn record_preload_worker(&self, schedule_id: &str, task: tokio::task::JoinHandle<()>) {
+    fn record_preload_worker(
+        &self,
+        schedule_id: &str,
+        revision: Option<u64>,
+        task: tokio::task::JoinHandle<()>,
+    ) -> bool {
+        let _gate = self
+            .inner
+            .schedule_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let db = self.lock().db.clone();
+        let current = db
+            .as_ref()
+            .and_then(|db| db.schedule_status(schedule_id).ok().flatten());
+        let actual_revision = db
+            .as_ref()
+            .and_then(|db| db.schedule_revision(schedule_id).ok().flatten());
+        let valid = current.as_deref().is_some_and(|status| {
+            if revision.is_some() {
+                matches!(status, "Claimed" | "Transferring") && revision == actual_revision
+            } else {
+                !matches!(
+                    status,
+                    "Deleted" | "Cancelled" | "Completed" | "Failed" | "Missed" | "Declined"
+                )
+            }
+        });
+        if !valid {
+            task.abort();
+            return false;
+        }
         let mut state = self.lock();
         if let Some(old) = state.preload_task.replace(task) {
             old.abort();
         }
-        state.preload_schedule_id = Some(schedule_id.to_string());
-        let terminal = state
-            .db
-            .as_ref()
-            .and_then(|db| db.schedule_status(schedule_id).ok().flatten())
-            .map(|status| {
-                matches!(
-                    status.as_str(),
-                    "Deleted" | "Cancelled" | "Completed" | "Failed"
-                )
-            })
-            .unwrap_or(false);
-        if terminal {
-            state.preload_schedule_id = None;
-            if let Some(task) = state.preload_task.take() {
-                task.abort();
-            }
-        }
+        state.preload_schedule_id = Some(schedule_id.to_owned());
+        true
     }
 
     /// Test hook: record a running worker through the production ownership
@@ -3699,7 +3643,7 @@ impl AppRuntime {
         schedule_id: &str,
         task: tokio::task::JoinHandle<()>,
     ) {
-        self.record_preload_worker(schedule_id, task);
+        let _ = self.record_preload_worker(schedule_id, None, task);
     }
 
     /// Test hook: which schedule owns the running preload worker, if any.
@@ -3725,85 +3669,73 @@ impl AppRuntime {
     /// (§55): delete a schedule AND broadcast — the guest tombstones its
     /// copy so a stale update cannot resurrect it. Host-authoritative.
     pub fn delete_and_broadcast_schedule(&self, schedule_id: &str) -> Result<(), String> {
-        let mut state = self.lock();
-        let db = state
-            .db
-            .clone()
-            .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
-        let route = db
-            .schedule_route(schedule_id)
-            .map_err(|e| format!("MP-STORE-001 {e}"))?;
-        db.delete_schedule(schedule_id)
-            .map_err(|e| format!("MP-STORE-001 {e}"))?;
-        if state
-            .pending_guest_schedule
-            .as_ref()
-            .is_some_and(|pending| pending.schedule_id == schedule_id)
-        {
-            state.pending_guest_schedule = None;
-        }
-        // M28B follow-up: the tombstone wins over a transfer already in
-        // flight — stop the worker this schedule owns, so its bytes stop
-        // moving and the range server it holds is torn down with the task.
-        if state.preload_schedule_id.as_deref() == Some(schedule_id) {
-            state.preload_schedule_id = None;
-            if let Some(task) = state.preload_task.take() {
-                task.abort();
-            }
-        }
-        if let Some((room_id, recipient)) = route {
-            Self::send_schedule_event(
-                &mut state,
-                &room_id,
-                QuicServerEvent::ScheduleCancel {
-                    recipient: Some(recipient),
-                    schedule_id: schedule_id.to_string(),
-                },
-            );
-        }
-        Ok(())
+        self.finish_host_schedule(schedule_id, true)
     }
 
-    /// (§56): cancel AND broadcast — the guest marks its copy
-    /// Cancelled so no reminder ever fires for a dead schedule.
     pub fn cancel_and_broadcast_schedule(&self, schedule_id: &str) -> Result<(), String> {
-        let mut state = self.lock();
-        if mobile::stale_room(&state) {
-            return Err("MP-SCHEDULE-005 The party changed before cancellation.".into());
-        }
-        let db = state
-            .db
-            .clone()
-            .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
+        self.finish_host_schedule(schedule_id, false)
+    }
+
+    fn finish_host_schedule(&self, schedule_id: &str, delete: bool) -> Result<(), String> {
+        let _gate = self
+            .inner
+            .schedule_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (db, origin) = {
+            let state = self.lock();
+            if mobile::stale_room(&state) {
+                return Err("MP-SCHEDULE-005 The party changed.".into());
+            }
+            (
+                state.db.clone().ok_or("MP-STORE-001 no database")?,
+                guest_media_tx::RoomSource::capture(&state),
+            )
+        };
         let route = db
             .schedule_route(schedule_id)
             .map_err(|e| format!("MP-STORE-001 {e}"))?;
-        db.update_schedule_status(schedule_id, "Cancelled")
-            .map_err(|e| format!("MP-STORE-001 {e}"))?;
-        if state
-            .pending_guest_schedule
+        if route
             .as_ref()
-            .is_some_and(|pending| pending.schedule_id == schedule_id)
+            .is_some_and(|(_, guest)| guest == &self.inner.identity().device_id)
         {
-            state.pending_guest_schedule = None;
-        }
-        // Same boundary as delete: a cancelled schedule must not leave its
-        // already-starting transfer running.
-        if state.preload_schedule_id.as_deref() == Some(schedule_id) {
-            state.preload_schedule_id = None;
-            if let Some(task) = state.preload_task.take() {
-                task.abort();
-            }
-        }
-        if let Some((room_id, recipient)) = route {
-            Self::send_schedule_event(
-                &mut state,
-                &room_id,
-                QuicServerEvent::ScheduleCancel {
-                    recipient: Some(recipient),
-                    schedule_id: schedule_id.to_string(),
-                },
+            return Err(
+                "MP-SCHEDULE-005 Only the scheduling host can cancel this invitation.".into(),
             );
+        }
+        let revision = db
+            .schedule_revision(schedule_id)
+            .map_err(|e| format!("MP-STORE-001 {e}"))?;
+        if route.is_none() || revision.is_none() {
+            return Err("MP-SCHEDULE-004 That schedule is unknown or removed.".into());
+        }
+        if !db
+            .finish_local_schedule(schedule_id, revision.unwrap_or(0), delete)
+            .map_err(|e| format!("MP-STORE-001 {e}"))?
+        {
+            return Err("MP-SCHEDULE-004 That schedule is no longer editable.".into());
+        }
+        self.cancel_preload_for_schedule(schedule_id);
+        let mut state = self.lock();
+        if origin.owns(&state) {
+            if state
+                .pending_guest_schedule
+                .as_ref()
+                .is_some_and(|p| p.schedule_id == schedule_id)
+            {
+                state.pending_guest_schedule = None;
+            }
+            if let Some((room_id, recipient)) = route {
+                Self::send_schedule_event(
+                    &mut state,
+                    &room_id,
+                    QuicServerEvent::ScheduleCancel {
+                        recipient: Some(recipient),
+                        schedule_id: schedule_id.to_owned(),
+                        revision,
+                    },
+                );
+            }
         }
         Ok(())
     }
@@ -3813,13 +3745,20 @@ impl AppRuntime {
         if media_id.trim().is_empty() {
             return Err("MP-SCHEDULE-002 media id must not be empty".to_string());
         }
-        let mut state = self.lock();
-        let db = state
+        let _gate = self
+            .inner
+            .schedule_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let db = self
+            .lock()
             .db
             .clone()
             .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
         db.update_schedule_media(schedule_id, media_id)
             .map_err(|e| format!("MP-STORE-001 {e}"))?;
+        self.cancel_preload_for_schedule(schedule_id);
+        let mut state = self.lock();
         if let Some(pending) = state
             .pending_guest_schedule
             .as_mut()
@@ -3937,6 +3876,94 @@ impl AppRuntime {
                     continue;
                 };
 
+                let runtime = Self::from_inner(&inner);
+                {
+                    let _gate = inner
+                        .schedule_gate
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if db.mark_missed_schedules(now).is_ok_and(|count| count > 0) {
+                        let target = {
+                            let s = runtime.lock();
+                            if Self::is_host_role(&s) {
+                                None
+                            } else {
+                                s.credentials.as_ref().map(|room| {
+                                    (
+                                        guest_media_tx::RoomSource::capture(&s),
+                                        room.room_id.clone(),
+                                        s.local_participant.id.clone(),
+                                        s.pending_guest_schedule
+                                            .as_ref()
+                                            .map(|p| p.schedule_id.clone()),
+                                    )
+                                })
+                            }
+                        };
+                        if let Some((owner, room, guest, preferred)) = target {
+                            if let Ok(next) = schedule_sync::next_pending_schedule(
+                                &db,
+                                &room,
+                                &guest,
+                                preferred.as_deref(),
+                            ) {
+                                let mut s = runtime.lock();
+                                if owner.owns(&s) && s.pending_guest_schedule != next {
+                                    s.pending_guest_schedule = next;
+                                    s.pending_preload_state = None;
+                                    let snap = snapshot_from_state(&s);
+                                    drop(s);
+                                    inner.emit(snap);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Ok(schedules) = db.list_schedules() {
+                    for schedule in schedules
+                        .iter()
+                        .filter(|s| {
+                            (s.status == "Missed"
+                                && s.scheduled_start_utc_ms > now.saturating_sub(86_400_000))
+                                || (matches!(
+                                    s.status.as_str(),
+                                    "Planned"
+                                        | "WaitingForPeer"
+                                        | "Accepted"
+                                        | "Claimed"
+                                        | "Transferring"
+                                        | "Ready"
+                                ) && s.scheduled_start_utc_ms > now
+                                    && (s.scheduled_start_utc_ms <= now.saturating_add(900_000)
+                                        || (s.planned_preload_utc_ms > now
+                                            && s.planned_preload_utc_ms
+                                                <= now.saturating_add(1_800_000))))
+                        })
+                        .take(256)
+                    {
+                        let start = schedule.scheduled_start_utc_ms;
+                        let preload = schedule.planned_preload_utc_ms;
+                        let reminder = if schedule.status == "Missed" {
+                            Some(("missed", "A scheduled movie time has passed."))
+                        } else if now >= start.saturating_sub(120_000) && now < start {
+                            Some(("party-imminent", "A scheduled movie begins soon."))
+                        } else if now >= start.saturating_sub(900_000)
+                            && now < start.saturating_sub(120_000)
+                        {
+                            Some(("party-soon", "A scheduled movie is coming up."))
+                        } else if now >= preload.saturating_sub(1_800_000) && now < preload {
+                            Some((
+                                "preload-soon",
+                                "A scheduled movie will need preparation soon.",
+                            ))
+                        } else {
+                            None
+                        };
+                        if let Some((kind, body)) = reminder {
+                            runtime.claim_reminder_and_notify(&db, schedule, kind, body);
+                        }
+                    }
+                }
                 if let Err(error) = db.recover_claimed_schedules(now) {
                     eprintln!("MovieParty: scheduler claimed-recovery failed: {error}");
                 }
@@ -3952,9 +3979,13 @@ impl AppRuntime {
                     }
                 };
                 for schedule in &due {
+                    let Some(revision) = db.schedule_revision(&schedule.schedule_id).ok().flatten()
+                    else {
+                        continue;
+                    };
                     // Exactly once: only the scheduler that atomically wins
                     // the pending → Claimed transition may run the executor.
-                    match db.claim_due_schedule(&schedule.schedule_id, now) {
+                    match db.claim_due_schedule_revision(&schedule.schedule_id, now, revision) {
                         Ok(true) => {}
                         Ok(false) => continue,
                         Err(error) => {
@@ -3979,12 +4010,14 @@ impl AppRuntime {
                     match executor.execute(schedule) {
                         Ok(crate::scheduling::preload::PreloadOutcome::Started) => {
                             // Real transfer/preload preparation has begun.
-                            if let Err(error) =
-                                db.update_schedule_status(&schedule.schedule_id, "Transferring")
-                            {
-                                eprintln!(
-                                    "MovieParty: scheduler status transition failed: {error}"
-                                );
+                            if !matches!(
+                                db.finish_schedule_claim(
+                                    &schedule.schedule_id,
+                                    revision,
+                                    "Transferring"
+                                ),
+                                Ok(true)
+                            ) {
                                 continue;
                             }
                             // M28B: a delete or cancel while the executor was
@@ -4000,18 +4033,18 @@ impl AppRuntime {
                             inner
                                 .preload_executions
                                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            let _ = inner.notifier.notify(
-                                "Movie Party — Preloading",
-                                &format!(
-                                    "Preloading '{}' for the scheduled session.",
-                                    schedule.media_id
-                                ),
+                            runtime.claim_reminder_and_notify(
+                                &db,
+                                schedule,
+                                "preload-start",
+                                "Preparing a scheduled movie.",
                             );
                             // (§57): broadcast the preload start so
                             // the guest's Home Upcoming card flips to
                             // "Preload 0%". Progress updates continue from
                             // the transfer path.
                             let event = QuicServerEvent::PreloadState {
+                                revision: Some(revision),
                                 recipient: Some(schedule.guest_device_id.clone()),
                                 schedule_id: schedule.schedule_id.clone(),
                                 state: "TRANSFERRING".to_string(),
@@ -4024,14 +4057,23 @@ impl AppRuntime {
                             // Peer/session unavailable: persist a waiting
                             // state, notify the user, and retry on the next
                             // poll (due_schedules includes WaitingForPeer).
-                            let _ =
-                                db.update_schedule_status(&schedule.schedule_id, "WaitingForPeer");
+                            if !matches!(
+                                db.finish_schedule_claim(
+                                    &schedule.schedule_id,
+                                    revision,
+                                    "WaitingForPeer"
+                                ),
+                                Ok(true)
+                            ) {
+                                continue;
+                            }
                             // §57: the guest sees the honest waiting state,
                             // never a stuck progress bar.
                             broadcast_from_inner(
                                 &inner,
                                 &schedule.room_id,
                                 QuicServerEvent::PreloadState {
+                                    revision: Some(revision),
                                     recipient: Some(schedule.guest_device_id.clone()),
                                     schedule_id: schedule.schedule_id.clone(),
                                     state: "WAITING_FOR_GUEST".to_string(),
@@ -4048,15 +4090,20 @@ impl AppRuntime {
                                 )
                             };
                             if should_notify {
-                                let _ = inner.notifier.notify(
-                                    "Movie Party — Preload Waiting",
-                                    "Movie Party needs your device or partner online to prepare a session.",
-                                );
+                                runtime.claim_reminder_and_notify(&db,schedule,"preload-wait","Movie Party needs your device or partner online to prepare a session.");
                             }
                         }
                         Err(error) => {
-                            let _ =
-                                db.update_schedule_status(&schedule.schedule_id, "PreloadFailed");
+                            if !matches!(
+                                db.finish_schedule_claim(
+                                    &schedule.schedule_id,
+                                    revision,
+                                    "PreloadFailed"
+                                ),
+                                Ok(true)
+                            ) {
+                                continue;
+                            }
                             eprintln!("MovieParty: preload executor failed: {error}");
                             // §57: honest FAILED state on the wire — the
                             // guest's Upcoming card must never sit at a
@@ -4065,6 +4112,7 @@ impl AppRuntime {
                                 &inner,
                                 &schedule.room_id,
                                 QuicServerEvent::PreloadState {
+                                    revision: Some(revision),
                                     recipient: Some(schedule.guest_device_id.clone()),
                                     schedule_id: schedule.schedule_id.clone(),
                                     state: "FAILED".to_string(),
@@ -5163,37 +5211,40 @@ impl AppRuntime {
         Ok(snapshot)
     }
 
-    /// M9B: send the local watchlist to the host (guest side), or broadcast it
-    /// to guests (host side). Called after a connection is established.
-    pub fn push_local_watchlist_to_host(&self) {
-        let (db, origin) = {
-            let state = self.lock();
-            (
-                state.db.clone(),
-                guest_media_tx::RoomSource::capture(&state),
-            )
-        };
-        let Some(db) = db else {
-            return;
-        };
-        let entries = db.list_watchlist_entries();
-        let _events = self.inner.room_event_guard();
-        if !origin.owns(&self.lock()) {
-            return;
-        }
-        match entries {
-            Ok(entries) => self.broadcast_watchlist(&entries),
-            Err(error) => {
-                self.lock().error = Some(storage_failure_message(
-                    "failed to read the watchlist",
-                    &error,
-                ))
-            }
-        }
-    }
-
     // M1: called by QUIC server background task when guest authenticates
     fn apply_host_event_owned(&self, generation: u64, event: QuicHostEvent) {
+        // The Watchlist transaction has its own detachable lane; do not hold
+        // the general room event gate while SQLite may wait or fsync.
+        if let QuicHostEvent::SeatScoped {
+            device_id,
+            seat,
+            event: inner,
+        } = &event
+        {
+            if let QuicHostEvent::GuestScheduleAccept {
+                broadcaster_device_id,
+                schedule_id,
+                accepted,
+                revision,
+                applied,
+            } = inner.as_ref()
+            {
+                if device_id == broadcaster_device_id {
+                    self.apply_host_schedule_answer(
+                        (generation, device_id, *seat),
+                        schedule_id,
+                        *accepted,
+                        *revision,
+                        applied,
+                    );
+                }
+                return;
+            }
+            if let QuicHostEvent::GuestWatchlist { entries, applied } = inner.as_ref() {
+                self.apply_host_watchlist(generation, device_id, *seat, entries, applied);
+                return;
+            }
+        }
         let _events = self.inner.room_event_guard();
         let event = match event {
             QuicHostEvent::SeatScoped {
@@ -5224,7 +5275,7 @@ impl AppRuntime {
 
     fn apply_host_event(&self, event: QuicHostEvent) {
         match event {
-            QuicHostEvent::SeatScoped { .. } => (),
+            QuicHostEvent::SeatScoped { .. } | QuicHostEvent::GuestWatchlist { .. } => (),
             QuicHostEvent::ScopedReady {
                 sender,
                 seat,
@@ -5304,9 +5355,13 @@ impl AppRuntime {
                     .room_state;
                 state.room_state = room_state;
                 sync_room_snapshot(&mut state);
+                let generation = state.session_generation;
                 let snapshot = snapshot_from_state(&state);
                 drop(state);
                 self.inner.emit(snapshot);
+                if let Some(seat) = seat {
+                    self.replay_schedules_for_member(generation, device_id, seat);
+                }
             }
             QuicHostEvent::PeerDisconnected { device_id, seat } => {
                 {
@@ -5451,15 +5506,32 @@ impl AppRuntime {
             }
             QuicHostEvent::ClockResultReceived {
                 broadcaster_device_id,
+                seat,
                 offset_to_host_us: _,
                 rtt_p95_us,
                 sample_count,
                 quality,
+                applied,
             } => {
                 let mut state = self.lock();
-                // The clock sample belongs to the reporting guest. The host's
-                // own clock never changes origin. Use the worst measured
-                // room RTT, bounded by the coordinator's lead-time cap.
+                let Some(seat) = seat else {
+                    return;
+                };
+                if sample_count < 4
+                    || !state
+                        .peers
+                        .get(&broadcaster_device_id)
+                        .is_some_and(|p| p.connected)
+                    || !state
+                        .member_control
+                        .as_ref()
+                        .is_some_and(|control| control.owns_seat(&broadcaster_device_id, seat))
+                {
+                    return;
+                }
+                // The clock sample belongs to exactly the reporting seat,
+                // not whichever connection replaces it during recovery.
+                // The host's own clock never changes origin.
                 state.clock_offset_to_host_us = 0;
                 let measured = rtt_p95_us.min(3_000_000);
                 state.peer_rtt_p95_us = Some(
@@ -5467,22 +5539,15 @@ impl AppRuntime {
                         .peer_rtt_p95_us
                         .map_or(measured, |old| old.max(measured)),
                 );
-                if sample_count >= 4 {
-                    if let Some(seat) = state
-                        .member_control
-                        .as_ref()
-                        .and_then(|control| control.current_seat(&broadcaster_device_id))
-                    {
-                        state
-                            .recovery_clock_seats
-                            .insert(broadcaster_device_id, seat);
-                    }
-                    state.clock_calibrated = true;
-                    if state.recovery_clock_required {
-                        Self::refresh_group_consensus(&mut state);
-                    }
+                state
+                    .recovery_clock_seats
+                    .insert(broadcaster_device_id, seat);
+                state.clock_calibrated = true;
+                if state.recovery_clock_required {
+                    Self::refresh_group_consensus(&mut state);
                 }
                 state.network.rtt_ms = Some((measured / 1_000) as u32);
+                applied.store(true, Ordering::Release);
                 let snapshot = snapshot_from_state(&state);
                 drop(state);
                 self.inner.emit(snapshot);
@@ -5495,6 +5560,7 @@ impl AppRuntime {
                 broadcaster_device_id,
                 schedule_id,
                 accepted,
+                revision,
                 applied,
             } => {
                 let mut state = self.lock();
@@ -5504,11 +5570,13 @@ impl AppRuntime {
                 let Some(db) = state.db.clone() else {
                     return;
                 };
-                match db.record_schedule_answer(
+                match db.record_schedule_answer_revision(
                     &schedule_id,
                     &room,
                     &broadcaster_device_id,
                     accepted,
+                    revision,
+                    || true,
                 ) {
                     Ok(true) => {
                         Self::send_schedule_event(
@@ -5518,6 +5586,7 @@ impl AppRuntime {
                                 recipient: Some(broadcaster_device_id),
                                 schedule_id,
                                 accepted,
+                                revision,
                             },
                         );
                         applied.store(true, Ordering::Release);
@@ -6148,6 +6217,7 @@ impl AppRuntime {
         }
         self.spawn_provider_selection_worker();
         self.start_guest_workers(&reconnected);
+        self.push_watchlist_owned(reconnected);
         self.inner.emit(self.snapshot());
         Ok(())
     }
@@ -6315,6 +6385,68 @@ impl AppRuntime {
         origin_generation: Option<u64>,
         transport: Option<&guest_media_tx::RoomSource>,
     ) {
+        if event.is_schedule() {
+            let owner = {
+                let state = inner.lock();
+                if origin_generation.is_some()
+                    && (Self::is_host_role(&state)
+                        || !origin_generation
+                            .is_some_and(|g| room_lifecycle::owns_generation(&state, g))
+                        || transport.is_none_or(|owner| !owner.owns(&state))
+                        || state
+                            .credentials
+                            .as_ref()
+                            .is_none_or(|r| r.room_id != envelope.room_id)
+                        || state
+                            .invite
+                            .as_ref()
+                            .is_none_or(|invite| invite.host_device_id != envelope.sender)
+                        || event.recipient() != Some(state.local_participant.id.as_str())
+                        || envelope.v_major != crate::protocol::ENVELOPE_V_MAJOR
+                        || envelope.v_minor > crate::protocol::ENVELOPE_V_MINOR)
+                {
+                    return;
+                }
+                guest_media_tx::RoomSource::capture(&state)
+            };
+            let runtime = Self::from_inner(inner);
+            if origin_generation.is_some() {
+                runtime.queue_schedule_event(owner, envelope.room_id.clone(), event);
+            } else {
+                #[cfg(test)]
+                runtime.apply_received_schedule(&owner, &envelope.room_id, event);
+            }
+            return;
+        }
+        // Typed LWW pages have their own identity ordering and do not advance
+        // the canonical playback sequence watermark. Validate the transport,
+        // room and authenticated host before enqueueing independent DB work.
+        if let QuicServerEvent::WatchlistSync { entries } = &event {
+            let owner = {
+                let state = inner.lock();
+                if Self::is_host_role(&state)
+                    || !origin_generation.is_some_and(|generation| {
+                        room_lifecycle::owns_generation(&state, generation)
+                    })
+                    || transport.is_none_or(|owner| !owner.owns(&state))
+                    || state
+                        .credentials
+                        .as_ref()
+                        .is_none_or(|room| room.room_id != envelope.room_id)
+                    || state
+                        .invite
+                        .as_ref()
+                        .is_none_or(|invite| invite.host_device_id != envelope.sender)
+                    || envelope.v_major != crate::protocol::ENVELOPE_V_MAJOR
+                    || envelope.v_minor > crate::protocol::ENVELOPE_V_MINOR
+                {
+                    return;
+                }
+                guest_media_tx::RoomSource::capture(&state)
+            };
+            Self::from_inner(inner).enqueue_watchlist_from_host(owner, entries.clone());
+            return;
+        }
         let _events = origin_generation.map(|_| inner.room_event_guard());
         if origin_generation.is_some_and(|generation| {
             let state = inner.lock();
@@ -7213,45 +7345,8 @@ impl AppRuntime {
                         );
                     }
                 }
-                QuicServerEvent::WatchlistSync { entries } => {
-                    let Some(db) = state.db.clone() else {
-                        return;
-                    };
-                    let origin = guest_media_tx::RoomSource::capture(&state);
-                    drop(state);
-                    let merged = db.merge_watchlist_entries(&entries);
-                    let mut state = inner.lock();
-                    if !origin.owns(&state) {
-                        return;
-                    }
-                    let merged = match merged {
-                        Ok(entries) => entries,
-                        Err(error) => {
-                            state.error = Some(storage_failure_message(
-                                "failed to merge the watchlist",
-                                &error,
-                            ));
-                            let snapshot = snapshot_from_state(&state);
-                            drop(state);
-                            inner.emit(snapshot);
-                            return;
-                        }
-                    };
-                    state.watchlist = merged.iter().filter(|e| !e.deleted).cloned().collect();
-                    if Self::is_host_role(&state) && envelope.sender != state.local_participant.id {
-                        for chunk in merged.chunks(crate::watchlist::MAX_SYNC_ENTRIES) {
-                            Self::send_host_event(
-                                &mut state,
-                                QuicServerEvent::WatchlistSync {
-                                    entries: chunk.to_vec(),
-                                },
-                            );
-                        }
-                    }
-                    let snapshot = snapshot_from_state(&state);
-                    drop(state);
-                    inner.emit(snapshot);
-                    return;
+                QuicServerEvent::WatchlistSync { .. } => {
+                    unreachable!("watchlist handled by independent lane")
                 }
                 QuicServerEvent::SocialSync { snapshot } => {
                     // M12: merge a peer's social state deterministically, then
@@ -7609,193 +7704,12 @@ impl AppRuntime {
                         }
                     }
                 }
-                // ── scheduling on the guest ─────
-                // The guest persists the schedule locally (so reminders fire
-                // even if the host app closes) and registers notifications,
-                // exactly as PROTOCOL_SPEC §56 requires. Wall-clock UTC is
-                // the legal clock domain for scheduling (§16).
-                QuicServerEvent::ScheduleCreate {
-                    recipient: _,
-                    schedule_id,
-                    scheduled_start_utc_ms,
-                    media_id,
-                    call_mode,
-                    planned_preload_utc_ms,
-                } => {
-                    if let Some(db) = state.db.clone() {
-                        let schedule = crate::storage::sqlite::StoredSchedule {
-                            schedule_id: schedule_id.clone(),
-                            room_id: envelope.room_id.clone(),
-                            media_id: media_id.clone(),
-                            scheduled_start_utc_ms,
-                            planned_preload_utc_ms,
-                            guest_device_id: state.local_participant.id.clone(),
-                            status: "Planned".to_string(),
-                            created_at_ms: wall_now_ms(),
-                        };
-                        match db.insert_schedule(&schedule) {
-                            Ok(()) => {
-                                // A duplicate/replayed Create never rewrites an
-                                // accepted/declined/terminal or different-room row.
-                                let pending = Self::guest_schedule_owned(
-                                    &mut state,
-                                    &db,
-                                    &envelope.room_id,
-                                    &schedule_id,
-                                ) && match db.schedule_status(&schedule_id) {
-                                    Ok(status) => status.as_deref() == Some("Planned"),
-                                    Err(error) => {
-                                        state.error = Some(storage_failure_message(
-                                            "could not read the planned invitation",
-                                            &error,
-                                        ));
-                                        false
-                                    }
-                                };
-                                if pending
-                                    && state
-                                        .pending_guest_schedule
-                                        .as_ref()
-                                        .is_none_or(|p| p.schedule_id != schedule_id)
-                                {
-                                    let _ = inner
-                                        .notifier
-                                        .notify("Movie Party", "A friend scheduled a movie.");
-                                    state.pending_guest_schedule = Some((&schedule).into());
-                                }
-                            }
-                            Err(error) => {
-                                // A duplicate id (host re-broadcast) is not a
-                                // failure; anything else is surfaced honestly.
-                                let message = format!("{error}");
-                                if !message.contains("UNIQUE") {
-                                    state.error = Some(format!("MP-STORE-001 {error}"));
-                                }
-                            }
-                        }
-                    } else {
-                        state.error = Some(
-                            "MP-STORE-001 schedule received before storage was ready".to_string(),
-                        );
-                    }
-                    let _ = call_mode;
-                }
-                // §56: the host echoed the guest's own acceptance — clears
-                // the pending request marker.
-                QuicServerEvent::ScheduleAccept {
-                    schedule_id,
-                    accepted,
-                    ..
-                } => {
-                    if let Some(db) = state.db.clone() {
-                        match db.record_schedule_answer(
-                            &schedule_id,
-                            &envelope.room_id,
-                            &state.local_participant.id,
-                            accepted,
-                        ) {
-                            Ok(true) => {
-                                if state
-                                    .pending_guest_schedule
-                                    .as_ref()
-                                    .is_some_and(|p| p.schedule_id == schedule_id)
-                                {
-                                    state.pending_guest_schedule = None;
-                                }
-                            }
-                            Ok(false) => {}
-                            Err(error) => {
-                                state.error = Some(storage_failure_message(
-                                    "failed to record the confirmed schedule answer",
-                                    &error,
-                                ))
-                            }
-                        }
-                    }
-                }
-                QuicServerEvent::ScheduleUpdate {
-                    schedule_id,
-                    media_id,
-                    planned_preload_utc_ms,
-                    scheduled_start_utc_ms,
-                    ..
-                } => {
-                    if let Some(db) = state.db.clone() {
-                        if Self::guest_schedule_owned(
-                            &mut state,
-                            &db,
-                            &envelope.room_id,
-                            &schedule_id,
-                        ) {
-                            match db.edit_schedule(
-                                &schedule_id,
-                                &media_id,
-                                planned_preload_utc_ms,
-                                scheduled_start_utc_ms,
-                            ) {
-                                Ok(1) => {
-                                    if let Some(pending) = state
-                                        .pending_guest_schedule
-                                        .as_mut()
-                                        .filter(|p| p.schedule_id == schedule_id)
-                                    {
-                                        pending.media_id = media_id;
-                                        pending.scheduled_start_utc_ms = scheduled_start_utc_ms;
-                                    }
-                                }
-                                Ok(_) => {}
-                                Err(error) => {
-                                    state.error = Some(storage_failure_message(
-                                        "failed to apply the schedule edit",
-                                        &error,
-                                    ))
-                                }
-                            }
-                        }
-                    }
-                }
-                QuicServerEvent::ScheduleCancel { schedule_id, .. } => {
-                    if let Some(db) = state.db.clone() {
-                        if Self::guest_schedule_owned(
-                            &mut state,
-                            &db,
-                            &envelope.room_id,
-                            &schedule_id,
-                        ) {
-                            if let Err(error) = db.update_schedule_status(&schedule_id, "Cancelled")
-                            {
-                                state.error = Some(storage_failure_message(
-                                    "failed to record a cancelled schedule",
-                                    &error,
-                                ));
-                            } else if state
-                                .pending_guest_schedule
-                                .as_ref()
-                                .is_some_and(|p| p.schedule_id == schedule_id)
-                            {
-                                state.pending_guest_schedule = None;
-                            }
-                        }
-                    }
-                }
-                // §57: preload progress from the host drives the Home
-                // "Upcoming" card percentage.
-                QuicServerEvent::PreloadState {
-                    schedule_id,
-                    state: preload_state,
-                    progress,
-                    ..
-                } => {
-                    if let Some(db) = state.db.clone() {
-                        if Self::guest_schedule_owned(
-                            &mut state,
-                            &db,
-                            &envelope.room_id,
-                            &schedule_id,
-                        ) {
-                            state.pending_preload_state = Some((preload_state, progress));
-                        }
-                    }
+                QuicServerEvent::ScheduleCreate { .. }
+                | QuicServerEvent::ScheduleUpdate { .. }
+                | QuicServerEvent::ScheduleAccept { .. }
+                | QuicServerEvent::ScheduleCancel { .. }
+                | QuicServerEvent::PreloadState { .. } => {
+                    unreachable!("schedule handled independently")
                 }
             }
             snapshot_from_state(&state)
@@ -10047,7 +9961,11 @@ impl AppRuntime {
                     let out = snapshot_from_state(&state);
                     drop(state);
                     if let Some(write) = watch_write {
-                        runtime.persist_watch_checkpoint(generation, &player_arc, write);
+                        runtime.queue_history_write(
+                            generation,
+                            Some(Arc::downgrade(&player_arc)),
+                            write,
+                        );
                     }
                     inner.emit(out);
                     if let Some((playlist_id, episode_id)) = finished_episode {
@@ -13166,19 +13084,29 @@ impl crate::scheduling::preload::PreloadExecutor for AppRuntimePreloadExecutor {
         let runtime = self.runtime.clone();
         let schedule = schedule.clone();
         let schedule_id = schedule.schedule_id.clone();
+        let db = self.runtime.lock().db.clone();
+        let Some(revision) = db
+            .as_ref()
+            .and_then(|db| db.schedule_revision(&schedule_id).ok().flatten())
+        else {
+            return Ok(crate::scheduling::preload::PreloadOutcome::WaitingForPrerequisites);
+        };
+        let owner = guest_media_tx::RoomSource::capture(&runtime.lock());
+        let (start, permitted) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
-            // Real preload preparation for the scheduled session: fetch the
-            // manifest, open the sparse cache, start the demand-driven range
-            // server and transfer worker so bytes are ready by show time.
-            let _ = runtime.guest_prepare_media(true, 0).await;
-            let _ = schedule;
+            if permitted.await.is_ok() && owner.owns(&runtime.lock()) {
+                let _ = runtime.guest_prepare_media(true, 0).await;
+            }
         });
-        // Record which schedule owns the running worker, so deleting or
-        // cancelling that schedule can stop the transfer it started (and a
-        // delete/cancel that raced the spawn still wins, via the post-record
-        // terminal-status check inside this call).
-        self.runtime.record_preload_worker(&schedule_id, task);
-        Ok(crate::scheduling::preload::PreloadOutcome::Started)
+        if self
+            .runtime
+            .record_preload_worker(&schedule_id, Some(revision), task)
+        {
+            let _ = start.send(());
+            Ok(crate::scheduling::preload::PreloadOutcome::Started)
+        } else {
+            Ok(crate::scheduling::preload::PreloadOutcome::WaitingForPrerequisites)
+        }
     }
 }
 
@@ -13442,8 +13370,35 @@ fn m31a_reinitialized_runtime_keeps_a_process_wide_snapshot_order() {
 }
 
 fn snapshot_from_state(state: &AppRuntimeState) -> AppSnapshot {
-    let mut participants = vec![state.local_participant.clone()];
-    participants.extend(state.peers.iter().cloned());
+    let mut local = state.local_participant.clone();
+    // The local seat is present only while this exact room's owned host
+    // listener or authenticated guest transport is live. It is not a
+    // remote peer, and does not grant any authority to a missing peer.
+    local.connected = AppRuntime::has_live_room(state)
+        && state.room_state != RoomState::Ended
+        && if AppRuntime::is_host_role(state) {
+            state
+                .host_session
+                .as_ref()
+                .is_some_and(|host| host.available)
+        } else {
+            state.client.is_some() && state.network.connected
+        };
+    if !AppRuntime::is_host_role(state) && state.recovery_clock_required && !state.clock_calibrated
+    {
+        local.media_ready = false;
+    }
+    let mut participants = vec![local];
+    if AppRuntime::is_host_role(state) {
+        let source = AppRuntime::ballot_source(state);
+        participants.extend(state.peers.iter().map(|peer| {
+            let mut view = peer.clone();
+            view.media_ready = AppRuntime::roster_member_evidence(state, peer, source.as_ref()).0;
+            view
+        }));
+    } else {
+        participants.extend(state.peers.iter().cloned());
+    }
     // §M5B: roles cross the Tauri boundary in the same uppercase form as
     // `room.state`, because the TypeScript layer gates every host-only control
     // on `role === "HOST"` and the call session on `"GUEST"`. The internal
@@ -13532,6 +13487,8 @@ fn snapshot_from_state(state: &AppRuntimeState) -> AppSnapshot {
         chat: state.chat.clone(),
         reactions: state.reactions.clone(),
         watchlist: state.watchlist.clone(),
+        watchlist_revision: state.watchlist_revision,
+        watchlist_sync_notice: state.watchlist_sync_notice.clone(),
         continue_watching: state.continue_watching.clone(),
         ghost_mode: state.ghost_mode,
         privacy_mode: state.privacy_mode,
@@ -13929,6 +13886,33 @@ mod tests {
             source_kind: source.to_string(),
             media_id: None,
         }
+    }
+
+    #[test]
+    fn m41g_watchlist_local_proposal_refuses_after_200_active() {
+        let runtime = runtime_with_db();
+        for i in 0..199 {
+            runtime
+                .add_watchlist_entry(watchlist_input(&format!("Movie {i}"), "online"))
+                .unwrap();
+        }
+        assert_eq!(runtime.list_watchlist().unwrap().len(), 199);
+        runtime
+            .add_watchlist_entry(watchlist_input("Movie 199", "online"))
+            .unwrap();
+        assert_eq!(runtime.list_watchlist().unwrap().len(), 200);
+        let refused = runtime.add_watchlist_entry(watchlist_input("Movie 200", "online"));
+        let count = runtime.list_watchlist().unwrap().len();
+        println!(
+            "M41G actual local 199/200/201: third outcome={} persisted={count}",
+            if refused.is_err() {
+                "refused"
+            } else {
+                "accepted"
+            }
+        );
+        assert!(refused.as_ref().is_err_and(|e| e.contains("MP-WATCH-006")));
+        assert_eq!(count, 200);
     }
 
     #[test]
@@ -18377,12 +18361,13 @@ mod scheduling_tests {
     fn guest_persists_schedule_on_create_and_ignores_duplicates() {
         let (runtime, _dir) = runtime_with_db();
         let event = ServerEvent::ScheduleCreate {
+            revision: None,
             recipient: None,
             schedule_id: "sched-g1".to_string(),
-            scheduled_start_utc_ms: 1_786_811_400_000,
+            scheduled_start_utc_ms: 2_000_000_100_000,
             media_id: "media-1".to_string(),
             call_mode: "VIDEO_VOICE".to_string(),
-            planned_preload_utc_ms: 1_786_800_600_000,
+            planned_preload_utc_ms: 2_000_000_000_000,
         };
         // Sender must differ from the local participant id (not self-echo).
         let env = envelope(event.clone());
@@ -18410,29 +18395,40 @@ mod scheduling_tests {
         let inner = runtime.inner_for_events();
         let id = "schedule-a1".to_owned();
         let create = ServerEvent::ScheduleCreate {
+            revision: None,
             recipient: None,
             schedule_id: id.clone(),
-            scheduled_start_utc_ms: 100,
+            scheduled_start_utc_ms: 2_000_000_000_100,
             media_id: "first".into(),
             call_mode: "VOICE".into(),
-            planned_preload_utc_ms: 50,
+            planned_preload_utc_ms: 2_000_000_000_050,
         };
         AppRuntime::apply_peer_event_pub(&inner, envelope(create.clone()), create);
         let edit = ServerEvent::ScheduleUpdate {
+            revision: Some(1),
             recipient: None,
             schedule_id: id.clone(),
             media_id: "second".into(),
-            planned_preload_utc_ms: 75,
-            scheduled_start_utc_ms: 120,
+            planned_preload_utc_ms: 2_000_000_000_075,
+            scheduled_start_utc_ms: 2_000_000_000_120,
         };
         AppRuntime::apply_peer_event_pub(&inner, envelope(edit.clone()), edit);
         let expected = super::PendingGuestScheduleSnapshot {
+            revision: 1,
             schedule_id: id.clone(),
             media_id: "second".into(),
-            scheduled_start_utc_ms: 120,
+            scheduled_start_utc_ms: 2_000_000_000_120,
         };
         assert_eq!(runtime.snapshot().pending_guest_schedule, Some(expected));
+        let stale = ServerEvent::ScheduleCancel {
+            revision: None,
+            schedule_id: id.clone(),
+            recipient: None,
+        };
+        AppRuntime::apply_peer_event_pub(&inner, envelope(stale.clone()), stale);
+        assert!(runtime.snapshot().pending_guest_schedule.is_some());
         let cancel = ServerEvent::ScheduleCancel {
+            revision: Some(1),
             schedule_id: id,
             recipient: None,
         };
@@ -18447,15 +18443,17 @@ mod scheduling_tests {
         let (runtime, _dir) = runtime_with_db();
         let inner = runtime.inner_for_events();
         let __ev = ServerEvent::ScheduleCreate {
+            revision: None,
             recipient: None,
             schedule_id: "sched-g2".to_string(),
-            scheduled_start_utc_ms: 1_786_811_400_000,
+            scheduled_start_utc_ms: 2_000_000_100_000,
             media_id: "media-1".to_string(),
             call_mode: "VIDEO_VOICE".to_string(),
-            planned_preload_utc_ms: 1_786_800_600_000,
+            planned_preload_utc_ms: 2_000_000_000_000,
         };
         super::AppRuntime::apply_peer_event_pub(&inner, envelope(__ev.clone()), __ev);
         let __ev = ServerEvent::ScheduleAccept {
+            revision: None,
             recipient: None,
             schedule_id: "sched-g2".to_string(),
             accepted: true,
@@ -18470,15 +18468,17 @@ mod scheduling_tests {
         let (runtime, _dir) = runtime_with_db();
         let inner = runtime.inner_for_events();
         let create = ServerEvent::ScheduleCreate {
+            revision: None,
             recipient: None,
             schedule_id: "sched-g3".into(),
-            scheduled_start_utc_ms: 10,
+            scheduled_start_utc_ms: 2_000_000_000_010,
             media_id: "synthetic".into(),
             call_mode: "VOICE".into(),
-            planned_preload_utc_ms: 5,
+            planned_preload_utc_ms: 2_000_000_000_005,
         };
         super::AppRuntime::apply_peer_event_pub(&inner, envelope(create.clone()), create);
         let __ev = ServerEvent::PreloadState {
+            revision: None,
             recipient: None,
             schedule_id: "sched-g3".to_string(),
             state: "TRANSFERRING".to_string(),
@@ -18499,6 +18499,7 @@ mod scheduling_tests {
         let runtime = AppRuntime::new();
         let inner = runtime.inner_for_events();
         let __ev = ServerEvent::ScheduleCreate {
+            revision: None,
             recipient: None,
             schedule_id: "sched-g4".to_string(),
             scheduled_start_utc_ms: 1,
@@ -18540,6 +18541,7 @@ mod scheduling_tests {
         }
 
         let __ev = ServerEvent::ScheduleUpdate {
+            revision: Some(1),
             recipient: None,
             schedule_id: "sched-mp10".to_string(),
             media_id: "m".to_string(),
@@ -18615,8 +18617,8 @@ mod scheduling_tests {
             schedule_id: id.to_string(),
             room_id: "r".to_string(),
             media_id: "m".to_string(),
-            scheduled_start_utc_ms: 1_786_811_400_000,
-            planned_preload_utc_ms: 1_786_800_600_000,
+            scheduled_start_utc_ms: 2_000_000_100_000,
+            planned_preload_utc_ms: 2_000_000_000_000,
             guest_device_id: "guest-dev".to_string(),
             status: "Planned".to_string(),
             created_at_ms: 1,
@@ -18631,8 +18633,10 @@ mod scheduling_tests {
                 .expect("insert");
         }
 
+        let start = super::wall_now_ms() + 60_000;
+        let preload = start - 30_000;
         runtime
-            .update_and_broadcast_schedule_media("sched-h3", "m-2", 555, 999)
+            .update_and_broadcast_schedule_media("sched-h3", "m-2", preload, start)
             .expect("live edit");
         {
             let state = runtime.lock();
@@ -18644,14 +18648,15 @@ mod scheduling_tests {
                 .expect("list");
             assert_eq!(row.len(), 1);
             assert_eq!(row[0].media_id, "m-2");
-            assert_eq!(row[0].planned_preload_utc_ms, 555);
-            assert_eq!(row[0].scheduled_start_utc_ms, 999);
+            assert_eq!(row[0].planned_preload_utc_ms, preload);
+            assert_eq!(row[0].scheduled_start_utc_ms, start);
         }
 
         runtime
             .cancel_and_broadcast_schedule("sched-h3")
             .expect("cancel");
-        let refused = runtime.update_and_broadcast_schedule_media("sched-h3", "m-3", 1, 2);
+        let refused =
+            runtime.update_and_broadcast_schedule_media("sched-h3", "m-3", preload, start);
         assert!(
             refused.is_err(),
             "a cancelled schedule must not be editable"
@@ -18678,21 +18683,23 @@ mod scheduling_tests {
         let (runtime, _dir) = runtime_with_db();
         let inner = runtime.inner_for_events();
         let create = ServerEvent::ScheduleCreate {
+            revision: None,
             recipient: None,
             schedule_id: "sched-g9".to_string(),
-            scheduled_start_utc_ms: 1_786_811_400_000,
+            scheduled_start_utc_ms: 2_000_000_100_000,
             media_id: "m-1".to_string(),
             call_mode: "VIDEO_VOICE".to_string(),
-            planned_preload_utc_ms: 1_786_800_600_000,
+            planned_preload_utc_ms: 2_000_000_000_000,
         };
         super::AppRuntime::apply_peer_event_pub(&inner, envelope(create.clone()), create.clone());
 
         let update = ServerEvent::ScheduleUpdate {
+            revision: Some(1),
             recipient: None,
             schedule_id: "sched-g9".to_string(),
             media_id: "m-2".to_string(),
-            planned_preload_utc_ms: 555,
-            scheduled_start_utc_ms: 999,
+            planned_preload_utc_ms: 2_000_000_000_555,
+            scheduled_start_utc_ms: 2_000_000_000_999,
         };
         super::AppRuntime::apply_peer_event_pub(&inner, envelope(update.clone()), update.clone());
         {
@@ -18704,11 +18711,12 @@ mod scheduling_tests {
                 .list_schedules()
                 .expect("list");
             assert_eq!(row[0].media_id, "m-2");
-            assert_eq!(row[0].planned_preload_utc_ms, 555);
-            assert_eq!(row[0].scheduled_start_utc_ms, 999);
+            assert_eq!(row[0].planned_preload_utc_ms, 2_000_000_000_555);
+            assert_eq!(row[0].scheduled_start_utc_ms, 2_000_000_000_999);
         }
 
         let cancel = ServerEvent::ScheduleCancel {
+            revision: Some(1),
             recipient: None,
             schedule_id: "sched-g9".to_string(),
         };
@@ -18750,8 +18758,8 @@ mod scheduling_tests {
                 schedule_id: "sched-h1".to_string(),
                 room_id: "r".to_string(),
                 media_id: "m".to_string(),
-                scheduled_start_utc_ms: 1_786_811_400_000,
-                planned_preload_utc_ms: 1_786_800_600_000,
+                scheduled_start_utc_ms: 2_000_000_100_000,
+                planned_preload_utc_ms: 2_000_000_000_000,
                 guest_device_id: "guest-dev".to_string(),
                 status: "Planned".to_string(),
                 created_at_ms: 1,
@@ -18761,6 +18769,7 @@ mod scheduling_tests {
         super::AppRuntime::apply_host_event_pub(
             &runtime.inner_for_events(),
             crate::network::quic::QuicHostEvent::GuestScheduleAccept {
+                revision: None,
                 broadcaster_device_id: "guest-dev".to_string(),
                 schedule_id: "sched-h1".to_string(),
                 accepted: true,
@@ -18785,8 +18794,8 @@ mod scheduling_tests {
                 schedule_id: "sched-h2".to_string(),
                 room_id: "r".to_string(),
                 media_id: "m".to_string(),
-                scheduled_start_utc_ms: 1_786_811_400_000,
-                planned_preload_utc_ms: 1_786_800_600_000,
+                scheduled_start_utc_ms: 2_000_000_100_000,
+                planned_preload_utc_ms: 2_000_000_000_000,
                 guest_device_id: "guest-dev".to_string(),
                 status: "Planned".to_string(),
                 created_at_ms: 1,

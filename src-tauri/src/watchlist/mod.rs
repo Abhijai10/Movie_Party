@@ -15,8 +15,9 @@
 //! while a genuinely newer edit on another device can still bring the movie
 //! back on purpose.
 //!
-//! The list is bounded; when a merge overflows the bound the lowest-priority,
-//! oldest entries are dropped deterministically on every device.
+//! The top 200 live rows are active. Overflow and deletion markers remain
+//! durable and sync in bounded pages, up to the explicit retained-row ceiling;
+//! refusal never silently discards an existing row.
 
 use std::collections::BTreeMap;
 
@@ -24,18 +25,18 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
-/// Hard bound on the shared list, on this device and on the wire.
+/// Visible active list; retained overflow remains available in the desktop view.
 pub const MAX_WATCHLIST_ENTRIES: usize = 200;
-/// Entries one sync frame may carry (the whole list; the bound keeps the
-/// JSON control frame well under the 256 KiB transport limit).
+/// Independent count bound for one sync frame. Its actual encoded JSON size
+/// is also bounded; Unicode makes count-only framing unsafe.
 pub const MAX_SYNC_ENTRIES: usize = MAX_WATCHLIST_ENTRIES;
 pub const MAX_TITLE_CHARS: usize = 200;
 pub const MAX_NAME_CHARS: usize = 80;
 pub const MAX_ENTRY_ID_CHARS: usize = 64;
 pub const MAX_SOURCE_REF_CHARS: usize = 512;
-/// Tombstones younger than this still travel with every sync so every peer
-/// learns about the removal; older ones are pruned.
-pub const TOMBSTONE_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
+/// Bounded durable union: room ceiling 6 × 200 plus deletion/overflow space.
+/// Full stores refuse new rows as a transaction; do not prune unseen deletes.
+pub const MAX_RETAINED_WATCHLIST_ENTRIES: usize = 2048;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum WatchlistError {
@@ -55,6 +56,10 @@ pub enum WatchlistError {
     InvalidProposer,
     #[error("MP-WATCH-008 unknown entry")]
     UnknownEntry,
+    #[error("MP-WATCH-009 retained watchlist capacity reached")]
+    RetainedCapacity,
+    #[error("MP-WATCH-010 invalid watchlist page")]
+    InvalidPage,
 }
 
 /// One proposed movie.
@@ -81,6 +86,89 @@ pub struct WatchlistEntry {
     pub updated_at_ms: i64,
     pub updated_by_device_id: String,
     pub deleted: bool,
+}
+
+/// Local-only association; never a member of WatchlistEntry or a peer frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LocalFileStamp {
+    identity: String,
+    modified: u128,
+    fingerprint: crate::media::manifest::QuickFingerprint,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LocalAssociation {
+    pub entry_id: String,
+    pub metadata: [u8; 32],
+    pub basename: String,
+    pub path: std::path::PathBuf,
+    pub stamp: LocalFileStamp,
+}
+
+#[derive(Clone)]
+pub(crate) struct FileSelection {
+    pub token: String,
+    pub basename: String,
+    pub path: std::path::PathBuf,
+    pub stamp: LocalFileStamp,
+    pub at: std::time::Instant,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileChoice {
+    pub choice_id: String,
+    pub basename: String,
+}
+
+pub(crate) fn association_key(entry: &WatchlistEntry) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(
+        serde_json::to_vec(&(&entry.title, entry.year, entry.tmdb_id)).unwrap_or_default(),
+    )
+    .into()
+}
+
+/// File path is private and only accepted after a real owned picker choice.
+/// This checks the exact local filesystem identity, stat and bounded edge
+/// fingerprint; final room loading still verifies its own full media identity.
+pub(crate) fn local_file_stamp(path: &std::path::Path) -> Option<LocalFileStamp> {
+    fn stat(meta: &std::fs::Metadata) -> Option<(String, u128, u64)> {
+        if !meta.is_file() {
+            return None;
+        }
+        let modified = meta
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            format!(
+                "{}:{}:{}:{}",
+                meta.dev(),
+                meta.ino(),
+                meta.ctime(),
+                meta.ctime_nsec()
+            )
+        };
+        #[cfg(not(unix))]
+        let identity = String::new(); // Windows exact replacement proof remains a separate physical gate.
+        Some((identity, modified, meta.len()))
+    }
+    let before = stat(&std::fs::metadata(path).ok()?)?;
+    let fingerprint = crate::media::manifest::quick_fingerprint(path).ok()?;
+    let after = stat(&std::fs::metadata(path).ok()?)?;
+    if before != after || fingerprint.file_size != after.2 {
+        return None;
+    }
+    Some(LocalFileStamp {
+        identity: after.0,
+        modified: after.1,
+        fingerprint,
+    })
 }
 
 /// What the UI asks for when proposing a movie. Identity and stamps are
@@ -134,15 +222,26 @@ pub fn validate_entry(entry: &WatchlistEntry) -> Result<(), WatchlistError> {
         return Err(WatchlistError::InvalidTimestamp);
     }
     if let Some(media_id) = &entry.media_id {
-        if media_id.chars().count() > MAX_SOURCE_REF_CHARS {
+        if media_id.chars().count() > MAX_SOURCE_REF_CHARS
+            || media_id.contains(['/', '\\', ':'])
+            || media_id.chars().any(char::is_control)
+        {
             return Err(WatchlistError::InvalidSourceKind);
         }
     }
+    if entry.poster_path.as_ref().is_some_and(|poster| {
+        poster.len() > 1024
+            || poster.chars().any(char::is_control)
+            || !poster.starts_with("https://image.tmdb.org/t/p/")
+            || poster.contains(['?', '#'])
+    }) {
+        return Err(WatchlistError::InvalidSourceKind);
+    }
     validate_name(&entry.added_by_name)?;
-    if entry.added_by_device_id.trim().is_empty() {
+    if entry.added_by_device_id.trim().is_empty() || entry.added_by_device_id.len() > 128 {
         return Err(WatchlistError::InvalidProposer);
     }
-    if entry.updated_by_device_id.trim().is_empty() {
+    if entry.updated_by_device_id.trim().is_empty() || entry.updated_by_device_id.len() > 128 {
         return Err(WatchlistError::InvalidProposer);
     }
     Ok(())
@@ -154,8 +253,22 @@ fn stamp(entry: &WatchlistEntry) -> (i64, &str) {
 }
 
 /// True when `candidate` should replace `current` under the merge rule.
-fn supersedes(candidate: &WatchlistEntry, current: &WatchlistEntry) -> bool {
-    stamp(candidate) > stamp(current)
+pub(crate) fn supersedes(candidate: &WatchlistEntry, current: &WatchlistEntry) -> bool {
+    stamp(candidate)
+        .cmp(&stamp(current))
+        .then(candidate.deleted.cmp(&current.deleted))
+        // Equal actor and wall stamp with conflicting rows is unexpected but
+        // possible in a restored duplicate device; deterministic, delete first.
+        .then_with(|| {
+            if candidate == current {
+                std::cmp::Ordering::Equal
+            } else {
+                let a = serde_json::to_vec(candidate).unwrap_or_default();
+                let b = serde_json::to_vec(current).unwrap_or_default();
+                a.cmp(&b)
+            }
+        })
+        .is_gt()
 }
 
 /// Deterministic display order: highest priority first, then oldest proposal.
@@ -168,9 +281,9 @@ fn display_order(a: &WatchlistEntry, b: &WatchlistEntry) -> std::cmp::Ordering {
 
 /// Merge `incoming` into `local` and return the converged list.
 ///
-/// Errors from the caller's own data do not stop the merge: an entry that
-/// fails validation is dropped (and counted), because must-not-crash rules
-/// apply to peer input (§67) and a corrupt local row should not block a sync.
+/// Preserve the durable local union; count malformed incoming rows so the
+/// transaction can refuse the whole page rather than silently accepting a
+/// subset. The storage layer enforces total retained capacity.
 pub fn merge_lists(
     local: &[WatchlistEntry],
     incoming: &[WatchlistEntry],
@@ -179,12 +292,13 @@ pub fn merge_lists(
     let mut report = MergeReport::default();
 
     for entry in local {
-        if validate_entry(entry).is_ok() {
-            merged.insert(entry.entry_id.clone(), entry.clone());
-        }
+        // Never discard an existing retained row merely because a new schema
+        // validator would not admit it today. Sync refuses invalid pages.
+        merged.insert(entry.entry_id.clone(), entry.clone());
     }
+    report.rejected = incoming.len().saturating_sub(MAX_SYNC_ENTRIES);
 
-    let mut accepted_ids: Vec<String> = Vec::new();
+    let mut accepted_ids = std::collections::BTreeSet::new();
     for entry in incoming.iter().take(MAX_SYNC_ENTRIES) {
         if validate_entry(entry).is_err() {
             report.rejected += 1;
@@ -195,57 +309,55 @@ pub fn merge_lists(
             Some(current) if !supersedes(entry, current) => {}
             _ => {
                 merged.insert(entry.entry_id.clone(), entry.clone());
-                accepted_ids.push(entry.entry_id.clone());
+                accepted_ids.insert(entry.entry_id.clone());
             }
         }
     }
 
-    let mut list: Vec<WatchlistEntry> = merged.into_values().collect();
-    let mut tombstones: Vec<WatchlistEntry> = Vec::new();
-    list.retain(|entry| {
-        if entry.deleted {
-            tombstones.push(entry.clone());
-            false
-        } else {
-            true
-        }
-    });
-
-    // Live entries come first; retained tombstones ride along under them so a
-    // peer that missed the removal still learns about it on the next sync.
-    let live_count = list.len();
-    if live_count > MAX_WATCHLIST_ENTRIES {
-        list.sort_by(display_order);
-        let dropped: Vec<String> = list[MAX_WATCHLIST_ENTRIES..]
-            .iter()
-            .map(|entry| entry.entry_id.clone())
-            .collect();
-        for entry_id in &dropped {
-            accepted_ids.retain(|id| id != entry_id);
-        }
-        list.truncate(MAX_WATCHLIST_ENTRIES);
-    }
-    let mut all = list;
-    all.extend(tombstones);
-    all.sort_by(display_order);
-
-    let changed = all
-        .iter()
-        .filter(|entry| accepted_ids.contains(&entry.entry_id))
-        .count();
-    report.changed = changed;
+    let mut all: Vec<WatchlistEntry> = merged.into_values().collect();
+    all.sort_by(|a, b| a.deleted.cmp(&b.deleted).then_with(|| display_order(a, b)));
+    report.changed = accepted_ids.len();
     (all, report)
 }
 
-/// Drop tombstones that are old enough that every reachable peer has had
-/// ample opportunity to learn about the removal.
-pub fn prune_tombstones(entries: Vec<WatchlistEntry>, now_ms: i64) -> Vec<WatchlistEntry> {
-    entries
-        .into_iter()
-        .filter(|entry| {
-            !entry.deleted || now_ms.saturating_sub(entry.updated_at_ms) < TOMBSTONE_RETENTION_MS
-        })
-        .collect()
+/// Pages for an exact empty serialized client request or server envelope.
+/// Compute JSON array expansion (entries and commas) before any send. The
+/// caller reserves the worst-case sequence/time overhead, and validates the
+/// full list before returning pages so a bad row never hides the rest.
+pub fn sync_pages(
+    entries: &[WatchlistEntry],
+    empty_frame_bytes: usize,
+) -> Result<Vec<Vec<WatchlistEntry>>, WatchlistError> {
+    if entries.len() > MAX_RETAINED_WATCHLIST_ENTRIES
+        || empty_frame_bytes >= crate::protocol::MAX_CONTROL_MESSAGE_BYTES
+    {
+        return Err(WatchlistError::RetainedCapacity);
+    }
+    let mut pages = Vec::new();
+    let mut page = Vec::new();
+    let mut size = empty_frame_bytes;
+    for entry in entries {
+        validate_entry(entry)?;
+        let bytes = serde_json::to_vec(entry)
+            .map_err(|_| WatchlistError::InvalidPage)?
+            .len();
+        if empty_frame_bytes.saturating_add(bytes) > crate::protocol::MAX_CONTROL_MESSAGE_BYTES {
+            return Err(WatchlistError::InvalidPage);
+        }
+        if page.len() == MAX_SYNC_ENTRIES
+            || size.saturating_add(bytes + usize::from(!page.is_empty()))
+                > crate::protocol::MAX_CONTROL_MESSAGE_BYTES
+        {
+            pages.push(std::mem::take(&mut page));
+            size = empty_frame_bytes;
+        }
+        size += bytes + usize::from(!page.is_empty());
+        page.push(entry.clone());
+    }
+    if !page.is_empty() {
+        pages.push(page);
+    }
+    Ok(pages)
 }
 
 /// Build a new entry proposed on this device.
@@ -273,7 +385,7 @@ pub fn new_entry(
         .map(|entry| entry.priority)
         .max()
         .unwrap_or(0)
-        + 1;
+        .saturating_add(1);
     let entry = WatchlistEntry {
         entry_id: Uuid::now_v7().to_string(),
         title,
@@ -492,7 +604,7 @@ mod tests {
     }
 
     #[test]
-    fn list_is_bounded_and_drops_the_lowest_priority_entries() {
+    fn active_limit_keeps_ranked_overflow_durable() {
         let local: Vec<WatchlistEntry> = (0..MAX_WATCHLIST_ENTRIES)
             .map(|index| {
                 let mut item = entry(&format!("local-{index}"), "Dune", 1_000, "device-a");
@@ -509,22 +621,23 @@ mod tests {
             .collect();
 
         let (merged, _) = merge_lists(&local, &incoming);
-        assert_eq!(merged.len(), MAX_WATCHLIST_ENTRIES);
-        assert!(
-            merged.iter().all(|item| item.priority == 100),
-            "low priority arrivals were dropped"
-        );
+        assert_eq!(merged.len(), MAX_WATCHLIST_ENTRIES + 50);
+        assert!(merged[..MAX_WATCHLIST_ENTRIES]
+            .iter()
+            .all(|item| item.priority == 100));
+        assert!(merged[MAX_WATCHLIST_ENTRIES..]
+            .iter()
+            .all(|item| item.priority == 1));
     }
 
     #[test]
-    fn tombstones_survive_until_retention_elapses() {
+    fn retained_tombstone_defeats_old_copy_regardless_of_age() {
         let mut removed = entry("a", "Dune", 1_000, "device-a");
+        let old = removed.clone();
         removed.deleted = true;
-
-        let kept = prune_tombstones(vec![removed.clone()], 1_000 + TOMBSTONE_RETENTION_MS - 1);
-        assert_eq!(kept.len(), 1);
-        let pruned = prune_tombstones(vec![removed], 1_000 + TOMBSTONE_RETENTION_MS);
-        assert!(pruned.is_empty());
+        removed.updated_at_ms = 2_000;
+        let (merged, _) = merge_lists(&[removed.clone()], &[old]);
+        assert_eq!(merged, vec![removed]);
     }
 
     #[test]

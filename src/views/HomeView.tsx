@@ -19,6 +19,7 @@ type HomeViewProps = {
   onJoin: () => void;
   /** (§53): persisted upcoming schedules. */
   upcoming: StoredSchedule[];
+  localDeviceId?:string;
   upcomingState?: "loading" | "ready" | "error";
   onRefreshUpcoming?: () => void;
   scheduleNotice?: string;
@@ -65,7 +66,7 @@ type HomeViewProps = {
  * party would be destructive. Everything pending is cancellable.
  */
 export function canCancelSchedule(status: string): boolean {
-  return status !== "Cancelled" && status !== "Completed";
+  return !["Cancelled","Completed","Failed","Missed","Declined","Deleted"].includes(status);
 }
 
 /** m:ss (or h:mm:ss) for a resume position — compact and unambiguous. */
@@ -146,6 +147,7 @@ export function HomeView({
   onCreate,
   onJoin,
   upcoming,
+  localDeviceId,
   upcomingState = "ready",
   onRefreshUpcoming,
   scheduleNotice,
@@ -460,52 +462,20 @@ export function HomeView({
                                 ? "Preload failed — retry from the schedule"
                                 : schedule.status === "Accepted"
                                   ? "Accepted — reminders set"
-                                  : "Ready to preload"}
+                                  : schedule.status==="Missed"?"Missed screening":schedule.status==="Declined"?"Invitation declined":schedule.status==="NeedsReview"?"Review invitation":
+                                    schedule.status==="Planned"&&schedule.roomId.startsWith("local-")?"Saved locally — not shared":"Ready to preload"}
                       </p>
                       {/* F39: cancellation had no UI at all — a cancelled
                           schedule was a state nothing could produce. Only
                           offered while there is still something to cancel. */}
-                      {onCancelSchedule && canCancelSchedule(schedule.status) ? (
+                      {onCancelSchedule && canCancelSchedule(schedule.status) && schedule.guestDeviceId!==localDeviceId ? (
                         <span className="shrink-0 flex items-center gap-3">
-                          {onEditSchedule ? (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                onEditSchedule(schedule.scheduleId);
-                              }}
-                              className={homeQuietActionClass}
-                              disabled={scheduleActionBusy || upcomingState !== "ready"}
-                              data-testid={`edit-schedule-${schedule.scheduleId}`}
-                            >
-                              Edit
-                            </button>
-                          ) : null}
-                          {onDeleteSchedule ? (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                onDeleteSchedule(schedule.scheduleId);
-                              }}
-                              className={homeQuietActionClass}
-                              disabled={scheduleActionBusy || upcomingState !== "ready"}
-                              data-testid={`delete-schedule-${schedule.scheduleId}`}
-                            >
-                              Delete
-                            </button>
-                          ) : null}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onCancelSchedule(schedule.scheduleId);
-                            }}
-                            className={homeQuietActionClass}
-                            disabled={scheduleActionBusy || upcomingState !== "ready"}
-                            data-testid={`cancel-schedule-${schedule.scheduleId}`}
-                          >
-                            Cancel
-                          </button>
+                          {([{label:"Edit",action:onEditSchedule},{label:"Delete",action:onDeleteSchedule},{label:"Cancel",action:onCancelSchedule}]).map(({label,action})=>action&&
+                            <button key={label} type="button" onClick={()=>{action(schedule.scheduleId);}} className={homeQuietActionClass}
+                              disabled={scheduleActionBusy||upcomingState!=="ready"} data-testid={`${label.toLowerCase()}-schedule-${schedule.scheduleId}`}>{label}</button>)}
                         </span>
                       ) : null}
+
                     </div>
                   </li>
                 ))}

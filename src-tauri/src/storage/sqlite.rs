@@ -12,7 +12,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::StorageError;
 
-const CURRENT_SCHEMA_VERSION: i32 = 12;
+const CURRENT_SCHEMA_VERSION: i32 = 13;
 
 /// A peer key is a tailnet FQDN. Stored with the trailing dot so one device can
 /// never appear twice under two spellings; every read path looks keys up this way.
@@ -365,6 +365,46 @@ impl MoviePartyDb {
                 }
                 exec_sql(conn, MIGRATION_012_INDEX)
             }
+            13 => {
+                // The supported early v1 identity-only database can have no
+                // schedules table. Restore just the original scheduling
+                // schema before adding v13 columns; IF NOT EXISTS never
+                // replaces an existing table, index or row.
+                exec_sql(conn, "CREATE TABLE IF NOT EXISTS schedules (
+                    schedule_id TEXT PRIMARY KEY, room_id TEXT NOT NULL,
+                    media_id TEXT NOT NULL, scheduled_start_utc_ms INTEGER NOT NULL,
+                    planned_preload_utc_ms INTEGER NOT NULL, guest_device_id TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'Planned', created_at_ms INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_schedules_start ON schedules(scheduled_start_utc_ms);")?;
+                if !column_exists(conn, "schedules", "schedule_revision")? {
+                    exec_sql(conn, "ALTER TABLE schedules ADD COLUMN schedule_revision INTEGER NOT NULL DEFAULT 0;")?;
+                }
+                if !column_exists(conn, "schedules", "invitation_answer")? {
+                    exec_sql(
+                        conn,
+                        "ALTER TABLE schedules ADD COLUMN invitation_answer TEXT;",
+                    )?;
+                }
+                // A partially prepared v13 may already have this nullable
+                // column under the old stamp. Complete only a known legacy
+                // answer; never overwrite an already durably recorded answer.
+                exec_sql(conn, "UPDATE schedules SET invitation_answer=status WHERE invitation_answer IS NULL AND status IN ('Accepted','Declined');")?;
+                if !column_exists(conn, "schedules", "schedule_call_mode")? {
+                    exec_sql(
+                        conn,
+                        "ALTER TABLE schedules ADD COLUMN schedule_call_mode TEXT;",
+                    )?;
+                }
+                exec_sql(conn, "CREATE TABLE IF NOT EXISTS schedule_reminder_receipts (
+                    schedule_id TEXT NOT NULL, kind TEXT NOT NULL, revision INTEGER NOT NULL,
+                    planned_preload_utc_ms INTEGER NOT NULL, scheduled_start_utc_ms INTEGER NOT NULL,
+                    guest_device_id TEXT NOT NULL, PRIMARY KEY(schedule_id,kind)
+                );
+                CREATE TABLE IF NOT EXISTS watchlist_local_files (
+                    entry_id TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL
+                );")
+            }
             other => Err(StorageError::Sqlite(format!(
                 "MP-STORE-003 unknown migration version {other}"
             ))),
@@ -441,12 +481,19 @@ impl MoviePartyDb {
     /// is never resurrected: re-inserting the same id after a delete is
     /// refused, so a stale `ScheduleCreate` replay cannot undo a deletion.
     pub fn insert_schedule(&self, schedule: &StoredSchedule) -> Result<(), StorageError> {
+        self.insert_schedule_with_mode(schedule, None)
+    }
+    pub(crate) fn insert_schedule_with_mode(
+        &self,
+        schedule: &StoredSchedule,
+        mode: Option<&str>,
+    ) -> Result<(), StorageError> {
         let conn = lock_mutex(&self.conn)?;
         conn.execute(
             "INSERT OR IGNORE INTO schedules
              (schedule_id, room_id, media_id, scheduled_start_utc_ms, planned_preload_utc_ms,
-              guest_device_id, status, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+              guest_device_id, status, created_at_ms, schedule_call_mode)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 schedule.schedule_id,
                 schedule.room_id,
@@ -456,6 +503,7 @@ impl MoviePartyDb {
                 schedule.guest_device_id,
                 schedule.status,
                 schedule.created_at_ms,
+                mode,
             ],
         )
         .map_err(|e| StorageError::Sqlite(e.to_string()))?;
@@ -524,12 +572,7 @@ impl MoviePartyDb {
         if let Some(previous) = existing.and_then(|payload| {
             serde_json::from_str::<crate::watchlist::WatchlistEntry>(&payload).ok()
         }) {
-            let old = (
-                previous.updated_at_ms,
-                previous.updated_by_device_id.as_str(),
-            );
-            let new = (entry.updated_at_ms, entry.updated_by_device_id.as_str());
-            if new <= old {
+            if !crate::watchlist::supersedes(entry, &previous) {
                 return Ok(());
             }
         }
@@ -569,6 +612,27 @@ impl MoviePartyDb {
         Self::read_watchlist_entries(&conn)
     }
 
+    /// User/runtime projection requires a complete readable list. The lower
+    /// level recovery accessor remains able to recover valid rows beside a
+    /// corrupt payload, without pretending that partial list is authoritative.
+    pub(crate) fn list_watchlist_entries_checked(
+        &self,
+    ) -> Result<Vec<crate::watchlist::WatchlistEntry>, StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        let entries = Self::read_watchlist_entries(&conn)?;
+        let durable: i64 = conn
+            .query_row("SELECT COUNT(*) FROM watchlist_entries", [], |row| {
+                row.get(0)
+            })
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        if usize::try_from(durable).ok() != Some(entries.len()) {
+            return Err(StorageError::Sqlite(
+                "watchlist contains unreadable retained rows".into(),
+            ));
+        }
+        Ok(entries)
+    }
+
     fn read_watchlist_entries(
         conn: &Connection,
     ) -> Result<Vec<crate::watchlist::WatchlistEntry>, StorageError> {
@@ -582,11 +646,19 @@ impl MoviePartyDb {
             .query_map([], |row| row.get::<_, String>(0))
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         let mut entries = Vec::new();
+        let mut corrupt = false;
         for row in rows {
             let payload = row.map_err(|e| StorageError::Sqlite(e.to_string()))?;
             if let Ok(entry) = serde_json::from_str::<crate::watchlist::WatchlistEntry>(&payload) {
                 entries.push(entry);
+            } else {
+                corrupt = true;
             }
+        }
+        if corrupt && entries.is_empty() {
+            return Err(StorageError::Sqlite(
+                "watchlist retained rows are unreadable".into(),
+            ));
         }
         Ok(entries)
     }
@@ -597,20 +669,144 @@ impl MoviePartyDb {
         &self,
         incoming: &[crate::watchlist::WatchlistEntry],
     ) -> Result<Vec<crate::watchlist::WatchlistEntry>, StorageError> {
+        self.merge_watchlist_entries_owned(incoming, || true)
+    }
+
+    pub(crate) fn merge_watchlist_entries_owned(
+        &self,
+        incoming: &[crate::watchlist::WatchlistEntry],
+        owns: impl FnOnce() -> bool,
+    ) -> Result<Vec<crate::watchlist::WatchlistEntry>, StorageError> {
+        self.change_watchlist_entries(
+            |local| {
+                let (merged, report) = crate::watchlist::merge_lists(local, incoming);
+                if report.rejected != 0 {
+                    return Err(crate::watchlist::WatchlistError::InvalidPage);
+                }
+                *local = merged;
+                Ok(())
+            },
+            owns,
+        )
+    }
+
+    /// The policy, changed rows and returned durable order share one real
+    /// SQLite transaction. No partial rank update or disappearing overflow.
+    pub(crate) fn change_watchlist_entries(
+        &self,
+        change: impl FnOnce(
+            &mut Vec<crate::watchlist::WatchlistEntry>,
+        ) -> Result<(), crate::watchlist::WatchlistError>,
+        owns: impl FnOnce() -> bool,
+    ) -> Result<Vec<crate::watchlist::WatchlistEntry>, StorageError> {
+        self.change_watchlist_entries_with_file(
+            |rows| {
+                change(rows)?;
+                Ok(None)
+            },
+            owns,
+        )
+    }
+
+    pub(crate) fn change_watchlist_entries_with_file(
+        &self,
+        change: impl FnOnce(
+            &mut Vec<crate::watchlist::WatchlistEntry>,
+        ) -> Result<
+            Option<crate::watchlist::LocalAssociation>,
+            crate::watchlist::WatchlistError,
+        >,
+        owns: impl FnOnce() -> bool,
+    ) -> Result<Vec<crate::watchlist::WatchlistEntry>, StorageError> {
         let mut conn = lock_mutex(&self.conn)?;
         let tx = conn
             .transaction()
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
-        let local = Self::read_watchlist_entries(&tx)?;
-        let (merged, _) = crate::watchlist::merge_lists(&local, incoming);
-        for row in &merged {
-            if !local.iter().any(|prior| prior == row) {
+        let before = Self::read_watchlist_entries(&tx)?;
+        // A corrupt payload can still be retained for repair, but must not be
+        // counted as an empty library or overwritten by a blind mutation.
+        let durable: i64 = tx
+            .query_row("SELECT COUNT(*) FROM watchlist_entries", [], |row| {
+                row.get(0)
+            })
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        if usize::try_from(durable).ok() != Some(before.len()) {
+            return Err(StorageError::Sqlite(
+                "watchlist contains unreadable retained rows".into(),
+            ));
+        }
+        let mut after = before.clone();
+        let local_file = change(&mut after)?;
+        if after.len() > crate::watchlist::MAX_RETAINED_WATCHLIST_ENTRIES
+            && after.len() > before.len()
+        {
+            return Err(crate::watchlist::WatchlistError::RetainedCapacity.into());
+        }
+        let by_id: std::collections::BTreeMap<_, _> = before
+            .iter()
+            .map(|row| (row.entry_id.as_str(), row))
+            .collect();
+        for row in &after {
+            if by_id
+                .get(row.entry_id.as_str())
+                .is_none_or(|prior| *prior != row)
+            {
+                crate::watchlist::validate_entry(row)?;
                 Self::write_watchlist_entry(&tx, row)?;
+                // Invalidation is local-only and transactional. A later
+                // restore of the shared title cannot revive a stale path.
+                if row.deleted
+                    || by_id.get(row.entry_id.as_str()).is_some_and(|previous| {
+                        crate::watchlist::association_key(previous)
+                            != crate::watchlist::association_key(row)
+                    })
+                {
+                    tx.execute(
+                        "DELETE FROM watchlist_local_files WHERE entry_id=?1",
+                        params![row.entry_id],
+                    )
+                    .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+                }
             }
+        }
+        if let Some(file) = local_file {
+            if !after.iter().any(|entry| {
+                entry.entry_id == file.entry_id
+                    && !entry.deleted
+                    && crate::watchlist::association_key(entry) == file.metadata
+            }) {
+                return Err(crate::watchlist::WatchlistError::InvalidPage.into());
+            }
+            let payload =
+                serde_json::to_string(&file).map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            tx.execute("INSERT INTO watchlist_local_files(entry_id,payload)VALUES(?1,?2) ON CONFLICT(entry_id) DO UPDATE SET payload=excluded.payload",
+                params![file.entry_id,payload]).map_err(|e|StorageError::Sqlite(e.to_string()))?;
+        }
+        let persisted = Self::read_watchlist_entries(&tx)?;
+        if !owns() {
+            return Err(StorageError::RetiredWatchlist);
         }
         tx.commit()
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
-        Ok(merged)
+        Ok(persisted)
+    }
+
+    pub(crate) fn watchlist_local_file(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::watchlist::LocalAssociation>, StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        let payload: Option<String> = conn
+            .query_row(
+                "SELECT payload FROM watchlist_local_files WHERE entry_id=?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        payload
+            .map(|p| serde_json::from_str(&p).map_err(|e| StorageError::Sqlite(e.to_string())))
+            .transpose()
     }
 
     // ── Mobile companion devices (M14) ─────────────────────────────────────
@@ -752,8 +948,15 @@ impl MoviePartyDb {
 
     /// Delete every stored watchlist row, including tombstones.
     pub fn clear_watchlist(&self) -> Result<(), StorageError> {
-        let conn = lock_mutex(&self.conn)?;
-        conn.execute("DELETE FROM watchlist_entries", [])
+        let mut conn = lock_mutex(&self.conn)?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        tx.execute("DELETE FROM watchlist_entries", [])
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        tx.execute("DELETE FROM watchlist_local_files", [])
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        tx.commit()
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         Ok(())
     }
@@ -795,7 +998,23 @@ impl MoviePartyDb {
         Ok(())
     }
 
-    /// Every recorded session, newest first. Corrupt rows are skipped.
+    /// A proven EOF retires the same history session's own prior checkpoints,
+    /// including a last write that failed or was coalesced. A newer row survives.
+    pub(crate) fn delete_continue_watching_through(
+        &self,
+        session_id: &str,
+        updated_at_ms: i64,
+    ) -> Result<(), StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        conn.execute(
+            "DELETE FROM continue_watching WHERE session_id=?1 AND updated_at_ms<=?2",
+            params![session_id, updated_at_ms],
+        )
+        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Every recorded session, newest first. An unreadable row is an explicit failure, not an empty or partial success.
     pub fn list_continue_watching(
         &self,
     ) -> Result<Vec<crate::continue_watching::ContinueCandidate>, StorageError> {
@@ -809,11 +1028,12 @@ impl MoviePartyDb {
         let mut candidates = Vec::new();
         for row in rows {
             let payload = row.map_err(|e| StorageError::Sqlite(e.to_string()))?;
-            if let Ok(candidate) =
+            let candidate =
                 serde_json::from_str::<crate::continue_watching::ContinueCandidate>(&payload)
-            {
-                candidates.push(candidate);
-            }
+                    .map_err(|_| {
+                        StorageError::Sqlite("continue watching contains unreadable rows".into())
+                    })?;
+            candidates.push(candidate);
         }
         Ok(candidates)
     }
@@ -2174,11 +2394,26 @@ impl MoviePartyDb {
             .execute(
                 "UPDATE schedules SET status = 'Deleted' \
                  WHERE schedule_id = ?1 \
-                   AND status NOT IN ('Deleted', 'Cancelled', 'Completed', 'Failed')",
+                   AND status NOT IN ('Deleted', 'Cancelled', 'Completed', 'Failed', 'Missed')",
                 params![schedule_id],
             )
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         Ok(changed)
+    }
+
+    pub(crate) fn finish_local_schedule(
+        &self,
+        id: &str,
+        revision: u64,
+        delete: bool,
+    ) -> Result<bool, StorageError> {
+        let Ok(revision) = i64::try_from(revision) else {
+            return Ok(false);
+        };
+        let conn = lock_mutex(&self.conn)?;
+        let target = if delete { "Deleted" } else { "Cancelled" };
+        let changed=conn.execute("UPDATE schedules SET status=?1 WHERE schedule_id=?2 AND schedule_revision=?3 AND status NOT IN ('Deleted','Completed','Failed','Missed','Cancelled')",params![target,id,revision]).map_err(|e|StorageError::Sqlite(e.to_string()))?;
+        Ok(changed == 1)
     }
 
     /// Update schedule status.
@@ -2191,7 +2426,7 @@ impl MoviePartyDb {
     ) -> Result<(), StorageError> {
         let conn = lock_mutex(&self.conn)?;
         conn.execute(
-            "UPDATE schedules SET scheduled_start_utc_ms = ?1 \
+            "UPDATE schedules SET schedule_revision=schedule_revision+CASE WHEN scheduled_start_utc_ms!=?1 THEN 1 ELSE 0 END, invitation_answer=CASE WHEN scheduled_start_utc_ms!=?1 THEN NULL ELSE invitation_answer END, status=CASE WHEN scheduled_start_utc_ms!=?1 THEN 'Planned' ELSE status END, scheduled_start_utc_ms = ?1 \
              WHERE schedule_id = ?2 \
                AND status IN ('Planned', 'WaitingForPeer', 'Accepted')",
             rusqlite::params![scheduled_start_utc_ms, schedule_id],
@@ -2213,9 +2448,103 @@ impl MoviePartyDb {
         ).optional().map_err(|e| StorageError::Sqlite(e.to_string()))
     }
 
-    /// First confirmed answer wins. Repeating that same answer is idempotent;
-    /// a different device, old room, conflicting answer or terminal state is
-    /// refused atomically. Do not reopen a claimed/started preload.
+    pub fn schedule_revision(&self, schedule_id: &str) -> Result<Option<u64>, StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        conn.query_row(
+            "SELECT schedule_revision FROM schedules WHERE schedule_id=?1 AND status!='Deleted'",
+            params![schedule_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(|e| StorageError::Sqlite(e.to_string()))?
+        .map(|value| {
+            u64::try_from(value)
+                .map_err(|_| StorageError::Sqlite("invalid stored schedule revision".into()))
+        })
+        .transpose()
+    }
+
+    /// One durable current prompt, never an unbounded in-memory inbox. Keep
+    /// the selected valid invitation, else choose earliest unanswered one.
+    pub(crate) fn next_schedule_invitation(
+        &self,
+        room: &str,
+        guest: &str,
+        preferred: Option<&str>,
+        now: i64,
+    ) -> Result<Option<(String, String, i64, u64)>, StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        let row:Option<(String,String,i64,i64)>=conn.query_row(
+            "SELECT schedule_id,media_id,scheduled_start_utc_ms,schedule_revision FROM schedules
+             WHERE room_id=?1 AND guest_device_id=?2 AND invitation_answer IS NULL
+              AND status IN ('Planned','WaitingForPeer','Claimed','Transferring','Ready')
+              AND schedule_call_mode IS NOT NULL AND scheduled_start_utc_ms>?4
+             ORDER BY CASE WHEN schedule_id=?3 THEN 0 ELSE 1 END,scheduled_start_utc_ms,created_at_ms,schedule_id LIMIT 1",
+            params![room,guest,preferred,now],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))
+            .optional().map_err(|e|StorageError::Sqlite(e.to_string()))?;
+        row.map(|(id, media, start, revision)| {
+            Ok((
+                id,
+                media,
+                start,
+                u64::try_from(revision)
+                    .map_err(|_| StorageError::Sqlite("invalid schedule revision".into()))?,
+            ))
+        })
+        .transpose()
+    }
+
+    pub(crate) fn hold_unstamped_schedule_edit(
+        &self,
+        id: &str,
+        room: &str,
+        guest: &str,
+        owns: impl FnOnce() -> bool,
+    ) -> Result<bool, StorageError> {
+        let mut conn = lock_mutex(&self.conn)?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let changed=tx.execute("UPDATE schedules SET status='NeedsReview' WHERE schedule_id=?1 AND room_id=?2 AND guest_device_id=?3 AND schedule_revision=0 AND status IN ('Planned','WaitingForPeer','Accepted','Claimed','Transferring','Ready')",params![id,room,guest]).map_err(|e|StorageError::Sqlite(e.to_string()))?;
+        if !owns() {
+            return Ok(false);
+        }
+        tx.commit()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(changed == 1)
+    }
+
+    pub(crate) fn schedule_call_mode(
+        &self,
+        schedule_id: &str,
+    ) -> Result<Option<String>, StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        conn.query_row(
+            "SELECT schedule_call_mode FROM schedules WHERE schedule_id=?1 AND status!='Deleted'",
+            params![schedule_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map(|v| v.flatten())
+        .map_err(|e| StorageError::Sqlite(e.to_string()))
+    }
+
+    pub(crate) fn schedule_answer(
+        &self,
+        schedule_id: &str,
+    ) -> Result<Option<String>, StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        conn.query_row(
+            "SELECT invitation_answer FROM schedules WHERE schedule_id=?1 AND status!='Deleted'",
+            params![schedule_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map(|row| row.flatten())
+        .map_err(|e| StorageError::Sqlite(e.to_string()))
+    }
+
+    /// Legacy unstamped answers can confirm only the initial revision.
     pub fn record_schedule_answer(
         &self,
         schedule_id: &str,
@@ -2223,14 +2552,266 @@ impl MoviePartyDb {
         guest_device_id: &str,
         accepted: bool,
     ) -> Result<bool, StorageError> {
-        let conn = lock_mutex(&self.conn)?;
-        let status = if accepted { "Accepted" } else { "Declined" };
-        let changed = conn.execute(
-            "UPDATE schedules SET status=?1 WHERE schedule_id=?2 AND room_id=?3 AND guest_device_id=?4
-                AND (status IN ('Planned','WaitingForPeer') OR status=?1)",
-            params![status, schedule_id, room_id, guest_device_id],
-        ).map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        self.record_schedule_answer_revision(
+            schedule_id,
+            room_id,
+            guest_device_id,
+            accepted,
+            None,
+            || true,
+        )
+    }
+
+    /// First confirmed answer for this exact invitation version wins,
+    /// including after the scheduler transitions Accepted into another state.
+    pub(crate) fn record_schedule_answer_revision(
+        &self,
+        schedule_id: &str,
+        room_id: &str,
+        guest_device_id: &str,
+        accepted: bool,
+        revision: Option<u64>,
+        owns: impl FnOnce() -> bool,
+    ) -> Result<bool, StorageError> {
+        self.record_schedule_answer_before_start(
+            (schedule_id, room_id, guest_device_id),
+            accepted,
+            revision,
+            0,
+            owns,
+        )
+    }
+
+    pub(crate) fn record_schedule_answer_before_start(
+        &self,
+        route: (&str, &str, &str),
+        accepted: bool,
+        revision: Option<u64>,
+        now: i64,
+        owns: impl FnOnce() -> bool,
+    ) -> Result<bool, StorageError> {
+        let (schedule_id, room_id, guest_device_id) = route;
+        let mut conn = lock_mutex(&self.conn)?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let answer = if accepted { "Accepted" } else { "Declined" };
+        let Ok(revision) = i64::try_from(revision.unwrap_or(0)) else {
+            return Ok(false);
+        };
+        let changed=tx.execute(
+            "UPDATE schedules SET
+              status=CASE WHEN invitation_answer IS NULL AND (?1='Declined' OR status IN ('Planned','WaitingForPeer','Accepted')) THEN ?1 ELSE status END,
+              invitation_answer=?1
+             WHERE schedule_id=?2 AND room_id=?3 AND guest_device_id=?4 AND schedule_revision=?5
+              AND status NOT IN ('Deleted','Cancelled','Completed','Failed','Missed')
+              AND (invitation_answer=?1 OR (scheduled_start_utc_ms>?6 AND invitation_answer IS NULL AND status IN ('Planned','WaitingForPeer','Accepted','Claimed','Transferring','Ready')))",
+            params![answer,schedule_id,room_id,guest_device_id,revision,now],
+        ).map_err(|e|StorageError::Sqlite(e.to_string()))?;
+        if !owns() {
+            return Ok(false);
+        }
+        tx.commit()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         Ok(changed == 1)
+    }
+
+    /// Current host's addressed Create/Update. An old, conflicting,
+    /// different-recipient or terminal row is never rewritten. Revisions are
+    /// authoritative from the authenticated host; initial legacy=0 only.
+    pub(crate) fn receive_schedule_revision(
+        &self,
+        schedule: &StoredSchedule,
+        revision: Option<u64>,
+        create: bool,
+        mode: Option<&str>,
+        owns: impl FnOnce() -> bool,
+    ) -> Result<Option<bool>, StorageError> {
+        let mut conn = lock_mutex(&self.conn)?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let current: Option<(String,String,String,i64,i64,String,i64)> = tx.query_row(
+            "SELECT room_id, guest_device_id, media_id, planned_preload_utc_ms, scheduled_start_utc_ms, status, schedule_revision
+                FROM schedules WHERE schedule_id=?1", params![schedule.schedule_id],
+            |row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?)))
+            .optional().map_err(|e|StorageError::Sqlite(e.to_string()))?;
+        if let Some(mode) = mode {
+            let known = tx
+                .query_row(
+                    "SELECT schedule_call_mode FROM schedules WHERE schedule_id=?1",
+                    params![schedule.schedule_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .map_err(|e| StorageError::Sqlite(e.to_string()))?
+                .flatten();
+            if known.as_deref().is_some_and(|known| known != mode) {
+                return Ok(None);
+            }
+        }
+        let Ok(wanted) = i64::try_from(revision.unwrap_or(0)) else {
+            return Ok(None);
+        };
+        let changed = match current {
+            None if create => {
+                tx.execute("INSERT INTO schedules(schedule_id,room_id,media_id,scheduled_start_utc_ms,planned_preload_utc_ms,guest_device_id,status,created_at_ms,schedule_revision,schedule_call_mode)
+                    VALUES(?1,?2,?3,?4,?5,?6,'Planned',?7,?8,?9)",
+                    params![schedule.schedule_id,schedule.room_id,schedule.media_id,schedule.scheduled_start_utc_ms,schedule.planned_preload_utc_ms,
+                            schedule.guest_device_id,schedule.created_at_ms,wanted,mode]).map_err(|e|StorageError::Sqlite(e.to_string()))?;
+                true
+            }
+            Some((room, guest, media, preload, start, status, old))
+                if room == schedule.room_id
+                    && guest == schedule.guest_device_id
+                    && !matches!(
+                        status.as_str(),
+                        "Deleted" | "Cancelled" | "Completed" | "Failed" | "Missed"
+                    ) =>
+            {
+                if wanted == old
+                    && media == schedule.media_id
+                    && preload == schedule.planned_preload_utc_ms
+                    && start == schedule.scheduled_start_utc_ms
+                {
+                    if let Some(mode) = mode {
+                        let changed=tx.execute("UPDATE schedules SET schedule_call_mode=?1 WHERE schedule_id=?2 AND schedule_call_mode IS NULL",params![mode,schedule.schedule_id]).map_err(|e|StorageError::Sqlite(e.to_string()))?;
+                        let stored: String = tx
+                            .query_row(
+                                "SELECT schedule_call_mode FROM schedules WHERE schedule_id=?1",
+                                params![schedule.schedule_id],
+                                |row| row.get(0),
+                            )
+                            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+                        if stored != mode {
+                            return Ok(None);
+                        }
+                        changed == 1
+                    } else {
+                        false
+                    }
+                } else if revision.is_some() && wanted > old {
+                    tx.execute("UPDATE schedules SET media_id=?1,planned_preload_utc_ms=?2,scheduled_start_utc_ms=?3,
+                        schedule_revision=?4,invitation_answer=NULL,status='Planned',schedule_call_mode=COALESCE(schedule_call_mode,?6) WHERE schedule_id=?5",
+                        params![schedule.media_id,schedule.planned_preload_utc_ms,schedule.scheduled_start_utc_ms,wanted,schedule.schedule_id,mode])
+                        .map_err(|e|StorageError::Sqlite(e.to_string()))?;
+                    true
+                } else {
+                    return Ok(None);
+                }
+            }
+            _ => return Ok(None),
+        };
+        if !owns() {
+            return Ok(None);
+        }
+        tx.commit()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(Some(changed))
+    }
+
+    /// Exact addressed terminal revision cannot be undone by a missed older Create.
+    pub(crate) fn receive_schedule_cancel(
+        &self,
+        id: &str,
+        room: &str,
+        device: &str,
+        revision: Option<u64>,
+        owns: impl FnOnce() -> bool,
+    ) -> Result<bool, StorageError> {
+        if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) {
+            return Ok(false);
+        }
+        let Ok(revision) = i64::try_from(revision.unwrap_or(0)) else {
+            return Ok(false);
+        };
+        let mut conn = lock_mutex(&self.conn)?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let current:Option<(String,String,i64,String)>=tx.query_row("SELECT room_id,guest_device_id,schedule_revision,status FROM schedules WHERE schedule_id=?1",params![id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(|e|StorageError::Sqlite(e.to_string()))?;
+        match current {
+            None => {
+                tx.execute("INSERT INTO schedules(schedule_id,room_id,media_id,scheduled_start_utc_ms,planned_preload_utc_ms,guest_device_id,status,created_at_ms,schedule_revision) VALUES(?1,?2,'cancelled',0,0,?3,'Deleted',0,?4)",params![id,room,device,revision]).map_err(|e|StorageError::Sqlite(e.to_string()))?;
+            }
+            Some((r, g, old, status)) if r == room && g == device && revision >= old => {
+                if !matches!(
+                    status.as_str(),
+                    "Completed" | "Failed" | "Missed" | "Deleted"
+                ) {
+                    tx.execute("UPDATE schedules SET status='Cancelled',schedule_revision=?1 WHERE schedule_id=?2",params![revision,id]).map_err(|e|StorageError::Sqlite(e.to_string()))?;
+                }
+            }
+            _ => return Ok(false),
+        }
+        if !owns() {
+            return Ok(false);
+        }
+        tx.commit()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(true)
+    }
+
+    pub(crate) fn schedule_replay_cancellations(
+        &self,
+        room: &str,
+        device: &str,
+    ) -> Result<Vec<(String, u64)>, StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        let mut statement=conn.prepare("SELECT schedule_id,schedule_revision FROM schedules WHERE room_id=?1 AND guest_device_id=?2 AND status IN ('Cancelled','Deleted') ORDER BY created_at_ms,schedule_id").map_err(|e|StorageError::Sqlite(e.to_string()))?;
+        let rows = statement
+            .query_map(params![room, device], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        rows.map(|r| {
+            let (id, v) = r.map_err(|e| StorageError::Sqlite(e.to_string()))?;
+            Ok((
+                id,
+                u64::try_from(v)
+                    .map_err(|_| StorageError::Sqlite("invalid schedule revision".into()))?,
+            ))
+        })
+        .collect()
+    }
+
+    /// At most one reminder of each controlled kind for the exact current
+    /// schedule version. Claim before best-effort OS notification; after a
+    /// crash between claim and delivery we intentionally do not repeat it.
+    pub fn claim_schedule_reminder(
+        &self,
+        schedule: &StoredSchedule,
+        kind: &str,
+    ) -> Result<bool, StorageError> {
+        if !matches!(
+            kind,
+            "invitation"
+                | "preload-soon"
+                | "preload-start"
+                | "preload-wait"
+                | "party-soon"
+                | "party-imminent"
+                | "missed"
+        ) {
+            return Ok(false);
+        }
+        let conn = lock_mutex(&self.conn)?;
+        let changed=conn.execute("INSERT INTO schedule_reminder_receipts(schedule_id,kind,revision,planned_preload_utc_ms,scheduled_start_utc_ms,guest_device_id)
+                SELECT schedule_id,?2,schedule_revision,planned_preload_utc_ms,scheduled_start_utc_ms,guest_device_id FROM schedules
+                 WHERE schedule_id=?1 AND room_id=?3 AND guest_device_id=?4 AND planned_preload_utc_ms=?5 AND scheduled_start_utc_ms=?6
+                 AND ((?2='missed' AND status='Missed') OR (?2!='missed' AND status NOT IN ('Deleted','Cancelled','Completed','Failed','Declined','Missed')))
+                ON CONFLICT(schedule_id,kind) DO UPDATE SET revision=excluded.revision,
+                    planned_preload_utc_ms=excluded.planned_preload_utc_ms,scheduled_start_utc_ms=excluded.scheduled_start_utc_ms,
+                    guest_device_id=excluded.guest_device_id WHERE excluded.revision!=schedule_reminder_receipts.revision",
+            params![schedule.schedule_id,kind,schedule.room_id,schedule.guest_device_id,schedule.planned_preload_utc_ms,schedule.scheduled_start_utc_ms])
+            .map_err(|e|StorageError::Sqlite(e.to_string()))?;
+        Ok(changed == 1)
+    }
+
+    pub fn mark_missed_schedules(&self, now_ms: i64) -> Result<usize, StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        conn.execute("UPDATE schedules SET status='Missed' WHERE scheduled_start_utc_ms<=?1 AND status IN ('Planned','WaitingForPeer','Accepted','Claimed')",
+            params![now_ms]).map_err(|e|StorageError::Sqlite(e.to_string()))
     }
 
     pub fn update_schedule_status(
@@ -2242,11 +2823,27 @@ impl MoviePartyDb {
         conn.execute(
             "UPDATE schedules SET status = ?1 \
              WHERE schedule_id = ?2 \
-               AND status NOT IN ('Deleted', 'Cancelled', 'Completed', 'Failed')",
+               AND status NOT IN ('Deleted', 'Cancelled', 'Completed', 'Failed', 'Missed')",
             params![status, schedule_id],
         )
         .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         Ok(())
+    }
+
+    /// A worker may report a result only for its exact still-claimed plan.
+    pub(crate) fn finish_schedule_claim(
+        &self,
+        id: &str,
+        revision: u64,
+        status: &str,
+    ) -> Result<bool, StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        let Ok(revision) = i64::try_from(revision) else {
+            return Ok(false);
+        };
+        let changed=conn.execute("UPDATE schedules SET status=?1 WHERE schedule_id=?2 AND schedule_revision=?3 AND status='Claimed'",
+            params![status,id,revision]).map_err(|e|StorageError::Sqlite(e.to_string()))?;
+        Ok(changed == 1)
     }
 
     /// Atomically claim a due schedule for execution. Returns `true` only
@@ -2254,6 +2851,21 @@ impl MoviePartyDb {
     /// `Accepted`: the guest acknowledged, preload is still owed) to
     /// `Claimed`.
     pub fn claim_due_schedule(&self, schedule_id: &str, now_ms: i64) -> Result<bool, StorageError> {
+        let Some(revision) = self.schedule_revision(schedule_id)? else {
+            return Ok(false);
+        };
+        self.claim_due_schedule_revision(schedule_id, now_ms, revision)
+    }
+
+    pub(crate) fn claim_due_schedule_revision(
+        &self,
+        schedule_id: &str,
+        now_ms: i64,
+        revision: u64,
+    ) -> Result<bool, StorageError> {
+        let Ok(revision) = i64::try_from(revision) else {
+            return Ok(false);
+        };
         let conn = lock_mutex(&self.conn)?;
         let changed = conn
             .execute(
@@ -2261,8 +2873,9 @@ impl MoviePartyDb {
                  SET status = 'Claimed'
                  WHERE schedule_id = ?1
                    AND status IN ('Planned', 'WaitingForPeer', 'Accepted')
-                   AND planned_preload_utc_ms <= ?2",
-                params![schedule_id, now_ms],
+                   AND planned_preload_utc_ms <= ?2
+                   AND scheduled_start_utc_ms > ?2 AND schedule_revision=?3",
+                params![schedule_id, now_ms, revision],
             )
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         Ok(changed == 1)
@@ -2294,7 +2907,7 @@ impl MoviePartyDb {
         let conn = lock_mutex(&self.conn)?;
         let _changed = conn
             .execute(
-                "UPDATE schedules SET planned_preload_utc_ms = ?1 \
+                "UPDATE schedules SET schedule_revision=schedule_revision+CASE WHEN planned_preload_utc_ms!=?1 THEN 1 ELSE 0 END, invitation_answer=CASE WHEN planned_preload_utc_ms!=?1 THEN NULL ELSE invitation_answer END, status=CASE WHEN planned_preload_utc_ms!=?1 THEN 'Planned' ELSE status END, planned_preload_utc_ms = ?1 \
                  WHERE schedule_id = ?2 \
                    AND status IN ('Planned', 'WaitingForPeer', 'Accepted')",
                 params![planned_preload_utc_ms, schedule_id],
@@ -2316,7 +2929,7 @@ impl MoviePartyDb {
         let conn = lock_mutex(&self.conn)?;
         let _changed = conn
             .execute(
-                "UPDATE schedules SET media_id = ?1 \
+                "UPDATE schedules SET schedule_revision=schedule_revision+CASE WHEN media_id!=?1 THEN 1 ELSE 0 END, invitation_answer=CASE WHEN media_id!=?1 THEN NULL ELSE invitation_answer END, status=CASE WHEN media_id!=?1 THEN 'Planned' ELSE status END, media_id = ?1 \
                  WHERE schedule_id = ?2 \
                    AND status IN ('Planned', 'WaitingForPeer', 'Accepted')",
                 params![media_id, schedule_id],
@@ -2359,11 +2972,12 @@ impl MoviePartyDb {
         let changed = conn
             .execute(
                 "UPDATE schedules
-                 SET media_id = ?1,
-                     planned_preload_utc_ms = ?2,
-                     scheduled_start_utc_ms = ?3
-                 WHERE schedule_id = ?4
-                   AND status IN ('Planned', 'WaitingForPeer', 'Accepted')",
+                 SET schedule_revision=schedule_revision+CASE WHEN media_id!=?1 OR planned_preload_utc_ms!=?2 OR scheduled_start_utc_ms!=?3 THEN 1 ELSE 0 END,
+                     invitation_answer=CASE WHEN media_id!=?1 OR planned_preload_utc_ms!=?2 OR scheduled_start_utc_ms!=?3 THEN NULL ELSE invitation_answer END,
+                     status=CASE WHEN media_id!=?1 OR planned_preload_utc_ms!=?2 OR scheduled_start_utc_ms!=?3 THEN 'Planned' ELSE status END,
+                     media_id=?1, planned_preload_utc_ms=?2, scheduled_start_utc_ms=?3
+                 WHERE schedule_id=?4
+                   AND status IN ('Planned','WaitingForPeer','Accepted','Claimed','Transferring','Ready','PreloadFailed')",
                 params![
                     media_id,
                     planned_preload_utc_ms,
@@ -2531,8 +3145,8 @@ impl MoviePartyDb {
                 "SELECT schedule_id, room_id, media_id, scheduled_start_utc_ms,
                         planned_preload_utc_ms, guest_device_id, status, created_at_ms
                  FROM schedules
-                 WHERE status IN ('Planned', 'WaitingForPeer')
-                   AND planned_preload_utc_ms <= ?1
+                 WHERE status IN ('Planned', 'WaitingForPeer', 'Accepted')
+                   AND planned_preload_utc_ms <= ?1 AND scheduled_start_utc_ms > ?1
                  ORDER BY planned_preload_utc_ms",
             )
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
@@ -2565,8 +3179,8 @@ impl MoviePartyDb {
         let result = conn.query_row(
             "SELECT MIN(planned_preload_utc_ms)
              FROM schedules
-             WHERE status IN ('Planned', 'WaitingForPeer')
-               AND planned_preload_utc_ms > ?1",
+             WHERE status IN ('Planned', 'WaitingForPeer', 'Accepted')
+               AND planned_preload_utc_ms > ?1 AND scheduled_start_utc_ms > ?1",
             params![now_ms],
             |row| row.get::<_, Option<i64>>(0),
         );
@@ -3386,6 +4000,383 @@ mod tests {
             1
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m41g_watchlist_retained_overflow_matches_reopened_storage() {
+        let dir = std::env::temp_dir().join(format!("m41g-overflow-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("watchlist.sqlite");
+        let db = MoviePartyDb::open(&path).unwrap();
+        let mut original = Vec::new();
+        for i in 0..200 {
+            let mut item =
+                test_watchlist_entry(&format!("owned-{i:03}"), &format!("Movie {i}"), 1000);
+            item.priority = 200 - i;
+            db.upsert_watchlist_entry(&item).unwrap();
+            original.push(item);
+        }
+        let mut deleted = test_watchlist_entry("deleted-before", "Deleted", 2000);
+        deleted.deleted = true;
+        db.upsert_watchlist_entry(&deleted).unwrap();
+        let mut newcomer = test_watchlist_entry("new-high", "New high priority", 3000);
+        newcomer.priority = 999;
+        let before = db.list_watchlist_entries().unwrap();
+        let received = db.merge_watchlist_entries(&[newcomer.clone()]).unwrap();
+        drop(db);
+        let db = MoviePartyDb::open(&path).unwrap();
+        let reopened = db.list_watchlist_entries().unwrap();
+        let live = |items: &[crate::watchlist::WatchlistEntry]| {
+            items.iter().filter(|e| !e.deleted).count()
+        };
+        let ids = |items: &[crate::watchlist::WatchlistEntry]| {
+            items
+                .iter()
+                .map(|e| e.entry_id.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        println!("M41G actual overflow pre={} returned={} reopened={} retained_delete={} newcomer_first={}", live(&before), live(&received), live(&reopened), reopened.iter().any(|e| e == &deleted), received.first() == Some(&newcomer));
+        assert_eq!(live(&before), 200);
+        assert_eq!(live(&reopened), 201);
+        assert_eq!(
+            ids(&received),
+            ids(&reopened),
+            "return and durable dispositions must agree"
+        );
+        assert!(original.iter().all(|e| reopened.contains(e)));
+        assert!(reopened.contains(&deleted));
+        assert_eq!(received.first(), Some(&newcomer));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn m41g_watchlist_three_offline_copies_reopen_conflict_and_bound_atomically() {
+        let dir = std::env::temp_dir().join(format!("m41g-offline-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir(&dir).unwrap();
+        let paths = ["a", "b", "c"].map(|id| dir.join(format!("{id}.db")));
+        let dbs = paths.each_ref().map(|p| MoviePartyDb::open(p).unwrap());
+        let base = test_watchlist_entry("shared", "Same film", 1000);
+        for db in &dbs {
+            db.upsert_watchlist_entry(&base).unwrap();
+        }
+        for i in 0..199 {
+            dbs[0]
+                .upsert_watchlist_entry(&test_watchlist_entry(
+                    &format!("a-{i}"),
+                    &format!("A {i}"),
+                    1000,
+                ))
+                .unwrap();
+        }
+        for (i, db) in dbs.iter().enumerate() {
+            let mut edit = base.clone();
+            edit.updated_at_ms = 2000;
+            edit.updated_by_device_id = format!("device-{i}");
+            edit.priority = (10 + i) as u32;
+            edit.watched = i == 1;
+            edit.deleted = i == 2;
+            db.upsert_watchlist_entry(&edit).unwrap();
+            if i > 0 {
+                db.upsert_watchlist_entry(&test_watchlist_entry(
+                    &format!("offline-{i}"),
+                    "Same film",
+                    2500,
+                ))
+                .unwrap();
+            }
+        }
+        let rows = dbs
+            .each_ref()
+            .map(|db| db.list_watchlist_entries_checked().unwrap());
+        for (i, db) in dbs.iter().enumerate() {
+            for j in [2, 0, 1] {
+                if i != j {
+                    for page in crate::watchlist::sync_pages(&rows[j], 160).unwrap() {
+                        db.merge_watchlist_entries(&page).unwrap();
+                    }
+                }
+            }
+        }
+        let expected = dbs[0].list_watchlist_entries_checked().unwrap();
+        assert_eq!(expected.len(), 202);
+        assert_eq!(expected.iter().filter(|r| !r.deleted).count(), 201);
+        assert!(expected.iter().any(|r| r.entry_id == "shared" && r.deleted));
+        assert_eq!(
+            expected
+                .iter()
+                .filter(|r| r.title == "Same film" && !r.deleted)
+                .count(),
+            2,
+            "separately proposed offline rows retained"
+        );
+        for db in &dbs {
+            assert_eq!(db.list_watchlist_entries_checked().unwrap(), expected);
+        }
+        drop(dbs);
+        for path in &paths {
+            assert_eq!(
+                MoviePartyDb::open(path)
+                    .unwrap()
+                    .list_watchlist_entries_checked()
+                    .unwrap(),
+                expected
+            );
+        }
+        let db = MoviePartyDb::open_in_memory().unwrap();
+        let inventory = (0..2048)
+            .map(|i| test_watchlist_entry(&format!("full-{i}"), "Retained", 1000))
+            .collect::<Vec<_>>();
+        for page in crate::watchlist::sync_pages(&inventory, 160).unwrap() {
+            db.merge_watchlist_entries(&page).unwrap();
+        }
+        let initial = db.list_watchlist_entries_checked().unwrap();
+        let mut edited = initial[0].clone();
+        edited.title = "Changed".into();
+        edited.updated_at_ms = 3000;
+        assert!(db
+            .merge_watchlist_entries(&[
+                edited.clone(),
+                test_watchlist_entry("over-cap", "New", 3000)
+            ])
+            .is_err());
+        assert_eq!(db.list_watchlist_entries_checked().unwrap(), initial);
+        let mut invalid = test_watchlist_entry("invalid", "Valid", 3000);
+        invalid.title = "".into();
+        assert!(db.merge_watchlist_entries(&[edited, invalid]).is_err());
+        assert_eq!(db.list_watchlist_entries_checked().unwrap(), initial);
+        println!("M41G actual three reopened SQLite stores: 201 live (200 active), 1 tombstone; identical union, both overflow and malformed pages atomic; retained bound 2048 untouched");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn m41g_schedule_revision_reminders_and_migration_reopen() {
+        let dir = std::env::temp_dir().join(format!("m41g-schedule-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("schedule.db");
+        let db = MoviePartyDb::open(&path).unwrap();
+        let mut row = test_schedule("owned");
+        row.scheduled_start_utc_ms = 40000;
+        row.planned_preload_utc_ms = 20000;
+        row.status = "Accepted".into();
+        db.insert_schedule(&row).unwrap();
+        drop(db);
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("DROP TABLE schedule_reminder_receipts; DROP TABLE watchlist_local_files; ALTER TABLE schedules DROP COLUMN schedule_revision; ALTER TABLE schedules DROP COLUMN invitation_answer; ALTER TABLE schedules DROP COLUMN schedule_call_mode; PRAGMA user_version=12;").unwrap();
+        }
+        let db = MoviePartyDb::open(&path).unwrap();
+        assert_eq!(raw_user_version(&path), 13);
+        assert_eq!(db.schedule_revision("owned").unwrap(), Some(0));
+        assert_eq!(db.schedule_call_mode("owned").unwrap(), None);
+        let mut known = row.clone();
+        known.schedule_id = "known".into();
+        db.insert_schedule_with_mode(&known, Some("VOICE_ONLY"))
+            .unwrap();
+        assert_eq!(
+            db.schedule_answer("owned").unwrap().as_deref(),
+            Some("Accepted")
+        );
+        assert!(db.claim_schedule_reminder(&row, "invitation").unwrap());
+        drop(db);
+        let db = MoviePartyDb::open(&path).unwrap();
+        assert_eq!(
+            db.schedule_call_mode("known").unwrap().as_deref(),
+            Some("VOICE_ONLY")
+        );
+        assert!(!db.claim_schedule_reminder(&row, "invitation").unwrap());
+        assert!(db
+            .record_schedule_answer("owned", &row.room_id, &row.guest_device_id, true)
+            .unwrap());
+        assert!(!db
+            .record_schedule_answer("owned", &row.room_id, &row.guest_device_id, false)
+            .unwrap());
+        db.edit_schedule("owned", "new-media", 22000, 45000)
+            .unwrap();
+        assert_eq!(db.schedule_revision("owned").unwrap(), Some(1));
+        assert_eq!(db.schedule_answer("owned").unwrap(), None);
+        assert!(!db.claim_schedule_reminder(&row, "invitation").unwrap());
+        assert!(!db.claim_due_schedule_revision("owned", 23000, 0).unwrap());
+        assert!(!db
+            .record_schedule_answer("owned", &row.room_id, &row.guest_device_id, true)
+            .unwrap());
+        assert!(!db
+            .record_schedule_answer_revision(
+                "owned",
+                &row.room_id,
+                &row.guest_device_id,
+                true,
+                Some(u64::MAX),
+                || true
+            )
+            .unwrap());
+        let changed = db.list_schedules().unwrap().pop().unwrap();
+        assert!(db.claim_schedule_reminder(&changed, "invitation").unwrap());
+        assert!(db
+            .record_schedule_answer_revision(
+                "owned",
+                &row.room_id,
+                &row.guest_device_id,
+                true,
+                Some(1),
+                || true
+            )
+            .unwrap());
+        assert!(db.claim_due_schedule_revision("owned", 23000, 1).unwrap());
+        assert!(db
+            .finish_schedule_claim("owned", 1, "Transferring")
+            .unwrap());
+        assert!(db
+            .record_schedule_answer_revision(
+                "owned",
+                &row.room_id,
+                &row.guest_device_id,
+                true,
+                Some(1),
+                || true
+            )
+            .unwrap());
+        assert!(!db
+            .record_schedule_answer_revision(
+                "owned",
+                &row.room_id,
+                &row.guest_device_id,
+                false,
+                Some(1),
+                || true
+            )
+            .unwrap());
+        assert_eq!(
+            db.schedule_status("owned").unwrap().as_deref(),
+            Some("Transferring")
+        );
+        db.update_schedule_status("owned", "Cancelled").unwrap();
+        assert!(!db.claim_schedule_reminder(&changed, "party-soon").unwrap());
+        let mut past = test_schedule("missed");
+        past.scheduled_start_utc_ms = 100;
+        past.planned_preload_utc_ms = 0;
+        db.insert_schedule(&past).unwrap();
+        assert_eq!(db.mark_missed_schedules(200).unwrap(), 1);
+        assert!(db.claim_schedule_reminder(&past, "missed").unwrap());
+        assert!(!db.claim_schedule_reminder(&past, "missed").unwrap());
+        assert!(!db.claim_due_schedule("missed", 200).unwrap());
+        let mut missing = test_schedule("missing-cancel");
+        missing.scheduled_start_utc_ms = 50000;
+        missing.planned_preload_utc_ms = 25000;
+        assert!(db
+            .receive_schedule_cancel(
+                "missing-cancel",
+                &missing.room_id,
+                &missing.guest_device_id,
+                Some(2),
+                || true
+            )
+            .unwrap());
+        assert_eq!(
+            db.receive_schedule_revision(&missing, Some(1), true, Some("VOICE_ONLY"), || true)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.receive_schedule_revision(&missing, Some(3), true, Some("VOICE_ONLY"), || true)
+                .unwrap(),
+            None
+        );
+        assert!(!db
+            .receive_schedule_cancel("owned", "wrong-room", &row.guest_device_id, Some(2), || {
+                true
+            })
+            .unwrap());
+        println!("M41G actual schema12→13 migration + durable answer/reminder across reopen, stale revision refused, accepted transfer retained, missed no execution");
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn m41g_durable_pending_invitation_order_hold_expiry_and_reopen() {
+        let dir = std::env::temp_dir().join(format!("m41g-pending-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("pending.db");
+        let db = MoviePartyDb::open(&path).unwrap();
+        let mut a = test_schedule("a");
+        a.scheduled_start_utc_ms = 80000;
+        a.planned_preload_utc_ms = 20000;
+        let mut b = a.clone();
+        b.schedule_id = "b".into();
+        b.scheduled_start_utc_ms = 90000;
+        let mut other = a.clone();
+        other.schedule_id = "other".into();
+        other.guest_device_id = "different".into();
+        for row in [&a, &b, &other] {
+            assert_eq!(
+                db.receive_schedule_revision(row, Some(0), true, Some("OFF"), || true)
+                    .unwrap(),
+                Some(true)
+            );
+        }
+        let choose = |db: &MoviePartyDb, preferred: Option<&str>| {
+            db.next_schedule_invitation(&a.room_id, &a.guest_device_id, preferred, 1000)
+                .unwrap()
+                .map(|i| i.0)
+        };
+        assert_eq!(choose(&db, None).as_deref(), Some("a"));
+        assert_eq!(choose(&db, Some("b")).as_deref(), Some("b"));
+        assert!(
+            !db.record_schedule_answer_before_start(
+                ("a", &a.room_id, &a.guest_device_id),
+                true,
+                Some(0),
+                80000,
+                || true
+            )
+            .unwrap(),
+            "expired first arrival"
+        );
+        assert!(db
+            .record_schedule_answer_revision(
+                "a",
+                &a.room_id,
+                &a.guest_device_id,
+                true,
+                Some(0),
+                || true
+            )
+            .unwrap());
+        assert_eq!(choose(&db, Some("a")).as_deref(), Some("b"));
+        drop(db);
+        let db = MoviePartyDb::open(&path).unwrap();
+        assert_eq!(choose(&db, None).as_deref(), Some("b"));
+        assert!(!db
+            .hold_unstamped_schedule_edit("b", "different-room", &b.guest_device_id, || true)
+            .unwrap());
+        assert_eq!(choose(&db, None).as_deref(), Some("b"));
+        assert!(db
+            .hold_unstamped_schedule_edit("b", &b.room_id, &b.guest_device_id, || true)
+            .unwrap());
+        assert_eq!(choose(&db, None), None);
+        assert!(!db
+            .record_schedule_answer_revision(
+                "b",
+                &b.room_id,
+                &b.guest_device_id,
+                false,
+                None,
+                || true
+            )
+            .unwrap());
+        b.scheduled_start_utc_ms = 100000;
+        assert_eq!(
+            db.receive_schedule_revision(&b, Some(1), false, None, || true)
+                .unwrap(),
+            Some(true)
+        );
+        assert_eq!(choose(&db, None).as_deref(), Some("b"));
+        assert!(db
+            .receive_schedule_cancel("b", &b.room_id, &b.guest_device_id, Some(1), || true)
+            .unwrap());
+        assert_eq!(choose(&db, None), None);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -4345,6 +5336,8 @@ mod tests {
                 platform TEXT NOT NULL,
                 created_at_ms INTEGER NOT NULL
             );
+            INSERT INTO device_identity VALUES
+                ('legacy-id', 'Legacy fixture', 'legacy-public', 'macos', 42);
             PRAGMA user_version=1;
             ",
         )
@@ -4359,10 +5352,87 @@ mod tests {
         let conn = lock_mutex(&db.conn).expect("lock");
         let has_key_label = column_exists(&conn, "device_identity", "key_label").expect("columns");
         assert!(has_key_label);
+        for column in [
+            "schedule_id",
+            "schedule_revision",
+            "invitation_answer",
+            "schedule_call_mode",
+        ] {
+            assert!(column_exists(&conn, "schedules", column).expect("columns"));
+        }
         drop(conn);
         assert_eq!(
             db.schema_version().expect("version"),
             CURRENT_SCHEMA_VERSION
+        );
+        let identity = db.get_identity().unwrap().unwrap();
+        assert_eq!(identity.device_id, "legacy-id");
+        assert_eq!(identity.display_name, "Legacy fixture");
+        assert_eq!(identity.public_key, "legacy-public");
+        assert_eq!(identity.created_at_ms, 42);
+        assert!(identity.key_label.is_empty());
+        assert!(db.list_schedules().unwrap().is_empty());
+        let plan = test_schedule("legacy-first-plan");
+        db.insert_schedule_with_mode(&plan, Some("OFF")).unwrap();
+        db.run_migrations().expect("idempotent repeat");
+        assert_eq!(
+            db.list_schedules().unwrap()[0].schedule_id,
+            plan.schedule_id
+        );
+        assert_eq!(db.schedule_revision(&plan.schedule_id).unwrap(), Some(0));
+        assert_eq!(
+            db.schedule_call_mode(&plan.schedule_id).unwrap().as_deref(),
+            Some("OFF")
+        );
+    }
+
+    #[test]
+    fn m41g_v13_resumes_partial_schedule_schema_without_losing_existing_answers() {
+        let db = MoviePartyDb::open_in_memory().unwrap();
+        let mut accepted = test_schedule("legacy-accepted");
+        accepted.status = "Accepted".into();
+        let mut declined = test_schedule("legacy-declined");
+        declined.status = "Declined".into();
+        let mut existing = test_schedule("existing-answer");
+        existing.status = "Transferring".into();
+        db.insert_schedule(&accepted).unwrap();
+        db.insert_schedule(&declined).unwrap();
+        db.insert_schedule_with_mode(&existing, Some("VOICE_ONLY"))
+            .unwrap();
+        db.execute_sql_for_test(
+            "UPDATE schedules SET invitation_answer='Accepted' WHERE schedule_id='existing-answer';
+             ALTER TABLE schedules DROP COLUMN schedule_revision;
+             PRAGMA user_version=12;",
+        )
+        .unwrap();
+        db.run_migrations().unwrap();
+        assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        for (id, answer) in [
+            ("legacy-accepted", "Accepted"),
+            ("legacy-declined", "Declined"),
+            ("existing-answer", "Accepted"),
+        ] {
+            assert_eq!(db.schedule_answer(id).unwrap().as_deref(), Some(answer));
+            assert_eq!(db.schedule_revision(id).unwrap(), Some(0));
+        }
+        assert_eq!(
+            db.schedule_call_mode("existing-answer").unwrap().as_deref(),
+            Some("VOICE_ONLY")
+        );
+        assert_eq!(
+            db.list_schedules()
+                .unwrap()
+                .iter()
+                .find(|s| s.schedule_id == "existing-answer")
+                .unwrap()
+                .status,
+            "Transferring"
+        );
+        db.run_migrations().unwrap();
+        assert_eq!(db.list_schedules().unwrap().len(), 3);
+        assert_eq!(
+            db.schedule_answer("existing-answer").unwrap().as_deref(),
+            Some("Accepted")
         );
     }
 
@@ -4731,7 +5801,11 @@ mod tests {
             schedule_id: "overdue-1".to_string(),
             room_id: "room-1".to_string(),
             media_id: "media-1".to_string(),
-            scheduled_start_utc_ms: 1_000_000_000,
+            scheduled_start_utc_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64
+                + 60_000,
             planned_preload_utc_ms: 1, // Way in the past
             guest_device_id: "guest-1".to_string(),
             status: "Planned".to_string(),
@@ -5028,7 +6102,10 @@ mod tests {
         }
 
         let db = MoviePartyDb::open(&db_path).expect("migrate to v12");
-        assert_eq!(db.schema_version().expect("version"), 12);
+        assert_eq!(
+            db.schema_version().expect("version"),
+            CURRENT_SCHEMA_VERSION
+        );
         let invite = issuer_invite(&db, 1_000, 60_000);
         let exchange = db
             .invite_exchange(&invite.nonce)

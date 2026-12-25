@@ -68,21 +68,23 @@ describe("watchlist screen contracts", () => {
     expect(view).toContain("searchTmdbMovies");
     expect(view).toContain("Movie search is unavailable right now");
     // The add button stays enabled on a plain title.
-    expect(view).toContain('disabled={busy || draft.title.trim().length === 0}');
+    expect(view).toContain('disabled={busy || associationPending || draft.title.trim().length === 0}');
   });
 
   it("labels every icon-only control for screen readers", () => {
     const view = read("./WatchlistView.tsx");
-    expect(view).toContain("aria-label={`Move ${entry.title} up`}");
-    expect(view).toContain("aria-label={`Move ${entry.title} down`}");
-    expect(view).toContain("aria-label={`Remove ${entry.title} from the list`}");
-    expect(view).toContain("aria-pressed={entry.watched}");
+    expect(view).toContain("iconButton(ArrowUp,`Move ${title} up`");
+    expect(view).toContain("iconButton(ArrowDown,`Move ${title} down`");
+    expect(view).toContain("iconButton(Trash2,`Remove ${title} from the list`");
+    expect(view).toContain("aria-label={label}");
+    expect(view).toContain("aria-pressed={pressed}");
+    expect(view).toContain('false,"watched",watched');
   });
 
   it("a proposal keeps the local file path on this device", () => {
     const view = read("./WatchlistView.tsx");
     // Only the basename is stored/synced; the full path must never travel.
-    expect(view).toContain("path.split(/[/\\\\]/).pop()");
+    expect(view).toContain("pickWatchlistFile");
     expect(view).toContain("The basename is all a friend needs");
   });
 
@@ -165,8 +167,8 @@ describe("M19A — a watchlist entry pre-fills the schedule form", () => {
   it("the shell carries the tapped entry into the schedule form", () => {
     const shell = read("../components/AppShell.tsx");
     expect(shell).toContain("const [schedulePrefill, setSchedulePrefill] = useState<{");
-    expect(shell).toContain("onSchedule={(entry) => {");
-    expect(shell).toContain("entry.mediaId ? { ref: entry.mediaId, label: entry.title } : null");
+    expect(shell).toContain("onSchedule={(entry, localFile) => {");
+    expect(shell).toContain('goSchedule({ref:localFile??"",label:entry.title});');
     expect(shell).toContain("initialMedia={schedulePrefill}");
     // The plain "Schedule" button still opens an empty form, not a stale pick.
     expect(shell).toContain("onOpenSchedule={() => {");

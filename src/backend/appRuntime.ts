@@ -370,6 +370,9 @@ export type AppSnapshot = {
     createdHostTimeUs: number;
   }>;
   /** M9B: the shared watchlist (live entries, highest priority first). */
+  /** Changes only after a durable watchlist operation, including overflow. */
+  watchlistRevision?: number;
+  watchlistSyncNotice?: string | null;
   watchlist: Array<{
     entryId: string;
     title: string;
@@ -463,6 +466,7 @@ export type AppSnapshot = {
   /** §56: schedule awaiting the guest's explicit accept/decline. */
   pendingGuestSchedule: {
     scheduleId: string;
+    revision?: number;
     mediaId: string;
     scheduledStartUtcMs: number;
   } | null;
@@ -1416,8 +1420,15 @@ export async function listWatchlist(): Promise<WatchlistEntry[]> {
   return invokeChecked<WatchlistEntry[]>("list_watchlist");
 }
 
-export async function addWatchlistEntry(input: WatchlistInput): Promise<WatchlistEntry[]> {
-  return invokeChecked<WatchlistEntry[]>("add_watchlist_entry", { input });
+export async function addWatchlistEntry(input: WatchlistInput,fileChoice?:string): Promise<WatchlistEntry[]> {
+  return invokeChecked<WatchlistEntry[]>("add_watchlist_entry", { input, fileChoice });
+}
+
+export function pickWatchlistFile():Promise<{choiceId:string;basename:string}|null>{
+  return invokeChecked("pick_watchlist_file");
+}
+export function resolveWatchlistFile(entryId:string):Promise<string|null>{
+  return invokeChecked("resolve_watchlist_file",{entryId});
 }
 
 export async function setWatchlistPriority(
@@ -1511,8 +1522,9 @@ export async function deleteSchedule(scheduleId: string): Promise<boolean> {
 export async function guestAcceptSchedule(
   scheduleId: string,
   accepted: boolean,
+  revision: number,
 ): Promise<AppSnapshot> {
-  return invokeSnapshot("guest_accept_schedule", { scheduleId, accepted });
+  return invokeSnapshot("guest_accept_schedule", { scheduleId, accepted, revision });
 }
 
 function toBackendCommandError(command: string, error: unknown): BackendCommandError {

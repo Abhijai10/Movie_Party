@@ -1,10 +1,9 @@
-import { decorativeBackdropClass, mutedHelpClass, scheduleSelectClass, insetPanelClass, desktopHeaderClass, stackedPanelClass, pageTitleClass, scheduleMetadataClass, inactiveChoiceClass, selectedInfoChoiceClass, backLinkClass } from "../components/mp/classTokens";
+import { DesktopPageHeader } from "../components/mp/DesktopPageHeader";
+import { pillChoiceBaseClass, mutedHelpClass, scheduleSelectClass, insetPanelClass, stackedPanelClass, pageTitleClass, scheduleMetadataClass, inactiveChoiceClass, selectedInfoChoiceClass } from "../components/mp/classTokens";
 import { useEffect, useMemo, useState } from "react";
 import { m } from "framer-motion";
-import { ArrowLeft, CalendarClock, FolderOpen, TriangleAlert } from "lucide-react";
+import { CalendarClock, FolderOpen, TriangleAlert } from "lucide-react";
 import { CinemaButton } from "../components/mp/CinemaButton";
-import { SilkBackground } from "../components/mp/SilkBackground";
-import { StatusIndicator } from "../components/mp/StatusIndicator";
 import {
   candidateOnlineFor,
   createAndBroadcastSchedule,
@@ -20,6 +19,7 @@ import {
 } from "../backend/appRuntime";
 import { listRecentMedia, localStorageOrNull, rememberMedia, type RecentMedia } from "../schedule/recentMedia";
 import type { CallMode } from "../call/webrtc";
+import { localTimeChoices } from "../schedule/localTime";
 
 /**
  * UI_UX_SPEC §18 + §19 — the Schedule screen.
@@ -64,6 +64,7 @@ type ScheduleViewProps = {
   editing?: StoredSchedule | null;
 };
 
+const scheduleChoice=(selected:boolean,truncate=false)=>(truncate?"max-w-full truncate ":"")+pillChoiceBaseClass+(selected?selectedInfoChoiceClass:inactiveChoiceClass);
 const CALL_MODES: Array<{ id: CallMode; label: string }> = [
   { id: "VIDEO_VOICE", label: "Video + Voice" },
   { id: "VOICE_ONLY", label: "Voice only" },
@@ -87,14 +88,6 @@ export function transferEstimateFrom(input: {
 export function preloadEarliestOnly(recommendedUtcMs: number, bufferMinutes: number): number {
   if (!Number.isFinite(bufferMinutes) || bufferMinutes <= 0) return recommendedUtcMs;
   return recommendedUtcMs - bufferMinutes * 60_000;
-}
-
-/** Local date-time → UTC epoch ms (wall clock is the scheduling domain, §55). */
-function localInputToUtcMs(dateValue: string, timeValue: string): number | null {
-  if (!dateValue || !timeValue) return null;
-  const date = new Date(`${dateValue}T${timeValue}`);
-  if (Number.isNaN(date.getTime())) return null;
-  return date.getTime();
 }
 
 function formatTimeLabel(utcMs: number): string {
@@ -134,7 +127,7 @@ export function ScheduleView({
   editing = null,
 }: ScheduleViewProps) {
   const activeMedia = snapshot.media;
-  const guest = snapshot.participants.find((participant) => participant.role !== snapshot.room.role);
+  const guest = snapshot.participants.find(p=>p.id!==snapshot.participants[0]?.id);
   const roomId = snapshot.room.roomId ?? "";
 
   const [dateValue, setDateValue] = useState(() =>
@@ -154,6 +147,7 @@ export function ScheduleView({
         })()
       : "",
   );
+  const [chosenInstant,setChosenInstant] = useState<number|null>(editing?.scheduledStartUtcMs ?? null);
   const [callMode, setCallMode] = useState<CallMode>("VIDEO_VOICE");
   const [preloadMinutesEarly, setPreloadMinutesEarly] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -161,7 +155,7 @@ export function ScheduleView({
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   /** Guest selection: a saved friend's peer key, or "connected" (the live
    * participant), or "manual" (type a device id). */
-  const [guestChoice, setGuestChoice] = useState<string>("connected");
+  const [guestChoice, setGuestChoice] = useState<string>(guest?"connected":"manual");
   const [manualGuestId, setManualGuestId] = useState("");
   /** Self-contained movie selection: the active party's movie, a recent
    * pick, or a freshly picked local file (no Create Party step needed). */
@@ -188,7 +182,8 @@ export function ScheduleView({
     };
   }, []);
 
-  const scheduledUtcMs = localInputToUtcMs(dateValue, timeValue);
+  const timeChoices = useMemo(()=>localTimeChoices(dateValue,timeValue),[dateValue,timeValue]);
+  const scheduledUtcMs = timeChoices.length === 1 ? (timeChoices[0]??null) : chosenInstant !== null && timeChoices.includes(chosenInstant) ? chosenInstant : null;
 
   /**
    * The chosen movie reference: the file the user explicitly picked, else the
@@ -239,7 +234,7 @@ export function ScheduleView({
    * recomputes authoritatively on create.
    */
   const transferEstimate = useMemo(() => {
-    if (!activeMedia) return null;
+    if (!activeMedia || movieRef!==activeMedia.mediaId) return null;
     return transferEstimateFrom({
       remainingBytes: Math.max(
         activeMedia.fileSize - (snapshot.transfer?.bytesAvailable ?? 0),
@@ -247,7 +242,7 @@ export function ScheduleView({
       ),
       goodputBps: snapshot.network.goodputBps || 0,
     });
-  }, [activeMedia, snapshot.network.goodputBps, snapshot.transfer]);
+  }, [activeMedia,movieRef, snapshot.network.goodputBps, snapshot.transfer]);
 
   const recommendedPreloadUtcMs = useMemo(() => {
     if (scheduledUtcMs == null) return null;
@@ -271,12 +266,16 @@ export function ScheduleView({
   /** guestDeviceId submitted with the schedule. */
   const guestDeviceId =
     guestChoice === "connected" || guestChoice === "manual"
-      ? guest?.id ?? "guest"
-      : (selectedFriend?.peerKey ?? guest?.id ?? "guest");
+      ? guest?.id ?? ""
+      : (selectedFriend?.peerKey ?? "");
 
   const scheduleNow = () => {
     if (scheduledUtcMs == null) {
       setError("Pick a date and time for the movie.");
+      return;
+    }
+    if (scheduledUtcMs <= Date.now()) {
+      setError("Choose a future screening time.");
       return;
     }
     if (plannedPreloadUtcMs == null) {
@@ -287,12 +286,13 @@ export function ScheduleView({
       setError("Pick the movie for this screening (or create the party first).");
       return;
     }
-    if (guestChoice === "manual" && manualGuestId.trim().length === 0) {
+    if (!editing && guestChoice === "manual" && manualGuestId.trim().length === 0) {
       setError("Enter the guest's device id, or pick a friend.");
       return;
     }
     const resolvedGuestDeviceId =
       guestChoice === "manual" ? manualGuestId.trim() : guestDeviceId;
+    if (!editing&&!resolvedGuestDeviceId) { setError("Choose a verified guest or enter their device id."); return; }
     setError(null);
     setSubmitting(true);
     void (async () => {
@@ -343,20 +343,7 @@ export function ScheduleView({
 
   return (
     <div className="relative w-full min-h-screen" data-testid="schedule-screen">
-      <div className={decorativeBackdropClass}>
-        <SilkBackground variant="calm" />
-      </div>
-      <header className={desktopHeaderClass}>
-        <button
-          type="button"
-          onClick={onBack}
-          className={backLinkClass}
-          data-testid="schedule-back-btn"
-        >
-          <ArrowLeft className="w-4 h-4" strokeWidth={1.6} /> Back
-        </button>
-        <StatusIndicator state="sync" label="Strict Sync" />
-      </header>
+      <DesktopPageHeader onBack={onBack} testId="schedule-back-btn"/>
 
       <main className="relative z-10 max-w-4xl w-full mx-auto px-12 mt-8 pb-20">
         <m.section
@@ -369,40 +356,30 @@ export function ScheduleView({
           </h1>
           <p className="mt-3 text-sm mp-text-muted">
             {editing
-              ? "Change the movie or the time — every accepted guest is updated."
+              ? "Change the movie or time — your guest must accept the revised plan."
               : "Pick a time — Movie Party preloads the movie so the night starts perfectly in sync."}
           </p>
 
           <div className="mt-10 schedule-form-grid" data-testid="schedule-form">
             <div className={insetPanelClass}>
               <div className="grid grid-cols-2 gap-5">
-                <label className="block">
-                  <span className={scheduleEyebrowClass}>Date</span>
-                  <input
-                    type="date"
-                    value={dateValue}
-                    onChange={(event) => {
-                      setDateValue(event.target.value);
-                    }}
-                    style={{ colorScheme: "dark" }}
-                    className={scheduleSelectClass}
-                    data-testid="schedule-date-input"
-                  />
-                </label>
-                <label className="block">
-                  <span className={scheduleEyebrowClass}>Time</span>
-                  <input
-                    type="time"
-                    value={timeValue}
-                    onChange={(event) => {
-                      setTimeValue(event.target.value);
-                    }}
-                    style={{ colorScheme: "dark" }}
-                    className={scheduleSelectClass}
-                    data-testid="schedule-time-input"
-                  />
-                </label>
+                {([{type:"date",label:"Date",value:dateValue,set:setDateValue},{type:"time",label:"Time",value:timeValue,set:setTimeValue}]).map(({type,label,value,set})=>
+                  <label key={type} className="block">
+                    <span className={scheduleEyebrowClass}>{label}</span>
+                    <input type={type} value={value} onChange={event=>{setChosenInstant(null);set(event.target.value);}}
+                      style={{colorScheme:"dark"}} className={scheduleSelectClass} data-testid={`schedule-${type}-input`}/>
+                  </label>
+                )}
+
               </div>
+              {dateValue && timeValue && timeChoices.length===0 && <p role="alert" className={mutedHelpClass}>This local time does not exist. Choose another time.</p>}
+              {timeChoices.length>1 && <label className="block mt-3">
+                <span className={scheduleEyebrowClass}>This time occurs twice — choose the timezone offset</span>
+                <select aria-label="Repeated local time" className={scheduleSelectClass} value={chosenInstant??""} onChange={e=>{setChosenInstant(e.target.value?Number(e.target.value):null);}}>
+                  <option value="">Choose time</option>
+                  {timeChoices.map(ms=><option key={ms} value={ms}>{new Date(ms).toLocaleTimeString(undefined,{hour:"numeric",minute:"2-digit",timeZoneName:"short"})}</option>)}
+                </select>
+              </label>}
             </div>
 
             {/* SELF-CONTAINED MOVIE PICKER — date, time, movie and friend
@@ -425,7 +402,7 @@ export function ScheduleView({
                       className="px-4 py-2 rounded-full text-[11px] tracking-[0.12em] uppercase border mp-border-border mp-text-secondary hover:mp-text-fg transition disabled:opacity-40"
                       data-testid="schedule-movie-change-btn"
                     >
-                      {picking ? "Choosing…" : "Change movie"}
+                      {picking ? "Choosing…" : movieRef ? "Change movie" : "Choose local file"}
                     </button>
                   </div>
                 ) : (
@@ -452,11 +429,7 @@ export function ScheduleView({
                               setPickedPath(entry.path);
                             }}
                             title={entry.path}
-                            className={`max-w-full truncate px-4 py-2 rounded-full text-xs tracking-[0.12em] uppercase border transition ${
-                              pickedPath === entry.path
-                                ? selectedInfoChoiceClass
-                                : inactiveChoiceClass
-                            }`}
+                            className={scheduleChoice(pickedPath === entry.path,true)}
                             data-testid={`schedule-recent-${entry.name}`}
                           >
                             {entry.name}
@@ -471,7 +444,7 @@ export function ScheduleView({
                   </div>
                 )}
               </div>
-              {movieSource && !movieSource.fromActiveParty ? (
+              {movieRef && movieSource && !movieSource.fromActiveParty ? (
                 <p className={mutedHelpClass} data-testid="schedule-movie-note">
                   Saved as a plan for this time — Movie Party asks for the file again if it moves.
                   Preload starts when both devices are online at the scheduled time.
@@ -482,7 +455,7 @@ export function ScheduleView({
             <div className="rounded-2xl border mp-border-rule mp-bg-wash p-5 space-y-6">
               <div>
                 <span className={scheduleEyebrowClass}>Guest</span>
-              {friends.length > 0 ? (
+              {editing ? <p className="mt-2 text-sm mp-text-fg">The original invited guest stays the same.</p> : friends.length > 0 ? (
                 <div className="mt-2.5 flex flex-wrap gap-2.5" data-testid="schedule-guest-picker">
                   {friends.map((friend) => {
                     const status = friendStatusFor(friend, candidateOnlineFor(friend, peers));
@@ -504,11 +477,7 @@ export function ScheduleView({
                                 ? "Invite accepted — their device hasn't joined the network yet"
                                 : "Offline"
                         }
-                        className={`px-4 py-2 rounded-full text-xs tracking-[0.12em] uppercase border transition ${
-                          chosen
-                            ? selectedInfoChoiceClass
-                            : inactiveChoiceClass
-                        }`}
+                        className={scheduleChoice(chosen)}
                         data-testid={`schedule-guest-${friend.displayName}`}
                       >
                         {friend.displayName}
@@ -523,11 +492,7 @@ export function ScheduleView({
                         setGuestChoice("connected");
                       }}
                       aria-pressed={guestChoice === "connected"}
-                      className={`px-4 py-2 rounded-full text-xs tracking-[0.12em] uppercase border transition ${
-                        guestChoice === "connected"
-                          ? selectedInfoChoiceClass
-                          : inactiveChoiceClass
-                      }`}
+                      className={scheduleChoice(guestChoice === "connected")}
                       data-testid="schedule-guest-connected"
                     >
                       {guestName} (connected)
@@ -539,11 +504,7 @@ export function ScheduleView({
                       setGuestChoice("manual");
                     }}
                     aria-pressed={guestChoice === "manual"}
-                    className={`px-4 py-2 rounded-full text-xs tracking-[0.12em] uppercase border transition ${
-                      guestChoice === "manual"
-                        ? selectedInfoChoiceClass
-                        : inactiveChoiceClass
-                    }`}
+                    className={scheduleChoice(guestChoice === "manual")}
                     data-testid="schedule-guest-manual"
                   >
                     Someone else
@@ -555,7 +516,7 @@ export function ScheduleView({
                   {guest ? "" : " — add a friend on the Friends page to schedule directly"}
                 </p>
               )}
-              {guestChoice === "manual" ? (
+              {!editing && guestChoice === "manual" ? (
                 <input
                   value={manualGuestId}
                   onChange={(event) => {
@@ -567,7 +528,7 @@ export function ScheduleView({
                   data-testid="schedule-guest-manual-input"
                 />
               ) : null}
-              {guestChoice !== "manual" && guestChoice !== "connected" && selectedFriend ? (
+              {!editing && guestChoice !== "manual" && guestChoice !== "connected" && selectedFriend ? (
                 <p className="mt-2 text-xs mp-text-muted">
                   {selectedFriend.lastVerifiedAtMs != null
                     ? `Connection verified ${summarizeFriendWhen(selectedFriend)}`
@@ -581,7 +542,7 @@ export function ScheduleView({
               <legend className={scheduleEyebrowClass}>
                 Call mode
               </legend>
-              <div className="mt-3 flex flex-wrap gap-2.5">
+              {editing ? <p className={mutedHelpClass}>The original call preference is retained.</p> : <div className="mt-3 flex flex-wrap gap-2.5">
                 {CALL_MODES.map((mode) => (
                   <button
                     key={mode.id}
@@ -590,16 +551,12 @@ export function ScheduleView({
                       setCallMode(mode.id);
                     }}
                     aria-pressed={callMode === mode.id}
-                    className={`px-4 py-2 rounded-full text-xs tracking-[0.12em] uppercase border transition ${
-                      callMode === mode.id
-                        ? selectedInfoChoiceClass
-                        : inactiveChoiceClass
-                    }`}
+                    className={scheduleChoice(callMode === mode.id)}
                   >
                     {mode.label}
                   </button>
                 ))}
-              </div>
+              </div>}
             </fieldset>
 
             {activeMedia && transferEstimate ? (

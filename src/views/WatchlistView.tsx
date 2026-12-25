@@ -15,7 +15,8 @@ import {
   addWatchlistEntry,
   listWatchlist,
   moveWatchlistEntry,
-  pickMediaFile,
+  pickWatchlistFile,
+  resolveWatchlistFile,
   removeWatchlistEntry,
   setWatchlistWatched,
   type WatchlistEntry,
@@ -25,7 +26,10 @@ import { searchTmdbMovies, type TmdbSuggestion } from "../home/tmdbSearch";
 type WatchlistViewProps = {
   onBack: () => void;
   /** M9B scheduling: propose this entry for a future movie night. */
-  onSchedule?: (entry: WatchlistEntry) => void;
+  onSchedule?: (entry: WatchlistEntry, localFile:string|null) => void;
+  /** Existing authoritative AppSnapshot change stamp, not a poll counter. */
+  liveRevision?: number;
+  syncNotice?: string | null;
 };
 
 type LoadState =
@@ -39,6 +43,8 @@ type ProposalDraft = {
   tmdbId: number | null;
   posterPath: string | null;
   fileName: string | null;
+  fileChoice: string | null;
+  attachmentFor: string | null;
 };
 
 const EMPTY_DRAFT: ProposalDraft = {
@@ -47,13 +53,17 @@ const EMPTY_DRAFT: ProposalDraft = {
   tmdbId: null,
   posterPath: null,
   fileName: null,
+  fileChoice: null,
+  attachmentFor: null,
 };
 
 /** Plain-language copy for the backend's MP-WATCH codes. */
 export function watchlistErrorCopy(code: string): string {
   if (code.includes("MP-WATCH-001")) return "Give the movie a title first.";
   if (code.includes("MP-WATCH-002")) return "That title is too long — keep it under 200 characters.";
-  if (code.includes("MP-WATCH-006")) return "The list is full. Mark a movie watched or remove one first.";
+  if (code.includes("MP-WATCH-006")) return "The 200 active movies are full. Remove one first.";
+  if (code.includes("MP-WATCH-011")) return "Local file missing or changed. Choose it again.";
+  if (code.includes("MP-WATCH-009")) return "Saved list and deletion history full. No changes saved.";
   if (code.includes("MP-WATCH-008")) return "That movie is no longer on the list — it may have been removed on another device.";
   if (code.includes("MP-STORE-001")) return "The watchlist could not be saved. Check that the app can write to its data folder.";
   return "That change did not go through. Try again.";
@@ -74,7 +84,10 @@ function sourceLabel(entry: WatchlistEntry): string {
   return entry.sourceKind === "localFile" ? "Local file" : "Watch online";
 }
 
-export function WatchlistView({ onBack, onSchedule }: WatchlistViewProps) {
+const association = (d: ProposalDraft) => JSON.stringify([d.title.trim().toLowerCase(), d.year, d.tmdbId]);
+const ACTIVE_LIMIT = 200;
+
+export function WatchlistView({ onBack, onSchedule, liveRevision, syncNotice }: WatchlistViewProps) {
   const [load, setLoad] = useState<LoadState>({ kind: "loading" });
   const [draft, setDraft] = useState<ProposalDraft>(EMPTY_DRAFT);
   const [suggestions, setSuggestions] = useState<TmdbSuggestion[]>([]);
@@ -83,103 +96,123 @@ export function WatchlistView({ onBack, onSchedule }: WatchlistViewProps) {
   const [formError, setFormError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const searchTimer = useRef<number | null>(null);
+  const searchAbort = useRef<AbortController | null>(null);
+  const readEpoch = useRef(0);
+  const scheduleEpoch=useRef(0);
+  const [overflowPage,setOverflowPage]=useState(0);
+  const draftEpoch = useRef(0);
+  const alive = useRef(false);
+  const mutating = useRef(false);
 
+  const retireSearch = useCallback(() => {
+    draftEpoch.current++;
+    if (searchTimer.current != null) window.clearTimeout(searchTimer.current);
+    searchTimer.current = null;
+    searchAbort.current?.abort();
+    searchAbort.current = null;
+  }, []);
+
+  const invalidateSearch = () => {
+    retireSearch(); setSuggestions([]); setSearchState("idle");
+  };
   const refresh = useCallback(async () => {
+    const epoch = ++readEpoch.current;
+    const current = () => alive.current && readEpoch.current === epoch;
     try {
       const entries = await listWatchlist();
-      setLoad({ kind: "ready", entries });
+      if (current()) setLoad({ kind: "ready", entries });
     } catch {
-      setLoad({ kind: "error", message: "The watchlist could not be loaded. Check that the app can read its data folder." });
+      if (current()) setLoad({ kind: "error", message: "The watchlist could not be loaded. Check data folder access." });
     }
   }, []);
 
+  const retireView=useCallback(()=>{
+    alive.current=false;readEpoch.current++;scheduleEpoch.current++;retireSearch();
+  },[retireSearch]);
   useEffect(() => {
-    void refresh();
-    return () => {
-      if (searchTimer.current != null) window.clearTimeout(searchTimer.current);
-    };
-  }, [refresh]);
+    alive.current = true;
+    return retireView;
+  }, [retireView]);
+  useEffect(() => { void refresh(); }, [refresh, liveRevision]);
 
   const sections = useMemo(
-    () => (load.kind === "ready" ? splitWatchlist(load.entries) : { proposed: [], watched: [] }),
+    () => (load.kind === "ready" ? splitWatchlist(load.entries.slice(0, ACTIVE_LIMIT)) : { proposed: [], watched: [] }),
     [load],
   );
-
   const entries = load.kind === "ready" ? load.entries : [];
+  const overflow=entries.slice(ACTIVE_LIMIT);
+  const page=Math.min(overflowPage,Math.max(0,Math.ceil(overflow.length/20)-1));
+  const currentRows=useRef(entries);currentRows.current=entries;
+  const associationPending = draft.fileName !== null && draft.attachmentFor !== association(draft);
 
-  const runMutation = useCallback(
-    async (action: () => Promise<WatchlistEntry[]>) => {
-      setBusy(true);
-      setFormError(null);
-      try {
-        const next = await action();
-        setLoad({ kind: "ready", entries: next });
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        setFormError(watchlistErrorCopy(message));
-      } finally {
-        setBusy(false);
-      }
-    },
-    [],
-  );
+  const runMutation = useCallback(async (action: () => Promise<WatchlistEntry[]>) => {
+    if (mutating.current) return;
+    mutating.current = true;
+    const epoch = ++readEpoch.current;
+    setBusy(true); setFormError(null);
+    try {
+      const next = await action();
+      if (!alive.current) return;
+      if (readEpoch.current === epoch) setLoad({ kind: "ready", entries: next });
+      else await refresh();
+    } catch (error) {
+      if (alive.current) setFormError(watchlistErrorCopy(error instanceof Error ? error.message : String(error)));
+    } finally {
+      mutating.current = false;
+      if (alive.current) setBusy(false);
+    }
+  }, [refresh]);
 
   const onTitleChange = (value: string) => {
-    setDraft({ ...draft, title: value, tmdbId: null, posterPath: null });
+    invalidateSearch();
+    setDraft(old => ({ ...old, title: value, year: null, tmdbId: null, posterPath: null }));
     setNotice(null);
-    if (searchTimer.current != null) window.clearTimeout(searchTimer.current);
-    if (value.trim().length < 2) {
-      setSuggestions([]);
-      setSearchState("idle");
-      return;
-    }
+    if (value.trim().length < 2) return;
+    const epoch = draftEpoch.current;
     searchTimer.current = window.setTimeout(() => {
+      const controller = new AbortController();
+      searchAbort.current = controller;
       setSearchState("searching");
-      void searchTmdbMovies(value).then((outcome) => {
+      void searchTmdbMovies(value, { signal: controller.signal }).then((outcome) => {
+        if (!alive.current || epoch !== draftEpoch.current || controller.signal.aborted) return;
         if (outcome.kind === "ok") {
-          setSuggestions(outcome.suggestions.slice(0, 6));
-          setSearchState("done");
+          setSuggestions(outcome.suggestions.slice(0, 6)); setSearchState("done");
         } else {
-          setSuggestions([]);
-          setSearchState(outcome.kind === "no-token" ? "idle" : "offline");
+          setSuggestions([]); setSearchState(outcome.kind === "no-token" ? "idle" : "offline");
         }
       });
     }, 350);
   };
 
   const pickSuggestion = (suggestion: TmdbSuggestion) => {
-    setDraft({
-      ...draft,
-      title: suggestion.title,
-      year: suggestion.year,
-      tmdbId: suggestion.tmdbId,
-      posterPath: suggestion.posterPath,
-    });
-    setSuggestions([]);
-    setSearchState("idle");
+    invalidateSearch();
+    setDraft(old => ({ ...old, title: suggestion.title, year: suggestion.year, tmdbId: suggestion.tmdbId, posterPath: suggestion.posterPath }));
   };
 
   const attachLocalFile = async () => {
-    const path = await pickMediaFile();
-    if (path == null) return;
-    const base = path.split(/[/\\]/).pop() ?? path;
-    setDraft({
-      ...draft,
-      // The basename is all a friend needs to recognise the movie; the full
-      // path never leaves this device.
-      fileName: base,
-      title: draft.title.trim().length > 0 ? draft.title : base.replace(/\.[^.]+$/, ""),
-      tmdbId: null,
-      posterPath: null,
-    });
+    invalidateSearch();
+    const epoch = draftEpoch.current;
+    try {
+      const picked = await pickWatchlistFile();
+      if (!alive.current || epoch !== draftEpoch.current || picked == null) return;
+      const base = picked.basename;
+      // The basename is all a friend needs; the native opaque choice binds
+      // the actual local file without sending a path to any peer.
+      setDraft(old => {
+        const next = { ...old, fileName: base, fileChoice:picked.choiceId, title: old.title.trim() || base.replace(/\.[^.]+$/, "") };
+        return { ...next, attachmentFor: association(next) };
+      });
+    } catch {
+      if (alive.current && epoch === draftEpoch.current) setFormError("The file could not be selected.");
+    }
   };
 
   const propose = async () => {
+    if (mutating.current || associationPending) return;
     const title = draft.title.trim();
-    if (title.length === 0) {
-      setFormError(watchlistErrorCopy("MP-WATCH-001"));
-      return;
-    }
+    if (!title) { setFormError(watchlistErrorCopy("MP-WATCH-001")); return; }
+    invalidateSearch();
+    const epoch = draftEpoch.current;
     await runMutation(async () => {
       const next = await addWatchlistEntry({
         title,
@@ -188,93 +221,48 @@ export function WatchlistView({ onBack, onSchedule }: WatchlistViewProps) {
         posterPath: draft.posterPath,
         sourceKind: draft.fileName != null ? "localFile" : "online",
         mediaId: draft.fileName,
-      });
-      setDraft(EMPTY_DRAFT);
-      setSuggestions([]);
-      setNotice(`"${title}" is on the list.`);
+      }, draft.fileChoice??undefined);
+      if (alive.current && epoch === draftEpoch.current) {
+        setDraft(EMPTY_DRAFT); setNotice("Saved on this device. Syncs with friends when connected.");
+      }
       return next;
     });
   };
 
-  const renderRow = (entry: WatchlistEntry, index: number, total: number) => {
-    const initial = entry.title.trim().charAt(0).toUpperCase() || "?";
+  const renderRow = (entry: WatchlistEntry, index: number, total: number, saved = false) => {
+    const {entryId:id,title,year,posterPath,watched,updatedAtMs,updatedByDeviceId}=entry;
+    const move=(delta:number)=>runMutation(()=>moveWatchlistEntry(id,delta));
+    const iconButton=(Icon:typeof ArrowUp,label:string,action:()=>void,disabled=false,name?:string,pressed?:boolean,danger=false)=>
+      <button type="button" className={danger?"qi-icon-btn qi-btn--danger":"qi-icon-btn"} aria-label={label}
+        aria-pressed={pressed} disabled={busy||disabled} data-testid={name?`watchlist-${name}-${id}`:undefined} onClick={action}>
+        <Icon className="w-4 h-4" strokeWidth={name==="watched"?1.8:1.6}/>
+      </button>;
     return (
-      <li key={entry.entryId} className="wl-row" data-testid={`watchlist-row-${entry.entryId}`}>
+      <li key={id} className="wl-row" data-testid={`watchlist-row-${id}`}>
         <div className="wl-poster" aria-hidden="true">
-          {entry.posterPath ? <img src={entry.posterPath} alt="" loading="lazy" /> : <span>{initial}</span>}
+          {posterPath ? <img src={posterPath} alt="" loading="lazy" /> : <span>{title.trim().charAt(0).toUpperCase() || "?"}</span>}
         </div>
         <div className="wl-body">
-          <p className="wl-title">
-            {entry.title}
-            {entry.year != null ? <span className="wl-year"> {entry.year}</span> : null}
-          </p>
-          <p className="wl-meta">
-            {sourceLabel(entry)} · proposed by {entry.addedByName}
-          </p>
+          <p className="wl-title">{title}{year != null && <span className="wl-year"> {year}</span>}</p>
+          <p className="wl-meta">{sourceLabel(entry)} · proposed by {entry.addedByName}</p>
         </div>
         <div className="wl-actions">
-          {!entry.watched ? (
-            <>
-              <button
-                type="button"
-                className="qi-icon-btn"
-                aria-label={`Move ${entry.title} up`}
-                disabled={busy || index === 0}
-                onClick={() => {
-                  void runMutation(() => moveWatchlistEntry(entry.entryId, -1));
-                }}
-              >
-                <ArrowUp className="w-4 h-4" strokeWidth={1.6} />
-              </button>
-              <button
-                type="button"
-                className="qi-icon-btn"
-                aria-label={`Move ${entry.title} down`}
-                disabled={busy || index === total - 1}
-                onClick={() => {
-                  void runMutation(() => moveWatchlistEntry(entry.entryId, 1));
-                }}
-              >
-                <ArrowDown className="w-4 h-4" strokeWidth={1.6} />
-              </button>
-            </>
-          ) : null}
-          <button
-            type="button"
-            className={entry.watched ? "qi-icon-btn" : "qi-icon-btn"}
-            aria-label={entry.watched ? `Put ${entry.title} back on the list` : `Mark ${entry.title} watched`}
-            aria-pressed={entry.watched}
-            disabled={busy}
-            data-testid={`watchlist-watched-${entry.entryId}`}
-            onClick={() => {
-              void runMutation(() => setWatchlistWatched(entry.entryId, !entry.watched));
-            }}
-          >
-            <Check className="w-4 h-4" strokeWidth={1.8} />
-          </button>
-          {!entry.watched && onSchedule ? (
-            <button
-              type="button"
-              className="qi-btn"
-              onClick={() => {
-                onSchedule(entry);
-              }}
-            >
-              Movie night
-            </button>
-          ) : null}
-          <button
-            type="button"
-            className="qi-icon-btn qi-btn--danger"
-            aria-label={`Remove ${entry.title} from the list`}
-            disabled={busy}
-            data-testid={`watchlist-remove-${entry.entryId}`}
-            onClick={() => {
-              void runMutation(() => removeWatchlistEntry(entry.entryId));
-            }}
-          >
-            <Trash2 className="w-4 h-4" strokeWidth={1.6} />
-          </button>
+          {saved ? (
+            <button type="button" className="qi-btn" disabled={busy} onClick={() => void move(-(ACTIVE_LIMIT+index))}>Move to active list</button>
+          ) : !watched && <>
+            {iconButton(ArrowUp,`Move ${title} up`,()=>void move(-1),index===0)}
+            {iconButton(ArrowDown,`Move ${title} down`,()=>void move(1),index===total-1)}
+          </>}
+          {iconButton(Check,watched?`Put ${title} back on the list`:`Mark ${title} watched`,()=>void runMutation(()=>setWatchlistWatched(id,!watched)),false,"watched",watched)}
+          {!saved && !watched && onSchedule && <button type="button" className="qi-btn" onClick={()=>{
+            const epoch=++scheduleEpoch.current;
+            const open=(path:string|null)=>{
+              if(alive.current&&scheduleEpoch.current===epoch&&currentRows.current.some(row=>row.entryId===id&&row.updatedAtMs===updatedAtMs&&row.updatedByDeviceId===updatedByDeviceId))onSchedule(entry,path);
+            };
+            void resolveWatchlistFile(id).then(open,()=>{open(null);});
+          }}>Movie night</button>}
+          {iconButton(Trash2,`Remove ${title} from the list`,()=>void runMutation(()=>removeWatchlistEntry(id)),false,"remove",undefined,true)}
+
         </div>
       </li>
     );
@@ -285,19 +273,19 @@ export function WatchlistView({ onBack, onSchedule }: WatchlistViewProps) {
       <div className="qi-shell">
         <header className="qi-topbar">
           <div className="qi-topbar__left">
-            <button type="button" onClick={onBack} className="qi-back" data-testid="watchlist-back-btn">
+            <button type="button" onClick={() => {scheduleEpoch.current++;invalidateSearch();onBack();}} className="qi-back" data-testid="watchlist-back-btn">
               <ArrowLeft className="w-4 h-4" strokeWidth={1.6} /> Back
             </button>
           </div>
           <span className="qi-net" data-tone="ready">
             <span className="qi-net__dot" aria-hidden="true" />
-            {entries.length === 0 ? "Empty" : `${String(entries.length)} movie${entries.length === 1 ? "" : "s"}`}
+            {load.kind==="loading"?"Loading":load.kind==="error"?"Unavailable":entries.length===0?"Empty":`${String(entries.length)} movie${entries.length===1?"":"s"}`}
           </span>
         </header>
 
         <section className="watchlist-intro" aria-labelledby="watchlist-title">
           <h1 id="watchlist-title" className="qi-title">Watchlist</h1>
-          <p className="qi-lead">Save movies for your next party. Your list stays on this device and syncs with friends when you’re in a party together.</p>
+          <p className="qi-lead">Save movies for your next party. The list stays on this device and syncs with friends in a party.</p>
         </section>
 
         <section className="qi-card" aria-labelledby="wl-add-heading">
@@ -354,7 +342,7 @@ export function WatchlistView({ onBack, onSchedule }: WatchlistViewProps) {
             ) : null}
             {searchState === "offline" ? (
               <p className="wl-hint">
-                Movie search is unavailable right now — type the title and it will still be added.
+                Movie search is unavailable right now — type the title manually.
               </p>
             ) : null}
             <div className="wl-form-actions">
@@ -368,11 +356,14 @@ export function WatchlistView({ onBack, onSchedule }: WatchlistViewProps) {
               ) : (
                 <span className="wl-hint">No local file attached.</span>
               )}
+              {associationPending && <span role="status" className="wl-hint">Title changed. Keep this file?</span>}
+              {associationPending && <button type="button" className="qi-btn" onClick={() => {invalidateSearch();setDraft(old=>({...old,attachmentFor:association(old)}));}}>Keep file</button>}
+              {draft.fileName !== null && <button type="button" className="qi-btn" onClick={() => {invalidateSearch();setDraft(old=>({...old,fileName:null,fileChoice:null,attachmentFor:null}));}}>Remove file</button>}
               <button
                 type="button"
                 className="qi-btn qi-btn--accent"
                 onClick={() => void propose()}
-                disabled={busy || draft.title.trim().length === 0}
+                disabled={busy || associationPending || draft.title.trim().length === 0}
                 data-testid="watchlist-add-btn"
               >
                 <Plus className="w-4 h-4" strokeWidth={1.8} /> Propose
@@ -386,6 +377,7 @@ export function WatchlistView({ onBack, onSchedule }: WatchlistViewProps) {
             {formError}
           </p>
         ) : null}
+        {syncNotice && <p className="qi-note" role="status">{syncNotice}</p>}
         {notice != null ? (
           <p className="qi-note" role="status" data-tone="ready">
             {notice}
@@ -402,35 +394,25 @@ export function WatchlistView({ onBack, onSchedule }: WatchlistViewProps) {
           </p>
         ) : (
           <>
-            <section aria-labelledby="wl-proposed-heading">
-              <h2 id="wl-proposed-heading" className="wl-section-title">
-                To watch
-              </h2>
-              {sections.proposed.length === 0 ? (
-                <p className="wl-hint" data-testid="watchlist-empty">
-                  Nothing proposed yet. Add the first movie above.
-                </p>
-              ) : (
-                <ul className="wl-list" data-testid="watchlist-list">
-                  {sections.proposed.map((entry, index) =>
-                    renderRow(entry, index, sections.proposed.length),
-                  )}
-                </ul>
-              )}
-            </section>
-
-            {sections.watched.length > 0 ? (
-              <section aria-labelledby="wl-watched-heading">
-                <h2 id="wl-watched-heading" className="wl-section-title">
-                  Watched
-                </h2>
-                <ul className="wl-list wl-list--watched" data-testid="watchlist-watched-list">
-                  {sections.watched.map((entry, index) =>
-                    renderRow(entry, index, sections.watched.length),
-                  )}
-                </ul>
+            {([{kind:"proposed",title:"To watch",rows:sections.proposed},{kind:"watched",title:"Watched",rows:sections.watched}]).map(({kind,title,rows})=>
+              (kind==="proposed"||rows.length>0)&&<section key={kind} aria-labelledby={`wl-${kind}-heading`}>
+                <h2 id={`wl-${kind}-heading`} className="wl-section-title">{title}</h2>
+                {rows.length===0?<p className="wl-hint" data-testid="watchlist-empty">Nothing proposed yet. Add the first movie above.</p>:
+                  <ul className={kind==="watched"?"wl-list wl-list--watched":"wl-list"} data-testid={kind==="watched"?"watchlist-watched-list":"watchlist-list"}>
+                    {rows.map((entry,index)=>renderRow(entry,index,rows.length))}
+                  </ul>}
               </section>
-            ) : null}
+            )}
+            {overflow.length > 0 && <section aria-labelledby="wl-saved-heading">
+              <h2 id="wl-saved-heading" className="wl-section-title">Saved beyond the active 200 · {overflow.length}</h2>
+              <p className="wl-hint">These movies are kept and synced, not discarded.</p>
+              <ul className="wl-list">{overflow.slice(page*20,page*20+20).map((entry,index)=>renderRow(entry,page*20+index,overflow.length,true))}</ul>
+              {overflow.length>20 && <div className="wl-form-actions">
+                <button type="button" className="qi-btn" disabled={page===0} onClick={()=>{setOverflowPage(page-1);}}>Previous</button>
+                <span className="wl-hint">Page {page+1} of {Math.ceil(overflow.length/20)}</span>
+                <button type="button" className="qi-btn" disabled={(page+1)*20>=overflow.length} onClick={()=>{setOverflowPage(page+1);}}>Next</button>
+              </div>}
+            </section>}
           </>
         )}
       </div>

@@ -187,6 +187,8 @@ pub(super) fn reset_room_projection(state: &mut AppRuntimeState) {
     state.native_host_anchor = None;
     state.native_watch_observation = None;
     state.native_watch_checkpoint = None;
+    state.provider_watch_observation = None;
+    state.dismissed_watch_scope = None;
     state.pending_guest_control = None;
     state.pending_guest_schedule = None;
     state.pending_preload_state = None;
@@ -215,6 +217,7 @@ pub(super) struct EndedRoom {
     history: Option<(
         Arc<crate::storage::sqlite::MoviePartyDb>,
         crate::continue_watching::ContinueCandidate,
+        u64,
     )>,
     retention: Option<(Arc<crate::storage::sqlite::MoviePartyDb>, String)>,
     snapshot: AppSnapshot,
@@ -228,7 +231,9 @@ impl EndedRoom {
         flush: bool,
         remote_reason: Option<String>,
     ) -> Self {
-        let history = runtime.interrupted_session_record(state);
+        let history = runtime
+            .interrupted_session_record(state)
+            .map(|(db, c)| (db, c, runtime.inner.history_epoch.load(Ordering::Acquire)));
         let retention = if state.guest_cache.is_some() && state.local_participant.role == "Guest" {
             state
                 .db
@@ -265,9 +270,16 @@ impl EndedRoom {
     }
     pub(super) fn finish(self, runtime: &AppRuntime) -> AppSnapshot {
         self.teardown.run();
-        if let Some((db, candidate)) = self.history {
-            let _ = db.upsert_continue_watching(&candidate);
-            let _ = db.prune_continue_watching(crate::continue_watching::MAX_RECORDED_SESSIONS);
+        if let Some((db, candidate, epoch)) = self.history {
+            let _gate = runtime
+                .inner
+                .history_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if epoch == runtime.inner.history_epoch.load(Ordering::Acquire) {
+                let _ = db.upsert_continue_watching(&candidate);
+                let _ = db.prune_continue_watching(crate::continue_watching::MAX_RECORDED_SESSIONS);
+            }
         }
         let entry = self.retention.and_then(|(db, media_id)| {
             db.list_cache_entries()

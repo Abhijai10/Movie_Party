@@ -32,6 +32,10 @@ pub struct RetentionPrompt {
 
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
+    #[error(transparent)]
+    Watchlist(#[from] crate::watchlist::WatchlistError),
+    #[error("MP-WATCH-010 retired watchlist admission")]
+    RetiredWatchlist,
     #[error("MP-MEDIA-002 cache path is outside cache root")]
     UnsafeCachePath,
     #[error("MP-MEDIA-002 storage IO failed: {0}")]

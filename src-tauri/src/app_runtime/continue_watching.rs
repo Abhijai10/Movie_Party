@@ -77,6 +77,18 @@ impl NativeWatchObservation {
     }
 }
 
+pub(super) struct ProviderWatchObservation {
+    generation: u64,
+    source: String,
+    position_ms: u64,
+    duration_ms: u64,
+}
+type HistoryPlayer = std::sync::Weak<Mutex<dyn LocalPlayer + Send + Sync>>;
+#[derive(Default)]
+pub(super) struct HistoryQueue {
+    running: bool,
+    writes: std::collections::VecDeque<(u64, Option<HistoryPlayer>, WatchCheckpointWrite)>,
+}
 /// A small crash-recovery checkpoint for the last proven committed native
 /// frame. It is never a pending seek, guessed clock, or restored command.
 pub(super) struct NativeWatchCheckpoint {
@@ -89,12 +101,13 @@ pub(super) struct NativeWatchCheckpoint {
 
 pub(super) enum WatchCheckpointWrite {
     Save {
+        epoch: u64,
         source: String,
         db: Arc<MoviePartyDb>,
         candidate: ContinueCandidate,
     },
     Completed {
-        source: String,
+        epoch: u64,
         db: Arc<MoviePartyDb>,
         id: String,
         updated_at_ms: i64,
@@ -322,6 +335,11 @@ impl AppRuntime {
     /// The source URL is sanitized by the module: credential-bearing URLs are
     /// stored without a label so they are never offered for automatic reopen.
     pub fn record_continue_watching(&self, input: RecordInput) -> Result<Vec<ResumeView>, String> {
+        let _gate = self
+            .inner
+            .history_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let db = self.continue_watching_db()?;
         let now_ms = wall_now_ms();
         let candidate = continue_watching::new_candidate(
@@ -349,6 +367,11 @@ impl AppRuntime {
 
     /// Recompute the list, rechecking that each local file still exists.
     pub fn refresh_continue_watching(&self) -> Result<Vec<ResumeView>, String> {
+        let _gate = self
+            .inner
+            .history_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let db = self.continue_watching_db()?;
         self.refresh_continue_watching_in(&db)
     }
@@ -393,18 +416,45 @@ impl AppRuntime {
 
     /// Forget one recorded session (the user removed it from the list).
     pub fn dismiss_continue_watching(&self, session_id: &str) -> Result<Vec<ResumeView>, String> {
+        let _gate = self
+            .inner
+            .history_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let db = self.continue_watching_db()?;
         db.delete_continue_watching(session_id)
             .map_err(|error| format!("continue watching could not be removed: {error}"))?;
+        {
+            let mut state = self.lock();
+            if self
+                .interrupted_session_record(&state)
+                .is_some_and(|(_, c)| c.session_id == session_id)
+            {
+                state.dismissed_watch_scope =
+                    Some((state.session_generation, session_id.to_owned()));
+            }
+            state.native_watch_checkpoint = None;
+            self.inner.history_epoch.fetch_add(1, Ordering::AcqRel);
+        }
         self.refresh_continue_watching_in(&db)
     }
 
     /// Delete every recorded session (the history-deletion control).
     pub fn clear_continue_watching(&self) -> Result<Vec<ResumeView>, String> {
+        let _gate = self
+            .inner
+            .history_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let db = self.continue_watching_db()?;
         db.clear_continue_watching()
             .map_err(|error| format!("continue watching could not be cleared: {error}"))?;
-        self.lock().continue_watching.clear();
+        let mut state = self.lock();
+        if let Some((_, candidate)) = self.interrupted_session_record(&state) {
+            state.dismissed_watch_scope = Some((state.session_generation, candidate.session_id));
+        }
+        self.inner.history_epoch.fetch_add(1, Ordering::AcqRel);
+        state.continue_watching.clear();
         Ok(Vec::new())
     }
 
@@ -465,16 +515,23 @@ impl AppRuntime {
                 .take()
                 .filter(|p| p.source == source)?;
             return Some(WatchCheckpointWrite::Completed {
-                source,
+                epoch: self.inner.history_epoch.load(Ordering::Acquire),
                 db: s.db.clone()?,
                 id: previous.session_id,
                 updated_at_ms: previous.updated_at_ms,
             });
         }
-        let observed = s
-            .native_watch_observation
-            .as_ref()
-            .filter(|o| o.matches(s))?;
+        let position_ms = if Self::selected_provider(s).is_some() {
+            s.provider_watch_observation
+                .as_ref()
+                .filter(|o| o.generation == s.session_generation && o.source == source)?
+                .position_ms
+        } else {
+            s.native_watch_observation
+                .as_ref()
+                .filter(|o| o.matches(s))?
+                .position_ms
+        };
         if !matches!(s.room_state, RoomState::Playing | RoomState::Paused)
             || s.pending_operation_id.is_some()
             || s.shutting_down
@@ -484,7 +541,7 @@ impl AppRuntime {
         let now = Instant::now();
         if s.native_watch_checkpoint.as_ref().is_some_and(|p| {
             p.source == source
-                && (p.position_ms == observed.position_ms
+                && (p.position_ms == position_ms
                     || now.saturating_duration_since(p.at) < Duration::from_secs(5))
         }) {
             return None;
@@ -493,43 +550,134 @@ impl AppRuntime {
         s.native_watch_checkpoint = Some(NativeWatchCheckpoint {
             source: source.clone(),
             session_id: candidate.session_id.clone(),
-            position_ms: observed.position_ms,
+            position_ms,
             updated_at_ms: candidate.updated_at_ms,
             at: now,
         });
         Some(WatchCheckpointWrite::Save {
+            epoch: self.inner.history_epoch.load(Ordering::Acquire),
             source,
             db,
             candidate,
         })
     }
 
-    pub(super) fn persist_watch_checkpoint(
+    /// One bounded history writer independent of the playback and room event locks.
+    pub(super) fn queue_history_write(
         &self,
         generation: u64,
-        player: &Arc<Mutex<dyn LocalPlayer + Send + Sync>>,
+        player: Option<HistoryPlayer>,
         write: WatchCheckpointWrite,
     ) {
-        // Serialize only the short local durable write with room retirement;
-        // do not hold the global state/player lock during SQLite I/O.
-        let _events = self.inner.room_event_guard();
-        let source = match &write {
-            WatchCheckpointWrite::Save { source, .. }
-            | WatchCheckpointWrite::Completed { source, .. } => source,
-        };
-        {
-            let s = self.lock();
-            if s.session_generation != generation
-                || Self::ballot_source(&s).as_deref() != Some(source.as_str())
-                || !s.player.as_ref().is_some_and(|p| Arc::ptr_eq(p, player))
-            {
-                return;
+        let start = {
+            let mut queue = self
+                .inner
+                .history_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if matches!(&write, WatchCheckpointWrite::Save { .. }) {
+                queue.writes.retain(|(g, _, w)| {
+                    *g != generation || !matches!(w, WatchCheckpointWrite::Save { .. })
+                });
             }
+            if queue.writes.len() >= 8 {
+                if let Some(index) = queue
+                    .writes
+                    .iter()
+                    .position(|(_, _, w)| matches!(w, WatchCheckpointWrite::Save { .. }))
+                {
+                    queue.writes.remove(index);
+                } else {
+                    return;
+                }
+            }
+            queue.writes.push_back((generation, player, write));
+            if queue.running {
+                false
+            } else {
+                queue.running = true;
+                true
+            }
+        };
+        if !start {
+            return;
+        }
+        let runtime = self.clone();
+        tauri::async_runtime::spawn_blocking(move || loop {
+            let next = {
+                let mut queue = runtime
+                    .inner
+                    .history_queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                match queue.writes.pop_front() {
+                    Some(write) => write,
+                    None => {
+                        queue.running = false;
+                        break;
+                    }
+                }
+            };
+            runtime.persist_watch_checkpoint(next.0, next.1, next.2);
+        });
+    }
+
+    fn persist_watch_checkpoint(
+        &self,
+        generation: u64,
+        player: Option<HistoryPlayer>,
+        write: WatchCheckpointWrite,
+    ) {
+        let _gate = self
+            .inner
+            .history_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let epoch = match &write {
+            WatchCheckpointWrite::Save { epoch, .. }
+            | WatchCheckpointWrite::Completed { epoch, .. } => *epoch,
+        };
+        if epoch != self.inner.history_epoch.load(Ordering::Acquire) {
+            return;
         }
         match write {
-            WatchCheckpointWrite::Save { db, candidate, .. } => {
+            WatchCheckpointWrite::Save {
+                source,
+                db,
+                candidate,
+                ..
+            } => {
+                {
+                    let state = self.lock();
+                    if state.session_generation != generation
+                        || Self::ballot_source(&state).as_deref() != Some(source.as_str())
+                        || player.as_ref().is_some_and(|p| {
+                            state
+                                .player
+                                .as_ref()
+                                .is_none_or(|owned| !p.ptr_eq(&Arc::downgrade(owned)))
+                        })
+                        || state
+                            .dismissed_watch_scope
+                            .as_ref()
+                            .is_some_and(|(g, key)| {
+                                *g == generation && key == &candidate.session_id
+                            })
+                    {
+                        return;
+                    }
+                }
                 if db.upsert_continue_watching(&candidate).is_ok() {
                     let _ = db.prune_continue_watching(MAX_RECORDED_SESSIONS);
+                } else {
+                    let mut state = self.lock();
+                    if state.session_generation == generation
+                        && state.native_watch_checkpoint.as_ref().is_some_and(|c| {
+                            c.source == source && c.updated_at_ms == candidate.updated_at_ms
+                        })
+                    {
+                        state.native_watch_checkpoint = None;
+                    }
                 }
             }
             WatchCheckpointWrite::Completed {
@@ -538,9 +686,45 @@ impl AppRuntime {
                 updated_at_ms,
                 ..
             } => {
-                let _ = db.delete_continue_watching_checkpoint(&id, updated_at_ms);
+                // Exact last checkpoint only, even if the next episode opened.
+                let _ = db.delete_continue_watching_through(&id, updated_at_ms);
             }
         }
+    }
+
+    pub(super) fn observe_provider_watch(
+        &self,
+        state: &mut AppRuntimeState,
+        actual: &crate::providers::playback::Observation,
+    ) -> Option<WatchCheckpointWrite> {
+        let source = Self::ballot_source(state)?;
+        let previous = state
+            .provider_watch_observation
+            .as_ref()
+            .is_some_and(|o| o.generation == state.session_generation && o.source == source);
+        if actual.ended {
+            state.provider_watch_observation = None;
+            return self.watch_checkpoint(state, true);
+        }
+        if state.provider.manual_sync
+            || state.provider_verifying.is_some()
+            || state.pending_operation_id.is_some()
+            || !actual.ready()
+            || actual.position_ms == 0
+            || actual.position_ms >= actual.duration_ms
+            || (state.room_state == RoomState::Playing && state.sync.strict_sync_paused)
+            || !((state.room_state == RoomState::Playing && !actual.paused)
+                || (previous && state.room_state == RoomState::Paused && actual.paused))
+        {
+            return None;
+        }
+        state.provider_watch_observation = Some(ProviderWatchObservation {
+            generation: state.session_generation,
+            source,
+            position_ms: actual.position_ms,
+            duration_ms: actual.duration_ms,
+        });
+        self.watch_checkpoint(state, false)
     }
 
     /// Record the room being torn down, if a movie was actually underway.
@@ -552,7 +736,17 @@ impl AppRuntime {
         &self,
         state: &AppRuntimeState,
     ) -> Option<(Arc<MoviePartyDb>, ContinueCandidate)> {
-        let (position_ms, duration_ms) = if state.native_preflight_required
+        let (position_ms, duration_ms) = if Self::selected_provider(state).is_some() {
+            let source = Self::ballot_source(state)?;
+            if state.room_state == RoomState::Ended {
+                return None;
+            }
+            let observed = state
+                .provider_watch_observation
+                .as_ref()
+                .filter(|o| o.generation == state.session_generation && o.source == source)?;
+            (observed.position_ms, Some(observed.duration_ms))
+        } else if state.native_preflight_required
             && !Self::provider_browser_is_media(state)
             && (state.media.is_some() || state.direct_video.is_some())
         {
@@ -568,7 +762,11 @@ impl AppRuntime {
                 .filter(|o| o.matches(state))?;
             (observed.position_ms, Some(observed.duration_ms))
         } else {
-            // Existing compatible provider / deterministic protocol history.
+            // Manual/external playback has no verified position. Only the
+            // deterministic test player compatibility seam has this snapshot.
+            if !cfg!(test) || state.provider.manual_sync {
+                return None;
+            }
             if state.sync.room_state != "PLAYING" && state.sync.room_state != "PAUSED" {
                 return None;
             }
@@ -580,10 +778,17 @@ impl AppRuntime {
                 state.player_snapshot.duration_ms.filter(|d| *d > 0),
             )
         };
-        Some((
-            state.db.clone()?,
-            interrupted_candidate(state, wall_now_ms(), position_ms, duration_ms)?,
-        ))
+        let candidate = interrupted_candidate(state, wall_now_ms(), position_ms, duration_ms)?;
+        if state
+            .dismissed_watch_scope
+            .as_ref()
+            .is_some_and(|(generation, id)| {
+                *generation == state.session_generation && id == &candidate.session_id
+            })
+        {
+            return None;
+        }
+        Some((state.db.clone()?, candidate))
     }
 
     #[cfg(test)]
@@ -961,6 +1166,87 @@ mod tests {
         assert!(runtime
             .direct_resume_candidate(&website.candidate.session_id)
             .is_err());
+    }
+
+    #[test]
+    fn m41g_clear_prevents_queued_checkpoint_and_retired_room_resurrection() {
+        let runtime = runtime_with_db();
+        let player: Arc<Mutex<dyn LocalPlayer + Send + Sync>> =
+            Arc::new(Mutex::new(crate::media::player::LibMpvPlayer::new()));
+        let media = MediaManifest {
+            media_id: "played-source".into(),
+            filename: "owned.mp4".into(),
+            file_size: 12,
+            container: Some("mp4".into()),
+            full_hash: "source".into(),
+            quick_fingerprint: QuickFingerprint {
+                file_size: 12,
+                first_hash: "a".into(),
+                last_hash: "b".into(),
+            },
+            chunk_size: 12,
+            chunk_count: 1,
+        };
+        let (write, generation, db) = {
+            let mut s = runtime.lock();
+            s.native_preflight_required = true;
+            s.media = Some(media);
+            s.player = Some(player.clone());
+            s.room_state = RoomState::Playing;
+            s.committed_playback = Some(ScheduledPlayback {
+                operation_id: Uuid::now_v7(),
+                target_position_ms: 0,
+                execute_at_host_mono_us: 0,
+            });
+            AppRuntime::observe_native_watch(
+                &mut s,
+                &player,
+                &crate::media::player::PlayerSnapshot {
+                    state: PlayerState::Playing,
+                    position_ms: 7000,
+                    duration_ms: Some(90000),
+                    ..Default::default()
+                },
+                true,
+            );
+            let write = runtime.watch_checkpoint(&mut s, false).unwrap();
+            (write, s.session_generation, s.db.clone().unwrap())
+        };
+        assert!(runtime.clear_continue_watching().unwrap().is_empty());
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&player)), write);
+        assert!(db.list_continue_watching().unwrap().is_empty());
+        let s = runtime.lock();
+        assert!(runtime.interrupted_session_record(&s).is_none());
+    }
+
+    #[test]
+    fn m41g_history_read_and_delete_storage_refusal_is_not_empty_success() {
+        let dir = std::env::temp_dir().join(format!("m41g-history-{}", Uuid::now_v7()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("owned.sqlite");
+        let runtime = AppRuntime::new();
+        runtime.lock().db = Some(Arc::new(MoviePartyDb::open(&path).unwrap()));
+        let views = runtime
+            .record_continue_watching(record(None, "Owned fixture", 120000))
+            .unwrap();
+        let id = views[0].candidate.session_id.clone();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TRIGGER m41g_deny_history BEFORE DELETE ON continue_watching BEGIN SELECT RAISE(ABORT,'synthetic history storage refusal'); END;").unwrap();
+        assert!(runtime.dismiss_continue_watching(&id).is_err());
+        assert!(runtime.clear_continue_watching().is_err());
+        assert_eq!(runtime.refresh_continue_watching().unwrap().len(), 1);
+        conn.execute(
+            "UPDATE continue_watching SET payload='corrupt' WHERE session_id=?1",
+            [&id],
+        )
+        .unwrap();
+        assert!(
+            runtime.refresh_continue_watching().is_err(),
+            "an unreadable retained record is not an empty successful history"
+        );
+        drop(conn);
+        drop(runtime);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

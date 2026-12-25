@@ -374,14 +374,16 @@ describe("MP-068 — schedule edit, media replacement and deletion are real", ()
 
   it("offers edit and delete on an upcoming row and nothing on a finished one", () => {
     const home = read("views/HomeView.tsx");
-    expect(home).toContain("onEditSchedule(schedule.scheduleId)");
-    expect(home).toContain("onDeleteSchedule(schedule.scheduleId)");
+    expect(home).toContain('label:"Edit",action:onEditSchedule');
+    expect(home).toContain('label:"Delete",action:onDeleteSchedule');
+    expect(home).toContain("action(schedule.scheduleId)");
     // Both affordances sit inside the same cancellable guard as Cancel, so a
     // finished screening offers nothing to change.
     const guardIndex = home.indexOf("canCancelSchedule(schedule.status)");
     expect(guardIndex).toBeGreaterThan(-1);
-    expect(home.indexOf("onEditSchedule(schedule.scheduleId)")).toBeGreaterThan(guardIndex);
-    expect(home.indexOf("onDeleteSchedule(schedule.scheduleId)")).toBeGreaterThan(guardIndex);
+    expect(home.indexOf('label:"Edit",action:onEditSchedule')).toBeGreaterThan(guardIndex);
+    expect(home.indexOf('label:"Delete",action:onDeleteSchedule')).toBeGreaterThan(guardIndex);
+    expect(home).toContain("schedule.guestDeviceId!==localDeviceId");
   });
 
   it("navigates to the schedule screen when Edit is chosen", () => {

@@ -1,6 +1,7 @@
-import { secondaryMonospaceClass, smallSuccessIconClass, wideEyebrowClass, mutedFineNoteClass, sectionEyebrowClass, backLinkClass, fieldEyebrowClass } from "../components/mp/classTokens";
+import { DesktopBackButton } from "../components/mp/DesktopPageHeader";
+import { secondaryMonospaceClass, smallSuccessIconClass, wideEyebrowClass, mutedFineNoteClass, sectionEyebrowClass, fieldEyebrowClass } from "../components/mp/classTokens";
 import { m } from "framer-motion";
-import { ArrowLeft, ArrowRight, Check, ClipboardPaste, Copy } from "lucide-react";
+import { ArrowRight, Check, ClipboardPaste, Copy } from "lucide-react";
 import { useEffect, useState } from "react";
 import { CinemaButton } from "../components/mp/CinemaButton";
 import { MovieTicket } from "../components/mp/MovieTicket";
@@ -84,14 +85,7 @@ export function JoinPartyView({
       <SilkBackground variant="warm" />
 
       <header className="relative z-10 flex items-center justify-between px-6 md:px-12 pt-6 md:pt-8">
-        <button
-          type="button"
-          onClick={onBack}
-          className={backLinkClass}
-          data-testid="join-back-btn"
-        >
-          <ArrowLeft className="w-4 h-4" strokeWidth={1.6} /> Back
-        </button>
+        <DesktopBackButton onBack={onBack} testId="join-back-btn"/>
         <span className={sectionEyebrowClass}>
           Guest entrance
         </span>

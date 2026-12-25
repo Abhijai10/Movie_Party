@@ -377,6 +377,10 @@ impl AppRuntime {
                 return false;
             }
         }
+        let history_write = self.observe_provider_watch(&mut state, player);
+        if let Some(write) = history_write {
+            self.queue_history_write(state.session_generation, None, write);
+        }
         if player.ended {
             crate::providers::playback::diagnostic(
                 Action::Pause,

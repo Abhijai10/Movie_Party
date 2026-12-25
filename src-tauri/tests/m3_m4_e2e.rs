@@ -186,18 +186,45 @@ fn test_zero_goodput_is_an_error_not_a_guess() {
 fn test_overdue_schedule_detected() {
     let p = std::env::temp_dir().join(format!("m4_ov_{}.db", uuid::Uuid::now_v7()));
     let db = MoviePartyDb::open(&p).unwrap();
-    db.insert_schedule(&StoredSchedule {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    // Overdue preload is recoverable only while the screening is still
+    // ahead. The old 2023 start tested an already missed screening instead.
+    let due = StoredSchedule {
         schedule_id: "o1".into(),
         room_id: "r1".into(),
         media_id: "m1".into(),
-        scheduled_start_utc_ms: 1700003600000,
-        planned_preload_utc_ms: 1_000_000_000_000,
+        scheduled_start_utc_ms: now + 3_600_000,
+        planned_preload_utc_ms: now - 60_000,
         guest_device_id: "g1".into(),
         status: "Planned".into(),
-        created_at_ms: 1700000000000,
-    })
-    .unwrap();
-    assert_eq!(db.overdue_schedules().unwrap().len(), 1);
+        created_at_ms: now - 7_200_000,
+    };
+    let missed = StoredSchedule {
+        schedule_id: "missed".into(),
+        scheduled_start_utc_ms: now - 3_600_000,
+        planned_preload_utc_ms: now - 4_000_000,
+        ..due.clone()
+    };
+    db.insert_schedule(&due).unwrap();
+    db.insert_schedule(&missed).unwrap();
+    let overdue = db.overdue_schedules().unwrap();
+    assert_eq!(overdue.len(), 1);
+    assert_eq!(overdue[0].schedule_id, "o1");
+    assert!(!db.claim_due_schedule("missed", now).unwrap());
+    assert_eq!(db.mark_missed_schedules(now).unwrap(), 1);
+    assert_eq!(
+        db.list_schedules()
+            .unwrap()
+            .iter()
+            .find(|row| row.schedule_id == "missed")
+            .unwrap()
+            .status,
+        "Missed"
+    );
+    assert!(!db.claim_due_schedule("missed", now).unwrap());
     db.update_schedule_status("o1", "PreloadDue").unwrap();
     assert!(db.overdue_schedules().unwrap().is_empty());
     let _ = std::fs::remove_file(&p);

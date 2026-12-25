@@ -227,6 +227,7 @@ mod macos {
             r.require_native_preflight_for_test();
             r.init_db_at_path(&root.join(format!("{id}.sqlite")));
             r.init_cache_root_for_test(root.join(format!("{id}-cache")));
+            assert!(r.set_display_name(&format!("Fixture {id}")).error.is_none());
             r
         };
         let host = participant("host");
@@ -496,6 +497,23 @@ mod macos {
             ready(&host, &one, "reconnected fresh guest ballot").await;
             ready(&host, &two, "other fresh guest ballot").await;
             host.set_ready();
+            // The actual ReadyCheck Start control requires the host's
+            // projected current-seat quorum. Clock and Ready can arrive
+            // in either order after reconnect: no forced extra Ready or
+            // retrying Play to disguise an unready seat.
+            wait(
+                "current authenticated roster quorum after reconnect",
+                &host,
+                |s| {
+                    s.ready_vote == "accepted"
+                        && s.participants.iter().filter(|p| p.connected).count() == 3
+                        && s.participants
+                            .iter()
+                            .filter(|p| p.connected)
+                            .all(|p| p.media_ready)
+                },
+            )
+            .await;
             host.host_play();
             playing(&[&host, &one, &two]).await;
             println!(

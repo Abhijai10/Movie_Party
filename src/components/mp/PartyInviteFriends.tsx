@@ -73,16 +73,17 @@ export function PartyInviteFriends({
     }
   };
 
+  const inviteHeading = <div className="flex items-center gap-2">
+          <Users className="w-3.5 h-3.5 mp-text-muted" />
+          <span className={fieldEyebrowClass}>Invite a friend</span>
+        </div>;
   if (friends.length === 0) {
     return (
       <div
         className={insetPanelClass}
         data-testid="lobby-invite-friends-empty"
       >
-        <div className="flex items-center gap-2">
-          <Users className="w-3.5 h-3.5 mp-text-muted" />
-          <span className={fieldEyebrowClass}>Invite a friend</span>
-        </div>
+        {inviteHeading}
         <p className="mt-2 text-sm mp-text-muted">
           No saved friends yet. Copy the room link above and send it in any chat — or add a friend
           from the Friends screen first.
@@ -97,10 +98,7 @@ export function PartyInviteFriends({
       data-testid="lobby-invite-friends"
     >
       <div className={splitGroupClass}>
-        <div className="flex items-center gap-2">
-          <Users className="w-3.5 h-3.5 mp-text-muted" />
-          <span className={fieldEyebrowClass}>Invite a friend</span>
-        </div>
+        {inviteHeading}
         <span className="text-[10px] tracking-widest uppercase mp-text-muted">
           {preview.ok ? inviteExpiryCopy(preview.expiresInMs) : "Link unavailable"}
         </span>
