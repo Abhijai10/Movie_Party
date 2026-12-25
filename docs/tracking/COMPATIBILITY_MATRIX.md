@@ -1,11 +1,28 @@
 # Movie Party — Browser & Provider Compatibility Matrix
 
+## M41H current source direction (local candidate; not a published package)
+
+| Route | macOS | Windows | Boundaries |
+|---|---|---|---|
+| Local owned file, direct MP4/WebM | Native engineering observed | Source/package family, physical unverified | No browser or provider account |
+| Finite clear fMP4 HLS | Narrow native profile; both peers Mac | Unsupported today, refusal required | No unrestricted HLS, DRM, live/adaptive or website |
+| Official public YouTube IFrame | Synthetic API/room tests, live acceptance open | Same source; WebView2/physical open | Exact video, real gesture, provider embed refusal, one player, no ads bypass |
+| Optional managed Chromium | Explicit fallback only; transactionally park a verified paused old owner for a bounded same-title/same-position in-app return; live browser acceptance open | Actual browser/OS launch unverified | Isolated profile, only already verified eligible fallback, never auto-open or auto-resume; synthetic handoff is not actual site proof |
+| Chrome/Edge companion | Selected-file registration and scoped command contract local tests | Typed per-user registry source, fault adapter tests; real registry/browser unverified | Explicit registration, paired ≠ login; old clients read-only; no opaque/broken/protected source authority |
+| Safari desktop extension | Separate unsigned scaffold / dry-run; load, signing and actual site permission HOLD | Unsupported | Phone remote is not extension proof |
+| Safari iOS / Chrome Android phone page | Control-only HTTP remote; physical pending | Desktop remote owner separate | Not playback or desktop companion |
+| TMDB | Synthetic metadata/key lifecycle | Same frontend; physical/current external API not exercised | No live credential, region result ≠ entitlement |
+| Netflix/Prime/JioHotstar, other unsupported websites | External/manual only where provided | Same source, actual platform open | No provider session authenticated or synchronized playback certified |
+| Arbitrary remote Web Cinema | Strict native isolation HOLD | HOLD | W1–W4 later; no generic browser/capture or account path implied |
+
+The prior 0.9.13 package below is historical and unchanged by M41H.
+
 ## M40B (0.9.13) supported engineering matrix
 | Route | Current status |
 |---|---|
 | Owned local files | Real bounded native decode and room engineering tests; physical Mac+Windows pending |
 | Direct MP4/WebM | Verified native controlled-origin engineering route; real networks pending |
-| Finite clear independent fMP4 HLS | Verified one native decoder, guarded HTTPS and bounded byte index; no keys/live/adaptive/DRM |
+| Finite clear independent fMP4 HLS | Verified one native decoder on macOS only, guarded HTTPS and bounded byte index; no keys/live/adaptive/DRM |
 | Eligible YouTube | Official IFrame route only; live eligible video/account/physical acceptance pending |
 | Vimeo official embeds | Publisher-authorized possibility researched, no verified secure desktop integration |
 | Netflix / Prime Video / JioHotstar | No verified compatible in-app playback/entitlement; explicitly external/manual where available |

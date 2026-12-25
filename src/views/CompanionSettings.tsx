@@ -87,8 +87,9 @@ export function CompanionSettings({ preferences, availability, saving, onPrefere
     <section className="companion-settings" aria-label="Existing browser companion">
       <label className="mp-browser-choice">
         Preferred browser for compatible optional playback
-        <select className="mp-form-field" value={preferred} disabled={saving} onChange={(event) => {
+        <select className="mp-form-field" value={preferred} disabled={saving || busy} onChange={(event) => {
           setLabel("");
+          setInstalledPath(null);
           onPreferences({ ...preferences, preferred: event.target.value as BrowserChoice });
         }}>
           {BROWSER_CHOICES.map(({ value, label }) => (
@@ -153,7 +154,7 @@ export function CompanionSettings({ preferences, availability, saving, onPrefere
       {canRegister && (
         <details className="companion-install">
           <summary>Advanced: register the Chrome or Edge local host</summary>
-          <p>Only needed for an unpacked extension. Paste its ID from your browser’s Extensions page. Registration affects only this browser and this one extension.</p>
+          <p>Paste the unpacked extension ID. Removing this host unlinks only this browser; the extension stays installed.</p>
           <label htmlFor="companion-extension-id">Extension ID</label>
           <input id="companion-extension-id" value={extensionId} onChange={(event) => { setExtensionId(event.target.value); }} />
           <div className="companion-actions">
@@ -162,8 +163,8 @@ export function CompanionSettings({ preferences, availability, saving, onPrefere
               Register in {preferred === "chrome" ? "Chrome" : "Edge"}
             </CinemaButton>
             <CinemaButton size="settings" variant="ghost" disabled={busy} onClick={() => {
-              void run(async () => { await removeCompanionHost(); setInstalledPath(null); });
-            }}>Remove Movie Party host registrations</CinemaButton>
+              void run(async () => { await removeCompanionHost(preferred); setInstalledPath(null); });
+            }}>Remove selected host</CinemaButton>
           </div>
           {installedPath && <p role="status">Host registered. Reload the extension. Manifest: {installedPath}</p>}
         </details>

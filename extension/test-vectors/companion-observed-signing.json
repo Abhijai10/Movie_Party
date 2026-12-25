@@ -1,0 +1,30 @@
+{
+  "_comment": "Synthetic M41H additive observation receipt vector; independent Python HMAC. The existing v4 vector is unchanged.",
+  "secret_base64url": "3un0_woVICs2QUxXYm14g46ZpK-6xdDb5vH8BxIdKDM",
+  "request": {
+    "kind": "reportPlayback",
+    "sequence": 7,
+    "version": 4,
+    "url": "https://www.netflix.com/watch/80181170?ep=70218421",
+    "tabId": 12,
+    "title": "Amélie",
+    "positionMs": 90000,
+    "durationMs": 1800000,
+    "paused": false,
+    "bufferMs": 45000,
+    "readyState": 4,
+    "seeking": false,
+    "ended": false,
+    "mediaCount": 1,
+    "fullscreen": false,
+    "pictureInPicture": false,
+    "documentId": "fixture-document-1",
+    "appliedCommand": 9,
+    "mediaEpoch": "fixture-media-epoch-1",
+    "operationNonce": "fixture-operation-1",
+    "observedFromMs": 90000,
+    "observedForMs": 150
+  },
+  "canonical_payload": "url:50:https://www.netflix.com/watch/80181170?ep=70218421|tabId:2:12|positionMs:5:90000|durationMs:7:1800000|title:7:Amélie|paused:5:false|bufferMs:5:45000|readyState:1:4|seeking:5:false|ended:5:false|mediaCount:1:1|fullscreen:5:false|pictureInPicture:5:false|appliedCommand:1:9|documentId:18:fixture-document-1|mediaEpoch:21:fixture-media-epoch-1|operationNonce:19:fixture-operation-1|observedFromMs:5:90000|observedForMs:3:150",
+  "token": "AUCPM75atIUNHJVZjwtwjOaTkCyp2WltSJJqAd_q14U"
+}

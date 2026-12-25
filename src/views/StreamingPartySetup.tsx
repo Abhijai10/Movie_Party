@@ -17,7 +17,7 @@ type Props = {
 };
 
 const notice = {
-  "missing-key": "TMDB needs a key. You can still use a local file or paste a video link.",
+  "missing-key": "Add a TMDB key in Settings → General (Discovery and posters). Local files and links still work.",
   offline: "TMDB is offline.",
   limited: "TMDB is busy. Try again shortly.",
   unauthorized: "Check your TMDB key in Settings.",

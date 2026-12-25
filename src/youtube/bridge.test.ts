@@ -9,27 +9,32 @@ function harness() {
     listeners: Record<string, (e: unknown) => unknown> = {};
   let state = 2,
     position = 1,
+    playingAt: number | null = null,
+    video = "abcdefghijk",
     destroyed = false,
     blocked = false;
   const parent = { postMessage: (m: Record<string, unknown>) => messages.push(m) };
   let events: Record<string, (e?: { data: number }) => void> = {};
   const api = {
-    getVideoUrl: () => "https://www.youtube.com/watch?v=abcdefghijk",
+    getVideoUrl: () => "https://www.youtube.com/watch?v=" + video,
     getDuration: () => 90,
-    getCurrentTime: () => position,
+    getCurrentTime: () => position + (playingAt === null ? 0 : (Date.now() - playingAt) / 1000),
     getVideoLoadedFraction: () => 0.8,
     getPlayerState: () => state,
     pauseVideo: vi.fn(() => {
+      position = api.getCurrentTime();
+      playingAt = null;
       state = 2;
     }),
     playVideo: vi.fn(() => {
       if (!blocked) {
         state = 1;
-        position += 0.1;
+        playingAt = Date.now();
       }
     }),
     seekTo: vi.fn((n: number) => {
       position = n;
+      if (playingAt !== null) playingAt = Date.now();
     }),
     cueVideoById: vi.fn(),
     destroy: vi.fn(() => {
@@ -92,7 +97,10 @@ function harness() {
     api,
     events,
     send,
+    setVideo: (id: string) => { video = id; },
     setState: (s: number) => {
+      position = api.getCurrentTime();
+      playingAt = s === 1 ? Date.now() : null;
       state = s;
       events.onStateChange?.({ data: s });
     },
@@ -146,6 +154,31 @@ describe("official YouTube bridge", () => {
     await vi.advanceTimersByTimeAsync(2700);
     expect(h.messages.at(-1)?.result).toMatchObject({ outcome: "REJECTED" });
   });
+  it("does not operate on an unrelated title or settle a changed video", async () => {
+    vi.useFakeTimers(); const h = harness();
+    h.send({ type: "visible", visible: true });
+    h.setVideo("wrongvideo1");
+    void h.send({ type: "command", serial: 1, action: "SEEK", target_ms: 5000 });
+    expect(h.api.seekTo).not.toHaveBeenCalled();
+    expect(h.messages.at(-1)?.result).toMatchObject({ outcome: "REJECTED" });
+    h.setVideo("abcdefghijk");
+    void h.send({ type: "command", serial: 2, action: "PLAY", target_ms: 1000 });
+    h.setVideo("wrongvideo1");
+    await vi.advanceTimersByTimeAsync(300);
+    expect(h.messages.at(-1)).toMatchObject({ videoId: "wrongvideo1", playable: false, result: { outcome: "REJECTED" } });
+  });
+  it("one position jump is not sustained playback; a changed timeline cannot settle", async () => {
+    vi.useFakeTimers(); const h = harness();
+    h.send({ type: "visible", visible: true });
+    h.api.getCurrentTime = () => 1.1;
+    void h.send({ type: "command", serial: 1, action: "PLAY", target_ms: 1000 });
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(h.messages.at(-1)?.result).toMatchObject({ outcome: "REJECTED" });
+    void h.send({ type: "command", serial: 2, action: "SEEK", target_ms: 1000 });
+    h.api.getDuration = () => 20;
+    await vi.advanceTimersByTimeAsync(300);
+    expect(h.messages.at(-1)?.result).toMatchObject({ outcome: "REJECTED" });
+  });
   it("cued content is not playback ready and real metadata is forwarded", async () => {
     vi.useFakeTimers();
     const h = harness();
@@ -157,8 +190,27 @@ describe("official YouTube bridge", () => {
     });
     h.send({ type: "visible", visible: true });
     h.setState(1);
+    expect(h.messages.at(-1)).toMatchObject({ playable: false });
+    await vi.advanceTimersByTimeAsync(300);
     expect(h.messages.at(-1)).toMatchObject({ playable: true, player: { ready_state: 4 } });
   });
+  it("a fresh cue of the same video requires newly observed playback", async () => {
+    vi.useFakeTimers();
+    const h = harness();
+    h.send({ type: "visible", visible: true });
+    h.setState(1);
+    await vi.advanceTimersByTimeAsync(300);
+    h.setState(2);
+    expect(h.messages.at(-1)).toMatchObject({ playable: true });
+    h.setState(5);
+    h.setState(2);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(h.messages.at(-1)).toMatchObject({ playable: false });
+    h.setState(1);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(h.messages.at(-1)).toMatchObject({ playable: true });
+  });
+
   it.each([101, 150, 153, 100, 5])("reports embed error %s", (code) => {
     vi.useFakeTimers();
     const h = harness();
@@ -172,6 +224,7 @@ describe("official YouTube bridge", () => {
     const h = harness();
     h.send({ type: "visible", visible: true });
     h.setState(1);
+    await vi.advanceTimersByTimeAsync(300);
     h.setState(2);
     expect(h.messages.at(-1)).toMatchObject({ playable: true });
     h.events.onError?.({ data: 150 });

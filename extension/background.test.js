@@ -126,12 +126,12 @@ function chromeStub({
 const handshakeReply = (
   secretText,
   capabilities = ["identify_tab", "report_content", "report_playback", "control_playback"],
-) => () => ({
+) => (message) => message.kind === "handshake" ? ({
   kind: "handshake",
   ok: true,
   secret: secretText,
   capabilities,
-});
+}) : ({ kind: message.kind, ok: true });
 
 let mock;
 
@@ -208,7 +208,7 @@ describe("companion service worker", () => {
     // Chrome evicts an idle MV3 worker: module state is gone, storage is not.
     vi.resetModules();
     const revived = await startWorker(
-      { nativeReply: () => ({ kind: "identifyTab", ok: true }) },
+      { nativeReply: (message) => ({ kind: message.kind, ok: true }) },
       mock.storage,
     );
     expect(revived).toBeDefined();
@@ -228,12 +228,24 @@ describe("companion service worker", () => {
     expect(new Set(sequences).size).toBe(sequences.length);
   });
 
+  it("refuses a successful-looking reply for another request kind", async () => {
+    const { text } = urlCharSecret();
+    await startWorker({ nativeReply: (message) => message.kind === "handshake"
+      ? handshakeReply(text)(message)
+      : { kind: "reportPlayback", ok: true } });
+    await mock.ask({ type: "PAIR", code: "ABCD2345" });
+    const selected = await mock.ask({ type: "USE_ACTIVE_TAB" });
+    expect(selected.ok).toBe(false);
+    expect(mock.storage.has("companionTab")).toBe(false);
+  });
+
   it("reports the page's real numbers and applies the command the app sends", async () => {
     const { text } = urlCharSecret();
     const probe = {
       ok: true,
       url: PROVIDER_URL,
       documentId: DOCUMENT,
+      mediaEpoch: "test-media-epoch",
       title: "A Film",
       count: 1,
       media: {
@@ -256,14 +268,18 @@ describe("companion service worker", () => {
         if (message.kind === "handshake") return handshakeReply(text)(message);
         if (message.kind === "reportPlayback" && !delivered) {
           delivered = true;
-          return { kind: "reportPlayback", ok: true, command: { id: 7, action: "pause", documentId: DOCUMENT, durationMs: 600_000 } };
+          return { kind: "reportPlayback", ok: true, command: { id: 7, action: "pause", documentId: DOCUMENT, durationMs: 600_000,
+            mediaEpoch: "test-media-epoch", operationNonce: "fixture-operation" } };
         }
         return { kind: message.kind, ok: true };
       },
-      scripting: (request) =>
-        request.func?.name === "probeMedia"
-          ? [{ result: probe }]
-          : [{ result: { ok: true, positionMs: 42_000 } }],
+      scripting: (request) => {
+        if (request.func?.name === "probeMedia") return [{ result: probe }];
+        // Simulated API response only. Real DOM dwell is tested independently.
+        probe.media.paused = true;
+        return [{ result: { ok: true, positionMs: 42_000, mediaEpoch: "test-media-epoch",
+          operationNonce: "fixture-operation", observedFromMs: 42_000, observedForMs: 150 } }];
+      },
     });
     await mock.ask({ type: "PAIR", code: "ABCD2345" });
     const started = performance.now();
@@ -288,7 +304,7 @@ describe("companion service worker", () => {
     // The command was applied in the page, by name, with the seek argument.
     const applied = mock.scriptCalls.filter((call) => call.func?.name === "applyMediaCommand");
     expect(applied).toHaveLength(1);
-    expect(applied[0].args).toEqual(["pause", null, DOCUMENT, PROVIDER_URL, 600_000]);
+    expect(applied[0].args).toEqual(["pause", null, DOCUMENT, PROVIDER_URL, 600_000, "test-media-epoch", "fixture-operation"]);
     // Every read addressed the tab the user chose, and no other.
     for (const call of mock.scriptCalls) expect(call.target.tabId).toBe(4);
 
@@ -296,6 +312,7 @@ describe("companion service worker", () => {
     const acks = reports.filter((report) => report.appliedCommand === 7);
     expect(acks).toHaveLength(1);
     expect(acks[0].tabId).toBe(4);
+    expect(acks[0]).toMatchObject({ paused: true, mediaEpoch: "test-media-epoch", operationNonce: "fixture-operation" });
 
     // What the companion adds to a command's path: report out, command back,
     // applied in the page, ack out — inside one tick, no extra second. A loose
@@ -331,7 +348,7 @@ describe("companion service worker", () => {
     vi.resetModules();
     await startWorker(
       {
-        nativeReply: () => ({ kind: "identifyTab", ok: true }),
+        nativeReply: (message) => ({ kind: message.kind, ok: true }),
         tabUrl: "https://example.com/somewhere-else",
       },
       mock.storage,
@@ -348,7 +365,7 @@ describe("companion service worker", () => {
     let release;
     await startWorker({
       nativeReply: (message) => {
-        if (message.kind === "handshake") return handshakeReply(text)();
+        if (message.kind === "handshake") return handshakeReply(text)(message);
         if (message.kind === "reportPlayback") return new Promise((resolve) => { release = resolve; });
         return { kind: message.kind, ok: true };
       },
@@ -375,7 +392,7 @@ describe("companion service worker", () => {
     vi.resetModules();
     await startWorker({
       nativeReply: (message) => message.kind === "handshake"
-        ? handshakeReply(text)()
+        ? handshakeReply(text)(message)
         : { kind: message.kind, ok: false, error: "NotPaired" },
     }, stored);
     expect((await mock.ask({ type: "BEGIN" })).phase).toBe("NEEDS_PAIRING");
@@ -411,7 +428,7 @@ describe("companion service worker", () => {
         ? [{ result: { ok: true, documentId: DOCUMENT, url, count: 0 } }]
         : [{ result: { ok: true } }],
       nativeReply: (message) => message.kind === "handshake"
-        ? handshakeReply(text)()
+        ? handshakeReply(text)(message)
         : { kind: message.kind, ok: true },
     });
     await mock.ask({ type: "PAIR", code: "ABCD2345" });

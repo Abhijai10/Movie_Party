@@ -135,15 +135,6 @@
         rows.push({ name, ok, detail: String(detail) });
       }
 
-      async function waitFor(predicate, timeoutMs = 3000) {
-        const started = Date.now();
-        while (Date.now() - started < timeoutMs) {
-          if (predicate()) return true;
-          await new Promise((resolve) => setTimeout(resolve, 25));
-        }
-        return false;
-      }
-
       async function run() {
         results.innerHTML = "";
         rows.length = 0;
@@ -174,35 +165,18 @@
 
         const probe = probeMedia();
         check("probe finds the player", probe.count === 1 && Boolean(probe.media), `count=${probe.count}`);
-        check("duration is real", probe.media && probe.media.durationMs > 1500, `${probe.media?.durationMs}ms`);
+        check("duration is finite or explicitly unknown", probe.media && Number.isFinite(probe.media.durationMs) && probe.media.durationMs >= 0, `${probe.media?.durationMs}ms`);
         check("player is ready", probe.media && probe.media.readyState >= 2, `readyState=${probe.media?.readyState}`);
         check("title is this page", probe.title.includes("Companion media probe"), probe.title);
 
         const fields = reportFromProbe(probe);
         check("report has signed fields", Number.isInteger(fields.positionMs) && Number.isInteger(fields.bufferMs), JSON.stringify(fields));
 
-        let outcome = await applyMediaCommand("play", null);
-        await waitFor(() => !player.paused);
-        check("play starts the clip", outcome.ok === true && player.paused === false, JSON.stringify(outcome));
-
-        outcome = await applyMediaCommand("seek", 1200);
-        await waitFor(() => Math.abs(player.currentTime - 1.2) < 0.15);
-        check(
-          "seek moves the playhead",
-          outcome.ok === true && Math.abs(player.currentTime - 1.2) < 0.15,
-          `currentTime=${player.currentTime.toFixed(2)}`,
-        );
-
-        outcome = await applyMediaCommand("seek", 999000);
-        await waitFor(() => player.currentTime > 0);
-        check(
-          "a seek past the end is clamped",
-          outcome.ok === true && player.currentTime <= player.duration + 0.05,
-          `currentTime=${player.currentTime.toFixed(2)} of ${player.duration.toFixed(2)}`,
-        );
-
-        outcome = await applyMediaCommand("pause", null);
-        check("pause stops the clip", outcome.ok === true && player.paused === true, JSON.stringify(outcome));
+        const attempted = await applyMediaCommand("play", null, probe.documentId, probe.url,
+          probe.media.durationMs, probe.mediaEpoch, "test-owned-operation");
+        check("opaque blob stays report-only", probe.mediaEpoch === null && !attempted.ok,
+          JSON.stringify(attempted));
+        check("no unverified command started the clip", player.paused, String(player.paused));
 
         const after = probeMedia();
         check("a paused report says paused", after.media?.paused === true, JSON.stringify(after.media));

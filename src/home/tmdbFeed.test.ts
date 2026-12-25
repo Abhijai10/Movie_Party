@@ -366,3 +366,21 @@ describe("loadTmdbTrending", () => {
     expect(readTmdbStatus(null)).toBeNull();
   });
 });
+
+it("M41H a failed local save is not success and delayed old trending cannot overwrite the new key status", async () => {
+  const refused = memoryStorage();
+  refused.setItem = () => { throw Error("synthetic storage refusal"); };
+  expect(setTmdbToken(refused, "synthetic-key")).toBe(false);
+  const store = tokenStorage("synthetic-first");
+  let resolve!: (response: Response) => void;
+  const fetchImpl = vi.fn<typeof fetch>().mockImplementationOnce(() => new Promise((r) => { resolve = r; }));
+  const render = vi.fn();
+  const stop = loadTmdbTrending(render, { storage: store, fetchImpl });
+  expect(setTmdbToken(store, "synthetic-second")).toBe(true);
+  resolve(jsonOk({ results: [{title:"old result",release_date:"2020-01-01"}] }));
+  await new Promise((r) => setTimeout(r, 10));
+  expect(render).toHaveBeenCalledTimes(1);
+  expect(readTmdbStatus(store)).toBeNull();
+  expect(cacheAgeMs(store)).toBeNull();
+  stop();
+});

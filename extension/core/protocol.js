@@ -48,6 +48,10 @@ export const SIGNED_FIELDS = Object.freeze([
   "commandError",
   "documentId",
   "answeredCommand",
+  "mediaEpoch",
+  "operationNonce",
+  "observedFromMs",
+  "observedForMs",
 ]);
 
 export function canonicalPayload(fields) {

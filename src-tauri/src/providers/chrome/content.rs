@@ -147,6 +147,7 @@ impl ManagedChromeSession {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .into(),
+                media_epoch: None,
                 focused: value
                     .get("focused")
                     .and_then(|v| v.as_bool())

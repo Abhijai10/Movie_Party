@@ -2687,6 +2687,7 @@ impl AppRuntime {
         let session = {
             let mut state = self.lock();
             bump_chrome_generation(&mut state);
+            state.youtube.return_to_embed = None;
             state.chrome_session.take()
         };
         if let Some(mut session) = session {
@@ -2917,6 +2918,9 @@ impl AppRuntime {
             .ok_or_else(|| "MP-PROVIDER-002 unsupported provider".to_string())?;
 
         let mut state = self.lock();
+        if state.youtube.return_to_embed.is_some() || state.youtube.handoff {
+            return Err("Wait for the current player return.".into());
+        }
         // The session borrow must end before `state.provider` can be written, so
         // every CDP result is collected inside this block.
         let (login_required, media_detected, access, current_url) = {
@@ -3045,6 +3049,9 @@ impl AppRuntime {
             .ok_or_else(|| "MP-PROVIDER-002 unsupported provider".to_string())?;
 
         let mut state = self.lock();
+        if state.youtube.return_to_embed.is_some() || state.youtube.handoff {
+            return Err("Wait for the current player return.".into());
+        }
         let session = state
             .chrome_session
             .as_mut()
@@ -11757,6 +11764,7 @@ impl AppRuntime {
             state.provider_open_consent = None;
             state.manual_website_privacy_epoch = state.manual_website_privacy_epoch.wrapping_add(1);
         }
+        let cancelled_return = enabled && Self::cancel_managed_return_for_privacy(&mut state);
         state.privacy_mode = enabled;
         state.call.capture_revision = state.call.capture_revision.wrapping_add(1);
         if enabled {
@@ -11775,7 +11783,12 @@ impl AppRuntime {
             state.ghost_mode = state.ghost_mode_before_privacy;
         }
         apply_movie_ducking(&mut state);
-        Ok(snapshot_from_state(&state))
+        let snapshot = snapshot_from_state(&state);
+        drop(state);
+        if cancelled_return {
+            self.spawn_chrome_crash_watcher();
+        }
+        Ok(snapshot)
     }
 
     pub fn set_ghost_mode(&self, enabled: bool) -> AppSnapshot {
@@ -13200,6 +13213,16 @@ fn bump_session_generation(state: &mut AppRuntimeState) {
 /// provider browser is replaced or closed inside a still-live room, which must
 /// not invalidate the room's own commit tasks.
 fn bump_chrome_generation(state: &mut AppRuntimeState) {
+    // A retired browser cannot validate a still-pending local IFrame.
+    // Current explicit source/room teardown decides the next route.
+    if state.youtube.return_to_embed.take().is_some() {
+        state.youtube.enabled = false;
+        state.youtube.handoff = false;
+        state.youtube.lease = None;
+        state.youtube.command = None;
+        state.youtube.last_seen = None;
+        state.provider.readiness = crate::providers::sync::ProviderReadiness::Unavailable;
+    }
     state.provider_chooser = crate::providers::content::ChooserSnapshot::default();
     state.chrome_generation = state.chrome_generation.wrapping_add(1);
 }
@@ -20547,6 +20570,7 @@ mod m3b_playback_integration_tests {
             identity: None,
             thumbnail_url: None,
             document_id: "https://www.netflix.com/watch/1".to_string(),
+            media_epoch: None,
             focused: true,
             visible: true,
             playback_ready: true,

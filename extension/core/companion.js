@@ -118,7 +118,7 @@ export function createCompanion(api, options = {}) {
     }
     if (captured !== authority) return retired();
     const parsed = parseResponse(reply);
-    if (!parsed) {
+    if (!parsed || parsed.kind !== kind) {
       await retireTab("VERSION_MISMATCH");
       return { ok: false, error: "MalformedFrame", guidance: guidanceFor("MalformedFrame") };
     }
@@ -143,6 +143,7 @@ export function createCompanion(api, options = {}) {
   let selectedDocument = null;
   let lastCommandError = null;
   let lastProbe = null;
+  let lastCommandId = 0;
 
   async function rememberTab(tabId, url, documentId) {
     try {
@@ -174,6 +175,7 @@ export function createCompanion(api, options = {}) {
     selectedDocument = null;
     pendingAck = null;
     lastProbe = null;
+    lastCommandId = 0;
     lastCommandError = null;
     misses = 0;
     session = reduce(session, { type: event });
@@ -229,12 +231,13 @@ export function createCompanion(api, options = {}) {
       // to operate on a new document. Only a fresh explicit selection can be
       // confirmed by Movie Party.
       if (selectedDocument?.documentId !== probe.documentId || selectedDocument.url !== url) {
-        await send("identifyTab", { url, tabId, documentId: probe.documentId });
+        await send("identifyTab", { url, tabId, documentId: probe.documentId, mediaEpoch: probe.mediaEpoch ?? undefined });
         if (captured === authority) await retireTab("TAB_CHANGED");
         return;
       }
       const fields = { tabId, ...reportFromProbe(probe), url };
-      if (pendingAck && pendingAck.tabId === tabId && pendingAck.documentId === probe.documentId) {
+      if (pendingAck && pendingAck.tabId === tabId && pendingAck.documentId === probe.documentId
+          && pendingAck.mediaEpoch === probe.mediaEpoch) {
         Object.assign(fields, pendingAck.fields);
       }
       const reply = await send("reportPlayback", fields);
@@ -247,12 +250,18 @@ export function createCompanion(api, options = {}) {
       pendingAck = null;
       const command = parseCommand(reply);
       if (command === null || command.documentId !== probe.documentId
+          || !command.mediaEpoch || command.mediaEpoch !== probe.mediaEpoch
+          || !command.operationNonce || command.id <= lastCommandId
           || session.tabId !== tabId || selectedDocument?.documentId !== probe.documentId) return;
 
+      lastCommandId = command.id;
       const outcome = await applyCommand(api, tabId, { ...command, observedUrl: probe.url });
       if (captured !== authority) return;
-      const ack = ackFromOutcome(command.id, outcome);
-      pendingAck = { tabId, documentId: probe.documentId, fields: ack };
+      const matched = !outcome?.ok || (outcome.mediaEpoch === command.mediaEpoch
+        && outcome.operationNonce === command.operationNonce);
+      const ack = ackFromOutcome(command.id, matched ? outcome : { ok: false, reason: "NotReady" });
+      pendingAck = { tabId, documentId: probe.documentId, mediaEpoch: probe.mediaEpoch,
+        fields: { ...ack, operationNonce: command.operationNonce } };
       lastCommandError = ack.commandError ?? null;
 
       // Hands the ack over at once: a pause that reports a second late is a
@@ -303,7 +312,7 @@ export function createCompanion(api, options = {}) {
       return false;
     }
     session = reduce(session, { type: "SELECT_TAB", tabId, url });
-    const identified = await send("identifyTab", { url, tabId, documentId: probe.documentId });
+    const identified = await send("identifyTab", { url, tabId, documentId: probe.documentId, mediaEpoch: probe.mediaEpoch ?? undefined });
     if (captured !== authority) return false;
     if (!identified.ok) {
       await retireTab("TAB_CHANGED");
@@ -335,7 +344,7 @@ export function createCompanion(api, options = {}) {
       return { ok: false, error: "PermissionDenied", guidance: guidanceFor("PermissionDenied") };
     }
     session = reduce(session, { type: "SELECT_TAB", tabId, url: publicUrl });
-    const identified = await send("identifyTab", { url: publicUrl, tabId, documentId: probe.documentId });
+    const identified = await send("identifyTab", { url: publicUrl, tabId, documentId: probe.documentId, mediaEpoch: probe.mediaEpoch ?? undefined });
     if (captured !== authority) return identified;
     if (!identified.ok) {
       await retireTab("TAB_CHANGED");

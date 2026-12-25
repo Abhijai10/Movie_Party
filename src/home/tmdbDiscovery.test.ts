@@ -149,3 +149,30 @@ describe("M32B precise catalogue resolution", () => {
     expect(episodeNumber("99999")).toBeNull();
   });
 });
+
+it("M41H does not hide an invalid override behind fresh cache, and ignores earlier in-flight results", async () => {
+  vi.stubEnv("VITE_TMDB_TOKEN", "");
+  try {
+    const { setTmdbToken } = await import("./tmdbFeed");
+    const data = new Map<string, string>();
+    const store = { getItem: (key: string) => data.get(key) ?? null,
+      setItem: (key: string, value: string) => { data.set(key, value); },
+      removeItem: (key: string) => { data.delete(key); } };
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(response({ results: [] }))
+      .mockResolvedValueOnce(response({}, 401));
+    expect((await searchDiscovery("M41H exact synthetic query", { storage: store, fetchImpl })).status).toBe("missing-key");
+    expect(setTmdbToken(store, "synthetic-valid-key")).toBe(true);
+    expect((await searchDiscovery("M41H exact synthetic query", { storage: store, fetchImpl })).status).toBe("ok");
+    expect(setTmdbToken(store, "synthetic-invalid-override")).toBe(true);
+    expect((await searchDiscovery("M41H exact synthetic query", { storage: store, fetchImpl })).status).toBe("unauthorized");
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(fetchImpl.mock.calls[1]?.[1]).toMatchObject({ redirect: "error", credentials: "omit" });
+    let resolve!: (value: Response) => void;
+    fetchImpl.mockImplementationOnce(() => new Promise((r) => { resolve = r; }));
+    const pending = searchDiscovery("M41H later synthetic query", { storage: store, fetchImpl });
+    expect(setTmdbToken(store, "")).toBe(true);
+    resolve(response({ results: [] }));
+    expect(await pending).toEqual({status:"cancelled"});
+    expect((await searchDiscovery("M41H later synthetic query", { storage: store, fetchImpl })).status).toBe("missing-key");
+  } finally { vi.unstubAllEnvs(); }
+});

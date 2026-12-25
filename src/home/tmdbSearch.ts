@@ -10,7 +10,7 @@
  *  - A hard timeout + AbortController on every request.
  */
 
-import { browserStorage, resolveTmdbToken, type TmdbStorage } from "./tmdbFeed";
+import { browserStorage, fetchTmdb, resolveTmdbToken, tmdbCredentialEpoch, type TmdbStorage } from "./tmdbFeed";
 
 export { resolveTmdbToken as resolveSearchToken } from "./tmdbFeed";
 
@@ -62,14 +62,7 @@ export function mapSearchPayload(payload: unknown): TmdbSuggestion[] | null {
   return suggestions;
 }
 
-/** Shared official TMDB transport for movie suggestions, discovery and offers. */
-export function fetchTmdb(path: string, token: string, signal: AbortSignal, fetchImpl: typeof fetch): Promise<Response> {
-  const url = new URL("https://api.themoviedb.org/3/" + path);
-  const headers: Record<string, string> = { accept: "application/json" };
-  if (token.startsWith("eyJ")) headers.Authorization = "Bearer " + token;
-  else url.searchParams.set("api_key", token);
-  return fetchImpl(url.href, { headers, signal, cache: "no-store" });
-}
+export { fetchTmdb } from "./tmdbFeed";
 
 export type SuggestionOutcome =
   | { kind: "ok"; suggestions: TmdbSuggestion[] }
@@ -88,6 +81,8 @@ export async function searchTmdbMovies(
   const storage = deps?.storage !== undefined ? deps.storage : browserStorage();
   const token = resolveTmdbToken(storage);
   if (token.length === 0) return { kind: "no-token" };
+  const epoch = tmdbCredentialEpoch();
+  const current = () => epoch === tmdbCredentialEpoch() && token === resolveTmdbToken(storage);
   const fetchImpl = deps?.fetchImpl ?? (typeof fetch === "function" ? fetch : undefined);
   if (fetchImpl == null) return { kind: "network" };
 
@@ -102,6 +97,7 @@ export async function searchTmdbMovies(
     const response = await fetchTmdb(
       SEARCH_PATH + "&query=" + encodeURIComponent(trimmed), token, controller.signal, fetchImpl,
     );
+    if (!current()) return { kind: "network" };
     if (!response.ok) return { kind: "http" };
     let payload: unknown;
     try {
@@ -109,6 +105,7 @@ export async function searchTmdbMovies(
     } catch {
       return { kind: "parse" };
     }
+    if (!current()) return { kind: "network" };
     const mapped = mapSearchPayload(payload);
     return mapped != null && mapped.length > 0
       ? { kind: "ok", suggestions: mapped }

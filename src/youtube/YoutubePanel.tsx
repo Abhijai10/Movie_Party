@@ -35,7 +35,7 @@ export function YoutubePanel({
   const scope = youtubeScope(snapshot);
   const room = snapshot.room.roomId;
   const preview = Boolean(youtube.previewVideoId);
-  const canContinue = !preview && youtube.enabled && !message && snapshot.providerContent?.localState === "PLAYBACK_READY";
+  const canContinue = !preview && youtube.enabled && !youtube.returningFromManaged && !message && snapshot.providerContent?.localState === "PLAYBACK_READY";
   const run = (action: () => Promise<unknown>, failure: string) => {
     setError("");
     setBusy(true);
@@ -54,7 +54,9 @@ export function YoutubePanel({
       {lobbyActions && !youtube.managedFallback && (
         <>
           {!message && <p id="youtube-lobby-gate" role="status">
-            {canContinue ? "Video confirmed. Use Ready check to start together." : "Play the video, then pause it to confirm."}
+            {canContinue ? "Video confirmed. Use Ready check to start together." : youtube.returningFromManaged
+              ? "Confirming paused return. Play and pause here if needed."
+              : "Play the video, then pause it to confirm."}
           </p>}
           <div className="youtube-lobby-actions">
             <CinemaButton size="compact" icon={ArrowRight} disabled={!canContinue}

@@ -287,6 +287,8 @@ pub struct ContentTab {
     pub identity: Option<ContentIdentity>,
     pub thumbnail_url: Option<String>,
     pub document_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_epoch: Option<String>,
     pub focused: bool,
     pub visible: bool,
     pub playback_ready: bool,
@@ -303,7 +305,10 @@ impl ContentTab {
                     &self.target_id,
                     &self.identity,
                     &self.title,
-                    &self.document_id
+                    self.media_epoch.as_ref().map_or_else(
+                        || self.document_id.clone(),
+                        |epoch| format!("{}:{epoch}", self.document_id)
+                    )
                 ))
                 .unwrap()
             )
@@ -418,6 +423,7 @@ mod tests {
             identity: Some(parse_content("youtube", "https://youtu.be/dQw4w9WgXcQ").unwrap()),
             thumbnail_url: None,
             document_id: "100".into(),
+            media_epoch: None,
             focused: false,
             visible: false,
             playback_ready: true,
@@ -592,6 +598,7 @@ mod tests {
                 identity: Some(identity),
                 thumbnail_url: None,
                 document_id: "d".into(),
+                media_epoch: None,
                 focused: false,
                 visible: false,
                 playback_ready: true,

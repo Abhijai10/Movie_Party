@@ -626,6 +626,11 @@ impl AppRuntime {
             let Some(selection) = Self::selected_provider(&state) else {
                 return;
             };
+            if selection.provider == "youtube"
+                && (state.youtube.handoff || state.youtube.return_to_embed.is_some())
+            {
+                return;
+            }
             if state.last_committed_operation_id.as_deref() != Some(operation_id)
                 || !state.playback.claim_operation(operation_id)
             {
@@ -1185,6 +1190,9 @@ impl AppRuntime {
         }
         let (session, generation) = {
             let mut state = self.lock();
+            if state.youtube.return_to_embed.is_some() || state.youtube.handoff {
+                return Err("Wait for the current player return.".into());
+            }
             (
                 state
                     .chrome_session
@@ -1763,6 +1771,9 @@ impl AppRuntime {
     ) -> Result<T, String> {
         let (mut session, origin) = {
             let mut state = self.lock();
+            if state.youtube.return_to_embed.is_some() || state.youtube.handoff {
+                return Err("Wait for the current player return.".into());
+            }
             if expected.is_some_and(|origin| !origin.owns(&state)) {
                 return Err("The browser source changed.".into());
             }
@@ -2329,6 +2340,7 @@ mod tests {
             identity: Some(parse_content("youtube", &selection.canonical_url).unwrap()),
             thumbnail_url: None,
             document_id: "fixture".into(),
+            media_epoch: None,
             focused: true,
             visible: true,
             playback_ready: ready,

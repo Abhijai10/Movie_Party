@@ -1,7 +1,10 @@
 # Existing-browser companion
 
-Managed Chromium remains the default. The existing-browser route is opt-in on
-each device. The desktop stores the browser choice, optional provider overrides,
+Compatible native files/direct links and the official YouTube adapter are the
+primary in-app routes. Managed Chromium is a separately offered optional
+fallback for an already verified eligible public YouTube video, never automatic.
+The existing-browser companion is opt-in on each device; this does not enable
+arbitrary or protected-provider synchronized playback. The desktop stores the browser choice, optional provider overrides,
 a local profile label, and a user-confirmed setup flag. It never reads a
 browser's profile database or transfers browser sign-in information.
 
@@ -19,19 +22,35 @@ browser's profile database or transfers browser sign-in information.
    **Advanced troubleshooting**, copy in the extension card's ID and select
    **Register browser host**. This writes the host registration for the chosen
    browser and allows only the exact extension ID. It does not install the extension.
+   Re-register after an app relocation or extension ID change. Removal is scoped
+   to the selected Chrome or Edge host and unlinks that matching browser only;
+   the other browser and the extension installation stay untouched. Unlink alone
+   revokes the pairing, not the host registration. A refused partial operation
+   reports rollback or an explicit unverified-state warning; never assume success.
+   On Windows this is the selected per-user vendor registration, not a system
+   policy. Microsoft's Edge can discover Chromium/Chrome registrations as a
+   fallback; removing the Edge entry does not delete those other entries or
+   global registrations. To remove the extension altogether, use the browser's
+   own Extensions page. See [Edge native messaging](https://learn.microsoft.com/en-us/microsoft-edge/extensions/developer-guide/native-messaging)
+   and [WOW64 registry sharing](https://learn.microsoft.com/en-us/windows/win32/winprog64/shared-registry-keys).
+
 4. Select **Start pairing** and enter the displayed code in the extension popup.
    Pairing is local and unrelated to your streaming account. A code is single-use
    and expires after five minutes. A warm extension-worker restart may resume the
    *same* authorized document; after browser/profile restart or tab replacement select
    the current tab again. After restarting Movie Party, start a fresh pairing.
-5. In **Settings → Providers**, choose any provider override. **Connect / Open**
-   opens the provider's official page in the chosen browser; pick the intended
-   profile in the browser itself if needed. Sign in normally and, if useful, mark
-   setup complete. This is your confirmation, not proof of login or playback.
-6. Start the title in that browser. Choose **Use this tab** in the companion popup,
-   allow only that site, then review and confirm the title in Movie Party. Guests
-   open the host's title in their *own* configured browser, then choose their own
-   tab. No profile lookup or automatic sign-in is performed.
+5. **Settings → Connected Services** offers an explicit **Open official site**
+   action and a separate clear-app-browser-data action. No accounts are linked.
+   Use the intended browser/profile yourself and sign in normally on the official
+   service if authorized. A browser preference never launches the browser and
+   is not evidence of sign-in or playback.
+6. For a genuinely permitted compatible tab, choose **Use this tab**, allow only
+   that site, then review the observed title in Movie Party. A previous pairing,
+   an old extension, a protected player, an opaque blob/MediaSource/stream or an
+   ambiguous current source does not establish control authority. Legacy v4
+   reports remain read-only. Use explicit manual mode when supported by the route.
+   Guest join never launches a browser without a separate user action, and each
+   viewer uses their own access. No profile lookup or automatic sign-in is performed.
 
 Closing the selected tab or backing out of it forgets the selection. If the
 desktop has restarted, the popup requests a new pairing instead of claiming the
@@ -46,8 +65,13 @@ browser is unavailable. Account controls, subscription changes, and signing out
 belong on the provider's page; resetting a Movie Party setup flag does not sign
 out of a provider. Official embedded YouTube retains its dedicated route.
 
-The companion sends only selected public title identity and ordinary player
-metadata. Tabs with ambiguous players, a different title/document, or unavailable
+The companion sends only selected public title identity, an opaque document and
+player/source epoch, and ordinary measured player metadata. The source address
+is compared only in the isolated selected document; never sent, scraped, proxied
+or used to bypass provider access. Seek refuses gaps and out-of-range times,
+then waits for a genuine matching observed stable position instead of accepting
+a currentTime assignment. The same signed operation nonce and current source
+are required for terminal acceptance. Tabs with ambiguous players, a different title/document, or unavailable
 accessible media are not considered ready. The companion does not capture
 protected video, suppress advertisements, automate login, read login state from
 cookies, or defeat a provider's playback restrictions. Any local playback is

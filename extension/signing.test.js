@@ -50,6 +50,10 @@ describe("the shared companion signing vector", () => {
       "commandError",
       "documentId",
       "answeredCommand",
+      "mediaEpoch",
+      "operationNonce",
+      "observedFromMs",
+      "observedForMs",
     ]);
     expect(canonicalPayload(signedFields())).toBe(vector.canonical_payload);
   });
@@ -97,4 +101,16 @@ describe("the shared companion signing vector", () => {
       expect(mutated, `changing ${name} did not change the token`).not.toBe(base);
     }
   });
+});
+
+it("M41H new observed receipt authenticates all four additive fields without changing the old vector", async () => {
+  const observed = JSON.parse(readFileSync(new URL("./test-vectors/companion-observed-signing.json", import.meta.url), "utf8"));
+  const secret = decodeSecret(observed.secret_base64url);
+  const sign = (fields) => deriveToken(secret, observed.request.sequence, observed.request.kind, canonicalPayload(fields));
+  expect(canonicalPayload(observed.request)).toBe(observed.canonical_payload);
+  expect(await sign(observed.request)).toBe(observed.token);
+  for (const name of ["mediaEpoch", "operationNonce", "observedFromMs", "observedForMs"]) {
+    const changed = { ...observed.request, [name]: null };
+    expect(await sign(changed)).not.toBe(observed.token);
+  }
 });

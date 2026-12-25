@@ -29,23 +29,38 @@
     stopped = false,
     visible = false,
     played = false,
+    previousSample = null,
     seq = 0,
     serial = 0,
     execution = 0,
     metadata = null,
     blocked = false,
     playerError = null;
+  const observedVideo = () => {
+    try {
+      const url = new URL(player?.getVideoUrl() || "https://www.youtube.com/");
+      return url.protocol === "https:" && ["youtube.com", "www.youtube.com"].includes(url.hostname)
+        ? url.searchParams.get("v") : null;
+    } catch { return null; }
+  };
   const post = (extra = {}) => {
     if (stopped) return;
     try {
-      const url = new URL(player?.getVideoUrl() || "https://www.youtube.com/");
-      const id = ["youtube.com", "www.youtube.com"].includes(url.hostname)
-        ? url.searchParams.get("v")
-        : null;
+      const id = observedVideo();
       const duration = player?.getDuration() || 0,
         position = player?.getCurrentTime() || 0,
         state = player?.getPlayerState() ?? -1;
       const fraction = player?.getVideoLoadedFraction() || 0;
+      if (id !== video || playerError !== null || state === -1 || state === 5 || (previousSample
+          && Math.abs(duration - previousSample.duration) > 1.5)) {
+        played = false;
+        previousSample = null;
+      }
+      if (id === video && playerError === null) {
+        if (previousSample?.state === 1 && (state === 1 || state === 2)
+            && position - previousSample.position >= 0.05) played = true;
+        previousSample = { duration, position, state };
+      }
       parent.postMessage(
         {
           type: "movieparty-youtube",
@@ -62,7 +77,7 @@
             ended: state === 0,
             seeking: state === 3,
           },
-          playable: playerError === null && played && (state === 1 || state === 2) && visible,
+          playable: id === video && playerError === null && played && (state === 1 || state === 2) && visible,
           ...(playerError === null ? {} : { error: playerError }),
           metadata,
           result: lastResult,
@@ -111,7 +126,7 @@
           if (active) settle(active, "CANCELLED");
         }
         try {
-          player?.pauseVideo();
+          if (observedVideo() === video) player?.pauseVideo();
         } catch {
           /* API still loading */
         }
@@ -148,13 +163,15 @@
         settle(command, "TIMED_OUT");
         return;
       }
-      if (command.action === "PLAY" && !visible) throw new Error("not visible");
+      if (observedVideo() !== video || playerError !== null || (command.action === "PLAY" && !visible))
+        throw new Error("player not verified");
       const startPosition = player.getCurrentTime();
+      const startDuration = player.getDuration() || 0;
       // A live edge reports no duration, so it exposes no seekable range: a
       // seek can be neither honoured nor verified, and is refused honestly.
       // Ads stay YouTube's own content — only the official player API is used,
       // never ad elements, so nothing here blocks, skips or bypasses them.
-      const live = (player.getDuration() || 0) === 0;
+      const live = startDuration === 0;
       if (command.action === "SEEK" && live) {
         outcome = "REJECTED";
       } else {
@@ -167,10 +184,15 @@
             player.seekTo(command.target_ms / 1000, true);
           player.playVideo();
         }
-        let stable = 0;
+        let stable = 0, previous = null;
         for (let n = 0; n < 30 && !stopped && own === execution; n++) {
           await wait();
           if (stopped || own !== execution) return;
+          // A wrong title or changed timeline is never operated on, even by
+          // timeout cleanup. Only the official API is used; no ad inspection
+          // or bypass, and an indistinguishable ad is not independently verified.
+          if (observedVideo() !== video || playerError !== null
+              || Math.abs((player.getDuration() || 0) - startDuration) > 1.5) break;
           if (Date.now() > command.expires_at_ms) {
             if (command.action === "PLAY") player.pauseVideo();
             outcome = "TIMED_OUT";
@@ -186,12 +208,13 @@
           // target is the moment playback began, not an absolute position.
           const close =
             live || Math.abs(position * 1000 - command.target_ms) <= 1500;
-          const advanced =
-            position > (live ? startPosition : command.target_ms / 1000) + 0.05;
-          if (command.action === "SEEK" && state === 1) player.pauseVideo();
+          const advanced = position > (live ? startPosition : command.target_ms / 1000) + 0.05
+            && (previous === null || position - previous >= 0.02);
+          const paused = state === 2 && (previous === null || Math.abs(position - previous) <= 0.025);
+          previous = position;
           if (
             close &&
-            (command.action === "PLAY" ? state === 1 && advanced : state === 2 || state === 0)
+            (command.action === "PLAY" ? state === 1 && advanced : paused)
           ) {
             if (++stable >= 3) {
               outcome = "APPLIED";
@@ -232,14 +255,14 @@
           post();
         },
         onStateChange: (event) => {
-          if (event.data === 1) {
-            played = true;
+          if (event.data === 1 && observedVideo() === video) {
             playerError = null;
           }
           post();
         },
         onError: (event) => {
           played = false;
+          previousSample = null;
           playerError = event.data;
           post();
         },

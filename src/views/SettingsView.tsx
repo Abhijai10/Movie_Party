@@ -36,7 +36,6 @@ import {
 } from "../backend/appRuntime";
 import {
   bundledTmdbToken,
-  clearTmdbCache,
   getTmdbToken,
   readTmdbStatus,
   setTmdbToken,
@@ -233,23 +232,26 @@ export function SettingsView({ snapshot, onBack, onSnapshot, showPhone,listening
   const tmdbLiveOk =
     tmdbStatus != null &&
     tmdbStatus.lastSuccessAtMs != null &&
+    tmdbStatus.lastError === null &&
     tmdbStatus.lastAttemptAtMs === tmdbStatus.lastSuccessAtMs;
   const [tmdbDialogOpen, setTmdbDialogOpen] = useState(false);
   const [tmdbDraft, setTmdbDraft] = useState("");
+  const [tmdbError, setTmdbError] = useState(false);
   const exportTimer = useRef<number | undefined>(undefined);
 
   const saveTmdbToken = () => {
-    setTmdbToken(window.localStorage, tmdbDraft);
-    clearTmdbCache(window.localStorage);
-    setTmdbTokenSaved(tmdbDraft.trim().length > 0);
+    const ok = setTmdbToken(window.localStorage, tmdbDraft);
+    setTmdbError(!ok);
+    if (!ok) return;
+    setTmdbTokenSaved(true);
     setTmdbDialogOpen(false);
     setTmdbDraft("");
   };
 
   const clearTmdbToken = () => {
-    setTmdbToken(window.localStorage, "");
-    clearTmdbCache(window.localStorage);
-    setTmdbTokenSaved(false);
+    const ok = setTmdbToken(window.localStorage, "");
+    setTmdbError(!ok);
+    if (ok) setTmdbTokenSaved(false);
   };
 
   useEffect(() => {
@@ -436,17 +438,17 @@ export function SettingsView({ snapshot, onBack, onSnapshot, showPhone,listening
               </Row>
               <div className="pt-4 border-t mp-border-rule" data-testid="settings-tmdb">
                 <Row
-                  label="Trending posters (TMDB)"
+                  label="Discovery and posters (TMDB)"
                   hint={
                     !tmdbTokenSaved
                       ? bundledTmdbToken().length > 0
-                        ? "A shared key ships with this build, so the Home hero fetches trending posters out of the box. Paste your own TMDB key (v3) or read access token only to override it on this device — for example if the shared key stops working."
-                        : "Optional: paste your own TMDB API key (v3) or read access token to light the Home hero with trending posters. Without it, the built-in gradient wall shows. The key is stored on this device only."
+                        ? "A shared key ships with this build. Add a local override only if needed."
+                        : "Add a local TMDB key for discovery and trending posters. Local files and links work without it."
                       : tmdbLiveOk
-                        ? "Live feed working — the Home hero is showing TMDB's trending week."
+                        ? "Trending feed verified."
                         : tmdbStatus?.lastError === "network"
-                          ? "Your key is saved, but this device could not reach TMDB (network blocked/unreachable). The built-in wall shows in the meantime; posters appear once TMDB is reachable."
-                          : "Your key is saved. The Home hero fetches trending posters when it can; the built-in wall shows otherwise."
+                          ? "Key saved; TMDB is unreachable. The built-in wall remains available."
+                          : "Key saved; live feed not verified. Check the key if lookup is refused."
                   }
                 >
                   <button
@@ -473,10 +475,11 @@ export function SettingsView({ snapshot, onBack, onSnapshot, showPhone,listening
                       Remove key
                     </button>
                     <span className="text-xs mp-text-muted">
-                      Falls back to the built-in wall — the app never requires TMDB.
+                      Restores the shared key if available; local play never needs TMDB.
                     </span>
                   </div>
                 ) : null}
+                {tmdbError && <p role="alert">Could not save the TMDB setting.</p>}
               </div>
             </div>
           ) : null}
@@ -717,11 +720,11 @@ export function SettingsView({ snapshot, onBack, onSnapshot, showPhone,listening
           data-testid="settings-tmdb-dialog"
         >
           <div className="relative w-[min(560px,92vw)] rounded-2xl mp-bg-surface border mp-border-rule shadow-2xl p-6">
-            <h3 className="font-serif-display text-xl mp-text-fg">Trending posters (TMDB)</h3>
+            <h3 className="font-serif-display text-xl mp-text-fg">Discovery and posters (TMDB)</h3>
             <p className="mt-3 text-sm mp-text-secondary leading-relaxed">
               {bundledTmdbToken().length > 0
-                ? "This build already ships a shared key, so posters work out of the box. Paste a key ONLY to override the shared one on this device — e.g. if it stops working. Create a free one at themoviedb.org → Settings → API. Stored on this device only; never included in invites or sync data."
-                : "Paste your own TMDB API key (v3) or read access token. Create a free one at themoviedb.org → Settings → API. It is stored on this device only and never included in invites or sync data."}
+                ? "A shared key is built in. Override it only if needed. Create a free key at themoviedb.org → Settings → API (v3 or read token). Stored locally; never in invites or sync."
+                : "Create a free key at themoviedb.org → Settings → API (v3 or read token). Stored locally; never in invites or sync."}
             </p>
             <input
               type="password"
@@ -735,9 +738,9 @@ export function SettingsView({ snapshot, onBack, onSnapshot, showPhone,listening
               aria-label="TMDB key"
             />
             <p className="mt-3 text-xs mp-text-muted leading-relaxed">
-              The Home hero shows trending titles with the required TMDB attribution. If TMDB is
-              unreachable, the built-in poster wall shows instead — the app never depends on it.
+              Without TMDB, local files, links and the built-in wall still work.
             </p>
+            {tmdbError && <p role="alert">Could not save the TMDB setting.</p>}
             <div className="mt-5 flex items-center justify-end gap-3">
               <button
                 type="button"

@@ -62,6 +62,38 @@ pub(super) struct YoutubeState {
     // or a URL. Retained across a layout detachment of the same room source.
     verified_embed: Option<SelectionContext>,
     pub(super) managed_fallback: bool,
+    pub(super) return_to_embed: Option<ManagedReturn>,
+}
+
+#[derive(Clone)]
+pub(super) struct ManagedReturn {
+    token: String,
+    scope: YoutubeScope,
+    browser_generation: u64,
+    position_ms: u64,
+    duration_ms: u64,
+    deadline: Instant,
+    retired: bool,
+    retired_at_ms: Option<u64>,
+    // A private preparation seek is scoped to the candidate embed only;
+    // its receipt never enters the canonical room command channel.
+    seek: Option<(u64, String)>,
+}
+impl ManagedReturn {
+    fn owns(&self, state: &AppRuntimeState) -> bool {
+        !state.privacy_mode
+            && !state.shutting_down
+            && state.chrome_generation == self.browser_generation
+            && state.chrome_session.is_none() == self.retired
+            && state.youtube.enabled
+            && !state.youtube.managed_fallback
+            && YoutubeScope::read(state).is_some_and(|now| {
+                now.room_id == self.scope.room_id
+                    && now.generation == self.scope.generation
+                    && now.video_id == self.scope.video_id
+                    && now.selection == self.scope.selection
+            })
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -109,6 +141,8 @@ pub struct YoutubeSnapshot {
     pub error: Option<u16>,
     pub can_open_managed_fallback: bool,
     pub managed_fallback: bool,
+    #[serde(default)]
+    pub returning_from_managed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview_video_id: Option<String>,
 }
@@ -184,6 +218,7 @@ impl AppRuntime {
             error: state.youtube.error,
             can_open_managed_fallback: Self::can_open_managed_youtube_fallback(state),
             managed_fallback: state.youtube.managed_fallback,
+            returning_from_managed: state.youtube.return_to_embed.is_some(),
             preview_video_id: state
                 .youtube
                 .proposed
@@ -237,13 +272,21 @@ impl AppRuntime {
         managed: bool,
     ) -> Result<AppSnapshot, String> {
         let enabled = !managed;
+        if enabled {
+            if let Some(result) = self.begin_managed_return(scope) {
+                return result;
+            }
+        }
         let (selection, chrome, generation) = {
             let mut state = self.lock();
             scope.check(&state)?;
             let selection = Self::selected_provider(&state)
                 .filter(|s| s.provider == "youtube")
                 .ok_or("Choose a YouTube video first")?;
-            if state.privacy_mode || state.youtube.handoff {
+            if state.privacy_mode
+                || state.youtube.handoff
+                || state.youtube.return_to_embed.is_some()
+            {
                 return Err("The YouTube player cannot switch right now.".into());
             }
             if managed && !Self::can_open_managed_youtube_fallback(&state) {
@@ -368,6 +411,418 @@ impl AppRuntime {
         self.inner.emit(snapshot.clone());
         Ok(snapshot)
     }
+    /// Only a confirmed healthy old managed player receives this transactional
+    /// return path. An unverified/broken old session follows the original
+    /// explicit close-and-retry path (there is no good player to retain).
+    fn begin_managed_return(&self, scope: &YoutubeScope) -> Option<Result<AppSnapshot, String>> {
+        let (selection, tab, session, generation) = {
+            let mut state = self.lock();
+            if !state.youtube.managed_fallback
+                || state.provider.readiness
+                    != crate::providers::sync::ProviderReadiness::PlaybackReady
+            {
+                return None;
+            }
+            if let Err(error) = scope.check(&state) {
+                return Some(Err(error));
+            }
+            if state.youtube.handoff
+                || state.youtube.return_to_embed.is_some()
+                || state.playback.pending_len() != 0
+                || state.shutting_down
+            {
+                return Some(Err(
+                    "Wait for the current playback operation before returning.".into(),
+                ));
+            }
+            let Some(selection) =
+                Self::selected_provider(&state).filter(|s| s.provider == "youtube")
+            else {
+                return Some(Err("Choose the current public video first.".into()));
+            };
+            let Some(tab) = state
+                .provider_chooser
+                .selected
+                .as_ref()
+                .filter(|tab| {
+                    tab.playback_ready
+                        && tab
+                            .identity
+                            .as_ref()
+                            .is_some_and(|id| selection.matches_identity(id))
+                        && tab.evidence.as_ref().is_some_and(|seen| {
+                            super::provider_playback::managed_youtube_evidence_matches(
+                                &selection, seen,
+                            )
+                        })
+                })
+                .cloned()
+            else {
+                return Some(Err(
+                    "The current browser player could not be verified.".into()
+                ));
+            };
+            let Some(session) = state.chrome_session.take() else {
+                return Some(Err(
+                    "Wait for the current browser operation before returning.".into(),
+                ));
+            };
+            Self::invalidate_youtube_content(&mut state);
+            bump_chrome_generation(&mut state);
+            state.youtube.handoff = true;
+            state.provider.readiness = crate::providers::sync::ProviderReadiness::Navigating;
+            (selection, tab, session, state.chrome_generation)
+        };
+        // An existing authorized public YouTube fallback only. CDP I/O never
+        // under the global room mutex. The old route cannot be commanded while
+        // preparing or parked.
+        let current = || {
+            let state = self.lock();
+            scope.check(&state).is_ok()
+                && state.chrome_generation == generation
+                && state.youtube.handoff
+                && state.youtube.managed_fallback
+                && state.chrome_session.is_none()
+                && !state.shutting_down
+        };
+        let pause = session.pause_for_youtube_return(&selection, &tab, &current);
+        let mut state = self.lock();
+        if YoutubeScope::read(&state).as_ref() != Some(scope)
+            || state.chrome_generation != generation
+            || !state.youtube.handoff
+            || !state.youtube.managed_fallback
+            || state.chrome_session.is_some()
+            || state.shutting_down
+        {
+            drop(state);
+            drop(session);
+            return Some(Err("The room changed while returning to Cinema.".into()));
+        }
+        state.chrome_session = Some(session);
+        state.youtube.handoff = false;
+        if state.privacy_mode {
+            state.error = Some(
+                "Player return cancelled in Privacy. Recheck the previous browser before resuming."
+                    .into(),
+            );
+            drop(state);
+            self.spawn_chrome_crash_watcher();
+            return Some(Err("Privacy cancelled the player return.".into()));
+        }
+        let paused = match pause {
+            Ok(p)
+                if p.paused && p.ready() && p.duration_ms > 0 && p.position_ms <= p.duration_ms =>
+            {
+                p
+            }
+            _ => {
+                state.error = Some("The old browser pause was not verified. Keep that player and check Ready again.".into());
+                drop(state);
+                self.spawn_chrome_crash_watcher();
+                self.inner.emit(self.snapshot());
+                return Some(Err(
+                    "Could not verify a stable pause of the current browser player.".into(),
+                ));
+            }
+        };
+        // Keep the one existing browser owner in its usual teardown slot.
+        // It is parked, non-authoritative and paused; no browser poll or
+        // command may use it while the new embed is being prepared.
+        state.youtube.return_to_embed = Some(ManagedReturn {
+            token: Uuid::now_v7().to_string(),
+            scope: scope.clone(),
+            browser_generation: generation,
+            position_ms: paused.position_ms,
+            duration_ms: paused.duration_ms,
+            deadline: Instant::now() + Duration::from_secs(20),
+            retired: false,
+            retired_at_ms: None,
+            seek: None,
+        });
+        state.youtube.enabled = true;
+        state.youtube.managed_fallback = false;
+        state.youtube.chosen = true;
+        state.youtube.lease = None;
+        state.youtube.last_seen = None;
+        state.youtube.error = None;
+        state.youtube.command = None;
+        state.provider.readiness = crate::providers::sync::ProviderReadiness::Navigating;
+        state.provider.state = "Preparing Cinema at the paused browser position. The old player stays paused until verified.".into();
+        state
+            .playback
+            .stage_route(crate::playback::runtime::PlaybackRoute::YoutubeEmbed);
+        state.error = None;
+        let snapshot = snapshot_from_state(&state);
+        drop(state);
+        self.inner.emit(snapshot.clone());
+        Some(Ok(snapshot))
+    }
+
+    fn rollback_managed_return(&self, token: &str, reason: &str) -> Result<AppSnapshot, String> {
+        let mut state = self.lock();
+        if !state
+            .youtube
+            .return_to_embed
+            .as_ref()
+            .is_some_and(|r| r.token == token && r.owns(&state))
+        {
+            return Err("The player return is no longer current.".into());
+        }
+        Self::restore_managed_return_locked(&mut state, reason);
+        let snapshot = snapshot_from_state(&state);
+        let restored = state.chrome_session.is_some();
+        drop(state);
+        if restored {
+            self.spawn_chrome_crash_watcher();
+        }
+        self.inner.emit(snapshot.clone());
+        Ok(snapshot)
+    }
+
+    // Used before entering Privacy, under the same owner lock, so a late
+    // frame can neither promote nor strand the private candidate.
+    pub(super) fn cancel_managed_return_for_privacy(state: &mut AppRuntimeState) -> bool {
+        if !state
+            .youtube
+            .return_to_embed
+            .as_ref()
+            .is_some_and(|r| r.owns(state))
+        {
+            return false;
+        }
+        Self::restore_managed_return_locked(
+            state,
+            "Player return cancelled in Privacy. Previous browser retained.",
+        );
+        state.chrome_session.is_some()
+    }
+
+    fn restore_managed_return_locked(state: &mut AppRuntimeState, reason: &str) {
+        let retired = state
+            .youtube
+            .return_to_embed
+            .take()
+            .is_some_and(|r| r.retired);
+        state.youtube.enabled = false;
+        state.youtube.managed_fallback = !retired;
+        state.youtube.handoff = false;
+        state.youtube.lease = None;
+        state.youtube.last_seen = None;
+        state.youtube.error = None;
+        Self::invalidate_youtube_content(state);
+        if retired {
+            state.provider.readiness = crate::providers::sync::ProviderReadiness::Unavailable;
+            state.provider.state = "Cinema could not confirm the paused return after the old browser closed. Retry the in-app player and Ready.".into();
+            state.error = Some(state.provider.state.clone());
+        } else {
+            state
+                .playback
+                .stage_route(crate::playback::runtime::PlaybackRoute::ManagedChromium);
+            state.provider.readiness = crate::providers::sync::ProviderReadiness::Navigating;
+            state.provider.state =
+                "Previous browser retained. Verify it again and use Ready before resuming.".into();
+            state.error = Some(reason.into());
+        }
+    }
+
+    fn wall_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64
+    }
+
+    // Some(result) handled the private candidate; None permits the ordinary
+    // authoritative observer only after the exact old owner has been retired.
+    fn youtube_return_event(
+        &self,
+        context: &SelectionContext,
+        event: &EmbedEvent,
+    ) -> Option<Result<AppSnapshot, String>> {
+        let (mut old, scope, generation) = {
+            let mut state = self.lock();
+            let returning = state.youtube.return_to_embed.clone()?;
+            if !returning.owns(&state)
+                || state.youtube.handoff
+                || state.youtube.lease.as_deref() != Some(&event.lease)
+                || returning.scope.selection.as_ref() != Some(context)
+                || event.seq <= state.youtube.seq
+                || (returning.retired
+                    && returning
+                        .retired_at_ms
+                        .is_none_or(|ms| event.observed_at_ms <= ms))
+            {
+                return Some(Err("Stale return player observation.".into()));
+            }
+            let selection = Self::selected_provider(&state).expect("return scope owns selection");
+            let expired = Instant::now() >= returning.deadline
+                || state
+                    .youtube
+                    .command
+                    .as_ref()
+                    .is_some_and(|c| Self::wall_ms() > c.expires_at_ms);
+            let wrong_title = event
+                .video_id
+                .as_ref()
+                .is_some_and(|id| id != &selection.content_id);
+            let wrong_duration = event.playable
+                && event.player.duration_ms > 0
+                && (event
+                    .player
+                    .duration_ms
+                    .abs_diff(selection.evidence.duration_ms)
+                    > 1500
+                    || event.player.duration_ms.abs_diff(returning.duration_ms) > 1500);
+            let provider_denied = match event.error {
+                Some(2 | 5 | 100 | 101 | 150 | 153 | 1001) => true,
+                Some(1000) | None => false,
+                _ => return Some(Err("Unknown YouTube error.".into())),
+            };
+            if expired || wrong_title || wrong_duration || provider_denied {
+                drop(state);
+                return Some(self.rollback_managed_return(
+                    &returning.token,
+                    "Cinema could not verify the replacement. Previous browser retained.",
+                ));
+            }
+            let ready = event.error.is_none()
+                && event.video_id.as_deref() == Some(&selection.content_id)
+                && event.playable
+                && event.player.ready()
+                && event.player.paused
+                && event.player.duration_ms > 0
+                && event.player.position_ms <= event.player.duration_ms
+                && event
+                    .player
+                    .duration_ms
+                    .abs_diff(selection.evidence.duration_ms)
+                    <= 1500
+                && event.player.duration_ms.abs_diff(returning.duration_ms) <= 1500;
+            let near = event.player.position_ms.abs_diff(returning.position_ms) <= 1500;
+            if returning.retired {
+                // Browser teardown may have taken several seconds. Only a
+                // strictly newer observation after its retirement is fresh
+                // authority for the same paused candidate.
+                if ready && near {
+                    state.youtube.return_to_embed = None;
+                    state.youtube.error = None;
+                    state.error = None;
+                    return None;
+                }
+                state.youtube.seq = event.seq;
+                state.youtube.last_seen = Some(Instant::now());
+                let snapshot = snapshot_from_state(&state);
+                drop(state);
+                self.inner.emit(snapshot.clone());
+                return Some(Ok(snapshot));
+            }
+            let matched = returning.seek.as_ref().and_then(|(serial, command_id)| {
+                event
+                    .result
+                    .as_ref()
+                    .filter(|result| result.serial == *serial && result.command_id == *command_id)
+            });
+            if matched.is_some_and(|receipt| receipt.outcome != Outcome::Applied || !ready || !near)
+            {
+                drop(state);
+                return Some(self.rollback_managed_return(
+                    &returning.token,
+                    "Cinema could not verify the saved paused position. Previous browser retained.",
+                ));
+            }
+            let verified = ready && near && (returning.seek.is_none() || matched.is_some());
+            if verified {
+                // Candidate is paused at the exact previous time. Retire the
+                // old owner outside global state; no normal playback effect can
+                // run until the single new route has that fresh observation.
+                let old = state.chrome_session.take().expect("return owns browser");
+                if let Some(active) = state.youtube.return_to_embed.as_mut() {
+                    active.retired = true;
+                    active.seek = None;
+                }
+                state.youtube.seq = event.seq;
+                state.youtube.command = None;
+                state.youtube.handoff = true;
+                state.youtube.error = None;
+                (old, returning.scope, returning.browser_generation)
+            } else {
+                state.youtube.seq = event.seq;
+                state.youtube.last_seen = Some(Instant::now());
+                if event.error == Some(1000) {
+                    state.youtube.error = Some(1000);
+                    state.provider.state =
+                        "Use YouTube's own play button to prepare Cinema, then pause.".into();
+                }
+                if ready {
+                    state.youtube.error = None;
+                }
+                if ready && !near && returning.seek.is_none() {
+                    state.youtube.serial = state.youtube.serial.saturating_add(1);
+                    let serial = state.youtube.serial;
+                    let command_id = Uuid::now_v7().to_string();
+                    state.youtube.command = Some(EmbedCommand {
+                        serial,
+                        command_id: command_id.clone(),
+                        context: context.clone(),
+                        operation_id: None,
+                        action: Action::Seek,
+                        target_ms: returning.position_ms,
+                        generation: state.session_generation,
+                        expires_at_ms: Self::wall_ms() + 3000,
+                        receipt: None,
+                    });
+                    if let Some(active) = state.youtube.return_to_embed.as_mut() {
+                        active.seek = Some((serial, command_id));
+                    }
+                }
+                let snapshot = snapshot_from_state(&state);
+                drop(state);
+                self.inner.emit(snapshot.clone());
+                return Some(Ok(snapshot));
+            }
+        };
+        old.close_gracefully();
+        drop(old);
+        let mut state = self.lock();
+        let still_current = !state.privacy_mode
+            && !state.shutting_down
+            && state.youtube.enabled
+            && state.youtube.handoff
+            && state
+                .youtube
+                .return_to_embed
+                .as_ref()
+                .is_some_and(|r| r.retired && r.owns(&state))
+            && state.chrome_generation == generation
+            && state.youtube.lease.as_deref() == Some(&event.lease)
+            && YoutubeScope::read(&state).is_some_and(|now| {
+                now.room_id == scope.room_id
+                    && now.generation == scope.generation
+                    && now.video_id == scope.video_id
+                    && now.selection == scope.selection
+            });
+        if !still_current {
+            if state.chrome_generation == generation && state.youtube.handoff {
+                state.youtube.handoff = false;
+                Self::invalidate_youtube_content(&mut state);
+                state.provider.readiness = crate::providers::sync::ProviderReadiness::Unavailable;
+            }
+            return Some(Err("The room changed during player retirement.".into()));
+        }
+        state.youtube.handoff = false;
+        state.youtube.last_seen = Some(Instant::now());
+        state.provider.state =
+            "Confirming the paused in-app player after the old browser closed.".into();
+        if let Some(active) = state.youtube.return_to_embed.as_mut() {
+            active.deadline = Instant::now() + Duration::from_secs(4);
+            active.retired_at_ms = Some(Self::wall_ms());
+        }
+        let snapshot = snapshot_from_state(&state);
+        drop(state);
+        self.inner.emit(snapshot.clone());
+        Some(Ok(snapshot))
+    }
+
     fn youtube_handoff_failed(&self, generation: u64) {
         let mut state = self.lock();
         if state.chrome_generation != generation {
@@ -452,6 +907,7 @@ impl AppRuntime {
             identity: Some(identity),
             thumbnail_url: meta.as_ref().map(|meta| meta.thumbnail.clone()),
             document_id: event.lease,
+            media_epoch: None,
             focused: true,
             visible: true,
             playback_ready: true,
@@ -472,6 +928,7 @@ impl AppRuntime {
         enable_embed: bool,
     ) -> Option<crate::providers::session::OwnedProviderSession> {
         state.youtube.verified_embed = None;
+        state.youtube.return_to_embed = None;
         state.youtube.managed_fallback = false;
         state.youtube.handoff = false;
         state.youtube.enabled = enable_embed;
@@ -503,8 +960,15 @@ impl AppRuntime {
                     .map(|s| s.content_id)
             })
             .ok_or("No selected YouTube content")?;
-        if !state.youtube.enabled || state.youtube.handoff {
-            return Err("The in-app player is not active".into());
+        if !state.youtube.enabled
+            || state.youtube.handoff
+            || state
+                .youtube
+                .return_to_embed
+                .as_ref()
+                .is_some_and(|r| r.retired)
+        {
+            return Err("The in-app player is not active or its return is being confirmed".into());
         }
         if state.youtube.server.is_none() {
             state.youtube.server = Some(Arc::new(EmbedServer::start()?));
@@ -522,6 +986,9 @@ impl AppRuntime {
         state.youtube.seq = 0;
         state.youtube.last_seen = Some(Instant::now());
         state.youtube.command = None;
+        if let Some(returning) = state.youtube.return_to_embed.as_mut() {
+            returning.seek = None;
+        }
         state.youtube.metadata = None;
         state.youtube.error = None;
         let server = state.youtube.server.as_ref().unwrap();
@@ -536,6 +1003,15 @@ impl AppRuntime {
     pub fn youtube_detach(&self, lease: &str) -> Result<(), String> {
         let mut state = self.lock();
         if state.youtube.lease.as_deref() != Some(lease) {
+            return Ok(());
+        }
+        if let Some(returning) = state.youtube.return_to_embed.as_ref() {
+            let token = returning.token.clone();
+            drop(state);
+            self.rollback_managed_return(
+                &token,
+                "Cinema preview closed. Previous browser retained.",
+            )?;
             return Ok(());
         }
         state.youtube.lease = None;
@@ -568,6 +1044,8 @@ impl AppRuntime {
     ) -> bool {
         let mut state = self.lock();
         if !state.youtube.enabled
+            || state.youtube.handoff
+            || state.youtube.return_to_embed.is_some()
             || receipt.is_some_and(|receipt| {
                 !state.playback.is_pending(receipt)
                     || state.last_committed_operation_id.as_ref() != operation_id.as_ref()
@@ -618,8 +1096,41 @@ impl AppRuntime {
         true
     }
     pub(super) fn check_youtube_health(&self) {
+        let returning = {
+            let state = self.lock();
+            if state.youtube.handoff {
+                return;
+            }
+            state.youtube.return_to_embed.as_ref().map(|r| {
+                (
+                    r.token.clone(),
+                    Instant::now() >= r.deadline
+                        || state
+                            .youtube
+                            .last_seen
+                            .is_some_and(|seen| seen.elapsed() > Duration::from_secs(4))
+                        || state
+                            .youtube
+                            .command
+                            .as_ref()
+                            .is_some_and(|c| Self::wall_ms() > c.expires_at_ms),
+                )
+            })
+        };
+        if let Some((token, expired)) = returning {
+            if expired {
+                let _ = self.rollback_managed_return(
+                    &token,
+                    "Cinema preparation timed out. Previous browser retained.",
+                );
+            }
+            return;
+        }
         let snapshot = {
             let mut state = self.lock();
+            if state.youtube.handoff {
+                return;
+            }
             let expired = state.youtube.command.as_ref().is_some_and(|command| {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -689,6 +1200,9 @@ impl AppRuntime {
     ) -> Result<AppSnapshot, String> {
         if !event.fresh() {
             return Err("YouTube observation expired; waiting for a new measurement.".into());
+        }
+        if let Some(result) = self.youtube_return_event(&context, &event) {
+            return result;
         }
         if event.result.is_some() {
             // A renderer may return after suspension before the periodic health tick.
@@ -782,6 +1296,7 @@ impl AppRuntime {
             identity: Some(identity),
             thumbnail_url: None,
             document_id: event.lease.clone(),
+            media_epoch: None,
             focused: true,
             visible: true,
             playback_ready: event.playable && event.player.ready(),
@@ -1314,7 +1829,7 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct OwnedFixturePlayer(Arc<std::sync::atomic::AtomicUsize>);
+    struct OwnedFixturePlayer(Arc<std::sync::atomic::AtomicUsize>, bool);
     impl crate::providers::session::ProviderSession for OwnedFixturePlayer {
         fn is_alive(&mut self) -> bool {
             true
@@ -1330,6 +1845,25 @@ mod tests {
             crate::providers::chrome::ManagedChromeError,
         > {
             Ok(Vec::new())
+        }
+        fn pause_for_youtube_return(
+            &self,
+            selection: &crate::providers::selection::ProviderSelection,
+            tab: &crate::providers::content::ContentTab,
+            current: &dyn Fn() -> bool,
+        ) -> Result<Observation, String> {
+            if !self.1
+                || !current()
+                || !tab
+                    .identity
+                    .as_ref()
+                    .is_some_and(|i| selection.matches_identity(i))
+            {
+                return Err("Synthetic fixture pause refusal".into());
+            }
+            let mut sample = tab.player.clone().expect("fixture observation");
+            sample.paused = true;
+            Ok(sample)
         }
         fn pin_content_target(&self, _: Option<&crate::providers::content::ContentTab>) {}
         fn focus_content(
@@ -1368,6 +1902,267 @@ mod tests {
         }
     }
 
+    fn healthy_managed_return_fixture(
+        pause_allowed: bool,
+    ) -> (
+        AppRuntime,
+        SelectionContext,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let runtime = host();
+        let context = ready_then_lost(&runtime);
+        let closes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = closes.clone();
+        runtime.set_room_browser_launcher(Arc::new(move |_, _| {
+            Ok(Box::new(OwnedFixturePlayer(counter.clone(), pause_allowed)))
+        }));
+        runtime.open_managed_youtube_fallback(&context).unwrap();
+        {
+            let mut state = runtime.lock();
+            let selection = AppRuntime::selected_provider(&state).unwrap();
+            let mut tab = crate::providers::content::ContentTab {
+                player: Some(Observation {
+                    position_ms: 30_000,
+                    duration_ms: 90_000,
+                    buffer_ms: 30_000,
+                    ready_state: 4,
+                    paused: false,
+                    ended: false,
+                    seeking: false,
+                }),
+                target_id: "fixture-owned-browser-tab".into(),
+                title: selection.title.clone(),
+                identity: Some(
+                    crate::providers::content::parse_content("youtube", &selection.canonical_url)
+                        .unwrap(),
+                ),
+                selection_key: String::new(),
+                thumbnail_url: None,
+                document_id: "fixture-document".into(),
+                media_epoch: None,
+                focused: true,
+                visible: true,
+                playback_ready: true,
+                evidence: Some(selection.evidence.clone()),
+                issue: None,
+            };
+            tab.selection_key = tab.selection_key();
+            state.provider_chooser.reconcile(vec![tab.clone()]);
+            state
+                .provider_chooser
+                .confirm(&tab.target_id, &tab.selection_key)
+                .unwrap();
+            state.provider.readiness = crate::providers::sync::ProviderReadiness::PlaybackReady;
+            state.room_state = RoomState::ReadyCheck;
+        }
+        (runtime, context, closes)
+    }
+
+    #[test]
+    fn m41h_managed_return_parks_old_owner_and_requires_exact_paused_seek_receipt() {
+        let (r, context, closes) = healthy_managed_return_fixture(true);
+        r.host_send_chat("Synthetic retained chat".into()).unwrap();
+        let snapshot = r.youtube_driver().unwrap();
+        assert!(snapshot.youtube.unwrap().returning_from_managed);
+        assert!(r.lock().chrome_session.is_some());
+        assert_eq!(closes.load(Ordering::Relaxed), 0);
+        assert!(!r.queue_youtube_command(Action::Play, 30_000, None));
+        assert!(r.detect_provider_session_status("youtube").is_err());
+        assert!(r
+            .navigate_provider_to("youtube", "https://www.youtube.com/watch?v=abcdefghijk")
+            .is_err());
+        let attachment = r.youtube_attach().unwrap();
+        let first = r
+            .youtube_event(context.clone(), event(&attachment.lease, 1))
+            .unwrap();
+        let command = first
+            .youtube
+            .unwrap()
+            .command
+            .expect("private candidate seek");
+        assert_eq!(command.action, Action::Seek);
+        assert_eq!(command.target_ms, 30_000);
+        assert!(command.operation_id.is_none());
+        assert!(r.lock().chrome_session.is_some());
+        assert_eq!(closes.load(Ordering::Relaxed), 0);
+        let mut unbound = event(&attachment.lease, 2);
+        unbound.player.position_ms = 30_000;
+        unbound.result = Some(EmbedResult {
+            serial: command.serial,
+            command_id: "different-command".into(),
+            outcome: Outcome::Applied,
+        });
+        r.youtube_event(context.clone(), unbound).unwrap();
+        assert!(r.lock().chrome_session.is_some());
+        assert_eq!(closes.load(Ordering::Relaxed), 0);
+        let mut matched = event(&attachment.lease, 3);
+        matched.player.position_ms = 30_030;
+        matched.result = Some(EmbedResult {
+            serial: command.serial,
+            command_id: command.command_id,
+            outcome: Outcome::Applied,
+        });
+        let retiring = r.youtube_event(context.clone(), matched).unwrap();
+        assert!(retiring.youtube.unwrap().returning_from_managed);
+        assert!(r.lock().chrome_session.is_none());
+        assert_eq!(closes.load(Ordering::Relaxed), 1);
+        assert!(!r.queue_youtube_command(Action::Play, 30_000, None));
+        assert!(r
+            .youtube_event(context.clone(), event(&attachment.lease, 3))
+            .is_err());
+        let mut buffered = event(&attachment.lease, 4);
+        buffered.player.position_ms = 30_030;
+        buffered.observed_at_ms = r
+            .lock()
+            .youtube
+            .return_to_embed
+            .as_ref()
+            .unwrap()
+            .retired_at_ms
+            .unwrap();
+        assert!(r.youtube_event(context.clone(), buffered).is_err());
+        std::thread::sleep(Duration::from_millis(3));
+        let mut fresh = event(&attachment.lease, 5);
+        fresh.player.position_ms = 30_030;
+        let result = r.youtube_event(context.clone(), fresh).unwrap();
+        assert!(!result.youtube.unwrap().returning_from_managed);
+        assert_eq!(result.chat.last().unwrap().body, "Synthetic retained chat");
+        assert!(!result.participants[0].media_ready);
+        assert_ne!(r.lock().room_state, RoomState::Playing);
+        r.leave_party();
+    }
+
+    #[test]
+    fn m41h_return_cannot_claim_old_browser_after_late_candidate_changes() {
+        let (r, context, closes) = healthy_managed_return_fixture(true);
+        r.youtube_driver().unwrap();
+        let attachment = r.youtube_attach().unwrap();
+        let mut exact = event(&attachment.lease, 1);
+        exact.player.position_ms = 30_000;
+        r.youtube_event(context.clone(), exact).unwrap();
+        assert_eq!(closes.load(Ordering::Relaxed), 1);
+        std::thread::sleep(Duration::from_millis(3));
+        let mut changed = event(&attachment.lease, 2);
+        changed.player.duration_ms = 93_000;
+        r.youtube_event(context.clone(), changed).unwrap();
+        let state = r.lock();
+        assert!(!state.youtube.enabled);
+        assert!(!state.youtube.managed_fallback);
+        assert!(state.youtube.return_to_embed.is_none());
+        assert!(state.chrome_session.is_none());
+        assert!(!state.local_participant.media_ready);
+        drop(state);
+        assert!(r
+            .youtube_event(context, event(&attachment.lease, 3))
+            .is_err());
+        r.leave_party();
+    }
+
+    #[test]
+    fn m41h_return_close_retires_candidate_before_any_late_receipt() {
+        let (r, context, closes) = healthy_managed_return_fixture(true);
+        r.youtube_driver().unwrap();
+        let attachment = r.youtube_attach().unwrap();
+        let command = r
+            .youtube_event(context.clone(), event(&attachment.lease, 1))
+            .unwrap()
+            .youtube
+            .unwrap()
+            .command
+            .unwrap();
+        r.close_provider_session();
+        let mut late = event(&attachment.lease, 2);
+        late.player.position_ms = command.target_ms;
+        late.result = Some(EmbedResult {
+            serial: command.serial,
+            command_id: command.command_id,
+            outcome: Outcome::Applied,
+        });
+        assert!(r.youtube_event(context, late).is_err());
+        assert!(!r.snapshot().youtube.unwrap().enabled);
+        assert_eq!(closes.load(Ordering::Relaxed), 1);
+        r.leave_party();
+    }
+
+    #[test]
+    fn m41h_return_failure_timeout_and_old_pause_refusal_keep_old_route_without_play() {
+        for case in [
+            "denied",
+            "timeout",
+            "wrong",
+            "wrong-duration",
+            "seek-refused",
+            "detached",
+            "privacy",
+            "pause-refused",
+        ] {
+            let (r, context, closes) = healthy_managed_return_fixture(case != "pause-refused");
+            let started = r.youtube_driver();
+            if case == "pause-refused" {
+                assert!(started.is_err());
+            } else {
+                started.unwrap();
+                let attachment = r.youtube_attach().unwrap();
+                match case {
+                    "timeout" => {
+                        r.lock().youtube.return_to_embed.as_mut().unwrap().deadline =
+                            Instant::now() - Duration::from_secs(1);
+                        r.check_youtube_health();
+                    }
+                    "detached" => r.youtube_detach(&attachment.lease).unwrap(),
+                    "privacy" => {
+                        r.set_privacy_mode(true);
+                        r.set_privacy_mode(false);
+                    }
+                    "denied" | "wrong" | "wrong-duration" => {
+                        let mut bad = event(&attachment.lease, 1);
+                        if case == "denied" {
+                            bad.error = Some(150);
+                        } else if case == "wrong-duration" {
+                            bad.player.duration_ms = 93_000;
+                        } else {
+                            bad.video_id = Some("wrongvideo1".into());
+                        }
+                        r.youtube_event(context.clone(), bad).unwrap();
+                    }
+                    _ => {
+                        let command = r
+                            .youtube_event(context.clone(), event(&attachment.lease, 1))
+                            .unwrap()
+                            .youtube
+                            .unwrap()
+                            .command
+                            .unwrap();
+                        let mut bad = event(&attachment.lease, 2);
+                        bad.result = Some(EmbedResult {
+                            serial: command.serial,
+                            command_id: command.command_id,
+                            outcome: Outcome::Rejected,
+                        });
+                        r.youtube_event(context.clone(), bad).unwrap();
+                    }
+                }
+                assert!(r
+                    .youtube_event(context.clone(), event(&attachment.lease, 10))
+                    .is_err());
+            }
+            let state = r.lock();
+            assert!(state.youtube.return_to_embed.is_none(), "{case}");
+            assert!(state.youtube.managed_fallback, "{case}");
+            assert!(state.chrome_session.is_some(), "{case}");
+            assert_eq!(
+                state.playback.route(),
+                Some(crate::playback::runtime::PlaybackRoute::ManagedChromium),
+                "{case}"
+            );
+            assert!(!state.local_participant.media_ready, "{case}");
+            assert_ne!(state.room_state, RoomState::Playing, "{case}");
+            drop(state);
+            assert_eq!(closes.load(Ordering::Relaxed), 0, "{case}");
+            r.leave_party();
+        }
+    }
+
     #[test]
     fn p15_owned_window_switch_preserves_room_and_chat_without_faking_browser_ready() {
         let r = host();
@@ -1383,7 +2178,7 @@ mod tests {
             assert_eq!(provider, "youtube");
             assert_eq!(url, "https://www.youtube.com/watch?v=abcdefghijk");
             opens.fetch_add(1, Ordering::Relaxed);
-            Ok(Box::new(OwnedFixturePlayer(retires.clone())))
+            Ok(Box::new(OwnedFixturePlayer(retires.clone(), false)))
         }));
         let out = r.open_managed_youtube_fallback(&selection).unwrap();
         assert_eq!(out.room.room_id, room);
@@ -1456,7 +2251,7 @@ mod tests {
         let closing = closed.clone();
         g.set_room_browser_launcher(Arc::new(move |_, _| {
             opened.fetch_add(1, Ordering::Relaxed);
-            Ok(Box::new(OwnedFixturePlayer(closing.clone())))
+            Ok(Box::new(OwnedFixturePlayer(closing.clone(), false)))
         }));
         g.open_managed_youtube_fallback(&chosen).unwrap();
         assert!(g.snapshot().youtube.unwrap().managed_fallback);

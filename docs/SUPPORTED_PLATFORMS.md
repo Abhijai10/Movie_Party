@@ -23,9 +23,9 @@ not a claim about safety in either direction.
 
 | Browser | Provider path | Status |
 | --- | --- | --- |
-| Managed Chromium (bundled by the app) | Default for provider rooms | Implemented; YouTube live-verified on macOS 2026-10 (older commit), other providers built but never loaded against a real account; the ten-scenario matrix is BLOCKED on this Mac by the no-browser-launch rule |
-| Google Chrome / Microsoft Edge (existing browser) | Opt-in companion, native messaging host registered by the app | Implemented; handshake, pairing and playback commands tested, no real provider account run |
-| Safari 16.4+ (macOS) | Companion extension from a containing app built by `scripts/make-safari-extension.sh` | Private beta: compile errors fixed in M21, containing app not built here (needs Xcode), not notarized |
+| Managed Chromium | Explicit optional fallback for an already verified eligible public YouTube video | Historical older live observation only; current real browser/provider acceptance pending. Not the default for native/direct or arbitrary websites. |
+| Google Chrome / Microsoft Edge (existing browser) | Opt-in selected-browser host/extension | Source and synthetic local bridge/transaction/observed receipt; real Windows registry, physical browser permissions, provider accounts unverified. Legacy/no exact source stays read-only. |
+| Safari 16.4+ (macOS) | Separate containing app prepared by `scripts/make-safari-extension.sh` | Scaffold only until an authorized signed build, load, permission, bridge and unlink on real Safari. Not the phone page. |
 | Firefox | — | Not supported |
 
 A companion tab is only read after you pick it, and the extension never reads
@@ -55,9 +55,7 @@ port. See the setup section of the README.
 ## Media
 
 Local playback decodes whatever the bundled libmpv runtime decodes, with no system
-`mpv`/Homebrew dependency. DRM-protected files are not supported. Provider
-playback happens in the provider's own player; Movie Party does not decrypt
-anything and capture of DRM surfaces is gated off.
+`mpv`/Homebrew dependency. DRM-protected files are not supported. Eligible public YouTube uses the official IFrame API. Unsupported subscription/website services are external/manual only; Movie Party never decrypts or captures protected content. Finite clear fMP4 HLS is currently macOS-to-macOS only. See [the current compatibility matrix](tracking/COMPATIBILITY_MATRIX.md).
 
 Optional transcoding uses the macOS `avconvert` backend that ships with the OS;
 there is no bundled encoder, and the job is consent-gated, fingerprint-bound and

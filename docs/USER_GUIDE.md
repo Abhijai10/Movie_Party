@@ -26,15 +26,39 @@ host keeps the film where it was and the guest rejoins into the same position.
 
 ## Watch online, together
 
-1. Home → **Watch online**, pick a provider, and open the title.
-2. The host's managed browser plays the title; the guest's room follows the host's
-   player position.
-3. If your usual browser is signed in and the managed one is not, use the
-   **companion** instead: Settings → Providers → Companion, install the browser
-   host, pair the extension, then "Use this tab" (`docs/COMPANION_SETUP.md`).
+1. For an authorized direct MP4/WebM link or the narrow clear, finite fMP4 HLS
+   profile, choose the direct-link route. The native player verifies the source;
+   no browser is launched. HLS is currently **macOS-to-macOS only** and not a
+   general adaptive/live/encrypted stream player.
+2. For an eligible public YouTube video, paste its exact video link, check the
+   official in-app preview, then open Cinema and complete Ready. Some titles
+   refuse an embed or require an ordinary player gesture. A separately offered
+   managed-browser fallback requires your explicit choice; it is not automatic.
+   Return to Cinema using **Use in-app YouTube player**. The previously verified
+   browser stays paused until the same video and paused position are observed
+   in Cinema; you may need to play and pause in YouTube first. After the old
+   browser closes, Cinema requires a fresh matching paused observation before
+   Ready. Failure before retirement keeps the previous browser; failure after
+   retirement requires an explicit in-app retry. No automatic resume or
+   account transfer.
+3. Find a title or regional offers using TMDB discovery. If discovery reports a
+   missing or rejected key, open **Settings → General → Discovery and posters
+   (TMDB)**. A local override takes priority over any build-time public client
+   credential; a fresh build may have no bundled key. Clearing the override
+   restores the bundled key if available. Local files and links work without
+   TMDB. A season listing cannot establish access to a particular episode.
+4. Netflix, Prime Video, JioHotstar, and arbitrary unsupported websites are not
+   verified synchronized in-app providers. Choose an explicit external/manual
+   room if offered: each viewer uses their own permitted official playback and
+   access, and Movie Party keeps chat/call without claiming automatic video sync.
+   Connected Services/setup labels never prove authentication, subscription or
+   playback. Guests are not sent to a browser automatically.
 
-Provider support is honest, not universal: see `docs/tracking/COMPATIBILITY_MATRIX.md`
-for what has actually been observed per provider.
+Chrome/Edge companion setup is optional and separate from native/direct/YouTube
+routes; see [companion instructions](COMPANION_SETUP.md). Pairing does not make
+an external-only service eligible. Safari's desktop extension is not
+release-verified and a phone browser remote is a different control-only surface.
+See the [current route/platform matrix](tracking/COMPATIBILITY_MATRIX.md).
 
 ## Invite a friend, join a party
 
@@ -51,8 +75,8 @@ for what has actually been observed per provider.
 
 The same flow seats more than two people over the tailnet: every member is
 identified by device, joins through the ready check, and follows the host. Voice
-is the baseline. Camera tiles appear only when the measured uplink and the film's
-bitrate allow them (`ADR-0008`), and the group roster (top of the cinema) shows who
+is the baseline. The one-host star call topology connects the host to each guest,
+not every guest to every other guest (ADR-0009 supersedes ADR-0008), and the group roster (top of the cinema) shows who
 is present, who is still readying and who is buffering. Mute, camera off, device
 change and privacy/ghost mode apply to every member's connection at once. A guest
 never sees the host-only Remove action; the host removes one member by device, and
@@ -117,4 +141,4 @@ database on the device; deleting the app's data folder removes them. An upgrade
 keeps them: the database migrates in place.
 
 ## Supported in-app playback (0.9.13 engineering scope)
-Local authorized files and independent verified direct MP4/WebM or finite clear fragmented MP4 HLS use the native player. Not every HLS link qualifies: live, encrypted, adaptive, unsafe URI/redirect, invalid timelines and unknown profiles are refused. Eligible YouTube IFrame videos use the official player; provider restrictions can reject playback. Discovery/Connected Services never prove entitlement; arbitrary remote websites and protected subscription-provider playback are unsupported in-app. External manual provider playback, when explicitly chosen, is not synchronized in-app. See the current support matrix and physical checklist.
+Local authorized files and independent verified direct MP4/WebM or finite clear fragmented MP4 HLS (Mac endpoints only) use the native player. Not every HLS link qualifies: live, encrypted, adaptive, unsafe URI/redirect, invalid timelines and unknown profiles are refused. Eligible YouTube IFrame videos use the official player; provider restrictions can reject playback. Discovery/Connected Services never prove entitlement; arbitrary remote websites and protected subscription-provider playback are unsupported in-app. External manual provider playback, when explicitly chosen, is not synchronized in-app. See the current support matrix and physical checklist.

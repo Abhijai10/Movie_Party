@@ -73,3 +73,10 @@ it("shows but guards Cinema while previewing; offers it for a confirmed video", 
   expect(denied).toMatch(/<button[^>]*disabled=""[^>]*data-testid="youtube-open-cinema"/);
   expect(denied).toContain("does not allow embedded playback");
 });
+
+it("does not trust prior readiness during the private managed-player return", () => {
+  const pending = render({ returningFromManaged: true }, false, true);
+  expect(pending).toContain("Confirming paused return");
+  expect(pending).toMatch(/<button[^>]*disabled=""[^>]*data-testid="youtube-open-cinema"/);
+  expect(pending).not.toContain('data-testid="youtube-ready-check"');
+});

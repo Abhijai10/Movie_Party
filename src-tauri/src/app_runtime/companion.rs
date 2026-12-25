@@ -24,6 +24,7 @@ pub const GRANTED_CAPABILITIES: [Capability; 4] = [
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PendingCompanionCommand {
     pub id: u64,
+    operation_nonce: String,
     /// The coordinator's own command this answers, so the ack settles the right
     /// canonical command instead of a lookalike.
     pub command_id: crate::playback::contract::CommandId,
@@ -43,6 +44,7 @@ struct CompanionBinding {
     generation: u64,
     tab_id: u64,
     document_id: String,
+    media_epoch: String,
     selection_key: String,
 }
 
@@ -53,16 +55,22 @@ fn companion_binding(state: &AppRuntimeState, tab_id: u64) -> Option<CompanionBi
         .tabs
         .iter()
         .find(|tab| tab.target_id == target && !tab.document_id.is_empty())?;
+    let (media_tab, media_document, media_epoch) = state.companion.media_identity.as_ref()?;
+    if *media_tab != tab_id || media_document != &tab.document_id {
+        return None;
+    }
     Some(CompanionBinding {
         pairing: state.companion.pairing_generation,
         room: state.credentials.as_ref().map(|room| room.room_id.clone()),
         generation: state.session_generation,
         tab_id,
         document_id: tab.document_id.clone(),
+        media_epoch: media_epoch.clone(),
         selection_key: tab.selection_key(),
     })
 }
 
+static ENDPOINT_TRANSACTION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const PAIRING_TTL: Duration = Duration::from_secs(5 * 60);
 const REPORT_TTL: Duration = Duration::from_secs(6);
 
@@ -79,10 +87,14 @@ const ACK_TTL: std::time::Duration = std::time::Duration::from_secs(8);
 pub(super) struct CompanionState {
     pub listening: bool,
     pub port: u16,
+    endpoint: Option<std::path::PathBuf>,
     pub pairing: Option<companion::Pairing>,
     pub pairing_issued: Option<Instant>,
     pub pairing_generation: u64,
     pub last_report_at: Option<Instant>,
+    // The current selected-document observation, not a playable URL or route.
+    // Older protocol-4 clients can report but cannot establish this identity.
+    media_identity: Option<(u64, String, String)>,
     pub attempts: u8,
     pub secret: Option<[u8; 32]>,
     pub sequence: Option<u64>,
@@ -175,6 +187,22 @@ impl AppRuntime {
     }
 
     pub(super) fn companion_status_from_state(state: &AppRuntimeState) -> CompanionStatus {
+        let current_player = state
+            .companion
+            .last_report_at
+            .is_some_and(|time| time.elapsed() <= REPORT_TTL)
+            && state
+                .companion
+                .media_identity
+                .as_ref()
+                .is_some_and(|(tab, doc, epoch)| {
+                    state.provider_chooser.tabs.iter().any(|t| {
+                        t.target_id == format!("companion:{tab}")
+                            && t.document_id == *doc
+                            && t.media_epoch.as_ref() == Some(epoch)
+                            && t.playback_ready
+                    })
+                });
         CompanionStatus {
             listening: state.companion.listening,
             port: state.companion.port,
@@ -214,9 +242,23 @@ impl AppRuntime {
             protocol: PROTOCOL_VERSION,
             granted: GRANTED_CAPABILITIES
                 .iter()
+                .filter(|c| {
+                    **c != Capability::ControlPlayback
+                        || state.companion.secret.is_none()
+                        || current_player
+                })
                 .map(|capability| capability.as_str().to_string())
                 .collect(),
-            refused: refused_capabilities(),
+            refused: {
+                let mut items = refused_capabilities();
+                if state.companion.secret.is_some() && !current_player {
+                    items.push(RefusedCapability {
+                        capability: Capability::ControlPlayback.as_str().into(),
+                        reason: "No verified current player. Update the extension or choose the intended tab again.".into(),
+                    });
+                }
+                items
+            },
             error: state.companion.last_error.map(|error| format!("{error:?}")),
             guidance: state
                 .companion
@@ -376,6 +418,7 @@ impl AppRuntime {
         settle_outstanding(state, CommandOutcome::Superseded);
         state.companion.pending_command = Some(PendingCompanionCommand {
             id,
+            operation_nonce: uuid::Uuid::now_v7().to_string(),
             command_id,
             binding,
             action: action.to_string(),
@@ -447,13 +490,19 @@ impl AppRuntime {
         let command = companion::host::CompanionCommand {
             id: pending.id,
             document_id: pending.binding.document_id.clone(),
+            media_epoch: pending.binding.media_epoch.clone(),
+            operation_nonce: pending.operation_nonce.clone(),
             action: pending.action.clone(),
             position_ms: pending.position_ms,
             duration_ms: state
                 .provider_chooser
-                .selected
-                .as_ref()
-                .and_then(|tab| tab.evidence.as_ref())
+                .tabs
+                .iter()
+                .find(|tab| {
+                    tab.target_id == format!("companion:{}", pending.binding.tab_id)
+                        && tab.document_id == pending.binding.document_id
+                })
+                .and_then(|tab| tab.player.as_ref())
                 .map(|item| item.duration_ms),
         };
         state.companion.delivered_command = Some(pending);
@@ -481,7 +530,11 @@ impl AppRuntime {
             .delivered_command
             .as_ref()
             .is_some_and(|item| {
-                item.id == id && item.binding.tab_id == tab && item.binding.document_id == document
+                item.id == id
+                    && item.binding.tab_id == tab
+                    && item.binding.document_id == document
+                    && request.media_epoch.as_deref() == Some(&item.binding.media_epoch)
+                    && request.operation_nonce.as_deref() == Some(&item.operation_nonce)
             })
         {
             return;
@@ -489,12 +542,46 @@ impl AppRuntime {
         let Some(item) = state.companion.delivered_command.take() else {
             return;
         };
+        // The extension's assignment is not a receipt. Require a signed, fresh
+        // actual observation with the same source and operation. The client
+        // measures stable dwell using performance.now (monotonic within the
+        // owned document); server lifetime is independently bounded by Instant.
+        let observation_proves_effect = || {
+            let (Some(position), Some(from), Some(dwell)) = (
+                request.position_ms,
+                request.observed_from_ms,
+                request.observed_for_ms,
+            ) else {
+                return false;
+            };
+            if !(125..=3_000).contains(&dwell)
+                || request.seeking != Some(false)
+                || request.ended != Some(false)
+                || request.media_count != Some(1)
+                || !request.ready_state.is_some_and(|s| (2..=4).contains(&s))
+            {
+                return false;
+            }
+            match item.action.as_str() {
+                "seek" => item.position_ms.is_some_and(|target| {
+                    let tolerance = crate::sync::policy::SyncPolicy::TUNED.seek_tolerance_ms as u64;
+                    position.abs_diff(target) <= tolerance && from.abs_diff(target) <= tolerance
+                }),
+                "pause" => request.paused == Some(true) && position.abs_diff(from) <= 25,
+                "play" => request.paused == Some(false) && position.saturating_sub(from) >= 40,
+                _ => false,
+            }
+        };
         state.companion.last_applied = state.companion.last_applied.max(id);
         state.companion.last_command_error = request.command_error.clone();
         let outcome = match request.command_error.as_deref() {
             Some("Unsupported") => CommandOutcome::Unsupported,
             Some(_) => CommandOutcome::Rejected,
-            None => CommandOutcome::Applied,
+            None if observation_proves_effect() => CommandOutcome::Applied,
+            None => {
+                state.companion.last_command_error = Some("NotReady".into());
+                CommandOutcome::Rejected
+            }
         };
         finish_companion(state, item, outcome);
     }
@@ -549,6 +636,9 @@ impl AppRuntime {
     /// is the only place that knows the application data directory.
     pub fn companion_start(&self) -> Result<u16, String> {
         let mut state = self.lock();
+        if state.shutting_down {
+            return Err("Movie Party is closing.".into());
+        }
         if state.companion.listening {
             return Ok(state.companion.port);
         }
@@ -584,6 +674,34 @@ impl AppRuntime {
                     Err(_) => break,
                 }
             }
+            if !quit.load(Ordering::Acquire) {
+                let endpoint = {
+                    let mut live = runtime.lock();
+                    if !live
+                        .companion
+                        .stop
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &quit))
+                    {
+                        return;
+                    }
+                    live.companion.listening = false;
+                    live.companion.port = 0;
+                    live.companion.secret = None;
+                    live.companion.sequence = None;
+                    live.companion.pairing = None;
+                    live.companion.browser = None;
+                    Self::clear_companion_selection(&mut live);
+                    settle_outstanding(
+                        &mut live,
+                        crate::playback::contract::CommandOutcome::Cancelled,
+                    );
+                    live.companion.endpoint.take()
+                };
+                if let Some(endpoint) = endpoint {
+                    companion::host::remove_owned_endpoint(&endpoint, port);
+                }
+            }
         });
         state.companion.stop = Some(stop);
         state.companion.task = Some(task);
@@ -598,8 +716,63 @@ impl AppRuntime {
         Ok(port)
     }
 
+    /// Publish exactly the new listener's endpoint or retire that listener.
+    /// File I/O happens outside global room state; a dedicated endpoint lock
+    /// serializes the app's start/stop and cleanup ownership.
+    pub fn companion_start_at(&self, path: &std::path::Path) -> Result<u16, String> {
+        let _transaction = ENDPOINT_TRANSACTION
+            .lock()
+            .map_err(|_| "Companion endpoint is busy.")?;
+        let already = {
+            let state = self.lock();
+            if state
+                .companion
+                .endpoint
+                .as_deref()
+                .is_some_and(|owned| owned != path)
+            {
+                return Err("The current companion owns a different endpoint.".into());
+            }
+            state.companion.listening
+        };
+        let port = self.companion_start()?;
+        if already {
+            // Don't write over an endpoint replaced since the live listener was
+            // published. A missing endpoint can be safely republished.
+            match companion::host::read_endpoint_text(path) {
+                Ok(text)
+                    if companion::host::parse_endpoint(&text).is_ok_and(|e| e.port == port) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => {
+                    return Err(
+                        "The live companion endpoint changed; it was not overwritten.".into(),
+                    )
+                }
+            }
+        }
+        if let Err(error) = companion::host::publish_endpoint(path, port) {
+            if !already {
+                self.companion_stop_owned();
+                companion::host::remove_owned_endpoint(path, port);
+            }
+            return Err(error);
+        }
+        let mut state = self.lock();
+        if !state.companion.listening || state.companion.port != port || state.shutting_down {
+            drop(state);
+            if !already {
+                self.companion_stop_owned();
+            }
+            companion::host::remove_owned_endpoint(path, port);
+            return Err("The companion listener stopped before endpoint publication.".into());
+        }
+        state.companion.endpoint = Some(path.to_owned());
+        Ok(port)
+    }
+
     fn clear_companion_selection(state: &mut AppRuntimeState) {
         state.companion.last_report_at = None;
+        state.companion.media_identity = None;
         state.companion.last_report = None;
         state.companion.last_command_error = None;
         if state.provider_companion_route.is_some()
@@ -619,8 +792,17 @@ impl AppRuntime {
     }
 
     pub fn companion_stop(&self) {
-        let task = {
+        let _transaction = ENDPOINT_TRANSACTION
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.companion_stop_owned();
+    }
+
+    fn companion_stop_owned(&self) {
+        let (task, endpoint, port) = {
             let mut state = self.lock();
+            let port = state.companion.port;
+            let endpoint = state.companion.endpoint.take();
             state.companion.listening = false;
             state.companion.port = 0;
             state.companion.pairing = None;
@@ -636,10 +818,13 @@ impl AppRuntime {
             if let Some(stop) = state.companion.stop.take() {
                 stop.store(true, Ordering::Release);
             }
-            state.companion.task.take()
+            (state.companion.task.take(), endpoint, port)
         };
         if let Some(task) = task {
             let _ = task.join();
+        }
+        if let Some(endpoint) = endpoint {
+            companion::host::remove_owned_endpoint(&endpoint, port);
         }
     }
 
@@ -668,22 +853,20 @@ impl AppRuntime {
 
     /// Unlink the browser. The pairing key is dropped, so a stale extension left
     /// installed cannot keep reporting tabs after the user stops.
+    fn unlink_companion_state(state: &mut AppRuntimeState) {
+        state.companion.secret = None;
+        state.companion.sequence = None;
+        state.companion.browser = None;
+        Self::clear_companion_selection(state);
+        state.companion.pairing_generation = state.companion.pairing_generation.wrapping_add(1);
+        state.companion.pairing = Some(companion::generate_pairing());
+        state.companion.pairing_issued = Some(Instant::now());
+        state.companion.attempts = 0;
+        settle_outstanding(state, crate::playback::contract::CommandOutcome::Cancelled);
+    }
+
     pub fn companion_unlink(&self) -> CompanionStatus {
-        {
-            let mut state = self.lock();
-            state.companion.secret = None;
-            state.companion.sequence = None;
-            state.companion.browser = None;
-            Self::clear_companion_selection(&mut state);
-            state.companion.pairing_generation = state.companion.pairing_generation.wrapping_add(1);
-            state.companion.pairing = Some(companion::generate_pairing());
-            state.companion.pairing_issued = Some(Instant::now());
-            state.companion.attempts = 0;
-            settle_outstanding(
-                &mut state,
-                crate::playback::contract::CommandOutcome::Cancelled,
-            );
-        }
+        Self::unlink_companion_state(&mut self.lock());
         self.companion_status()
     }
 
@@ -738,31 +921,37 @@ impl AppRuntime {
             BrowserChoice::Edge => 1,
             _ => return Err("Native host registration applies to Chrome or Edge only.".into()),
         };
-        let directories = companion_host_directories()?;
-        let directory = directories
+        let manifest = companion_host_directories()?
             .get(index)
-            .ok_or("Could not find the chosen browser folder.")?;
-        let manifest = directory.join(format!("{HOST_FILE_NAME}.json"));
+            .ok_or("Could not find the chosen browser folder.")?
+            .join(format!("{HOST_FILE_NAME}.json"));
         let json = Self::companion_host_payload(extension_id)?;
-        install_host_manifests(std::slice::from_ref(directory), &json)?;
-        #[cfg(target_os = "windows")]
-        register_windows_host(&windows_host_registry_keys()[index], &manifest)?;
+        change_selected_host(index, &manifest, Some(&json))?;
         Ok(manifest.display().to_string())
     }
 
-    /// Removal is reversible and leaves the extension itself alone: unloading an
-    /// extension is the user's action in their browser, never ours.
-    pub fn companion_remove_host() -> Result<(), String> {
-        for directory in companion_host_directories()? {
-            let path = directory.join(format!("{HOST_FILE_NAME}.json"));
-            match std::fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return Err("Could not remove the browser host manifest.".to_string()),
-            }
+    /// Removes only the selected browser's local bridge registration. The
+    /// extension stays installed; its same-browser live pairing is retired
+    /// only after successful verified registration removal.
+    pub fn companion_remove_host(
+        &self,
+        choice: super::browser_preferences::BrowserChoice,
+    ) -> Result<(), String> {
+        use super::browser_preferences::BrowserChoice;
+        let index = match choice {
+            BrowserChoice::Chrome => 0,
+            BrowserChoice::Edge => 1,
+            _ => return Err("Native host registration applies to Chrome or Edge only.".into()),
+        };
+        let manifest = companion_host_directories()?
+            .get(index)
+            .ok_or("Could not find the chosen browser folder.")?
+            .join(format!("{HOST_FILE_NAME}.json"));
+        change_selected_host(index, &manifest, None)?;
+        let mut state = self.lock();
+        if BrowserChoice::from_paired_browser(state.companion.browser.as_deref()) == Some(choice) {
+            Self::unlink_companion_state(&mut state);
         }
-        #[cfg(target_os = "windows")]
-        unregister_windows_hosts()?;
         Ok(())
     }
 
@@ -945,6 +1134,17 @@ impl AppRuntime {
         }) else {
             return refuse(kind, CompanionErrorCode::TabChanged);
         };
+        let media_epoch = request.media_epoch.as_deref().filter(|id| {
+            (8..=96).contains(&id.len())
+                && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+        if request.media_epoch.is_some() && media_epoch.is_none() {
+            return refuse(kind, CompanionErrorCode::MalformedFrame);
+        }
+        let media_identity =
+            media_epoch.map(|epoch| (tab_id, document_id.to_owned(), epoch.to_owned()));
+        let media_changed = state.companion.media_identity.is_some()
+            && state.companion.media_identity != media_identity;
         let target_id = format!("companion:{tab_id}");
         let previous = state
             .provider_chooser
@@ -988,7 +1188,7 @@ impl AppRuntime {
             paused: request.paused.unwrap_or(true),
             fullscreen: request.fullscreen.unwrap_or(false),
             picture_in_picture: request.picture_in_picture.unwrap_or(false),
-            media_count: request.media_count.unwrap_or(1),
+            media_count: request.media_count.unwrap_or(0),
             title: request.title.clone(),
         };
         let observation =
@@ -1023,10 +1223,20 @@ impl AppRuntime {
         let same_content = previous
             .as_ref()
             .is_some_and(|tab| tab.identity.as_ref() == Some(&identity));
-        let paused_or_refused = request.ended == Some(true) || report.media_count != 1;
+        let paused_or_refused = request.ended == Some(true)
+            || report.media_count != 1
+            || !request
+                .ready_state
+                .is_some_and(|level| (2..=4).contains(&level))
+            || report.duration_ms == 0
+            || report.position_ms > report.duration_ms;
         let mut evidence = None;
         let mut playback_ready = false;
-        if observation.is_some() && authorised != Capability::IdentifyTab && !paused_or_refused {
+        if media_identity.is_some()
+            && observation.is_some()
+            && authorised != Capability::IdentifyTab
+            && !paused_or_refused
+        {
             if let Some(title) = player_name.clone().or_else(|| {
                 previous
                     .as_ref()
@@ -1044,7 +1254,12 @@ impl AppRuntime {
                     evidence = Some(candidate);
                 }
             }
-        } else if same_content && request.position_ms.is_none() && request.media_count.is_none() {
+        } else if media_identity.is_some()
+            && !media_changed
+            && same_content
+            && request.position_ms.is_none()
+            && request.media_count.is_none()
+        {
             evidence = previous.as_ref().and_then(|tab| tab.evidence.clone());
             playback_ready = previous.as_ref().is_some_and(|tab| tab.playback_ready);
         }
@@ -1054,7 +1269,8 @@ impl AppRuntime {
             .as_ref()
             .filter(|tab| tab.target_id == target_id && tab.document_id == document_id)
             .and_then(|tab| tab.evidence.clone());
-        let content_changed = !same_content && previous.is_some()
+        let content_changed = media_changed
+            || !same_content && previous.is_some()
             || previous_evidence.as_ref().is_some_and(|older| {
                 // A short replacement video or an ambiguous observation is not
                 // permission to control it. Do not seek past it; clear the old
@@ -1065,6 +1281,7 @@ impl AppRuntime {
                     })
             });
         if content_changed {
+            state.companion.last_report = None;
             if state.credentials.is_some() && state.provider_chooser.content_ready {
                 Self::invalidate_provider_content(&mut state);
             }
@@ -1086,14 +1303,20 @@ impl AppRuntime {
             identity: Some(identity),
             thumbnail_url: None,
             document_id: document_id.into(),
+            media_epoch: media_epoch.map(str::to_owned),
             focused: true,
             visible: true,
             playback_ready,
             evidence,
-            issue: None,
+            issue: if request.position_ms.is_some() && media_epoch.is_none() {
+                Some("The current player cannot be verified. Update the extension or use the explicit manual mode.".into())
+            } else {
+                None
+            },
         };
         tab.selection_key = tab.selection_key();
         state.companion.last_report_at = Some(Instant::now());
+        state.companion.media_identity = media_identity;
         state.provider_chooser.reconcile(vec![tab]);
         Self::expire_companion_commands(&mut state);
         // Only the exact delivered document may acknowledge this command.
@@ -1117,6 +1340,13 @@ impl AppRuntime {
         });
         // Discovery and popup metadata reads must never consume delivery.
         if authorised == Capability::ReportPlayback
+            && state.companion.media_identity.is_some()
+            && report.media_count == 1
+            && request.position_ms.is_some()
+            && (2..=4).contains(&report.ready_state)
+            && report.duration_ms > 0
+            && report.position_ms <= report.duration_ms
+            && request.ended != Some(true)
             && (state.credentials.is_none() || state.provider_chooser.content_ready)
         {
             if let Some(command) = Self::take_companion_command(&mut state, tab_id, document_id) {
@@ -1195,62 +1425,24 @@ fn companion_host_directories() -> Result<Vec<std::path::PathBuf>, String> {
         .collect())
 }
 
-/// Chrome and Edge each read their own manifest, so the same JSON goes into
-/// both profile directories; writing only the first left Edge users with a
-/// manifest their browser never saw.
-fn install_host_manifests(directories: &[std::path::PathBuf], json: &str) -> Result<(), String> {
-    if directories.is_empty() {
-        return Err("Could not resolve the browser host directory".to_string());
+fn change_selected_host(
+    index: usize,
+    manifest: &std::path::Path,
+    json: Option<&str>,
+) -> Result<(), String> {
+    use crate::companion::registration;
+    #[cfg(windows)]
+    {
+        let vendor = ["Google\\Chrome", "Microsoft\\Edge"]
+            .get(index)
+            .ok_or("Unknown browser registration.")?;
+        registration::change(manifest, json, &registration::WindowsRegistry::new(vendor))
     }
-    for directory in directories {
-        std::fs::create_dir_all(directory)
-            .map_err(|_| "Could not create the browser host directory".to_string())?;
-        std::fs::write(directory.join(format!("{HOST_FILE_NAME}.json")), json).map_err(|_| {
-            "Could not write the browser host manifest. Check disk access.".to_string()
-        })?;
+    #[cfg(not(windows))]
+    {
+        let _ = index;
+        registration::change(manifest, json, &registration::FileOnly)
     }
-    Ok(())
-}
-
-/// On Windows the manifest file alone is never read: the host is found through a
-/// per-user registry key, one per browser. macOS uses the files alone, which is
-/// why the two platforms need different registration.
-#[cfg(target_os = "windows")]
-fn windows_host_registry_keys() -> [String; 2] {
-    ["Google\\Chrome", "Microsoft\\Edge"]
-        .map(|vendor| format!(r"HKCU\Software\{vendor}\NativeMessagingHosts\{HOST_FILE_NAME}"))
-}
-
-#[cfg(target_os = "windows")]
-fn register_windows_host(key: &str, manifest: &std::path::Path) -> Result<(), String> {
-    let status = std::process::Command::new("reg")
-        .args([
-            "add",
-            key,
-            "/ve",
-            "/t",
-            "REG_SZ",
-            "/d",
-            &manifest.to_string_lossy(),
-            "/f",
-        ])
-        .status()
-        .map_err(|_| "Could not run reg.exe to register the browser host".to_string())?;
-    if !status.success() {
-        return Err("Windows refused the browser host registry entry".to_string());
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "windows")]
-fn unregister_windows_hosts() -> Result<(), String> {
-    for key in windows_host_registry_keys() {
-        // Already absent is the desired end state, so a non-zero exit is fine.
-        let _ = std::process::Command::new("reg")
-            .args(["delete", &key, "/f"])
-            .status();
-    }
-    Ok(())
 }
 
 fn write_companion(stream: &mut TcpStream, body: &[u8]) -> std::io::Result<()> {
@@ -1362,6 +1554,19 @@ mod tests {
         if message.get("tabId").is_some() && message.get("documentId").is_none() {
             message["documentId"] = serde_json::Value::String("fixture-document-1".into());
         }
+        if message.get("tabId").is_some() && message.get("mediaEpoch").is_none() {
+            message["mediaEpoch"] = serde_json::Value::String("fixture-media-epoch-1".into());
+        }
+        if message.get("positionMs").is_some() && message.get("mediaCount").is_none() {
+            message["mediaCount"] = 1.into();
+        }
+        // Signal an explicit legacy client with null and serialize *without* the field.
+        if message
+            .get("mediaEpoch")
+            .is_some_and(serde_json::Value::is_null)
+        {
+            message.as_object_mut().unwrap().remove("mediaEpoch");
+        }
         // Sign exactly what is about to be sent, the way the extension does —
         // sequence, kind *and* payload.
         let parsed: CompanionRequest =
@@ -1374,6 +1579,55 @@ mod tests {
         ));
         let reply = runtime.handle_companion_frame(&serde_json::to_vec(&message).unwrap());
         serde_json::from_slice(&reply).expect("a json reply")
+    }
+
+    #[test]
+    fn m41h_endpoint_refusal_rolls_back_new_listener_and_preserves_live_owner() {
+        let runtime = AppRuntime::new_without_emitter();
+        let root = std::env::temp_dir().join(format!("m41h-endpoint-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("companion-endpoint.json");
+        // A synthetic incompatible directory at the endpoint is a deterministic
+        // actual filesystem refusal, not an OS permission simulation.
+        std::fs::create_dir(&path).unwrap();
+        assert!(runtime.companion_start_at(&path).is_err());
+        assert!(!runtime.companion_status().listening);
+        assert_eq!(runtime.companion_status().port, 0);
+        assert!(path.is_dir());
+        assert!(runtime.lock().companion.task.is_none());
+        std::fs::remove_dir(&path).unwrap();
+        let port = runtime.companion_start_at(&path).unwrap();
+        assert_eq!(
+            companion::host::parse_endpoint(&companion::host::read_endpoint_text(&path).unwrap())
+                .unwrap()
+                .port,
+            port
+        );
+        assert_eq!(runtime.companion_start_at(&path).unwrap(), port);
+        let replacement = root.join("other-endpoint.json");
+        assert!(runtime.companion_start_at(&replacement).is_err());
+        assert!(!replacement.exists());
+        // An actual substitute file must not be overwritten by retry or unlink.
+        let foreign = br#"{"port":1,"protocol":4}"#;
+        std::fs::write(&path, foreign).unwrap();
+        assert!(runtime.companion_start_at(&path).is_err());
+        assert!(runtime.companion_status().listening);
+        assert_eq!(runtime.companion_status().port, port);
+        runtime.companion_stop();
+        assert!(!runtime.companion_status().listening);
+        assert_eq!(std::fs::read(&path).unwrap(), foreign);
+        // Explicit later start may replace the stale valid endpoint, and removes
+        // only that owned exact file at shutdown.
+        let next = runtime.companion_start_at(&path).unwrap();
+        assert_eq!(
+            companion::host::parse_endpoint(&companion::host::read_endpoint_text(&path).unwrap())
+                .unwrap()
+                .port,
+            next
+        );
+        runtime.companion_stop();
+        assert!(!path.exists());
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]
@@ -1841,16 +2095,23 @@ mod tests {
         let base = std::env::temp_dir().join(format!("mp-hosts-{}", std::process::id()));
         let directories = vec![base.join("Chrome"), base.join("Edge")];
         let json = AppRuntime::companion_host_payload_at(
-            std::path::Path::new("/bundle/movie-party-companion-host"),
+            &base.join("movie-party-companion-host"),
             &"k".repeat(32),
         )
         .expect("manifest");
-        install_host_manifests(&directories, &json).expect("installed");
+        for directory in &directories {
+            // File-only adapter: tests must never touch a real Windows registry.
+            crate::companion::registration::change(
+                &directory.join(format!("{HOST_FILE_NAME}.json")),
+                Some(&json),
+                &crate::companion::registration::FileOnly,
+            )
+            .unwrap();
+        }
         for directory in &directories {
             let path = directory.join("desktop.movieparty.companion.json");
             assert!(path.is_file(), "{}", path.display());
         }
-        assert!(install_host_manifests(&[], &json).is_err());
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -1922,7 +2183,16 @@ mod tests {
             &secret,
             sequence + 3,
             "reportPlayback",
-            serde_json::json!({ "tabId": 12, "appliedCommand": id }),
+            observed_receipt(
+                serde_json::json!({
+                    "tabId": 12, "durationMs": 1_800_000, "readyState": 4,
+                    "bufferMs": 40_000, "mediaCount": 1
+                }),
+                &report,
+                95_000,
+                95_000,
+                true,
+            ),
         );
         assert_eq!(ack["ok"], serde_json::Value::Bool(true), "{ack}");
         assert_eq!(
@@ -1930,7 +2200,7 @@ mod tests {
             id,
             "the page's ack settles the canonical command"
         );
-        // And the observation survives a bare ack report.
+        // The settled receipt retains the observed paused position.
         assert_eq!(
             runtime.companion_report().expect("report").position_ms,
             95_000
@@ -1973,7 +2243,8 @@ mod tests {
             serde_json::json!({
                 "url": "https://www.netflix.com/watch/80181170",
                 "title": "A Real Series",
-                "tabId": tab_id,
+                "tabId": tab_id, "positionMs": 1_000, "durationMs": 1_800_000,
+                "mediaCount": 1, "readyState": 4, "paused": true, "seeking": false, "ended": false,
             }),
         );
     }
@@ -2076,8 +2347,7 @@ mod tests {
         assert_eq!(issued["command"]["id"], receipt);
         assert_eq!(issued["command"]["documentId"], "host-fixture-doc");
         assert_eq!(issued["command"]["durationMs"], 90_000);
-        let mut ack = media;
-        ack["appliedCommand"] = receipt.into();
+        let ack = observed_receipt(media, &issued, 1_000, 1_000, true);
         assert_eq!(
             command(&host, &host_secret, h + 3, "reportPlayback", ack)["ok"],
             true
@@ -2141,6 +2411,24 @@ mod tests {
         })
     }
 
+    fn observed_receipt(
+        mut media: serde_json::Value,
+        delivered: &serde_json::Value,
+        from: u64,
+        position: u64,
+        paused: bool,
+    ) -> serde_json::Value {
+        media["appliedCommand"] = delivered["command"]["id"].clone();
+        media["operationNonce"] = delivered["command"]["operationNonce"].clone();
+        media["positionMs"] = position.into();
+        media["observedFromMs"] = from.into();
+        media["observedForMs"] = 150.into();
+        media["paused"] = paused.into();
+        media["ended"] = false.into();
+        media["seeking"] = false.into();
+        media
+    }
+
     fn confirm_supported_player(runtime: &AppRuntime, secret: &[u8; 32], sequence: u64) {
         let result = command(
             runtime,
@@ -2161,6 +2449,191 @@ mod tests {
                 .unwrap()
                 .content_ready
         );
+    }
+
+    #[test]
+    fn m41h_legacy_reports_and_same_document_replacements_never_inherit_control() {
+        use crate::playback::contract::{CommandId, CommandOutcome};
+        let (runtime, code) = companion_ready("netflix");
+        let (secret, seq) = paired(&runtime, &code);
+        let mut legacy = supported_player(90_000);
+        legacy["mediaEpoch"] = serde_json::Value::Null;
+        assert_eq!(
+            command(&runtime, &secret, seq + 1, "reportContent", legacy)["ok"],
+            true
+        );
+        assert!(!runtime.lock().provider_chooser.tabs[0].playback_ready);
+        assert!(runtime
+            .companion_queue_command(CommandId(1), 12, "seek", Some(30_000))
+            .is_err());
+        assert!(!runtime
+            .companion_status()
+            .granted
+            .iter()
+            .any(|cap| cap == "control_playback"));
+        confirm_supported_player(&runtime, &secret, seq + 2);
+        let old_key = runtime
+            .lock()
+            .provider_chooser
+            .selected
+            .as_ref()
+            .unwrap()
+            .selection_key();
+        let old = runtime
+            .companion_queue_command(CommandId(2), 12, "seek", Some(30_000))
+            .unwrap();
+        let issued = command(
+            &runtime,
+            &secret,
+            seq + 3,
+            "reportPlayback",
+            supported_player(90_000),
+        );
+        assert_eq!(issued["command"]["id"], old);
+        let mut changed = supported_player(90_000);
+        changed["mediaEpoch"] = "fixture-source-epoch-2".into();
+        let replacement = command(
+            &runtime,
+            &secret,
+            seq + 4,
+            "reportPlayback",
+            changed.clone(),
+        );
+        assert_eq!(replacement["contentReady"], false);
+        assert!(replacement["command"].is_null());
+        assert_eq!(
+            runtime.companion_operation_outcome(old),
+            Some(CommandOutcome::Cancelled)
+        );
+        let current = runtime.lock().provider_chooser.tabs[0].selection_key();
+        assert_ne!(current, old_key);
+        assert!(runtime
+            .confirm_provider_content("netflix", "companion:12", &old_key)
+            .is_err());
+        runtime.companion_stop();
+    }
+
+    #[test]
+    fn m41h_applied_requires_matching_source_nonce_and_observed_effect() {
+        use crate::playback::contract::{CommandId, CommandOutcome};
+        let (runtime, code) = companion_ready("netflix");
+        let (secret, seq) = paired(&runtime, &code);
+        confirm_supported_player(&runtime, &secret, seq + 1);
+        let id = runtime
+            .companion_queue_command(CommandId(1), 12, "seek", Some(30_000))
+            .unwrap();
+        let issued = command(
+            &runtime,
+            &secret,
+            seq + 2,
+            "reportPlayback",
+            supported_player(90_000),
+        );
+        assert_eq!(issued["command"]["id"], id);
+        let mut wrong = observed_receipt(supported_player(90_000), &issued, 30_000, 30_000, true);
+        wrong["operationNonce"] = "different-operation".into();
+        command(&runtime, &secret, seq + 3, "reportPlayback", wrong);
+        assert_eq!(runtime.companion_operation_outcome(id), None);
+        // Acknowledging currentTime assignment during an actual seek is not success.
+        let mut stuck = observed_receipt(supported_player(90_000), &issued, 1_000, 1_000, true);
+        stuck["seeking"] = true.into();
+        command(&runtime, &secret, seq + 4, "reportPlayback", stuck);
+        assert_eq!(
+            runtime.companion_operation_outcome(id),
+            Some(CommandOutcome::Rejected)
+        );
+        let next = runtime
+            .companion_queue_command(CommandId(2), 12, "seek", Some(30_000))
+            .unwrap();
+        let current = command(
+            &runtime,
+            &secret,
+            seq + 5,
+            "reportPlayback",
+            supported_player(90_000),
+        );
+        assert_eq!(current["command"]["id"], next);
+        let stale = observed_receipt(supported_player(90_000), &issued, 30_000, 30_000, true);
+        command(&runtime, &secret, seq + 6, "reportPlayback", stale);
+        assert_eq!(runtime.companion_operation_outcome(next), None);
+        let receipt = observed_receipt(supported_player(90_000), &current, 30_020, 30_045, true);
+        command(
+            &runtime,
+            &secret,
+            seq + 7,
+            "reportPlayback",
+            receipt.clone(),
+        );
+        assert_eq!(
+            runtime.companion_operation_outcome(next),
+            Some(CommandOutcome::Applied)
+        );
+        command(&runtime, &secret, seq + 8, "reportPlayback", receipt);
+        assert_eq!(runtime.companion_operation_outcome(next), None);
+        let pause = runtime
+            .companion_queue_command(CommandId(3), 12, "pause", None)
+            .unwrap();
+        let offer = command(
+            &runtime,
+            &secret,
+            seq + 9,
+            "reportPlayback",
+            supported_player(90_000),
+        );
+        command(
+            &runtime,
+            &secret,
+            seq + 10,
+            "reportPlayback",
+            observed_receipt(supported_player(90_000), &offer, 30_000, 30_090, true),
+        );
+        assert_eq!(
+            runtime.companion_operation_outcome(pause),
+            Some(CommandOutcome::Rejected)
+        );
+        let play = runtime
+            .companion_queue_command(CommandId(4), 12, "play", None)
+            .unwrap();
+        let offer = command(
+            &runtime,
+            &secret,
+            seq + 11,
+            "reportPlayback",
+            supported_player(90_000),
+        );
+        command(
+            &runtime,
+            &secret,
+            seq + 12,
+            "reportPlayback",
+            observed_receipt(supported_player(90_000), &offer, 30_000, 30_000, false),
+        );
+        assert_eq!(
+            runtime.companion_operation_outcome(play),
+            Some(CommandOutcome::Rejected)
+        );
+        let play = runtime
+            .companion_queue_command(CommandId(5), 12, "play", None)
+            .unwrap();
+        let offer = command(
+            &runtime,
+            &secret,
+            seq + 13,
+            "reportPlayback",
+            supported_player(90_000),
+        );
+        command(
+            &runtime,
+            &secret,
+            seq + 14,
+            "reportPlayback",
+            observed_receipt(supported_player(90_000), &offer, 30_000, 30_200, false),
+        );
+        assert_eq!(
+            runtime.companion_operation_outcome(play),
+            Some(CommandOutcome::Applied)
+        );
+        runtime.companion_stop();
     }
 
     #[test]
@@ -2300,17 +2773,21 @@ mod tests {
             runtime.companion_operation_outcome(pause),
             Some(CommandOutcome::Superseded)
         );
-        let report = |sequence, id, position| {
-            let mut fields = supported_player(90_000);
-            fields["positionMs"] = serde_json::json!(position);
-            fields["appliedCommand"] = serde_json::json!(id);
+        let report = |sequence, delivered: &serde_json::Value, position| {
+            let fields = observed_receipt(
+                supported_player(90_000),
+                delivered,
+                position,
+                position,
+                true,
+            );
             command(&runtime, &secret, sequence, "reportPlayback", fields)
         };
-        let late_play = report(seq + 4, play, 1_000);
+        let late_play = report(seq + 4, &delivery, 1_000);
         assert_eq!(late_play["command"]["id"], seek);
         assert_eq!(late_play["command"]["positionMs"], 20_000);
         assert_eq!(runtime.companion_operation_outcome(seek), None);
-        assert_eq!(report(seq + 5, seek, 20_000)["ok"], true);
+        assert_eq!(report(seq + 5, &late_play, 20_000)["ok"], true);
         assert_eq!(
             runtime.companion_operation_outcome(seek),
             Some(CommandOutcome::Applied)
@@ -2401,6 +2878,7 @@ mod tests {
             assert_eq!(offer["command"]["action"], "pause");
             let mut declined = media.clone();
             declined["answeredCommand"] = offer["command"]["id"].clone();
+            declined["operationNonce"] = offer["command"]["operationNonce"].clone();
             declined["commandError"] = "Unsupported".into();
             assert_eq!(
                 command(&runtime, &secret, seq + 3, "reportPlayback", declined)["ok"],
@@ -2607,9 +3085,7 @@ mod tests {
             let offer = command(&runtime, &secret, seq + 3, "reportPlayback", media.clone());
             assert_eq!(offer["command"]["action"], "seek");
             assert_eq!(offer["command"]["positionMs"], 70_000);
-            let mut acknowledged = media.clone();
-            acknowledged["appliedCommand"] = offer["command"]["id"].clone();
-            acknowledged["positionMs"] = 70_000.into();
+            let acknowledged = observed_receipt(media.clone(), &offer, 70_000, 70_000, true);
             assert_eq!(
                 command(&runtime, &secret, seq + 4, "reportPlayback", acknowledged)["ok"],
                 true
@@ -2752,7 +3228,7 @@ mod tests {
             &secret,
             sequence + 2,
             "reportPlayback",
-            serde_json::json!({ "tabId": 12 }),
+            serde_json::json!({ "tabId": 12, "positionMs": 1_000, "durationMs": 1_800_000, "mediaCount": 1, "readyState": 4 }),
         );
         assert_eq!(report["command"]["action"], "play", "{report}");
         let old_id = report["command"]["id"].as_u64().unwrap();
@@ -2768,7 +3244,7 @@ mod tests {
             &secret,
             sequence + 3,
             "reportPlayback",
-            serde_json::json!({ "tabId": 12, "answeredCommand": old_id, "commandError": "Blocked" }),
+            serde_json::json!({ "tabId": 12, "answeredCommand": old_id, "commandError": "Blocked", "operationNonce": report["command"]["operationNonce"], "positionMs": 1000, "durationMs": 1_800_000, "mediaCount": 1, "readyState": 4 }),
         );
         assert_eq!(reply["command"]["action"], "pause");
         assert_ne!(reply["command"]["id"].as_u64(), Some(old_id));
@@ -2829,7 +3305,7 @@ mod tests {
             &secret,
             sequence + 2,
             "reportPlayback",
-            serde_json::json!({ "tabId": 12 }),
+            serde_json::json!({ "tabId": 12, "positionMs": 1_000, "durationMs": 1_800_000, "mediaCount": 1, "readyState": 4 }),
         );
         assert_eq!(report["command"]["action"], "pause", "{report}");
 
@@ -2846,7 +3322,7 @@ mod tests {
             &secret,
             sequence + 3,
             "reportPlayback",
-            serde_json::json!({ "tabId": 12 }),
+            serde_json::json!({ "tabId": 12, "positionMs": 1_000, "durationMs": 1_800_000, "mediaCount": 1, "readyState": 4 }),
         );
 
         let state = runtime.lock();
@@ -2912,7 +3388,7 @@ mod tests {
             &secret,
             sequence + 2,
             "reportPlayback",
-            serde_json::json!({ "tabId": 12, "positionMs": 95_000 }),
+            serde_json::json!({ "tabId": 12, "positionMs": 95_000, "durationMs": 1_800_000, "mediaCount": 1, "readyState": 4 }),
         );
         assert_eq!(report["command"]["action"], "seek", "{report}");
         assert_eq!(report["command"]["positionMs"], 30_000);
@@ -2924,7 +3400,7 @@ mod tests {
             &secret,
             sequence + 3,
             "reportPlayback",
-            serde_json::json!({ "tabId": 12, "answeredCommand": report["command"]["id"], "commandError": "Blocked" }),
+            serde_json::json!({ "tabId": 12, "answeredCommand": report["command"]["id"], "commandError": "Blocked", "operationNonce": report["command"]["operationNonce"] }),
         );
         assert!(!runtime.companion_command_pending());
         assert_eq!(

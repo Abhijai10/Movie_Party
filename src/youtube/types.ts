@@ -19,6 +19,7 @@ export type YoutubeSnapshot = {
   chosen: boolean;
   canOpenManagedFallback: boolean;
   managedFallback: boolean;
+  returningFromManaged?: boolean;
   lease: string | null;
   command: YoutubeCommand | null;
   metadata: YoutubeMetadata | null;

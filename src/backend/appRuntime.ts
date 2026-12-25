@@ -1704,8 +1704,8 @@ export async function unlinkCompanion(): Promise<CompanionStatus> {
 
 
 
-export async function removeCompanionHost(): Promise<void> {
-  await invoke("companion_remove_host");
+export async function removeCompanionHost(browser: "chrome" | "edge"): Promise<void> {
+  await invoke("companion_remove_host", { browser });
 }
 
 /** Where a device stands in the friendship lifecycle. Distinct from

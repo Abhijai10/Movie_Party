@@ -942,7 +942,13 @@ impl AppRuntime {
         }
         let context = {
             let mut state = self.lock();
-            if !origin.owns(&state) {
+            // An earlier poll may have started just before an explicit
+            // managed-to-embed return. Never borrow its parked old browser.
+            if !origin.owns(&state)
+                || state.youtube.enabled
+                || state.youtube.handoff
+                || state.youtube.return_to_embed.is_some()
+            {
                 return;
             }
             let provider = if Self::is_host_role(&state) {
@@ -1350,6 +1356,7 @@ mod tests {
             ),
             thumbnail_url: None,
             document_id: "fixture".into(),
+            media_epoch: None,
             focused: true,
             visible: true,
             playback_ready: true,

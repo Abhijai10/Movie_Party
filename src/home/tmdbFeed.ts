@@ -128,7 +128,7 @@ const CACHE_KEY = "mp_tmdb_trending_v1";
  *  configured-but-unreachable TMDB (common: ISP DNS/packet blocking in
  *  some regions) is visible instead of silently showing gradients. */
 const STATUS_KEY = "mp_tmdb_status_v1";
-const TRENDING_PATH = "https://api.themoviedb.org/3/trending/movie/week?language=en-US";
+const TRENDING_PATH = "trending/movie/week?language=en-US";
 const POSTER_BASE = "https://image.tmdb.org/t/p/w500";
 const BACKDROP_BASE = "https://image.tmdb.org/t/p/w780";
 
@@ -177,18 +177,32 @@ export function resolveTmdbToken(storage: TmdbStorage | null): string {
   return pasted.length > 0 ? pasted : bundledTmdbToken();
 }
 
-export function setTmdbToken(storage: TmdbStorage | null, token: string): void {
-  if (storage == null) return;
+let credentialEpoch = 0;
+export const tmdbCredentialEpoch = () => credentialEpoch;
+
+export function setTmdbToken(storage: TmdbStorage | null, token: string): boolean {
+  if (storage == null) return false;
   const trimmed = token.trim();
+  credentialEpoch++;
   try {
-    if (trimmed.length === 0) {
-      storage.removeItem(TMDB_TOKEN_STORAGE_KEY);
-    } else {
-      storage.setItem(TMDB_TOKEN_STORAGE_KEY, trimmed);
-    }
+    storage.removeItem(CACHE_KEY);
+    storage.removeItem(STATUS_KEY);
+    if (trimmed.length === 0) storage.removeItem(TMDB_TOKEN_STORAGE_KEY);
+    else storage.setItem(TMDB_TOKEN_STORAGE_KEY, trimmed);
+    return (storage.getItem(TMDB_TOKEN_STORAGE_KEY)?.trim() ?? "") === trimmed;
   } catch {
-    /* storage unavailable — the session simply stays on the fallback wall */
+    return false;
   }
+}
+
+/** One official HTTPS transport. No redirects or browser session credentials. */
+export function fetchTmdb(path: string, token: string, signal: AbortSignal, fetchImpl: typeof fetch): Promise<Response> {
+  const url = new URL("https://api.themoviedb.org/3/" + path);
+  const headers: Record<string, string> = { accept: "application/json" };
+  if (token.startsWith("eyJ")) headers.Authorization = "Bearer " + token;
+  else url.searchParams.set("api_key", token);
+  return fetchImpl(url.href, { headers, signal, cache: "no-store", redirect: "error",
+    credentials: "omit", referrerPolicy: "no-referrer" });
 }
 
 function paletteFor(index: number): { from: string; to: string; accent: string } {
@@ -271,14 +285,7 @@ async function fetchTrending(
   fetchImpl: typeof fetch,
   abort: AbortSignal,
 ): Promise<TrendingFetch> {
-  // v4 read token (JWT) → Bearer header; classic v3 key → api_key param.
-  const isBearer = token.startsWith("eyJ");
-  const url = isBearer ? TRENDING_PATH : `${TRENDING_PATH}&api_key=${encodeURIComponent(token)}`;
-  const headers: Record<string, string> = { accept: "application/json" };
-  if (isBearer) {
-    headers.Authorization = `Bearer ${token}`;
-  }
-  const response = await fetchImpl(url, { headers, signal: abort });
+  const response = await fetchTmdb(TRENDING_PATH, token, abort, fetchImpl);
   if (!response.ok) return { outcome: "http" };
   let payload: unknown;
   try {
@@ -341,6 +348,8 @@ export function loadTmdbTrending(
   const fetchImpl = deps?.fetchImpl ?? (typeof fetch === "function" ? fetch : undefined);
   const now = deps?.now ?? ((): number => new Date().getTime());
   const token = resolveTmdbToken(storage);
+  const epoch = tmdbCredentialEpoch();
+  const current = () => epoch === tmdbCredentialEpoch() && token === resolveTmdbToken(storage);
 
   const deliver = (features: TmdbFeature[]): void => {
     if (features.length > 0) {
@@ -384,7 +393,7 @@ export function loadTmdbTrending(
     try {
       return await fetchTrending(token, fetchImpl, controller.signal);
     } catch (error) {
-      if (cancelled || controller.signal.aborted) throw error;
+      if (cancelled || !current() || controller.signal.aborted) throw error;
       return await fetchTrending(token, fetchImpl, controller.signal);
     }
   };
@@ -392,7 +401,7 @@ export function loadTmdbTrending(
   void attemptWithRetry()
     .then((result) => {
       clearTimeout(timeout);
-      if (cancelled) return;
+      if (cancelled || !current()) return;
       if (result.outcome !== "ok") {
         // Reached TMDB but the answer was unusable — reported as the kind it
         // actually was: "http" for a non-200 or an empty payload, "parse" for
@@ -422,6 +431,7 @@ export function loadTmdbTrending(
     .catch(() => {
       clearTimeout(timeout);
       /* offline / rejected: the cached or bundled wall is already shown */
+      if (cancelled || !current()) return;
       writeTmdbStatus(storage, {
         lastSuccessAtMs: readTmdbStatus(storage)?.lastSuccessAtMs ?? null,
         lastAttemptAtMs: now(),
@@ -489,6 +499,7 @@ function writeTmdbStatus(
 
 /** Clear the cached feed (used when the token changes/clears). */
 export function clearTmdbCache(storage: TmdbStorage | null): void {
+  credentialEpoch++;
   if (storage == null) return;
   try {
     storage.removeItem(CACHE_KEY);

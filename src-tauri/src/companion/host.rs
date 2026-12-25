@@ -38,6 +38,15 @@ pub struct CompanionRequest {
     /// Per-document identity from the extension’s isolated script world.
     #[serde(default)]
     pub document_id: Option<String>,
+    /// Opaque identity of the actual current unprotected player/source. No URL.
+    #[serde(default)]
+    pub media_epoch: Option<String>,
+    #[serde(default)]
+    pub operation_nonce: Option<String>,
+    #[serde(default)]
+    pub observed_from_ms: Option<u64>,
+    #[serde(default)]
+    pub observed_for_ms: Option<u64>,
     #[serde(default)]
     pub action: Option<String>,
     #[serde(default)]
@@ -111,6 +120,8 @@ pub struct CompanionResponse {
 pub struct CompanionCommand {
     pub id: u64,
     pub document_id: String,
+    pub media_epoch: String,
+    pub operation_nonce: String,
     pub action: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position_ms: Option<u64>,
@@ -247,6 +258,22 @@ pub fn canonical_payload(request: &CompanionRequest) -> String {
         &mut parts,
         "answeredCommand",
         request.answered_command.map(|value| value.to_string()),
+    );
+    push(&mut parts, "mediaEpoch", request.media_epoch.clone());
+    push(
+        &mut parts,
+        "operationNonce",
+        request.operation_nonce.clone(),
+    );
+    push(
+        &mut parts,
+        "observedFromMs",
+        request.observed_from_ms.map(|value| value.to_string()),
+    );
+    push(
+        &mut parts,
+        "observedForMs",
+        request.observed_for_ms.map(|value| value.to_string()),
     );
     parts.join("|")
 }
@@ -410,6 +437,86 @@ pub fn endpoint_path() -> Option<std::path::PathBuf> {
 pub struct Endpoint {
     pub port: u16,
     pub protocol: u8,
+}
+
+/// Bound the local registration document before parsing. An unexpected link,
+/// directory or oversized file is not an owned endpoint.
+pub(crate) fn read_endpoint_text(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind, Read};
+    const LIMIT: u64 = 1024;
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > LIMIT {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "invalid companion endpoint file",
+        ));
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)?
+        .take(LIMIT + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > LIMIT {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "invalid companion endpoint size",
+        ));
+    }
+    Ok(text)
+}
+
+pub(crate) fn publish_endpoint(path: &std::path::Path, port: u16) -> Result<(), String> {
+    use std::io::Write;
+    let document = Endpoint {
+        port,
+        protocol: PROTOCOL_VERSION,
+    };
+    let body =
+        serde_json::to_vec(&document).map_err(|_| "Could not encode the companion endpoint.")?;
+    let parent = path
+        .parent()
+        .ok_or("Could not locate the companion endpoint directory.")?;
+    std::fs::create_dir_all(parent)
+        .map_err(|_| "Could not create the companion endpoint directory.")?;
+    match read_endpoint_text(path) {
+        Ok(old) if parse_endpoint(&old).is_ok() => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Err("An unrecognized companion endpoint exists; it was not changed.".into()),
+    }
+    let temporary = parent.join(format!(".companion-endpoint-{}.tmp", uuid::Uuid::now_v7()));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        file.write_all(&body)?;
+        file.sync_all()?;
+        std::fs::rename(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+        return Err("Could not publish the companion endpoint.".into());
+    }
+    if read_endpoint_text(path)
+        .ok()
+        .and_then(|s| parse_endpoint(&s).ok())
+        != Some(document)
+    {
+        return Err("Could not verify the published companion endpoint.".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn remove_owned_endpoint(path: &std::path::Path, port: u16) {
+    if read_endpoint_text(path)
+        .ok()
+        .and_then(|s| parse_endpoint(&s).ok())
+        == Some(Endpoint {
+            port,
+            protocol: PROTOCOL_VERSION,
+        })
+    {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 pub fn parse_endpoint(text: &str) -> Result<Endpoint, CompanionErrorCode> {
@@ -623,6 +730,46 @@ mod tests {
             Ok(capability_for(&request.kind).expect("the vector names a known kind")),
             "the shared vector was refused"
         );
+    }
+
+    #[test]
+    fn m41h_observed_signing_vector_matches_the_extension_and_refuses_tampering() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../extension/test-vectors/companion-observed-signing.json");
+        let value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let secret: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(value["secret_base64url"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let mut request: CompanionRequest =
+            serde_json::from_value(value["request"].clone()).unwrap();
+        assert_eq!(
+            canonical_payload(&request),
+            value["canonical_payload"].as_str().unwrap()
+        );
+        request.token = value["token"].as_str().unwrap().to_owned();
+        assert_eq!(
+            authorize_command(&request, &secret, None, &ALL, 1024),
+            Ok(Capability::ReportPlayback)
+        );
+        let fields = [
+            "mediaEpoch",
+            "operationNonce",
+            "observedFromMs",
+            "observedForMs",
+        ];
+        for field in fields {
+            let mut changed = serde_json::to_value(&request).unwrap();
+            changed.as_object_mut().unwrap().remove(field);
+            let changed: CompanionRequest = serde_json::from_value(changed).unwrap();
+            assert_eq!(
+                authorize_command(&changed, &secret, None, &ALL, 1024),
+                Err(CompanionErrorCode::NotPaired)
+            );
+        }
     }
 
     #[test]

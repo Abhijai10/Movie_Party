@@ -28,9 +28,15 @@ func endpointURL() -> URL? {
 }
 
 func loopbackPort() -> UInt16? {
-    guard let url = endpointURL(), let data = try? Data(contentsOf: url) else { return nil }
+    guard let url = endpointURL(),
+          let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+          values.isRegularFile == true, values.isSymbolicLink != true,
+          let size = values.fileSize, size <= 1024,
+          let file = try? FileHandle(forReadingFrom: url) else { return nil }
+    defer { try? file.close() }
+    guard let data = try? file.read(upToCount: 1025), data.count <= 1024 else { return nil }
     guard let object = try? JSONSerialization.jsonObject(with: data),
-          let document = object as? [String: Any],
+          let document = object as? [String: Any], Set(document.keys) == ["port", "protocol"],
           let port = document["port"] as? Int,
           port > 0, port <= UInt16.max,
           let protocolVersion = document["protocol"] as? Int,
@@ -75,6 +81,14 @@ final class TCPConnection {
         }
         descriptor = socket(AF_INET, SOCK_STREAM, 0)
         guard descriptor >= 0 else { throw BridgeError.refused }
+        var timeout = timeval(tv_sec: 5, tv_usec: 0)
+        var noSignal: Int32 = 1
+        guard setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                         socklen_t(MemoryLayout<timeval>.size)) == 0,
+              setsockopt(descriptor, SOL_SOCKET, SO_SNDTIMEO, &timeout,
+                         socklen_t(MemoryLayout<timeval>.size)) == 0,
+              setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &noSignal,
+                         socklen_t(MemoryLayout<Int32>.size)) == 0 else { throw BridgeError.refused }
         let connected = withUnsafePointer(to: &address) { pointer in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockaddrPointer in
                 Darwin.connect(descriptor, sockaddrPointer, socklen_t(MemoryLayout<sockaddr_in>.size))
@@ -139,10 +153,13 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
     func beginRequest(with context: NSExtensionContext) {
         let item = context.inputItems.first as? NSExtensionItem
         let message = item?.userInfo?[SFExtensionMessageKey] as? [String: Any]
+        let knownKinds = ["handshake", "identifyTab", "reportContent", "reportPlayback", "requestNavigation", "controlPlayback"]
+        let kind = message?["kind"] as? String ?? ""
+        let replyKind = knownKinds.contains(kind) ? kind : ""
         let reply: [String: Any]
-        guard let message,
+        guard !replyKind.isEmpty, let message,
               let payload = try? JSONSerialization.data(withJSONObject: message) else {
-            reply = ["ok": false, "error": "MalformedFrame"]
+            reply = ["kind": replyKind, "ok": false, "error": "MalformedFrame"]
             context.completeRequest(
                 returningItems: [replyItem(reply)],
                 completionHandler: nil,
@@ -152,12 +169,12 @@ final class SafariWebExtensionHandler: NSObject, NSExtensionRequestHandling {
         do {
             let response = try relay(payload)
             let object = try JSONSerialization.jsonObject(with: response)
-            reply = object as? [String: Any] ?? ["ok": false, "error": "MalformedFrame"]
+            reply = object as? [String: Any] ?? ["kind": replyKind, "ok": false, "error": "MalformedFrame"]
         } catch BridgeError.notListening {
             // Movie Party is off: the same words the Chrome path shows.
-            reply = ["ok": false, "error": "ExtensionMissing"]
+            reply = ["kind": replyKind, "ok": false, "error": "ExtensionMissing"]
         } catch {
-            reply = ["ok": false, "error": "ExtensionMissing"]
+            reply = ["kind": replyKind, "ok": false, "error": "ExtensionMissing"]
         }
         context.completeRequest(
             returningItems: [replyItem(reply)],

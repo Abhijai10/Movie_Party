@@ -1,5 +1,4 @@
-import { browserStorage, resolveTmdbToken, type TmdbStorage } from "./tmdbFeed";
-import { fetchTmdb } from "./tmdbSearch";
+import { browserStorage, fetchTmdb, resolveTmdbToken, tmdbCredentialEpoch, type TmdbStorage } from "./tmdbFeed";
 
 export type MediaKind = "movie" | "tv";
 export type DiscoveryTitle = { id: number; kind: MediaKind; title: string; year: string | null; poster: string | null };
@@ -20,7 +19,7 @@ export type Lookup<T> =
   | { status: "ok" | "stale"; data: T }
   | { status: "missing-key" | "offline" | "limited" | "unauthorized" | "unavailable" | "cancelled" };
 type Options = { signal?: AbortSignal; storage?: TmdbStorage | null; fetchImpl?: typeof fetch; now?: () => number };
-type CacheValue = { at: number; data: DiscoveryTitle[] | DiscoveryEpisode | Availability };
+type CacheValue = { epoch: number; at: number; data: DiscoveryTitle[] | DiscoveryEpisode | Availability };
 const cache = new Map<string, CacheValue>();
 const FRESH_MS = 15 * 60_000;
 const STALE_MS = 24 * 60 * 60_000;
@@ -149,14 +148,16 @@ export function discoveryEpisode(
 async function lookup<T extends CacheValue["data"]>(
   path: string, key: string, map: (payload: unknown) => T | null, options: Options,
 ): Promise<Lookup<T>> {
-  const token = resolveTmdbToken(options.storage === undefined ? browserStorage() : options.storage);
-  if (options.signal?.aborted) return { status: "cancelled" };
+  const storage = options.storage === undefined ? browserStorage() : options.storage;
+  const token = resolveTmdbToken(storage), epoch = tmdbCredentialEpoch();
+  const retired = () => options.signal?.aborted || epoch !== tmdbCredentialEpoch() || token !== resolveTmdbToken(storage);
+  if (retired()) return { status: "cancelled" };
   const at = options.now?.() ?? Date.now();
   const current = cache.get(key);
-  if (token && current && at >= current.at && at - current.at < FRESH_MS)
+  if (token && current?.epoch === epoch && at >= current.at && at - current.at < FRESH_MS)
     return { status: "ok", data: current.data as T };
   const fail = (status: "missing-key" | "offline" | "limited" | "unauthorized" | "unavailable"): Lookup<T> =>
-    current && at >= current.at && at - current.at < STALE_MS ? { status: "stale", data: current.data as T } : { status };
+    status !== "unauthorized" && current && at >= current.at && at - current.at < STALE_MS ? { status: "stale", data: current.data as T } : { status };
   if (!token) return fail("missing-key");
   const controller = new AbortController();
   const cancel = () => { controller.abort(); };
@@ -164,21 +165,21 @@ async function lookup<T extends CacheValue["data"]>(
   options.signal?.addEventListener("abort", cancel, { once: true });
   try {
     const response = await fetchTmdb(path, token, controller.signal, options.fetchImpl ?? fetch);
-    if (options.signal?.aborted) return { status: "cancelled" };
+    if (retired()) return { status: "cancelled" };
     if (!response.ok) return fail(response.status === 429 ? "limited"
       : response.status === 401 || response.status === 403 ? "unauthorized" : "unavailable");
     const data = map(await response.json());
-    if (options.signal?.aborted) return { status: "cancelled" };
+    if (retired()) return { status: "cancelled" };
     if (data == null) return fail("unavailable");
     // Memory only: no credentials, provider sessions, playback URLs, or profile information.
     if (cache.size >= 48 && !cache.has(key)) {
       const oldest = cache.keys().next().value;
       if (oldest !== undefined) cache.delete(oldest);
     }
-    cache.set(key, { at, data });
+    cache.set(key, { epoch, at, data });
     return { status: "ok", data };
   } catch {
-    return options.signal?.aborted ? { status: "cancelled" } : fail("offline");
+    return retired() ? { status: "cancelled" } : fail("offline");
   } finally {
     clearTimeout(timer);
     options.signal?.removeEventListener("abort", cancel);

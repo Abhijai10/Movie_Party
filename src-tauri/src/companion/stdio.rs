@@ -92,7 +92,7 @@ fn handle(payload: &[u8]) -> Vec<u8> {
     let Some(path) = host::endpoint_path() else {
         return refuse(&kind, CompanionErrorCode::ExtensionMissing);
     };
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Ok(text) = host::read_endpoint_text(&path) else {
         return refuse(&kind, CompanionErrorCode::ExtensionMissing);
     };
     let Ok(endpoint) = host::parse_endpoint(&text) else {

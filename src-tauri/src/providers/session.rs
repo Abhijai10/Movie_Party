@@ -25,6 +25,16 @@ pub(crate) trait ProviderSession: std::fmt::Debug + Send {
     fn youtube_fallback_tabs(&self) -> Result<Vec<ContentTab>, ManagedChromeError> {
         Ok(Vec::new()) // No fallback authority unless the adapter can prove the active player's ID.
     }
+    /// Explicit return from the previously authorized public-video fallback.
+    /// The old owned title must be stably paused before staging an embed.
+    fn pause_for_youtube_return(
+        &self,
+        _selection: &super::selection::ProviderSelection,
+        _tab: &ContentTab,
+        _current: &dyn Fn() -> bool,
+    ) -> Result<super::playback::Observation, String> {
+        Err("The current browser cannot verify a parked YouTube player.".into())
+    }
     fn pin_content_target(&self, tab: Option<&ContentTab>);
     fn focus_content(&self, target: &str) -> Result<(), ManagedChromeError>;
     fn open_destination(&self, provider: &str, url: &str, direct: bool) -> Result<(), String>;
@@ -54,6 +64,105 @@ impl ProviderSession for ManagedChromeSession {
     }
     fn youtube_fallback_tabs(&self) -> Result<Vec<ContentTab>, ManagedChromeError> {
         self.youtube_fallback_tabs()
+    }
+    fn pause_for_youtube_return(
+        &self,
+        selection: &super::selection::ProviderSelection,
+        tab: &ContentTab,
+        current: &dyn Fn() -> bool,
+    ) -> Result<super::playback::Observation, String> {
+        use super::{playback::Observation, selection::ContentEvidence};
+        if !current() || selection.provider != "youtube" {
+            return Err("The browser selection changed.".into());
+        }
+        let mut page = self
+            .connect_target(&tab.target_id)
+            .map_err(|_| "The selected browser player is unavailable.")?;
+        let observe = |page: &mut CdpPageSession| -> Result<Observation, String> {
+            if !current() {
+                return Err("The browser selection changed.".into());
+            }
+            let result = page
+                .evaluate(super::chrome::content::OBSERVE_PAGE)
+                .map_err(|_| "Could not observe the selected browser player.")?;
+            let value = &result["result"]["value"];
+            let identity = value["url"]
+                .as_str()
+                .and_then(|url| super::content::parse_content("youtube", url).ok());
+            let evidence = ContentEvidence {
+                title: value["title"].as_str().unwrap_or("").trim().into(),
+                duration_ms: value["durationMs"].as_u64().unwrap_or(0),
+                player_content_id: value["activePlayerContentId"].as_str().map(str::to_owned),
+            };
+            let player: Observation = serde_json::from_value(value["player"].clone())
+                .map_err(|_| "The selected browser player is not observable.")?;
+            if value["documentId"].as_str() != Some(tab.document_id.as_str())
+                || !identity.is_some_and(|id| selection.matches_identity(&id))
+                || !selection
+                    .evidence
+                    .matches(&evidence, "youtube", &selection.content_id)
+                || selection.evidence.duration_ms == 0
+                || evidence.duration_ms == 0
+                || selection
+                    .evidence
+                    .duration_ms
+                    .abs_diff(evidence.duration_ms)
+                    > 1500
+                || !player.ready()
+                || player.duration_ms.abs_diff(evidence.duration_ms) > 1500
+                || player.position_ms > player.duration_ms
+            {
+                return Err("The browser no longer shows the confirmed video.".into());
+            }
+            Ok(player)
+        };
+        let before = observe(&mut page)?;
+        if !before.paused {
+            if !current() {
+                return Err("The browser selection changed.".into());
+            }
+            // Recheck the same document and exact active public title in
+            // the very script which pauses. A navigation/ad/element
+            // replacement between separate CDP requests must not receive it.
+            let expression = format!(
+                r#"(()=>{{
+                    const o={observe};
+                    if(o.documentId!=={document} || o.activePlayerContentId!=={video}
+                        || !o.ready || !o.player
+                        || Math.abs(o.durationMs-{duration})>1500) return 'REJECTED';
+                    const visible=[...document.querySelectorAll('video')].filter(v=>{{
+                        const r=v.getBoundingClientRect();return r.width>0&&r.height>0;
+                    }});
+                    if(visible.length!==1) return 'REJECTED';
+                    visible[0].pause(); return 'APPLIED';
+                }})()"#,
+                observe = super::chrome::content::OBSERVE_PAGE,
+                document = serde_json::to_string(&tab.document_id)
+                    .map_err(|_| "Invalid browser document.")?,
+                video = serde_json::to_string(&selection.content_id)
+                    .map_err(|_| "Invalid selected title.")?,
+                duration = before.duration_ms,
+            );
+            let response = page
+                .evaluate(&expression)
+                .map_err(|_| "Could not pause the old browser player.")?;
+            if response["result"]["value"].as_str() != Some("APPLIED")
+                || response.get("exceptionDetails").is_some()
+            {
+                return Err("Pause the current browser player before returning to Cinema.".into());
+            }
+        }
+        let first = observe(&mut page)?;
+        std::thread::sleep(Duration::from_millis(125));
+        let second = observe(&mut page)?;
+        if !current()
+            || !first.paused
+            || !second.paused
+            || first.position_ms.abs_diff(second.position_ms) > 25
+        {
+            return Err("The old browser player did not reach a stable pause.".into());
+        }
+        Ok(second)
     }
     fn pin_content_target(&self, tab: Option<&ContentTab>) {
         self.pin_content_target(tab);

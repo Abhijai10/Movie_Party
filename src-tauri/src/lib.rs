@@ -63,10 +63,7 @@ fn queue_opened_invite(app: &tauri::AppHandle, raw: &str) {
     }
 }
 
-fn finish_desktop_process_shutdown(app: &tauri::AppHandle) {
-    if let Ok(directory) = app.path().app_local_data_dir() {
-        let _ = std::fs::remove_file(directory.join("companion-endpoint.json"));
-    }
+fn finish_desktop_process_shutdown(_app: &tauri::AppHandle) {
     if !crate::providers::chrome::wait_for_session_shutdown(std::time::Duration::from_secs(25)) {
         #[cfg(unix)]
         crate::providers::chrome::kill_live_chrome_tree();
@@ -1814,20 +1811,11 @@ fn companion_start(
     app: tauri::AppHandle,
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
 ) -> Result<app_runtime::companion::CompanionStatus, String> {
-    let port = runtime.companion_start()?;
     let directory = app
         .path()
         .app_local_data_dir()
         .map_err(|_| "Could not locate Movie Party's data directory".to_string())?;
-    std::fs::create_dir_all(&directory)
-        .map_err(|_| "Could not create Movie Party's data directory".to_string())?;
-    let body = serde_json::json!({
-        "port": port,
-        "protocol": crate::companion::PROTOCOL_VERSION,
-    })
-    .to_string();
-    std::fs::write(directory.join("companion-endpoint.json"), body)
-        .map_err(|_| "Could not publish the companion endpoint".to_string())?;
+    runtime.companion_start_at(&directory.join("companion-endpoint.json"))?;
     Ok(runtime.companion_status())
 }
 
@@ -1840,15 +1828,9 @@ fn companion_status(
 
 #[tauri::command]
 fn companion_stop(
-    app: tauri::AppHandle,
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
 ) -> Result<app_runtime::companion::CompanionStatus, String> {
     runtime.companion_stop();
-    if let Ok(directory) = app.path().app_local_data_dir() {
-        // Leaving a stale endpoint behind would let a bridge keep dialling a port
-        // that now belongs to something else.
-        let _ = std::fs::remove_file(directory.join("companion-endpoint.json"));
-    }
     Ok(runtime.companion_status())
 }
 
@@ -1942,8 +1924,11 @@ fn mobile_pairing_qr(runtime: tauri::State<'_, app_runtime::AppRuntime>) -> Resu
 }
 
 #[tauri::command]
-fn companion_remove_host() -> Result<(), String> {
-    app_runtime::AppRuntime::companion_remove_host()
+fn companion_remove_host(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    browser: app_runtime::browser_preferences::BrowserChoice,
+) -> Result<(), String> {
+    runtime.companion_remove_host(browser)
 }
 
 #[tauri::command]
