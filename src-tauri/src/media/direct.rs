@@ -108,6 +108,8 @@ pub enum DirectError {
     DigestMismatch,
     #[error("MP-DIRECT-017 Verification exceeded its time limit. Retry with a faster connection or the same verified file at another authorized link. No exact check was downgraded.")]
     VerificationTimeout,
+    #[error("MP-DIRECT-018 This website is not an approved source. Choose an authorized video or compatible service.")]
+    SiteUnapproved,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,6 +145,13 @@ impl DirectIdentity {
                 | DIRECT_HLS_VERSION
         ) && version == number.to_string()
             && valid_fingerprint(fingerprint)
+    }
+
+    pub(crate) fn version_for_media_id(id: &str) -> Option<u16> {
+        if !Self::recognizes_media_id(id) {
+            return None;
+        }
+        id.strip_prefix("direct-v")?.split_once(':')?.0.parse().ok()
     }
 
     pub fn valid(&self) -> bool {
@@ -349,38 +358,14 @@ fn resolve_with_deadline(
 }
 
 fn reject_known_pages(url: &Url) -> Result<(), DirectError> {
-    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
-    let is = |domain: &str| {
-        host == domain
-            || host
-                .strip_suffix(domain)
-                .is_some_and(|prefix| prefix.ends_with('.'))
-    };
-    if ["youtube.com", "youtu.be", "youtube-nocookie.com"]
-        .iter()
-        .any(|domain| is(domain))
-    {
-        return Err(DirectError::Youtube);
+    use crate::providers::link_capability::{origin_kind, OriginKind};
+    match origin_kind(url) {
+        OriginKind::Blocked => Err(DirectError::SiteUnapproved),
+        OriginKind::Youtube => Err(DirectError::Youtube),
+        OriginKind::Subscription => Err(DirectError::Provider),
+        OriginKind::VimeoPage => Err(DirectError::Website),
+        OriginKind::Other => Ok(()),
     }
-    if [
-        "netflix.com",
-        "primevideo.com",
-        "amazon.com",
-        "hotstar.com",
-        "disneyplus.com",
-        "hulu.com",
-        "max.com",
-        "hbomax.com",
-        "jiostar.com",
-        "jiohotstar.com",
-        "jiocinema.com",
-    ]
-    .iter()
-    .any(|domain| is(domain))
-    {
-        return Err(DirectError::Provider);
-    }
-    Ok(())
 }
 
 fn parse_user_url(raw: &str) -> Result<Url, DirectError> {
@@ -1829,6 +1814,8 @@ pub(crate) mod fixtures {
             let (typ, body): (&str, &[u8]) = match path.as_str() {
             _ if long.is_some() => {let (typ,buf)=long.as_ref().unwrap();(*typ,buf.as_slice())},
             "/redirect" => return socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: /content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            "/redirect-to-page" => return socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: /page.mp4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            "/redirect-to-blocked" => return socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: https://cinejoy.pk/synthetic.mp4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
             "/exp" => return socket.write_all(b"HTTP/1.1 410 Gone\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
             "/hls" => ("application/vnd.apple.mpegurl", b"#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nsegment.mp4\n#EXT-X-ENDLIST"),
             "/wrong-claimed-page" => ("text/html",clip),
@@ -1853,7 +1840,7 @@ pub(crate) mod fixtures {
             "/part-4.m4s" => ("video/iso.segment",include_bytes!("../../tests/fixtures/hls-clear/part-4.m4s")),
             "/part-5.m4s" => ("video/iso.segment",include_bytes!("../../tests/fixtures/hls-clear/part-5.m4s")),
             "/dash" => ("application/dash+xml", b"<MPD type=\"static\"><Period duration=\"PT2S\"/></MPD>"),
-            "/page" => ("text/html", b"<!doctype html><html>Hello</html>"),
+            "/page" | "/page.mp4" | "/login.html" => ("text/html", b"<!doctype html><html>Hello</html>"),
             "/bad-mime" => ("text/plain", clip),
             "/mp4-mime" => ("video/mp4", clip),
             "/webm-mime" => ("video/webm", clip),
@@ -1886,6 +1873,43 @@ pub(crate) mod fixtures {
                 return Ok(());
             }
         }
+    }
+
+    #[test]
+    fn w1_real_redirect_and_misleading_suffix_fail_before_any_external_effect() {
+        for candidate in [
+            "https://cinejoy.pk/synthetic.mp4",
+            "https://child.cinejoy.pk/fixture.m3u8",
+        ] {
+            let url = Url::parse(candidate).unwrap();
+            assert_eq!(
+                Destination::default()
+                    .pin_resolving(url, |_, _| panic!("Rejected site reached DNS"))
+                    .err(),
+                Some(DirectError::SiteUnapproved)
+            );
+        }
+        let origin = Origin::start(Origin::CLIP.to_vec(), r#""w1""#, false);
+        for (path, error, requests) in [
+            ("/page.mp4", DirectError::Website, 1),
+            ("/login.html", DirectError::Website, 1),
+            ("/redirect-to-page", DirectError::Website, 2),
+            ("/redirect-to-blocked", DirectError::SiteUnapproved, 1),
+        ] {
+            let old = origin.calls();
+            assert_eq!(
+                DirectMedia::probe(&origin.url(path), origin.route()).err(),
+                Some(error)
+            );
+            assert_eq!(origin.calls() - old, requests);
+        }
+        let allowed = DirectMedia::probe(&origin.url("/content"), origin.route()).unwrap();
+        assert_eq!(
+            allowed.identity(3_000),
+            DirectMedia::probe(&origin.url("/redirect"), origin.route())
+                .unwrap()
+                .identity(3_000)
+        );
     }
 
     #[test]

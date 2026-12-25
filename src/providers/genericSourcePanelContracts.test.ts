@@ -61,7 +61,8 @@ describe("the guest's shared-source panel", () => {
     for (const call of callsOf("openGenericSourceLocally")) {
       expect(call).toContain("(url)");
     }
-    expect(form).toContain("if (!busy && url.trim()) onLink(url.trim())");
+    expect(form).toContain("if (allowed && url.trim()) onLink(url.trim())");
+    expect(form).toContain("decision?.actions.includes(action)");
     expect(form).toContain("setUrl(event.target.value)");
     expect(panel).not.toMatch(/openGenericSourceLocally\(shareable/);
   });

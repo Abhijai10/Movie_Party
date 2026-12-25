@@ -1,0 +1,758 @@
+[
+  {
+    "decision": {
+      "actions": [
+        "createManual"
+      ],
+      "edition": "notObserved",
+      "hint": "Paste an authorized video or website link.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "unavailable",
+      "reason": "empty",
+      "route": "empty",
+      "title": null,
+      "verification": "notChecked"
+    },
+    "intent": "hostPaste",
+    "url": ""
+  },
+  {
+    "decision": {
+      "actions": [
+        "checkDirect"
+      ],
+      "edition": "notObserved",
+      "hint": "Native video candidate. File, timeline and edition checked before room publication.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "nativeCandidate",
+      "reason": "directCheck",
+      "route": "direct",
+      "title": null,
+      "verification": "directCheckRequired"
+    },
+    "intent": "hostPaste",
+    "url": "https://media.example/movie.mp4?token=synthetic"
+  },
+  {
+    "decision": {
+      "actions": [
+        "checkDirect"
+      ],
+      "edition": "notObserved",
+      "hint": "Native video candidate. File, timeline and edition checked before room publication.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "nativeCandidate",
+      "reason": "directCheck",
+      "route": "direct",
+      "title": null,
+      "verification": "directCheckRequired"
+    },
+    "intent": "hostPaste",
+    "url": "https://media.example/movie.mp4?sig=private"
+  },
+  {
+    "decision": {
+      "actions": [
+        "checkDirect"
+      ],
+      "edition": "notObserved",
+      "hint": "Native video candidate. File, timeline and edition checked before room publication.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "nativeCandidate",
+      "reason": "directCheck",
+      "route": "direct",
+      "title": null,
+      "verification": "directCheckRequired"
+    },
+    "intent": "hostPaste",
+    "url": "https://media.example/m.webm#sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  {
+    "decision": {
+      "actions": [
+        "checkDirect",
+        "createManual"
+      ],
+      "edition": "notObserved",
+      "hint": "Unrecognized address. Check only if it is an authorized direct video link, not a webpage.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "nativeCandidate",
+      "reason": "unknownAddress",
+      "route": "unknown",
+      "title": null,
+      "verification": "directCheckRequired"
+    },
+    "intent": "hostPaste",
+    "url": "https://media.example/extensionless"
+  },
+  {
+    "decision": {
+      "actions": [
+        "checkDirect"
+      ],
+      "edition": "notObserved",
+      "hint": "Unrecognized address. Check only if it is an authorized direct video link, not a webpage.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "nativeCandidate",
+      "reason": "unknownAddress",
+      "route": "unknown",
+      "title": null,
+      "verification": "directCheckRequired"
+    },
+    "intent": "hostPaste",
+    "url": "http://media.example/extensionless"
+  },
+  {
+    "decision": {
+      "actions": [
+        "createManual"
+      ],
+      "edition": "independentAccessRequired",
+      "hint": "This is a webpage, not an approved in-app source. Authorized manual playback only.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "externalOnly",
+      "reason": "websiteNotDirect",
+      "route": "website",
+      "title": null,
+      "verification": "manualOnly"
+    },
+    "intent": "hostPaste",
+    "url": "https://media.example/watch.html"
+  },
+  {
+    "decision": {
+      "actions": [
+        "createManual"
+      ],
+      "edition": "independentAccessRequired",
+      "hint": "This is a webpage, not an approved in-app source. Authorized manual playback only.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "externalOnly",
+      "reason": "websiteNotDirect",
+      "route": "website",
+      "title": null,
+      "verification": "manualOnly"
+    },
+    "intent": "hostPaste",
+    "url": "https://media.example/screen.html"
+  },
+  {
+    "decision": {
+      "actions": [
+        "prepareYoutube"
+      ],
+      "edition": "notObserved",
+      "hint": "Official YouTube; title/edition unconfirmed until its player verifies the video.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "officialPlayerCandidate",
+      "reason": "officialCandidate",
+      "route": "youtube",
+      "title": null,
+      "verification": "officialPlayerRequired"
+    },
+    "intent": "hostPaste",
+    "url": "https://www.youtube.com/watch?v=abcdefghijk"
+  },
+  {
+    "decision": {
+      "actions": [
+        "prepareYoutube"
+      ],
+      "edition": "notObserved",
+      "hint": "Official YouTube; title/edition unconfirmed until its player verifies the video.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "officialPlayerCandidate",
+      "reason": "officialCandidate",
+      "route": "youtube",
+      "title": null,
+      "verification": "officialPlayerRequired"
+    },
+    "intent": "hostPaste",
+    "url": "https://youtu.be/abcdefghijk"
+  },
+  {
+    "decision": {
+      "actions": [
+        "createManual"
+      ],
+      "edition": "independentAccessRequired",
+      "hint": "No approved in-app player for this page. Browser/manual only; each viewer verifies their access.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "externalOnly",
+      "reason": "manualOnly",
+      "route": "website",
+      "title": null,
+      "verification": "manualOnly"
+    },
+    "intent": "hostPaste",
+    "url": "https://www.netflix.com/title/42"
+  },
+  {
+    "decision": {
+      "actions": [],
+      "edition": "notObserved",
+      "hint": "Choose one valid HTTPS YouTube video, not a channel or playlist.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "unavailable",
+      "reason": "youtubeVideoRequired",
+      "route": "unsupported",
+      "title": null,
+      "verification": "unavailable"
+    },
+    "intent": "hostPaste",
+    "url": "https://www.youtube.com/playlist?list=example"
+  },
+  {
+    "decision": {
+      "actions": [
+        "checkDirect"
+      ],
+      "edition": "notObserved",
+      "hint": "Unrecognized address. Check only if it is an authorized direct video link, not a webpage.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "nativeCandidate",
+      "reason": "unknownAddress",
+      "route": "unknown",
+      "title": null,
+      "verification": "directCheckRequired"
+    },
+    "intent": "hostPaste",
+    "url": "https://youtube.com.evil.example/watch?v=abcdefghijk"
+  },
+  {
+    "decision": {
+      "actions": [],
+      "edition": "notObserved",
+      "hint": "Choose one valid HTTPS YouTube video, not a channel or playlist.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "unavailable",
+      "reason": "youtubeVideoRequired",
+      "route": "unsupported",
+      "title": null,
+      "verification": "unavailable"
+    },
+    "intent": "hostPaste",
+    "url": "https://youtube.com/watch?v=abcdefghijk&v=0123456789a"
+  },
+  {
+    "decision": {
+      "actions": [],
+      "edition": "notObserved",
+      "hint": "Choose one valid HTTPS YouTube video, not a channel or playlist.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "unavailable",
+      "reason": "youtubeVideoRequired",
+      "route": "unsupported",
+      "title": null,
+      "verification": "unavailable"
+    },
+    "intent": "hostPaste",
+    "url": "https://www.youtube-nocookie.com/embed/abcdefghijk"
+  },
+  {
+    "decision": {
+      "actions": [
+        "checkDirect"
+      ],
+      "edition": "notObserved",
+      "hint": "Clear HLS candidate; both Mac + mpv, 256 fragments max, sampled. No title/edition verified yet.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "nativeCandidate",
+      "reason": "directCheck",
+      "route": "direct",
+      "title": null,
+      "verification": "directCheckRequired"
+    },
+    "intent": "hostPaste",
+    "url": "https://media.example/live.m3u8"
+  },
+  {
+    "decision": {
+      "actions": [
+        "checkDirect"
+      ],
+      "edition": "notObserved",
+      "hint": "Clear HLS candidate; both Mac + mpv, 256 fragments max, sampled. No title/edition verified yet.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "nativeCandidate",
+      "reason": "directCheck",
+      "route": "direct",
+      "title": null,
+      "verification": "directCheckRequired"
+    },
+    "intent": "hostPaste",
+    "url": "https://media.example/vod.m3u8"
+  },
+  {
+    "decision": {
+      "actions": [
+        "checkDirect"
+      ],
+      "edition": "notObserved",
+      "hint": "Clear HLS candidate; both Mac + mpv, 256 fragments max, sampled. No title/edition verified yet.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "nativeCandidate",
+      "reason": "directCheck",
+      "route": "direct",
+      "title": null,
+      "verification": "directCheckRequired"
+    },
+    "intent": "hostPaste",
+    "url": "https://media.example/clear.m3u8"
+  },
+  {
+    "decision": {
+      "actions": [],
+      "edition": "notObserved",
+      "hint": "Use authorized MP4/WebM or compatible clear HTTPS fMP4 HLS. No DASH/live/protected stream.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "unavailable",
+      "reason": "unsupportedFormat",
+      "route": "unsupported",
+      "title": null,
+      "verification": "unavailable"
+    },
+    "intent": "hostPaste",
+    "url": "http://media.example/vod.m3u8"
+  },
+  {
+    "decision": {
+      "actions": [],
+      "edition": "notObserved",
+      "hint": "Use authorized MP4/WebM or compatible clear HTTPS fMP4 HLS. No DASH/live/protected stream.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "unavailable",
+      "reason": "unsupportedFormat",
+      "route": "unsupported",
+      "title": null,
+      "verification": "unavailable"
+    },
+    "intent": "hostPaste",
+    "url": "https://media.example/vod.mpd"
+  },
+  {
+    "decision": {
+      "actions": [],
+      "edition": "notObserved",
+      "hint": "Use authorized MP4/WebM or compatible clear HTTPS fMP4 HLS. No DASH/live/protected stream.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "unavailable",
+      "reason": "unsupportedFormat",
+      "route": "unsupported",
+      "title": null,
+      "verification": "unavailable"
+    },
+    "intent": "hostPaste",
+    "url": "https://media.example/clear.mpd"
+  },
+  {
+    "decision": {
+      "actions": [],
+      "edition": "notObserved",
+      "hint": "Access parameters require HTTPS.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "unavailable",
+      "reason": "invalid",
+      "route": "unsupported",
+      "title": null,
+      "verification": "unavailable"
+    },
+    "intent": "hostPaste",
+    "url": "http://media.example/movie.mp4?private=1"
+  },
+  {
+    "decision": {
+      "actions": [],
+      "edition": "notObserved",
+      "hint": "Enter a valid HTTP(S) link without sign-in details.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "unavailable",
+      "reason": "invalid",
+      "route": "unsupported",
+      "title": null,
+      "verification": "unavailable"
+    },
+    "intent": "hostPaste",
+    "url": "https://user:pass@media.example/movie.mp4"
+  },
+  {
+    "decision": {
+      "actions": [],
+      "edition": "notObserved",
+      "hint": "Enter a valid HTTP(S) link without sign-in details.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "unavailable",
+      "reason": "invalid",
+      "route": "unsupported",
+      "title": null,
+      "verification": "unavailable"
+    },
+    "intent": "hostPaste",
+    "url": "file:///private/clip.mp4"
+  },
+  {
+    "decision": {
+      "actions": [],
+      "edition": "notObserved",
+      "hint": "Use a public address, not a private or local network address.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "unavailable",
+      "reason": "privateAddress",
+      "route": "unsupported",
+      "title": null,
+      "verification": "unavailable"
+    },
+    "intent": "hostPaste",
+    "url": "https://private-device.local/one"
+  },
+  {
+    "decision": {
+      "actions": [
+        "checkDirect"
+      ],
+      "edition": "notObserved",
+      "hint": "Native video candidate. File, timeline and edition checked before room publication.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "nativeCandidate",
+      "reason": "directCheck",
+      "route": "direct",
+      "title": null,
+      "verification": "directCheckRequired"
+    },
+    "intent": "hostPaste",
+    "url": "https://sensitive-project.example/movie.mp4?token=private"
+  },
+  {
+    "decision": {
+      "actions": [],
+      "edition": "notObserved",
+      "hint": "This website is not an approved source. Choose an authorized video or compatible service.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "unavailable",
+      "reason": "siteUnapproved",
+      "route": "unsupported",
+      "title": null,
+      "verification": "unavailable"
+    },
+    "intent": "hostPaste",
+    "url": "https://cinejoy.pk/"
+  },
+  {
+    "decision": {
+      "actions": [],
+      "edition": "notObserved",
+      "hint": "This website is not an approved source. Choose an authorized video or compatible service.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "unavailable",
+      "reason": "siteUnapproved",
+      "route": "unsupported",
+      "title": null,
+      "verification": "unavailable"
+    },
+    "intent": "hostPaste",
+    "url": "https://sub.cinejoy.pk/synthetic.mp4?fixture=private"
+  },
+  {
+    "decision": {
+      "actions": [
+        "checkDirect",
+        "createManual"
+      ],
+      "edition": "notObserved",
+      "hint": "Unrecognized address. Check only if it is an authorized direct video link, not a webpage.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "nativeCandidate",
+      "reason": "unknownAddress",
+      "route": "unknown",
+      "title": null,
+      "verification": "directCheckRequired"
+    },
+    "intent": "hostPaste",
+    "url": "https://owned.example/short"
+  },
+  {
+    "decision": {
+      "actions": [
+        "createManual"
+      ],
+      "edition": "independentAccessRequired",
+      "hint": "This is a webpage, not an approved in-app source. Authorized manual playback only.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "externalOnly",
+      "reason": "websiteNotDirect",
+      "route": "website",
+      "title": null,
+      "verification": "manualOnly"
+    },
+    "intent": "hostPaste",
+    "url": "https://owned.example/login.html"
+  },
+  {
+    "decision": {
+      "actions": [
+        "createManual"
+      ],
+      "edition": "independentAccessRequired",
+      "hint": "No approved in-app player for this page. Browser/manual only; each viewer verifies their access.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "externalOnly",
+      "reason": "manualOnly",
+      "route": "website",
+      "title": null,
+      "verification": "manualOnly"
+    },
+    "intent": "hostPaste",
+    "url": "https://vimeo.com/123456"
+  },
+  {
+    "decision": {
+      "actions": [
+        "checkDirect"
+      ],
+      "edition": "sameVerifiedSourceRequired",
+      "hint": "Paste an authorized link to the same verified file/edition. No browser is opened.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "nativeCandidate",
+      "reason": "sameEditionRequired",
+      "route": "direct",
+      "title": null,
+      "verification": "directCheckRequired"
+    },
+    "intent": "directResume",
+    "url": "https://media.example/extensionless"
+  },
+  {
+    "decision": {
+      "actions": [],
+      "edition": "notObserved",
+      "hint": "Use the same authorized direct file, not a YouTube page.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "unavailable",
+      "reason": "youtubeVideoRequired",
+      "route": "unsupported",
+      "title": null,
+      "verification": "unavailable"
+    },
+    "intent": "directResume",
+    "url": "https://www.youtube.com/watch?v=abcdefghijk"
+  },
+  {
+    "decision": {
+      "actions": [],
+      "edition": "notObserved",
+      "hint": "This is a website, not the same authorized direct file.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "unavailable",
+      "reason": "websiteNotDirect",
+      "route": "unsupported",
+      "title": null,
+      "verification": "unavailable"
+    },
+    "intent": "directResume",
+    "url": "https://www.netflix.com/title/42"
+  },
+  {
+    "decision": {
+      "actions": [
+        "checkDirect"
+      ],
+      "edition": "sameVerifiedSourceRequired",
+      "hint": "Paste an authorized link to the same verified file/edition. No browser is opened.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "nativeCandidate",
+      "reason": "sameEditionRequired",
+      "route": "direct",
+      "title": null,
+      "verification": "directCheckRequired"
+    },
+    "intent": "directRoom",
+    "url": "https://movie-party-visual.invalid/owned.mp4#sha256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  {
+    "decision": {
+      "actions": [
+        "openExternal"
+      ],
+      "edition": "independentAccessRequired",
+      "hint": "External playback only. Each viewer verifies access, title and edition; no automatic sync.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "externalOnly",
+      "reason": "manualOnly",
+      "route": "website",
+      "title": null,
+      "verification": "manualOnly"
+    },
+    "intent": "manualRoom",
+    "url": "https://owned.example/watch.html"
+  },
+  {
+    "decision": {
+      "actions": [
+        "openExternal"
+      ],
+      "edition": "independentAccessRequired",
+      "hint": "Open the official service separately. Access and playback are independent.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "externalOnly",
+      "reason": "manualOnly",
+      "route": "website",
+      "title": null,
+      "verification": "manualOnly"
+    },
+    "intent": "officialExternal",
+    "url": "https://www.primevideo.com/detail/B012345678?eid=synthetic"
+  },
+  {
+    "decision": {
+      "actions": [
+        "openExternal"
+      ],
+      "edition": "independentAccessRequired",
+      "hint": "Open the official service separately. Access and playback are independent.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "externalOnly",
+      "reason": "manualOnly",
+      "route": "website",
+      "title": null,
+      "verification": "manualOnly"
+    },
+    "intent": "officialExternal",
+    "url": "https://www.netflix.com/watch/80100172"
+  },
+  {
+    "decision": {
+      "actions": [
+        "prepareYoutube"
+      ],
+      "edition": "notObserved",
+      "hint": "Official YouTube; title/edition unconfirmed until its player verifies the video.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "officialPlayerCandidate",
+      "reason": "officialCandidate",
+      "route": "youtube",
+      "title": null,
+      "verification": "officialPlayerRequired"
+    },
+    "intent": "officialYoutube",
+    "url": "https://www.youtube.com/watch?v=abcdefghijk"
+  },
+  {
+    "decision": {
+      "actions": [],
+      "edition": "notObserved",
+      "hint": "This website is not an approved source. Choose an authorized video or compatible service.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "unavailable",
+      "reason": "siteUnapproved",
+      "route": "unsupported",
+      "title": null,
+      "verification": "unavailable"
+    },
+    "intent": "directRoom",
+    "url": "https://cinejoy.pk/"
+  },
+  {
+    "decision": {
+      "actions": [],
+      "edition": "notObserved",
+      "hint": "This website is not an approved source. Choose an authorized video or compatible service.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "unavailable",
+      "reason": "siteUnapproved",
+      "route": "unsupported",
+      "title": null,
+      "verification": "unavailable"
+    },
+    "intent": "manualRoom",
+    "url": "https://cinejoy.pk/"
+  },
+  {
+    "decision": {
+      "actions": [],
+      "edition": "notObserved",
+      "hint": "This website is not an approved source. Choose an authorized video or compatible service.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "unavailable",
+      "reason": "siteUnapproved",
+      "route": "unsupported",
+      "title": null,
+      "verification": "unavailable"
+    },
+    "intent": "officialExternal",
+    "url": "https://cinejoy.pk/"
+  },
+  {
+    "decision": {
+      "actions": [],
+      "edition": "notObserved",
+      "hint": "This website is not an approved source. Choose an authorized video or compatible service.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "unavailable",
+      "reason": "siteUnapproved",
+      "route": "unsupported",
+      "title": null,
+      "verification": "unavailable"
+    },
+    "intent": "officialYoutube",
+    "url": "https://cinejoy.pk/"
+  },
+  {
+    "decision": {
+      "actions": [],
+      "edition": "notObserved",
+      "hint": "This website is not an approved source. Choose an authorized video or compatible service.",
+      "observedControls": [],
+      "platform": "macos",
+      "platformSupport": "unavailable",
+      "reason": "siteUnapproved",
+      "route": "unsupported",
+      "title": null,
+      "verification": "unavailable"
+    },
+    "intent": "directResume",
+    "url": "https://cinejoy.pk/"
+  }
+]

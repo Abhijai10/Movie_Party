@@ -1,7 +1,7 @@
-use crate::media::direct::{
-    DirectIdentity, DIRECT_EXACT_CAPABILITY, DIRECT_EXACT_WEBM_VERSION, DIRECT_VERSION,
-    DIRECT_WEBM_VERSION,
-};
+use crate::media::direct::DirectIdentity;
+#[cfg(test)]
+use crate::media::direct::{DIRECT_VERSION, DIRECT_WEBM_VERSION};
+use crate::providers::link_capability::DirectCapabilities;
 use crate::providers::selection::{
     ProviderRoomAuthority, ProviderRoomDescriptor, ProviderSelection, SelectionAck,
     SELECTION_VERSION,
@@ -206,6 +206,7 @@ pub struct HelloPayload {
 
 impl HelloPayload {
     pub fn local(display_name: impl Into<String>, identity: &DeviceIdentity) -> Self {
+        let direct = DirectCapabilities::local();
         Self {
             device_id: identity.device_id.clone(),
             display_name: display_name.into(),
@@ -216,11 +217,10 @@ impl HelloPayload {
             protocol_minor: crate::PROTOCOL_MINOR,
             public_key: identity.public_key_base64(),
             provider_selection_version: Some(SELECTION_VERSION),
-            direct_video_version: Some(DIRECT_VERSION),
-            direct_webm_version: cfg!(feature = "mpv").then_some(DIRECT_WEBM_VERSION),
-            direct_hls_version: cfg!(all(feature = "mpv", target_os = "macos"))
-                .then_some(crate::media::direct::DIRECT_HLS_VERSION),
-            direct_exact_version: cfg!(feature = "mpv").then_some(DIRECT_EXACT_CAPABILITY),
+            direct_video_version: direct.mp4,
+            direct_webm_version: direct.webm,
+            direct_hls_version: direct.hls,
+            direct_exact_version: direct.exact,
         }
     }
 }
@@ -4143,17 +4143,17 @@ fn validate_handshake(
         };
     }
 
-    if authorization.direct_video.as_ref().is_some_and(|direct| {
-        !direct.valid()
-            || hello.direct_video_version != Some(DIRECT_VERSION)
-            || (matches!(
-                direct.version,
-                DIRECT_WEBM_VERSION | DIRECT_EXACT_WEBM_VERSION
-            ) && hello.direct_webm_version != Some(DIRECT_WEBM_VERSION))
-            || (direct.version == crate::media::direct::DIRECT_HLS_VERSION
-                && hello.direct_hls_version != Some(crate::media::direct::DIRECT_HLS_VERSION))
-            || (direct.is_exact() && hello.direct_exact_version != Some(DIRECT_EXACT_CAPABILITY))
-    }) {
+    let capabilities = DirectCapabilities {
+        mp4: hello.direct_video_version,
+        webm: hello.direct_webm_version,
+        exact: hello.direct_exact_version,
+        hls: hello.direct_hls_version,
+    };
+    if authorization
+        .direct_video
+        .as_ref()
+        .is_some_and(|direct| !direct.valid() || !capabilities.supports(direct.version))
+    {
         return ServerResponse::AuthReject {
             code: "DIRECT_VIDEO_UPDATE_REQUIRED".to_string(),
         };

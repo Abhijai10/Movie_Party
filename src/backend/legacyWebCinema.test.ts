@@ -23,8 +23,13 @@ describe("legacy generic web IPC product boundary", () => {
     }
   });
   it("retains the current guarded direct and explicit manual routes", () => {
-    expect(handler("supply_direct_video")).toContain("runtime.supply_direct_video(url)");
-    expect(handler("open_manual_website")).toMatch(/window\.label\(\)[\s\S]*?\.open_manual_website\(/);
+    const direct=handler("supply_direct_video"), manual=handler("open_manual_website");
+    for (const route of [direct,manual]) {
+      expect(route).toContain("scope: crate::providers::link_capability::RoomLinkScope");
+      expect(route).toContain('window.label() != "main"');
+    }
+    expect(direct).toContain("runtime.supply_direct_video(url, &scope)");
+    expect(manual).toMatch(/window\.label\(\)[\s\S]*?\.open_manual_website\(url, &scope,/);
     expect(handler("create_owned_party")).toContain("runtime.create_owned_youtube");
   });
 });

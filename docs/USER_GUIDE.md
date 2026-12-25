@@ -27,11 +27,14 @@ host keeps the film where it was and the guest rejoins into the same position.
 ## Watch online, together
 
 1. For an authorized direct MP4/WebM link or the narrow clear, finite fMP4 HLS
-   profile, choose the direct-link route. The native player verifies the source;
+   profile, choose **Paste video link**. The native route check is not playback
+   approval; each viewer supplies their own authorized matching source. The native player verifies the source;
    no browser is launched. HLS is currently **macOS-to-macOS only** and not a
    general adaptive/live/encrypted stream player.
-2. For an eligible public YouTube video, paste its exact video link, check the
-   official in-app preview, then open Cinema and complete Ready. Some titles
+2. For an eligible public YouTube video, use the same **Paste video link**
+   entry (the streaming catalogue's **Paste a YouTube link** button opens it).
+   Paste the exact video, check the official in-app preview, then open Cinema
+   and complete Ready. Some titles
    refuse an embed or require an ordinary player gesture. A separately offered
    managed-browser fallback requires your explicit choice; it is not automatic.
    Return to Cinema using **Use in-app YouTube player**. The previously verified

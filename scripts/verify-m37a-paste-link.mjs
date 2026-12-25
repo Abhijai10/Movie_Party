@@ -32,21 +32,23 @@ try {
     let errors = 0;
     page.on("pageerror", () => { errors++; });
     for (const [url, text, chosen] of [
-      ["https://media.example/movie.mp4?token=synthetic", "native player", "link"],
-      ["https://media.example/extensionless", "may be a video", "link"],
-      ["https://www.youtube.com/watch?v=abcdefghijk", "Official YouTube player", "youtube"],
-      ["https://www.netflix.com/title/42", "subscription or provider page", "manualWebsite"],
-      ["https://media.example/watch.html", "Looks like a website", "manualWebsite"],
-      ["https://media.example/vod.m3u8", "on-demand HLS", "link"],
-      ["http://media.example/vod.m3u8", "Use an HTTPS", null],
-      ["https://media.example/clear.mpd", "DASH sources are not supported", null],
-      ["https://user:pass@media.example/movie.mp4", "without a username", null],
+      ["https://media.example/movie.mp4?token=synthetic", "Native video candidate", "link"],
+      ["https://media.example/extensionless", "Unrecognized address", "link"],
+      ["https://www.youtube.com/watch?v=abcdefghijk", "Official YouTube", "youtube"],
+      ["https://www.netflix.com/title/42", "No approved in-app player", "manualWebsite"],
+      ["https://media.example/watch.html", "This is a webpage", "manualWebsite"],
+      ["https://media.example/vod.m3u8", "Clear HLS candidate", "link"],
+      ["http://media.example/vod.m3u8", "No DASH/live/protected stream", null],
+      ["https://media.example/clear.mpd", "No DASH/live/protected stream", null],
+      ["https://user:pass@media.example/movie.mp4", "without sign-in details", null],
+      ["https://cinejoy.pk/", "not an approved source", null],
+      ["https://sub.cinejoy.pk/synthetic.mp4?fixture=private", "not an approved source", null],
     ]) {
       await page.goto(origin + "/src/test-ui/create.html?direct");
       const input = page.getByTestId("link-url-input");
       await input.fill(url);
       const classification = page.getByTestId("paste-link-route");
-      await classification.waitFor();
+      await page.waitForFunction(text=>new RegExp(text,"i").test(document.querySelector('[data-testid="paste-link-route"]')?.textContent??""),text);
       assert.match(await classification.textContent(), new RegExp(text, "i"));
       const note = page.getByTestId("fixture-note");
       assert.equal(await note.textContent(), "", "paste never creates, opens or changes type");
@@ -63,11 +65,35 @@ try {
         assert.ok(bounding && bounding.y >= -1 && bounding.y + bounding.height <= viewport.height + 1,
           "confirmation cannot be hidden below the compact window");
         if (chosen === "youtube") assert.match(await button.textContent(), /Check YouTube/);
-        await button.click();
+        if (viewport.width === 900) {
+          if (chosen === "manualWebsite") await button.press("Enter");
+          else await input.press("Enter");
+        } else await button.click();
         await page.waitForFunction((expected) => document.querySelector('[data-testid="fixture-note"]')?.textContent === expected, "create:" + chosen);
+        assert.equal(await note.getAttribute("data-count"), "1");
       }
       checks++;
     }
+    // Deliberately delay the old native response after the next input was
+    // rejected. Neither keyboard nor click may re-enable its retired action.
+    await page.goto(origin + "/src/test-ui/create.html?direct&w1-race");
+    const input = page.getByTestId("link-url-input"), note = page.getByTestId("fixture-note");
+    const primary = page.getByTestId("prepare-cinema-btn");
+    await input.fill("https://media.example/movie.mp4?token=synthetic");
+    await page.waitForFunction(()=>document.body.dataset.w1Delayed === "started");
+    assert.equal(await primary.isDisabled(),true);
+    await input.fill("https://cinejoy.pk/");
+    await page.waitForFunction(()=>document.querySelector('[data-testid="paste-link-route"]')?.textContent?.includes("not an approved source"));
+    await page.waitForFunction(()=>document.body.dataset.w1Delayed === "finished");
+    assert.equal(await primary.isDisabled(), true);
+    assert.equal(await page.getByRole("button",{name:"Website room (manual playback)"}).count(), 0);
+    await input.press("Enter");
+    assert.equal(await note.getAttribute("data-count"), "0");
+    await input.fill("https://media.example/movie.mp4?token=synthetic");
+    await page.waitForFunction(()=>!document.querySelector('[data-testid="prepare-cinema-btn"]').disabled);
+    await primary.click();
+    assert.equal(await note.getAttribute("data-count"), "1");
+    checks++;
     assert.equal(denied.length, 0, "pasting did not issue a provider or video request");
     assert.equal(errors, 0, "no browser exceptions");
     await context.close();

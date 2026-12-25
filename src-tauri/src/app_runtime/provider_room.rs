@@ -178,7 +178,8 @@ impl AppRuntime {
         let manual_sync = descriptor.manual_sync;
         let prior_external = enforce_product_route
             && state.guest_provider.selection().is_some_and(|s| {
-                crate::providers::sync::require_authorized_provider_session(&s.provider).is_err()
+                crate::providers::link_capability::authorize_provider(&s.provider, &s.canonical_url)
+                    .is_err()
             });
         let changed = match state.guest_provider.apply(descriptor, &room) {
             Err(error) if error == "PROVIDER_SELECTION_STALE" => return Ok(false),
@@ -187,7 +188,11 @@ impl AppRuntime {
         let unsupported = enforce_product_route
             .then(|| {
                 state.guest_provider.selection().and_then(|s| {
-                    crate::providers::sync::require_authorized_provider_session(&s.provider).err()
+                    crate::providers::link_capability::authorize_provider(
+                        &s.provider,
+                        &s.canonical_url,
+                    )
+                    .err()
                 })
             })
             .flatten();

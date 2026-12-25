@@ -215,9 +215,13 @@ try {
     await waitText("aside", "Created manualWebsite");
     await page.getByRole("button", { name: /^YouTube/ }).first().click();
     const publicVideo = page.locator("[aria-label='Public YouTube video']");
-    const checkInRoom = publicVideo.getByRole("button", { name: "Check in room", exact: true });
+    assert.equal(await publicVideo.locator("input").count(),0);
+    await publicVideo.getByRole("button", { name: "Paste a YouTube link", exact: true }).press("Enter");
+    const paste=page.getByTestId("link-url-input");
+    await paste.waitFor();
+    const checkInRoom=page.getByTestId("prepare-cinema-btn");
     assert(await checkInRoom.isDisabled());
-    await publicVideo.locator("input").fill("https://www.youtube.com/watch?v=abcdefghijk");
+    await paste.fill("https://www.youtube.com/watch?v=abcdefghijk");
     await checkInRoom.click();
     await waitText("aside", "Creating youtube");
     await page.getByRole("button", { name: "Finish creation", exact: true }).click();

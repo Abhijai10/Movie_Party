@@ -841,6 +841,7 @@ impl AppRuntime {
         attempt: &creation_tx::OwnedPartyCreation,
         url: &str,
     ) -> Result<AppSnapshot, String> {
+        crate::providers::link_capability::authorize_provider("youtube", url)?;
         let identity = crate::providers::content::parse_content("youtube", url)?;
         self.create_local_party_checked(
             None,

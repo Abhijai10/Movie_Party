@@ -25,7 +25,7 @@ import { DirectCheckProgress } from "../components/mp/DirectVideoLink";
 import { CinemaButton } from "../components/mp/CinemaButton";
 import { SilkBackground } from "../components/mp/SilkBackground";
 import { SourceCard } from "../components/mp/SourceCard";
-import { classifyPasteLink, exactCost } from "../providers/pasteLink";
+import { useResolvedLink, exactCost } from "../providers/pasteLink";
 import { StreamingPartySetup } from "./StreamingPartySetup";
 import {
   droppedPathErrorMessage,
@@ -174,18 +174,20 @@ export function CreatePartyView({
   const activeSource = path.trim();
   const hasSelection = Boolean(activeSource);
   const selectedMovieName = mediaFileNameFromPath(path);
-  const linkChoice = classifyPasteLink(activeSource, directResumeId != null);
-  const direct = linkChoice.directCandidate;
-  const linkCanConfirm = direct || linkChoice.route === "youtube";
+  const { decision: linkChoice, hint: linkHint } = useResolvedLink(activeSource, directResumeId != null ? "directResume" : "hostPaste", selected === "link", directResumeId ?? undefined);
+  const direct = linkChoice?.actions.includes("checkDirect");
+  const youtube = linkChoice?.actions.includes("prepareYoutube");
+  const manual = linkChoice?.actions.includes("createManual");
+  const linkCanConfirm = direct || youtube;
 
   const prepare = () => {
-    if (!hasSelection || (selected === "link" && !linkCanConfirm)) {
+    if (isCreating || !hasSelection || (selected === "link" && !linkCanConfirm)) {
       setStatus("error");
       return;
     }
     setStatus("idle");
     if (selected === "link") {
-      if (linkChoice.route === "youtube") {
+      if (youtube) {
         void onCreateParty({ source: "youtube", url: activeSource });
       } else if (direct) {
         void onCreateParty({ source: "link", url: activeSource, resumeId: directResumeId ?? undefined });
@@ -452,7 +454,7 @@ export function CreatePartyView({
             {selected === "stream" && (
               <div className="streaming-setup-stack">
                 <StreamingPartySetup capabilities={providerCapabilities} resume={providerResume}
-                  onCreateParty={onCreateParty} creating={isCreating} />
+                  onCreateParty={onCreateParty} creating={isCreating} onPasteLink={() => { pick("link"); }} />
               </div>
             )}
 
@@ -472,6 +474,7 @@ export function CreatePartyView({
                   <input
                     type="url"
                     id="video-link"
+                    autoFocus
                     maxLength={8192}
                     autoComplete="off"
                     spellCheck={false}
@@ -481,29 +484,30 @@ export function CreatePartyView({
                       setPath(e.target.value);
                       setStatus("idle");
                     }}
+                    onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); if (linkCanConfirm && !isCreating) prepare(); } }}
                     placeholder="https://example.com/movie.mp4"
                     className="mt-3 w-full bg-transparent border-b mp-border-border pb-3 mp-text-fg text-lg focus:outline-none focus:mp-border-accent transition font-mono-mp"
                     data-testid="link-url-input"
                   />
                   <p className="mt-5 mp-text-muted text-xs leading-relaxed">
                     {directResumeId ? "Paste a fresh link for the same video." : "Pick playback route."}
-                    {" "}Direct links stay local.
+                    {" "}Direct links stay local. Guests verify their own matching source.
                   </p>
                   <p className={sourceBodyNoteClass} data-testid="paste-link-route" role="status">
-                    {linkChoice.hint}
+                    {linkHint}
                   </p>
                   {direct && !directResumeId && <details className="mt-2 create-advanced text-xs mp-text-muted">
                     <summary>Optional full-file check</summary>
                     <p>MP4/WebM default: sampled. Add trusted <code>#sha256=&lt;64 hex characters&gt;</code> to check all bytes. {exactCost}</p>
                   </details>}
                   <DirectCheckProgress progress={directVerification} />
-                  {!directResumeId && (linkChoice.manualAvailable || linkChoice.route === "empty") &&
+                  {!directResumeId && manual &&
                     <CinemaButton variant="ghost" size="settings" disabled={isCreating}
                       onClick={() => void onCreateParty({ source: "manualWebsite" })}>
                       Website room (manual playback)
                     </CinemaButton>}
-                  {linkChoice.manualAvailable && <p className="mp-text-muted text-xs mt-1">
-                    External website playback. Open yourself; private links aren't saved.
+                  {manual && hasSelection && <p className="mp-text-muted text-xs mt-1">
+                    Authorized manual playback only. Each viewer verifies access/edition. No link is shared.
                   </p>}
                 </div>
               </m.div>
@@ -580,7 +584,7 @@ export function CreatePartyView({
                     icon={isCreating ? Loader2 : ArrowRight}
                     data-testid="prepare-cinema-btn"
                   >
-                    {selected === "link" ? (isCreating ? "Checking video…" : linkChoice.route === "youtube" ? "Check YouTube & create" : "Check direct file & create") : "Prepare Cinema"}
+                    {selected === "link" ? (isCreating ? "Checking video…" : youtube ? "Check YouTube & create" : "Check authorized file & create") : "Prepare Cinema"}
                   </CinemaButton>
                 </div>
               )}

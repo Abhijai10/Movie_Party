@@ -1,3 +1,4 @@
+import { mockLinkResolution } from "./w1LinkMock";
 // Only test UI and synthetic IPC. No origin requests, accounts or native app.
 import { createRoot } from "react-dom/client";
 import { useState, useEffect } from "react";
@@ -19,7 +20,10 @@ function publish(next:AppSnapshot){
   return next;
 }
 mockIPC((command,args)=>{
+  if (command === "resolve_link_capability") return mockLinkResolution(args);
   if(command==="supply_direct_video"){
+    const scope=(args as {scope?: {sessionGeneration?:number; mediaId?:string}} | undefined)?.scope;
+    if(scope?.sessionGeneration!==snap.sessionGeneration||scope.mediaId!==snap.directVideo?.mediaId)throw new Error("wrong current synthetic link scope");
     started++;
     publish({...snap,revision:101,directVideo:{...snap.directVideo as NonNullable<AppSnapshot["directVideo"]>,checking:true,checkId:"opaque-owned-check",progress:{
       totalBytes:10_000_000,verifiedBytes:2_000_000,elapsedMs:2_000,measuredBytesPerSecond:1_000_000,estimatedSeconds:8
@@ -45,7 +49,7 @@ function Fixture(){
   },[]);
   return <>
     <output id="proof" data-started={started} data-cancelled={cancel} data-revision={view.revision}/>
-    <DirectVideoLink room={view.directVideo??undefined} onSnapshot={next=>{set(old=>next.revision>old.revision?next:old);}}/>
+    <DirectVideoLink sessionGeneration={view.sessionGeneration} room={view.directVideo??undefined} onSnapshot={next=>{set(old=>next.revision>old.revision?next:old);}}/>
   </>;
 }
 const root=document.getElementById("root");

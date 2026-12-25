@@ -5,14 +5,15 @@ import { StreamingPartySetup } from "./StreamingPartySetup";
 import type { ProviderResume } from "../backend/appRuntime";
 
 function render(resume: ProviderResume | null) {
-  return renderToStaticMarkup(<StreamingPartySetup capabilities={[]} resume={resume} onCreateParty={() => Promise.resolve(false)} creating={false} />);
+  return renderToStaticMarkup(<StreamingPartySetup capabilities={[]} resume={resume} onCreateParty={() => Promise.resolve(false)} onPasteLink={() => {}} creating={false} />);
 }
 
 it("keeps public video checking and both attributions available without a catalogue or capabilities", () => {
   const display = render(null);
   expect(display).toContain("tmdb-attribution");
   expect(display).toContain("JustWatch");
-  expect(display).toContain("YouTube video link");
+  expect(display).toContain("Paste a YouTube link");
+  expect(display).not.toContain("Check in room");
   expect(display).toContain("independent of the catalogue");
   expect(display).not.toContain("Switch to managed Chromium");
 });

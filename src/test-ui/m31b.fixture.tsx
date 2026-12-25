@@ -1,3 +1,4 @@
+import { mockLinkResolution } from "./w1LinkMock";
 // Isolated hosted-UI fixture. Uses production views and synthetic IPC, not the desktop runtime.
 import { createRoot } from "react-dom/client";
 import { useEffect, useState } from "react";
@@ -54,6 +55,7 @@ let ghostBeforePrivacy = false;
 let fullscreen = false;
 mockWindows("main");
 mockIPC((name, args) => {
+  if (name === "resolve_link_capability") return mockLinkResolution(args);
   const enabled = Boolean((args as { enabled?: boolean } | undefined)?.enabled);
   switch (name) {
     case "plugin:window|is_fullscreen": return fullscreen;

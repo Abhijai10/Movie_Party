@@ -10,8 +10,9 @@ export function DirectCheckProgress({ progress }: { progress?: ExactProgress }) 
     {`${mb(progress.verifiedBytes)} / ${mb(progress.totalBytes)} MB hashed · ${mb(progress.measuredBytesPerSecond*8)} Mbps · ~${String(progress.estimatedSeconds)}s left (120s limit)`}
   </p>;
 }
-export function DirectVideoLink({ room, onSnapshot }: {
+export function DirectVideoLink({ room, sessionGeneration, onSnapshot }: {
   room?: NonNullable<AppSnapshot["directVideo"]>;
+  sessionGeneration: number;
   onSnapshot: (snapshot: AppSnapshot) => void;
 }) {
   const [error, setError] = useState("");
@@ -20,13 +21,14 @@ export function DirectVideoLink({ room, onSnapshot }: {
   const checkId = room?.checkId;
   const report = (work: Promise<AppSnapshot>, fallback: string) =>
     work.then(onSnapshot).catch((reason: unknown) => { setError(commandErrorMessage(reason, fallback)); });
+  const scope = { sessionGeneration, mediaId: room?.mediaId ?? null };
   return <section className="rounded-xl border mp-border-rule mp-bg-wash px-4 py-3">
-    <VideoLinkForm busy={busy} label={room ? "Your video link" : "Public HTTPS page"}
+    <VideoLinkForm busy={busy} scope={scope} intent={room ? "directRoom" : "manualRoom"} action={room ? "checkDirect" : "openExternal"} label={room ? "Your video link" : "Public HTTPS page"}
       button={busy ? "Checking…" : room ? "Check link" : "Open in my browser"}
       onLink={(url) => {
         setChecking(true);
         setError("");
-        void report(supplyDirectVideo(url, !room), "Link check failed.").finally(() => { setChecking(false); });
+        void report(supplyDirectVideo(url, !room, scope), "Link check failed.").finally(() => { setChecking(false); });
       }} />
     <p className="mp-text-muted text-xs mt-2">{room
       ? /^direct-v[34]:/.test(room.mediaId)

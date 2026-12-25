@@ -11,7 +11,7 @@ const progress: ExactProgress = {
 const room = { mediaId: "direct-v3:"+ "a".repeat(64), title: "Video link",
   durationMs: 3000, ready: false, checking: true, checkId: "opaque-fixture-01", progress };
 const markup = (value: NonNullable<AppSnapshot["directVideo"]>) =>
-  renderToStaticMarkup(<DirectVideoLink room={value} onSnapshot={() => {}} />);
+  renderToStaticMarkup(<DirectVideoLink sessionGeneration={7} room={value} onSnapshot={() => {}} />);
 
 describe("M41E exact direct verification projection", () => {
   it("renders only scoped counts, estimated duration and actual check cancellation", () => {

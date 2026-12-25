@@ -565,13 +565,18 @@ async function matrix(chromePath, destination) {
     await wait(() => textIn("aside", "Created manualWebsite"), "manual room completed");
     await pickOffer("YouTube");
     assert(await textIn("[aria-label='Public YouTube video']", "Only eligible public embeds play"));
-    assert.equal(await js("Array.from(document.querySelectorAll('.streaming-setup button')).find(b => b.textContent.trim() === 'Check in room')?.disabled"), true);
+    assert.equal(await js("document.querySelector('[aria-label=\"Public YouTube video\"] input')===null"), true);
+    await clickText("Paste a YouTube link");
+    await wait(()=>js("Boolean(document.querySelector('[data-testid=link-url-input]'))"),"single Paste Link screen");
+    assert.equal(await js("document.activeElement===document.querySelector('[data-testid=link-url-input]')"),true);
+    assert.equal(await js("document.querySelector('[data-testid=prepare-cinema-btn]').disabled"),true);
     await js(`(() => {
-      const input = document.querySelector('[aria-label="Public YouTube video"] input');
+      const input = document.querySelector('[data-testid="link-url-input"]');
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'https://www.youtube.com/watch?v=abcdefghijk');
       input.dispatchEvent(new Event('input', { bubbles: true }));
     })()`);
-    await clickText("Check in room");
+    await wait(()=>js("document.querySelector('[data-testid=prepare-cinema-btn]')?.disabled === false"), "native-generated public link decision");
+    await click("[data-testid=prepare-cinema-btn]");
     await wait(() => textIn("aside", "Creating youtube"), "exact user-selected public link reaches native creation without browser");
     await clickText("Finish creation");
     await wait(() => textIn("aside", "Created youtube"), "YouTube linked room completed");

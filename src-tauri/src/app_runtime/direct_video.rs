@@ -182,6 +182,71 @@ async fn prepare(
 }
 
 impl AppRuntime {
+    pub(crate) fn resolve_link_capability(
+        &self,
+        url: &str,
+        intent: crate::providers::link_capability::LinkIntent,
+        scope: Option<&crate::providers::link_capability::RoomLinkScope>,
+        context: Option<&str>,
+    ) -> crate::providers::link_capability::LinkDecision {
+        use crate::providers::link_capability::{
+            decide, decide_official_title, unavailable_context, LinkIntent,
+        };
+        if intent == LinkIntent::OfficialExternal {
+            return decide_official_title(url, context);
+        }
+        let expected = {
+            let state = self.lock();
+            match intent {
+                LinkIntent::DirectResume => {
+                    let Some(media_id) = state
+                        .continue_watching
+                        .iter()
+                        .find(|r| {
+                            r.can_resume
+                                && r.candidate.source_kind == "directVideo"
+                                && context == Some(r.candidate.session_id.as_str())
+                        })
+                        .and_then(|r| r.candidate.media_id.as_deref())
+                    else {
+                        return unavailable_context();
+                    };
+                    let Some(version) = DirectIdentity::version_for_media_id(media_id) else {
+                        return unavailable_context();
+                    };
+                    Some(version)
+                }
+                LinkIntent::DirectRoom => {
+                    if !Self::has_live_room(&state) {
+                        return unavailable_context();
+                    }
+                    let Some(room) = state.direct_video.as_ref() else {
+                        return unavailable_context();
+                    };
+                    if !scope.is_some_and(|s| {
+                        s.session_generation == state.session_generation
+                            && s.media_id.as_deref() == Some(&room.expected.media_id())
+                    }) {
+                        return unavailable_context();
+                    }
+                    Some(room.expected.version)
+                }
+                LinkIntent::ManualRoom
+                    if !Self::has_live_room(&state)
+                        || state.provider.mode != MANUAL_WEBSITE
+                        || state.privacy_mode
+                        || !scope.is_some_and(|s| {
+                            s.session_generation == state.session_generation && s.media_id.is_none()
+                        }) =>
+                {
+                    return unavailable_context()
+                }
+                _ => None,
+            }
+        };
+        decide(url, intent, expected)
+    }
+
     pub(crate) async fn create_owned_direct(
         &self,
         attempt: &creation_tx::OwnedPartyCreation,
@@ -192,6 +257,16 @@ impl AppRuntime {
             .as_deref()
             .map(|id| self.direct_resume_candidate(id))
             .transpose()?;
+        use crate::providers::link_capability::{decide, LinkAction, LinkIntent};
+        let intent = if resume.is_some() {
+            LinkIntent::DirectResume
+        } else {
+            LinkIntent::HostPaste
+        };
+        let expected = resume
+            .as_ref()
+            .and_then(|(id, _, _)| DirectIdentity::version_for_media_id(id));
+        decide(&url, intent, expected).require(LinkAction::CheckDirect)?;
         self.create_direct_with_destination(attempt, url, Destination::default(), resume)
             .await
     }
@@ -271,11 +346,19 @@ impl AppRuntime {
         Ok(snap)
     }
 
-    pub(crate) async fn supply_direct_video(&self, url: String) -> Result<AppSnapshot, String> {
-        self.supply_direct_with_destination(url, Destination::default())
+    pub(crate) async fn supply_direct_video(
+        &self,
+        url: String,
+        scope: &crate::providers::link_capability::RoomLinkScope,
+    ) -> Result<AppSnapshot, String> {
+        use crate::providers::link_capability::{LinkAction, LinkIntent};
+        self.resolve_link_capability(&url, LinkIntent::DirectRoom, Some(scope), None)
+            .require(LinkAction::CheckDirect)?;
+        self.supply_direct_prepared_scoped(url, Destination::default(), Some(scope), prepare)
             .await
     }
 
+    #[cfg(test)]
     pub(super) async fn supply_direct_with_destination(
         &self,
         url: String,
@@ -283,10 +366,31 @@ impl AppRuntime {
     ) -> Result<AppSnapshot, String> {
         self.supply_direct_prepared(url, destination, prepare).await
     }
+    #[cfg(test)]
     async fn supply_direct_prepared<F, Fut>(
         &self,
         url: String,
         destination: Destination,
+        prepare: F,
+    ) -> Result<AppSnapshot, String>
+    where
+        F: FnOnce(
+            String,
+            Destination,
+            Option<(String, u64, u64)>,
+            Arc<AtomicBool>,
+            ProgressReporter,
+        ) -> Fut,
+        Fut: std::future::Future<Output = Result<PreparedDirect, String>>,
+    {
+        self.supply_direct_prepared_scoped(url, destination, None, prepare)
+            .await
+    }
+    async fn supply_direct_prepared_scoped<F, Fut>(
+        &self,
+        url: String,
+        destination: Destination,
+        scope: Option<&crate::providers::link_capability::RoomLinkScope>,
         prepare: F,
     ) -> Result<AppSnapshot, String>
     where
@@ -313,6 +417,16 @@ impl AppRuntime {
             }
             let position = state.sync.position_ms;
             let generation = state.session_generation;
+            if let Some(scope) = scope {
+                if scope.session_generation != generation
+                    || !state
+                        .direct_video
+                        .as_ref()
+                        .is_some_and(|d| scope.media_id.as_deref() == Some(&d.expected.media_id()))
+                {
+                    return Err(DirectError::Superseded.to_string());
+                }
+            }
             let direct = state
                 .direct_video
                 .as_mut()
@@ -578,6 +692,19 @@ mod tests {
         let digest = format!("{:x}", Sha256::digest(&bytes));
         let origin = Origin::start(bytes.clone(), r#""rapid""#, false);
         let url = format!("{}#sha256={digest}", origin.url("/content"));
+        use crate::providers::link_capability::{LinkAction, LinkIntent, RoomLinkScope};
+        let blocked_id = "ffff0000000000000000000000000001";
+        let blocked = host.begin_owned_creation(blocked_id).unwrap();
+        let before_calls = origin.calls();
+        assert!(host
+            .create_owned_direct(&blocked, "https://cinejoy.pk/synthetic.mp4".into(), None)
+            .await
+            .unwrap_err()
+            .contains("not an approved source"));
+        host.cancel_owned_creation(blocked_id);
+        assert_eq!(origin.calls(), before_calls);
+        assert!(host.player_handle_for_test().is_none());
+        assert_eq!(DIRECT_PROBES.available_permits(), 2);
         let begun = Instant::now();
         let mut pending = Vec::new();
         let mut peak = 0;
@@ -626,6 +753,49 @@ mod tests {
             .join_party(created.room.invite_code.unwrap())
             .await
             .unwrap();
+
+        let current = guest.snapshot();
+        let owned = RoomLinkScope {
+            session_generation: current.session_generation,
+            media_id: current.direct_video.as_ref().map(|d| d.media_id.clone()),
+        };
+        let stale_room = RoomLinkScope {
+            session_generation: current.session_generation.wrapping_add(1),
+            media_id: owned.media_id.clone(),
+        };
+        let stale_source = RoomLinkScope {
+            session_generation: current.session_generation,
+            media_id: Some("direct-v3:other".into()),
+        };
+        let synthetic = "https://owned.example/fixture.mp4";
+        assert!(guest
+            .resolve_link_capability(synthetic, LinkIntent::DirectRoom, Some(&owned), None)
+            .permits(LinkAction::CheckDirect));
+        for stale in [&stale_room, &stale_source] {
+            assert!(!guest
+                .resolve_link_capability(synthetic, LinkIntent::DirectRoom, Some(stale), None)
+                .permits(LinkAction::CheckDirect));
+            assert!(guest
+                .supply_direct_video(synthetic.into(), stale)
+                .await
+                .is_err());
+            let refused = guest
+                .supply_direct_prepared_scoped(
+                    synthetic.into(),
+                    Destination::default(),
+                    Some(stale),
+                    |_, _, _, _, _| async { panic!("stale first arrival reached prepare") },
+                )
+                .await;
+            assert!(refused.is_err());
+        }
+        assert!(guest
+            .supply_direct_video("https://cinejoy.pk/synthetic.mp4".into(), &owned)
+            .await
+            .unwrap_err()
+            .contains("not an approved source"));
+        assert!(!guest.snapshot().direct_video.unwrap().checking);
+        assert!(guest.player_handle_for_test().is_none());
 
         // Keep an old candidate's last progress callback pending across its
         // exact opaque cancellation and a genuinely verified new candidate.
@@ -1891,6 +2061,37 @@ mod tests {
             .expect("saved direct room is eligible to resume");
         assert_eq!(resume.0, expected.media_id());
         assert!(resume.2.abs_diff(1_250) <= 120);
+        use crate::providers::link_capability::{LinkAction, LinkIntent, LinkReason};
+        let id = format!("media:{}", expected.media_id());
+        host.refresh_continue_watching().unwrap();
+        assert!(host
+            .resolve_link_capability(
+                "https://owned.example/fixture.mp4",
+                LinkIntent::DirectResume,
+                None,
+                Some(&id)
+            )
+            .permits(LinkAction::CheckDirect));
+        assert_eq!(
+            host.resolve_link_capability(
+                "https://owned.example/fixture.mp4",
+                LinkIntent::DirectResume,
+                None,
+                Some("retired")
+            )
+            .reason,
+            LinkReason::ContextChanged
+        );
+        assert_eq!(
+            host.resolve_link_capability(
+                "https://cinejoy.pk/",
+                LinkIntent::DirectResume,
+                None,
+                Some(&id)
+            )
+            .reason,
+            LinkReason::SiteUnapproved
+        );
 
         // Drop only the fixture guest's owned QUIC connection: the media
         // credential and decoder stay local and need no P2P re-download.
@@ -1972,6 +2173,18 @@ mod tests {
         assert!(!AppRuntime::has_live_room(&guest.lock()));
         assert_eq!(guest.snapshot().screen, "PARTY_ENDED");
         host.leave_party();
+        let attempt_id = "ffff0000000000000000000000000002";
+        let attempt = host.begin_owned_creation(attempt_id).unwrap();
+        assert!(host
+            .create_owned_direct(
+                &attempt,
+                "https://cinejoy.pk/synthetic.mp4".into(),
+                Some(id)
+            )
+            .await
+            .unwrap_err()
+            .contains("not an approved source"));
+        host.cancel_owned_creation(attempt_id);
         let attempt = host
             .begin_owned_creation("0123456789abcdef0123456789abcde0")
             .unwrap();

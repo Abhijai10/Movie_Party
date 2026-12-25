@@ -71,11 +71,21 @@ try{
   await check(region.inputValue().then(v=>v===""),"clearing saved region survives reload");
   await region.selectOption("IN");
   await offers.getByRole("button",{name:/YouTube/}).click();
-  await page.getByRole("region",{name:"Public YouTube video"}).getByLabel("YouTube video link").fill("https://www.youtube.com/watch?v=abcdefghijk");
-  await button("Check in room").click();
+  const ytPanel=page.getByRole("region",{name:"Public YouTube video"});
+  await check(ytPanel.locator("input").count().then(n=>n===0),"one Paste Link entry, no duplicate YouTube field");
+  await ytPanel.getByRole("button",{name:"Paste a YouTube link"}).click();
+  const paste=page.getByTestId("link-url-input");
+  await paste.waitFor();
+  await check(paste.evaluate(input=>document.activeElement===input),"explicit Paste Link navigation focuses input");
+  await paste.fill("https://www.youtube.com/watch?v=abcdefghijk");
+  await page.waitForFunction(()=>!document.querySelector('[data-testid="prepare-cinema-btn"]').disabled);
+  await paste.press("Enter");
   await page.getByText("Creating youtube",{exact:true}).waitFor();
   await button("Finish creation").click();
   await page.getByText("Created youtube",{exact:true}).waitFor();
+  checks++;
+  await page.getByTestId("create-back-btn").click();
+  await page.getByText("Back requested",{exact:true}).waitFor();
   checks++;
   for(const mode of ["","&active=1","&private=1"]){
    await page.goto(origin+"/src/test-ui/provider-content.html?m38-settings=1"+mode);

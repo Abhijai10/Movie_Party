@@ -37,6 +37,8 @@ fn external_url(raw: &str, resolve: &dyn Fn(&str, u16) -> Vec<IpAddr>) -> Result
     {
         return Err(BAD_ADDRESS.into());
     }
+    use crate::providers::link_capability::{decide, LinkAction, LinkIntent};
+    decide(input, LinkIntent::ManualRoom, None).require(LinkAction::OpenExternal)?;
     let destination = SafeDestination::parse(input).map_err(|_| BAD_ADDRESS)?;
     let safe_page = destination.shareable_address().ok_or(BAD_ADDRESS)?;
     let parsed = url::Url::parse(safe_page).map_err(|_| BAD_ADDRESS)?;
@@ -66,21 +68,39 @@ impl AppRuntime {
     pub(crate) async fn open_manual_website(
         &self,
         url: String,
+        scope: &crate::providers::link_capability::RoomLinkScope,
         open: impl FnOnce(&url::Url) -> Result<(), String> + Send + 'static,
     ) -> Result<AppSnapshot, String> {
-        self.open_manual_website_with(url, resolve_destination_addresses, open)
+        self.open_manual_website_scoped(url, Some(scope), resolve_destination_addresses, open)
             .await
     }
 
+    #[cfg(test)]
     async fn open_manual_website_with(
         &self,
         url: String,
         resolve: impl Fn(&str, u16) -> Vec<IpAddr> + Send + Sync + 'static,
         open: impl FnOnce(&url::Url) -> Result<(), String> + Send + 'static,
     ) -> Result<AppSnapshot, String> {
+        self.open_manual_website_scoped(url, None, resolve, open)
+            .await
+    }
+    async fn open_manual_website_scoped(
+        &self,
+        url: String,
+        scope: Option<&crate::providers::link_capability::RoomLinkScope>,
+        resolve: impl Fn(&str, u16) -> Vec<IpAddr> + Send + Sync + 'static,
+        open: impl FnOnce(&url::Url) -> Result<(), String> + Send + 'static,
+    ) -> Result<AppSnapshot, String> {
         let owner = {
             let state = self.lock();
-            if !Self::has_live_room(&state) || state.provider.mode != MODE || state.privacy_mode {
+            if !Self::has_live_room(&state)
+                || state.provider.mode != MODE
+                || state.privacy_mode
+                || scope.is_some_and(|s| {
+                    s.session_generation != state.session_generation || s.media_id.is_some()
+                })
+            {
                 return Err(NOT_CURRENT.into());
             }
             (state.session_generation, state.manual_website_privacy_epoch)
@@ -144,6 +164,11 @@ mod tests {
             assert!(external_url(value, &public_answer).is_err(), "{value}");
         }
         assert!(external_url(ordinary, &|_, _| Vec::new()).is_err());
+        assert!(external_url("https://cinejoy.pk/", &|_, _| panic!(
+            "blocked origin reached DNS"
+        ))
+        .unwrap_err()
+        .contains("not an approved source"));
     }
 
     struct Fixture {
@@ -234,6 +259,41 @@ mod tests {
         assert_eq!(guest.enter_cinema().screen, "LOBBY");
         assert!(host.snapshot().sync.pending_operation.is_none());
 
+        let stale = crate::providers::link_capability::RoomLinkScope {
+            session_generation: guest_side.session_generation.wrapping_add(1),
+            media_id: None,
+        };
+        let owned = crate::providers::link_capability::RoomLinkScope {
+            session_generation: guest_side.session_generation,
+            media_id: None,
+        };
+        assert!(!guest
+            .resolve_link_capability(
+                "https://cinema.example.com/trailer",
+                crate::providers::link_capability::LinkIntent::ManualRoom,
+                Some(&stale),
+                None,
+            )
+            .permits(crate::providers::link_capability::LinkAction::OpenExternal));
+        assert!(guest
+            .open_manual_website_scoped(
+                "https://cinema.example.com/trailer".into(),
+                Some(&stale),
+                |_, _| panic!("old scope reached DNS"),
+                |_| panic!("old scope launched browser")
+            )
+            .await
+            .is_err());
+        assert!(guest
+            .open_manual_website_scoped(
+                "https://cinejoy.pk/synthetic".into(),
+                Some(&owned),
+                |_, _| panic!("blocked site reached DNS"),
+                |_| panic!("blocked site launched browser")
+            )
+            .await
+            .unwrap_err()
+            .contains("not an approved source"));
         let checked = launches.clone();
         let handed = guest
             .open_manual_website_with(

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { CinemaButton } from "../components/mp/CinemaButton";
 import { openOfficialProviderSite, openSavedProviderSite, type ProviderCapability, type ProviderResume } from "../backend/appRuntime";
+import { useResolvedLink } from "../providers/pasteLink";
 import { VideoLinkForm } from "../components/mp/VideoLinkForm";
 import {
   discoveryAvailability, discoveryEpisode, episodeNumber, offerKey, offerLabels,
@@ -13,6 +14,7 @@ type Props = {
   capabilities: ProviderCapability[];
   resume: ProviderResume | null;
   onCreateParty: (request: CreatePartyRequest) => Promise<boolean>;
+  onPasteLink: () => void;
   creating: boolean;
 };
 
@@ -39,7 +41,7 @@ export function StreamingCredits() {
   </p>;
 }
 
-export function StreamingPartySetup({ capabilities, resume, onCreateParty, creating }: Props) {
+export function StreamingPartySetup({ capabilities, resume, onCreateParty, onPasteLink, creating }: Props) {
   const [query, setQuery] = useState("");
   const [region, setRegion] = useState(readWatchRegion);
   const [title, setTitle] = useState<DiscoveryTitle | null>(null);
@@ -92,6 +94,7 @@ export function StreamingPartySetup({ capabilities, resume, onCreateParty, creat
   const matches = results && "data" in results ? results.data : [];
   const offer = offers.find((entry) => offerKey(entry) === selectedOffer);
   const service = capabilities.find((entry) => entry.id === offer?.adapter);
+  const saved = useResolvedLink(resume?.url ?? "", resume?.providerId === "youtube" ? "officialYoutube" : "officialExternal", Boolean(resume), resume?.sessionId, undefined, resume?.providerId);
   const externalOffer = Boolean(service && offer && (
     service.playbackMethod === "EXTERNAL_ONLY" || !["free", "ads"].includes(offer.kind)
   ));
@@ -212,12 +215,13 @@ export function StreamingPartySetup({ capabilities, resume, onCreateParty, creat
           <p className="pc-help">{resume.providerId === "youtube"
             ? "Check the exact saved public video in Cinema. The old position is not restored automatically."
             : "Open the exact saved title on its official service. Its playback and saved position remain separate from Movie Party."}</p>
+          <p role="status" className="pc-help">{saved.hint}</p>
           {resume.providerId === "youtube" ? (
-            <CinemaButton size="settings" disabled={creating || opening}
+            <CinemaButton size="settings" disabled={creating || opening || !saved.decision?.actions.includes("prepareYoutube")}
               onClick={() => { void onCreateParty({ source: "youtube", url: resume.url }); }}>Check saved video in Cinema</CinemaButton>
           ) : (
             <>
-              <CinemaButton size="settings" variant="neutral" disabled={creating || opening}
+              <CinemaButton size="settings" variant="neutral" disabled={creating || opening || !saved.decision?.actions.includes("openExternal")}
                 onClick={() => { void openSite(() => openSavedProviderSite(resume.sessionId)); }}>Open saved title on its service</CinemaButton>
               {startManual}
             </>
@@ -230,7 +234,7 @@ export function StreamingPartySetup({ capabilities, resume, onCreateParty, creat
           <p className="pc-help">Find {selectedTitle ?? "the exact title"} and watch in your browser, not in Cinema. Each viewer checks access, episode and edition.</p>
           <CinemaButton size="settings" variant="neutral" disabled={creating || opening}
             onClick={() => { void openSite(() => openOfficialProviderSite(service.id)); }}>Open service home page</CinemaButton>
-          <VideoLinkForm key={offer?.id} busy={creating || opening} label="Official title link" button="Open title in browser"
+          <VideoLinkForm key={offer?.id} intent="officialExternal" action="openExternal" context={service.id} busy={creating || opening} label="Official title link" button="Open title in browser"
             onLink={(url) => { void openSite(() => openOfficialProviderSite(service.id, url)); }} />
           {startManual}
         </section>
@@ -239,8 +243,7 @@ export function StreamingPartySetup({ capabilities, resume, onCreateParty, creat
         <section aria-label="Public YouTube video" className="provider-chooser-find">
           <h3>Play a public YouTube video in Cinema</h3>
           <p className="pc-help">Paste the exact link, independent of the catalogue. Only eligible public embeds play.</p>
-          <VideoLinkForm busy={creating} label="YouTube video link" button="Check in room"
-            onLink={(url) => { void onCreateParty({ source: "youtube", url }); }} />
+          <CinemaButton size="settings" disabled={creating || opening} onClick={onPasteLink}>Paste a YouTube link</CinemaButton>
         </section>
       )}
       {noticeText && <p role="alert">{noticeText}</p>}

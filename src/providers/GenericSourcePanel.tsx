@@ -134,7 +134,7 @@ export function GenericSourcePanel({
               Open the same movie using your own address.
             </p>
           )}
-          <VideoLinkForm busy={busy} label="Address on this device" button={busy ? "Opening…" : "Open this address"}
+          <VideoLinkForm intent="manualRoom" action="openExternal" busy={busy} label="Address on this device" button={busy ? "Opening…" : "Open this address"}
             onLink={(url) => void run(() => openGenericSourceLocally(url))} />
           <CinemaButton
             variant="ghost"

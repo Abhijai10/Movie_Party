@@ -144,6 +144,11 @@ pub struct SafeDestination {
 impl SafeDestination {
     pub fn parse(raw: &str) -> Result<Self, GenericSourceError> {
         let parsed = url::Url::parse(raw).map_err(|_| GenericSourceError::NotAWebPage)?;
+        if super::link_capability::origin_kind(&parsed)
+            == super::link_capability::OriginKind::Blocked
+        {
+            return Err(GenericSourceError::UnsafeDestination);
+        }
         let scheme = parsed.scheme().to_ascii_lowercase();
         if scheme != "https" && scheme != "http" {
             return Err(GenericSourceError::NotAWebPage);

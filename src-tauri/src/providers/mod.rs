@@ -15,3 +15,5 @@ pub mod playback;
 pub mod selection;
 
 pub(crate) mod session;
+
+pub(crate) mod link_capability;

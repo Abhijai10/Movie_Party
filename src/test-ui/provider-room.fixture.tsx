@@ -1,3 +1,4 @@
+import { mockLinkResolution } from "./w1LinkMock";
 import { providerRoomSnapshot } from "./room-fixture-state";
 // Isolated UI fixture with mocked IPC; never launches Chrome or joins a room.
 import { useState } from "react";
@@ -173,6 +174,7 @@ let fail = false;
 // throw the view back to the guest/YouTube screen.
 const current = { snapshot: initial };
 mockIPC((command, payload) => {
+  if (command === "resolve_link_capability") return mockLinkResolution(payload);
   if (command === "open_managed_youtube_fallback") {
     if (fail) throw new Error("Fixture: managed Chromium is unavailable.");
     return {

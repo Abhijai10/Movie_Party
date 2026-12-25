@@ -193,7 +193,10 @@ impl ProviderRoomDescriptor {
     pub fn validate_playback_route(&self, room: &str) -> Result<(), String> {
         self.validate(room)?;
         if let Some(selection) = &self.selection {
-            super::sync::require_authorized_provider_session(&selection.provider)?;
+            super::link_capability::authorize_provider(
+                &selection.provider,
+                &selection.canonical_url,
+            )?;
         }
         Ok(())
     }

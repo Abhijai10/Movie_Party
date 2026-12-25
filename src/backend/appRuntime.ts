@@ -832,8 +832,8 @@ export type PartyCreationSource =
 
 export const createOwnedParty = (requestId: string, request: PartyCreationSource) =>
   invokeSnapshot("create_owned_party", { requestId, request });
-export const supplyDirectVideo = (url: string, manual?: boolean) =>
-  invokeSnapshot(manual ? "open_manual_website" : "supply_direct_video", { url });
+export const supplyDirectVideo = (url: string, manual: boolean, scope: import("../providers/pasteLink").RoomLinkScope) =>
+  invokeSnapshot(manual ? "open_manual_website" : "supply_direct_video", { url, scope });
 export const cancelDirectCheck = (checkId: string) => invokeSnapshot("cancel_direct_check", { checkId });
 export const completeOwnedParty = (requestId: string) =>
   invokeSnapshot("complete_owned_party", { requestId });

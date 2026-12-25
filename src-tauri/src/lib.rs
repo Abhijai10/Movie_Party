@@ -193,6 +193,7 @@ pub fn run() {
             complete_owned_party,
             cancel_owned_party,
             get_provider_capabilities,
+            resolve_link_capability,
             open_official_provider_site,
             open_saved_provider_site,
             join_party,
@@ -550,6 +551,10 @@ async fn verify_friend(
 }
 
 fn open_external_url(url: &str) -> Result<(), String> {
+    use crate::providers::link_capability::{origin_kind, OriginKind, SITE_UNAPPROVED};
+    if url::Url::parse(url).is_ok_and(|u| origin_kind(&u) == OriginKind::Blocked) {
+        return Err(SITE_UNAPPROVED.into());
+    }
     #[cfg(target_os = "macos")]
     let result = std::process::Command::new("/usr/bin/open").arg(url).spawn();
     #[cfg(target_os = "windows")]
@@ -650,7 +655,7 @@ async fn create_owned_party(
             resume_id,
         } => {
             let authorized =
-                crate::providers::sync::require_authorized_provider_session(&provider_id);
+                crate::providers::link_capability::authorize_provider(&provider_id, &url);
             if authorized.is_err() {
                 runtime.cancel_owned_creation(&request_id);
             }
@@ -680,13 +685,14 @@ async fn create_owned_party(
 #[tauri::command]
 async fn supply_direct_video(
     url: String,
+    scope: crate::providers::link_capability::RoomLinkScope,
     window: tauri::WebviewWindow,
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
 ) -> Result<app_runtime::AppSnapshot, String> {
     if window.label() != "main" {
         return Err("Only the main Movie Party window can check a video link.".into());
     }
-    runtime.supply_direct_video(url).await
+    runtime.supply_direct_video(url, &scope).await
 }
 
 #[tauri::command]
@@ -704,6 +710,7 @@ fn cancel_direct_check(
 #[tauri::command]
 async fn open_manual_website(
     url: String,
+    scope: crate::providers::link_capability::RoomLinkScope,
     window: tauri::WebviewWindow,
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
 ) -> Result<app_runtime::AppSnapshot, String> {
@@ -711,7 +718,7 @@ async fn open_manual_website(
         return Err("Only the main Movie Party window can open this page.".into());
     }
     runtime
-        .open_manual_website(url, |page| open_external_url(page.as_str()))
+        .open_manual_website(url, &scope, |page| open_external_url(page.as_str()))
         .await
 }
 
@@ -743,6 +750,8 @@ fn open_official_provider_site(
     }
     let url =
         crate::providers::sync::official_provider_destination(&provider_id, video_url.as_deref())?;
+    use crate::providers::link_capability::{decide, LinkAction, LinkIntent};
+    decide(&url, LinkIntent::OfficialExternal, None).require(LinkAction::OpenExternal)?;
     open_external_url(&url).map_err(|_| "Could not open the provider in your browser.".into())
 }
 
@@ -758,8 +767,25 @@ fn open_saved_provider_site(
     // Resolve only the previously validated, exact public title or episode
     // from this device's history. Never open a renderer-supplied provider URL.
     let saved = runtime.provider_resume_candidate(&session_id)?;
+    use crate::providers::link_capability::{decide, LinkAction, LinkIntent};
+    decide(&saved.url, LinkIntent::OfficialExternal, None).require(LinkAction::OpenExternal)?;
     open_external_url(&saved.url)
         .map_err(|_| "Could not open the saved title in your browser.".into())
+}
+
+#[tauri::command]
+fn resolve_link_capability(
+    url: String,
+    intent: crate::providers::link_capability::LinkIntent,
+    scope: Option<crate::providers::link_capability::RoomLinkScope>,
+    context: Option<String>,
+    window: tauri::WebviewWindow,
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> Result<crate::providers::link_capability::LinkDecision, String> {
+    if window.label() != "main" {
+        return Err("Only the main Movie Party screen can check a link.".into());
+    }
+    Ok(runtime.resolve_link_capability(&url, intent, scope.as_ref(), context.as_deref()))
 }
 
 #[tauri::command]

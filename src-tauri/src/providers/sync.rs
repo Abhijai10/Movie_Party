@@ -559,6 +559,9 @@ pub fn generic_link_accepts_url(url: &str) -> bool {
         None => return false,
     };
 
+    if super::link_capability::origin_kind(&parsed) == super::link_capability::OriginKind::Blocked {
+        return false;
+    }
     match parsed.host() {
         Some(host) => is_public_destination(&host),
         None => false,

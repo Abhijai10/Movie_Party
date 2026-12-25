@@ -125,20 +125,22 @@ try {
     // The same eight Paste Link journeys, now on actual minified assets.
     const priorDenied = denied;
     for (const [url, expectHint, chosen] of [
-      ["https://media.example/movie.mp4?token=synthetic", "native player", "link"],
-      ["https://media.example/extensionless", "may be a video", "link"],
-      ["https://www.youtube.com/watch?v=abcdefghijk", "Official YouTube player", "youtube"],
-      ["https://www.netflix.com/title/42", "subscription or provider page", "manualWebsite"],
-      ["https://media.example/watch.html", "Looks like a website", "manualWebsite"],
-      ["https://media.example/clear.m3u8", "clear, on-demand HLS video", "link"],
+      ["https://media.example/movie.mp4?token=synthetic", "Native video candidate", "link"],
+      ["https://media.example/extensionless", "Unrecognized address", "link"],
+      ["https://www.youtube.com/watch?v=abcdefghijk", "Official YouTube", "youtube"],
+      ["https://www.netflix.com/title/42", "No approved in-app player", "manualWebsite"],
+      ["https://media.example/watch.html", "This is a webpage", "manualWebsite"],
+      ["https://media.example/clear.m3u8", "Clear HLS candidate", "link"],
       ["https://media.example/clear.mpd", "DASH", null],
-      ["https://user:pass@media.example/movie.mp4", "without a username", null],
+      ["https://user:pass@media.example/movie.mp4", "without sign-in details", null],
+      ["https://cinejoy.pk/", "not an approved source", null],
+      ["https://sub.cinejoy.pk/synthetic.mp4?fixture=private", "not an approved source", null],
     ]) {
       await page.goto(origin + "/" + fixtureRoot + "create.html?direct");
       const input = page.getByTestId("link-url-input");
       await input.fill(url);
       const hint = page.getByTestId("paste-link-route");
-      await hint.waitFor();
+      await page.waitForFunction(text=>new RegExp(text,"i").test(document.querySelector('[data-testid="paste-link-route"]')?.textContent??""),expectHint);
       assert.match(await hint.textContent(), new RegExp(expectHint, "i"));
       assert.equal(await page.getByTestId("fixture-note").textContent(), "");
       const direct = page.getByTestId("prepare-cinema-btn");

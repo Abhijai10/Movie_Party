@@ -601,7 +601,7 @@ export function CinemaView({
               <h1>{movieTitle}</h1>
               {playerHasFailed ? (
                 snapshot.directVideo && !isPrivacyMode
-                  ? <DirectVideoLink room={snapshot.directVideo} onSnapshot={onSnapshot} />
+                  ? <DirectVideoLink sessionGeneration={snapshot.sessionGeneration} room={snapshot.directVideo} onSnapshot={onSnapshot} />
                   : <p>The local player reported an error. Playback is paused for the room.</p>
               ) : playerIsPreparing ? (
                 <p>Setting up the local player and synchronizing the room.</p>

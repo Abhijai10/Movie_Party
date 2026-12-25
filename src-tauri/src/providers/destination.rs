@@ -187,6 +187,9 @@ pub fn remote_destination_is_public(
 
 pub fn verify_remote_url(raw: &str) -> Result<url::Url, GenericSourceError> {
     let parsed = url::Url::parse(raw.trim()).map_err(|_| GenericSourceError::NotAWebPage)?;
+    if super::link_capability::origin_kind(&parsed) == super::link_capability::OriginKind::Blocked {
+        return Err(GenericSourceError::UnsafeDestination);
+    }
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(GenericSourceError::NotAWebPage);
     }

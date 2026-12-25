@@ -185,7 +185,9 @@ describe("P2 explicit website-room fallback", () => {
     expect(lobby).toContain('!snapshot.privacyMode && (manual || snapshot.directVideo?.ready === false)');
     expect(link).toContain("Open in my browser");
     expect(link).toContain("Video plays outside Movie Party");
-    expect(link).toMatch(/onLink=\{\(url\) => \{[\s\S]*supplyDirectVideo\(url, !room\)/);
+    expect(link).toMatch(/onLink=\{\(url\) => \{[\s\S]*supplyDirectVideo\(url, !room, scope\)/);
+    expect(link).toContain("const scope = { sessionGeneration, mediaId: room?.mediaId ?? null }");
+    expect(link).toContain('intent={room ? "directRoom" : "manualRoom"} action={room ? "checkDirect" : "openExternal"}');
     expect(link).not.toContain("useEffect");
   });
 

@@ -318,7 +318,7 @@ export function LobbyView({
           />
 
           {!snapshot.privacyMode && (manual || snapshot.directVideo?.ready === false) &&
-            <DirectVideoLink room={snapshot.directVideo ?? undefined} onSnapshot={onSnapshot} />}
+            <DirectVideoLink sessionGeneration={snapshot.sessionGeneration} room={snapshot.directVideo ?? undefined} onSnapshot={onSnapshot} />}
           {!snapshot.youtube?.enabled && (
             <ProviderRoomStatus snapshot={snapshot} onSnapshot={onSnapshot} />
           )}

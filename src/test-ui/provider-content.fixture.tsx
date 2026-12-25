@@ -1,3 +1,4 @@
+import { mockLinkResolution } from "./w1LinkMock";
 // Test-only IPC fixture. Never imported by the production entry point.
 import { createRoot } from "react-dom/client";
 import { MotionProvider } from "../components/mp/MotionProvider";
@@ -95,6 +96,7 @@ if (query.has("discovery")) {
 mockWindows("main");
 let releaseCreation: (() => void) | null = null;
 mockIPC((command, payload) => {
+  if (command === "resolve_link_capability") return mockLinkResolution(payload);
   if (command === "open_official_provider_site" && payload && "providerId" in payload) {
     document.body.dataset.explicitProvider = String(payload.providerId);
     document.body.dataset.explicitTitle = "videoUrl" in payload && typeof payload.videoUrl === "string" ? payload.videoUrl : "";
