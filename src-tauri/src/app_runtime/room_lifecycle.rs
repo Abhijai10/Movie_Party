@@ -160,7 +160,8 @@ pub(super) fn reset_room_projection(state: &mut AppRuntimeState) {
     state.invite = None;
     state.credentials = None;
     state.shared_controls = false;
-    state.shared_controls_flag = Arc::new(AtomicBool::new(false));
+    state.shared_controls_flag = Arc::new(AtomicU64::new(0));
+    state.guest_shared_control_stamp = None;
     state.party_measured_uplink_bps = None;
     state.party_measured_uplink_at_ms = None;
     state.network.connected = false;
@@ -181,7 +182,7 @@ pub(super) fn reset_room_projection(state: &mut AppRuntimeState) {
     state.committed_playback = None;
     state.native_host_anchor = None;
     state.native_watch_observation = None;
-    state.pending_guest_request_id = None;
+    state.pending_guest_control = None;
     state.pending_guest_schedule = None;
     state.pending_preload_state = None;
     state.episode_launch = None;

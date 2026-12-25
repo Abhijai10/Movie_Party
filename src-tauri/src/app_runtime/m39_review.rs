@@ -41,7 +41,7 @@ async fn replacement_create_and_join_retire_adapter_call_and_previous_room_event
         state.call.microphone.enabled = true;
         state.local_participant.microphone_enabled = true;
         state.shared_controls = true;
-        state.shared_controls_flag.store(true, Ordering::Release);
+        state.shared_controls_flag.store(3, Ordering::Release);
         state.local_media_path = Some("retired-file".into());
         state.clock_calibrated = true;
         state.clock_offset_to_host_us = 1234;
@@ -144,7 +144,7 @@ async fn replacement_create_and_join_retire_adapter_call_and_previous_room_event
     assert_eq!(joined.room.role, "GUEST");
     let state = host.lock();
     assert!(state.host_event_tx.is_none() && state.served_media.is_none());
-    assert!(!state.shared_controls_flag.load(Ordering::Acquire));
+    assert_eq!(state.shared_controls_flag.load(Ordering::Acquire), 0);
     assert!(!state.local_participant.media_ready && !state.call.connected);
     drop(state);
     host.leave_party();

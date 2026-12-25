@@ -69,21 +69,22 @@
           <span class="role" id="room-role">Host</span>
         </div>
 
-        <div class="transport" id="transport">
-          <button class="transport__button" id="seek-back" type="button" data-action="seek-back" aria-label="Back 15 seconds">
+        <div class="transport" id="transport" hidden>
+          <button class="transport__button" id="seek-back" type="button" disabled data-action="seek-back" aria-label="Back 15 seconds">
             <span aria-hidden="true">−15</span>
           </button>
-          <button class="transport__play" id="toggle" type="button" data-action="play" aria-label="Pause">
+          <button class="transport__play" id="toggle" type="button" disabled data-action="play" aria-label="Play">
             <svg viewBox="0 0 24 24" aria-hidden="true" width="26" height="26">
               <path d="M8 5h3v14H8zM13 5h3v14h-3z" fill="currentColor" />
             </svg>
           </button>
-          <button class="transport__button" id="seek-forward" type="button" data-action="seek-forward" aria-label="Forward 15 seconds">
+          <button class="transport__button" id="seek-forward" type="button" disabled data-action="seek-forward" aria-label="Forward 15 seconds">
             <span aria-hidden="true">+15</span>
           </button>
         </div>
         <p class="transport__readout" id="playback-readout">No film loaded</p>
         <p class="notice" id="command-notice" role="status" hidden></p>
+        <p class="notice" id="desktop-notice" role="status" hidden></p>
         <div class="meter" id="progress" role="presentation"><span class="meter__fill" id="progress-fill"></span></div>
 
         <div class="callout" id="readonly-note" hidden>

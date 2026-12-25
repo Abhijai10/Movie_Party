@@ -108,8 +108,34 @@ impl AppRuntime {
                 if !owner.owns(&runtime.lock()) {
                     break;
                 }
-                match tokio::time::timeout(HEARTBEAT_INTERVAL, heartbeat_client.heartbeat()).await {
-                    Ok(Ok(())) => failures = 0,
+                match tokio::time::timeout(HEARTBEAT_INTERVAL, heartbeat_client.heartbeat_status())
+                    .await
+                {
+                    Ok(Ok((_, policy))) => {
+                        failures = 0;
+                        let next = {
+                            let mut state = runtime.lock();
+                            if !owner.owns(&state) {
+                                break;
+                            }
+                            // This existing authenticated heartbeat is the
+                            // policy projection; no extra request or grant.
+                            if policy.is_some_and(|stamp| {
+                                state
+                                    .guest_shared_control_stamp
+                                    .is_none_or(|old| stamp > old)
+                            }) {
+                                state.guest_shared_control_stamp = policy;
+                                state.shared_controls = policy.is_some_and(|stamp| stamp & 1 == 1);
+                                Some(snapshot_from_state(&state))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(snapshot) = next {
+                            runtime.inner.emit(snapshot);
+                        }
+                    }
                     _ => {
                         failures = failures.saturating_add(1);
                         if heartbeat_declares_liveness_failure(failures) {

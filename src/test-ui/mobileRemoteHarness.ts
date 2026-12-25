@@ -52,6 +52,8 @@ export class FakeNode {
   scrollTop = 0;
   scrollHeight = 0;
 
+  clientHeight = 0;
+
   private readonly tagName: string;
   private readonly textNode: boolean;
   private readonly attributes = new Map<string, string>();
@@ -115,6 +117,15 @@ export class FakeNode {
     const handlers = this.listeners.get(type) ?? [];
     handlers.push(handler);
     this.listeners.set(type, handlers);
+  }
+
+  findDescendant(predicate: (node: FakeNode) => boolean): FakeNode | undefined {
+    for (const child of this.children) {
+      if (predicate(child)) return child;
+      const nested = child.findDescendant(predicate);
+      if (nested) return nested;
+    }
+    return undefined;
   }
 
   dispatch(type: string): void {

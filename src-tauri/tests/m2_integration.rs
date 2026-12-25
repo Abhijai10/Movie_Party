@@ -912,6 +912,10 @@ async fn test_p_shared_controls_granted_request_reaches_both() {
     // Host enables Shared Controls
     let toggle = host.set_shared_controls(true);
     assert!(toggle.room.shared_controls);
+    poll_guest(&guest, std::time::Duration::from_secs(10), |s| {
+        s.room.shared_controls
+    })
+    .await;
 
     // Guest pause request → granted → host runs the canonical PAUSE protocol
     let _ = guest.pause_playback();

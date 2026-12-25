@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 /// One protocol revision. A page from an older or newer build must not be
 /// trusted to speak the same command names.
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
 
 /// How long the code shown on the desktop stays usable.
 pub const PAIRING_TTL: Duration = Duration::from_secs(5 * 60);

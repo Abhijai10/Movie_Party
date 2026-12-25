@@ -15,6 +15,8 @@
   var pairingInFlight = false;
   var POLL_MS = 2500;
   var REQUEST_TIMEOUT_MS = 8000;
+  var PROTOCOL_VERSION = 2;
+  var MAX_PENDING = 32;
 
   /** Unique per command attempt, reused by the one retry of a lost response. */
   var requestCounter = 0;
@@ -29,6 +31,12 @@
     deviceId: null,
     deviceName: "",
     view: null,
+    live: false,
+    instance: null,
+    instanceSeq: 0,
+    retiredInstances: new Set(),
+    draftRevision: 0,
+    chatSignature: "",
     timer: null,
     busy: false,
     // Every pairing/unpair begins a new epoch, so a response that belonged to
@@ -46,6 +54,7 @@
     // reaches the desktop.
     queue: Promise.resolve(),
     pending: new Map(),
+    uncertain: new Map(),
   };
 
   function el(id) {
@@ -85,16 +94,52 @@
     }
   }
 
+  function clearRoomContent(all) {
+    state.draftRevision += 1;
+    state.chatSignature = "";
+    var draft = el("chat-text");
+    if (draft) draft.value = "";
+    var code = el("pair-code");
+    if (code && all) code.value = "";
+    var name = el("pair-name");
+    if (name && all) name.value = "";
+    ["chat", "people", "reactions", "schedule-plans", "schedule-note"].forEach(function (id) {
+      text(id, "");
+    });
+    if (all) {
+      ["watchlist", "watchlist-count", "room-state", "room-title", "room-role",
+        "people-count", "playback-readout", "readonly-note"].forEach(function (id) {
+        text(id, "");
+      });
+      var fill = el("progress-fill");
+      if (fill) fill.style.width = "0%";
+    }
+    noticeFromCommand("");
+    text("desktop-notice", "");
+    setHidden("desktop-notice", true);
+  }
+
+  function resetSession() {
+    state.epoch += 1;
+    state.viewAt = 0;
+    state.view = null;
+    state.live = false;
+    state.instance = null;
+    state.instanceSeq = 0;
+    state.retiredInstances.clear();
+    state.pending.clear();
+    state.uncertain.clear();
+    state.queue = Promise.resolve();
+    state.busy = false;
+    setBusy(false);
+    clearRoomContent(true);
+  }
+
   function saveCredential(payload) {
+    resetSession();
     state.token = payload.token;
     state.deviceId = payload.deviceId;
     state.deviceName = payload.deviceName || "";
-    state.epoch += 1;
-    state.viewAt = 0;
-    state.pending.clear();
-    state.queue = Promise.resolve();
-    setBusy(false);
-    noticeFromCommand('');
     try {
       window.localStorage.setItem(
         STORAGE_KEY,
@@ -110,15 +155,10 @@
   }
 
   function forgetCredential() {
+    resetSession();
     state.token = null;
     state.deviceId = null;
     state.deviceName = "";
-    state.epoch += 1;
-    state.viewAt = 0;
-    state.pending.clear();
-    state.queue = Promise.resolve();
-    setBusy(false);
-    noticeFromCommand('');
     try {
       window.localStorage.removeItem(STORAGE_KEY);
     } catch {
@@ -170,38 +210,104 @@
     return minutes + ":" + pad(seconds);
   }
 
-  /** One line that says what the room is doing, in the room's own words. */
-  function describePlayback(playback, room) {
-    if (!playback) return "No film loaded";
-    if (playback.error) return playback.error;
-    var position = playback.positionMs || 0;
-    var duration = playback.durationMs || 0;
-    var where = duration > 0 ? formatTime(position) + " / " + formatTime(duration) : formatTime(position);
-    if (!duration && !position) {
-      return room && room.state === "idle" ? "No film loaded" : "Waiting for the film";
-    }
-    var label = "Paused";
-    if (playback.state === "playing") label = "Playing";
-    else if (playback.state === "buffering") label = "Buffering";
-    else if (playback.state === "loading") label = "Loading";
-    else if (playback.state === "ended") label = "Finished";
-    else if (playback.state === "seeking") label = "Seeking";
-    return label + " · " + where;
+  // One normalized v2 projection, from the desktop's actual locked state.
+  // Old/malformed projections cannot grant even an apparently enabled control.
+  function validView(view, deviceId) {
+    var p = view && view.projection;
+    return !!(view && view.protocolVersion === PROTOCOL_VERSION && p &&
+      typeof p.instance === "string" && p.instance.length > 0 && p.instance.length <= 128 &&
+      Number.isSafeInteger(p.revision) && p.revision > 0 &&
+      Number.isSafeInteger(p.grantEpoch) && p.grantEpoch >= 0 &&
+      Number.isSafeInteger(p.roomGeneration) && p.roomGeneration >= 0 &&
+      Number.isSafeInteger(p.issuedAtMs) && p.issuedAtMs >= 0 &&
+      typeof p.source === "string" && /^[0-9a-f]{64}$/.test(p.source) &&
+      view.device && view.device.id === deviceId && Array.isArray(view.device.capabilities) &&
+      view.room && typeof view.room.active === "boolean" && typeof view.room.state === "string" &&
+      (view.room.role === "host" || view.room.role === "guest") &&
+      view.playback && typeof view.playback.state === "string" && typeof view.playback.transportAvailable === "boolean" && Array.isArray(view.actions));
   }
 
-  function roomEybrow(room) {
-    if (!room) return "NOT CONNECTED";
-    if (room.state === "idle" || room.state === "onboarding") return "NO PARTY OPEN";
-    if (room.state === "lobby" || room.state === "waiting") return "IN THE LOBBY";
-    if (room.state === "paused") return "PAUSED";
-    if (room.state === "cinema" || room.state === "playing") return "PLAYING";
-    return String(room.state || "").replace(/_/g, " ").toUpperCase();
+  function transportAction(action) {
+    return action === "play" || action === "pause" || action === "seek";
+  }
+
+  function scopeFor(action, view) {
+    if (!view) return null;
+    var p = view.projection;
+    return {
+      instance: p.instance,
+      grantEpoch: p.grantEpoch,
+      roomGeneration: action === "watchlist.watched" ? null : p.roomGeneration,
+      roomRole: action === "watchlist.watched" ? null : view.room.role,
+      source: transportAction(action) ? p.source : null,
+      issuedAtMs: p.issuedAtMs,
+    };
+  }
+
+  function sameScope(a, b, exact) {
+    return !!(a && b && a.instance === b.instance && a.grantEpoch === b.grantEpoch &&
+      a.roomGeneration === b.roomGeneration && a.roomRole === b.roomRole && a.source === b.source &&
+      (!exact || a.issuedAtMs === b.issuedAtMs));
+  }
+
+  function currentIntent(intent) {
+    return intent.token === state.token && intent.epoch === state.epoch &&
+      sameScope(intent.body.scope, scopeFor(intent.body.action, state.view), false);
+  }
+
+  function toggleAction() {
+    return state.view && state.view.room.state === "playing" ? "pause" : "play";
   }
 
   function can(capability) {
     var device = state.view && state.view.device;
-    if (!device || !Array.isArray(device.capabilities)) return false;
-    return device.capabilities.indexOf(capability) !== -1;
+    return !!(device && device.capabilities.indexOf(capability) !== -1);
+  }
+
+  function canAction(action) {
+    var view = state.view;
+    if (!state.live || !view || view.actions.indexOf(action) === -1) return false;
+    if (!transportAction(action)) return true;
+    var room = view.room;
+    if (!room.active || !view.playback.transportAvailable || !can("controlPlayback") ||
+      (room.hostOnlyControls && room.role !== "host") ||
+      ["playing", "paused", "ready"].indexOf(view.playback.state) === -1) return false;
+    if (action === "pause") return room.state === "playing";
+    if (action === "play") return room.state === "paused" || room.state === "readycheck";
+    return room.state === "playing" || room.state === "paused";
+  }
+
+  /** One line that says what the authoritative room is doing. */
+  function describePlayback(playback, room) {
+    if (!playback || !room || !room.active) {
+      if (room && room.state === "ended") return "Finished";
+      if (room && room.state === "error") return "Playback unavailable";
+      return "No film loaded";
+    }
+    if (playback.error || playback.state === "error") {
+      return "Playback unavailable. Check the desktop.";
+    }
+    var position = playback.positionMs || 0;
+    var duration = playback.durationMs || 0;
+    var where = duration > 0 ? formatTime(position) + " / " + formatTime(duration) : formatTime(position);
+    var labels = { playing: "Playing", paused: "Paused", pausing: "Pausing", buffering: "Buffering",
+      seeking: "Seeking", reconnecting: "Reconnecting", readycheck: "Ready",
+      preparing: "Preparing", lobby: "Waiting for the film", waitingforguest: "Waiting for a guest",
+      created: "Waiting for the film", ended: "Finished", error: "Playback unavailable" };
+    var label = labels[room.state] || "Playback unavailable";
+    if (playback.state === "unknown") label = "Playback unavailable";
+    return duration || position ? label + " · " + where : label;
+  }
+
+  function roomEybrow(room) {
+    if (!room || !room.active) {
+      if (room && room.state === "ended") return "PARTY ENDED";
+      if (room && room.state === "error") return "PLAYBACK ERROR";
+      return "NO PARTY OPEN";
+    }
+    if (room.state === "lobby" || room.state === "waitingforguest") return "IN THE LOBBY";
+    if (room.state === "readycheck") return "READY CHECK";
+    return String(room.state || "").replace(/_/g, " ").toUpperCase();
   }
 
   function setConnection(mode, label) {
@@ -259,6 +365,11 @@
   function renderChat(messages) {
     var list = el("chat");
     if (!list) return;
+    var signature = JSON.stringify(messages);
+    if (signature === state.chatSignature) return;
+    state.chatSignature = signature;
+    var previousTop = list.scrollTop;
+    var atEnd = list.scrollHeight - (list.clientHeight || 0) - previousTop < 32;
     list.textContent = "";
     if (!messages.length) {
       var empty = document.createElement("li");
@@ -277,14 +388,14 @@
       row.appendChild(document.createTextNode(message.body || ""));
       list.appendChild(row);
     });
-    list.scrollTop = list.scrollHeight;
+    list.scrollTop = atEnd ? list.scrollHeight : previousTop;
   }
 
   function renderReactions(reactions, allowed) {
     var host = el("reactions");
     if (!host) return;
     host.textContent = "";
-    var permitted = can("react");
+    var permitted = canAction("react");
     (allowed || []).forEach(function (reaction) {
       var button = document.createElement("button");
       button.type = "button";
@@ -318,7 +429,7 @@
       list.appendChild(empty);
       return;
     }
-    var permitted = can("watchlist");
+    var permitted = canAction("watchlist.watched");
     entries.slice(0, 20).forEach(function (entry) {
       var row = document.createElement("li");
       row.className = "watchlist__row";
@@ -361,9 +472,9 @@
       button.type = "button";
       button.className = "button button--quiet" + variant;
       button.textContent = label;
-      button.disabled = !allowed;
+      button.disabled = !canAction(action);
       button.addEventListener("click", function () {
-        if (!allowed) return;
+        if (!canAction(action)) return;
         send(action, extra);
       });
       return button;
@@ -427,43 +538,80 @@
     }
   }
 
-  function renderRoom(view) {
-    if (!view) return;
-    var at = typeof view.serverTimeMs === "number" ? view.serverTimeMs : 0;
-    if (at && state.viewAt && at < state.viewAt) return;
-    if (at) state.viewAt = at;
-    // Every live view overtakes the polls that were already running when it
-    // arrived: their failure is older news than this projection (MP-113).
+  function renderRoom(view, seq) {
+    if (!validView(view, state.deviceId)) return false;
+    var p = view.projection;
+    var previous = state.view && state.view.projection;
+    seq = seq || ++state.pollSeq;
+    if (state.instance === p.instance) {
+      if (p.revision <= state.viewAt) return false;
+    } else {
+      if (state.retiredInstances.has(p.instance) || seq < state.instanceSeq) return false;
+      if (state.instance) state.retiredInstances.add(state.instance);
+      // Bound retired IDs; no more than a few requests can be in flight at
+      // once, so an ID older than 32 instances cannot have a live reply.
+      if (state.retiredInstances.size > 32) {
+        state.retiredInstances.delete(state.retiredInstances.values().next().value);
+      }
+      state.instance = p.instance;
+      state.instanceSeq = seq;
+      state.viewAt = 0;
+    }
+    var wasLive = state.live;
+    if (previous && (previous.instance !== p.instance ||
+      previous.grantEpoch !== p.grantEpoch || previous.roomGeneration !== p.roomGeneration || state.view.room.role !== view.room.role)) {
+      clearRoomContent(previous.instance !== p.instance || previous.grantEpoch !== p.grantEpoch);
+    }
+    if (previous && previous.source !== p.source) noticeFromCommand("");
+    state.viewAt = p.revision;
     state.settledSeq = state.pollSeq;
     state.view = view;
+    state.live = true;
+    // Drop superseded local intents, including old source seeks. Global
+    // Watchlist intents survive a room-only change, never an instance/grant.
+    state.pending.forEach(function (intent, key) {
+      if (!currentIntent(intent)) state.pending.delete(key);
+    });
+    state.uncertain.forEach(function (intent, key) {
+      if (!currentIntent(intent)) state.uncertain.delete(key);
+    });
+    // A retired in-flight command may still be waiting on its socket. It
+    // must not monopolize the new room's queue when no valid intent survives.
+    if (!state.pending.size) {
+      state.queue = Promise.resolve();
+      state.busy = false;
+      setBusy(false);
+    }
+
     show("room");
     setConnection("live", "Live");
 
     var transport = el("transport");
-    var playback = view.playback || {};
-    var room = view.room || {};
+    var playback = view.playback;
+    var room = view.room;
     text("room-state", roomEybrow(room));
-    text("room-title", room.role === "host" ? "Your party" : "You're in the party");
+    text("room-title", room.active ? (room.role === "host" ? "Your party" : "You're in the party") : "No party open");
     text("room-role", room.role === "host" ? "Host" : "Guest");
 
-    var control = can("controlPlayback") && (!room.hostOnlyControls || room.role === "host");
     var play = el("toggle");
-    var back = el("seek-back");
-    var forward = el("seek-forward");
-    var playing = playback.state === "playing";
+    var playing = toggleAction() === "pause";
     if (play) {
-      play.disabled = !control || room.state === "ended" || playbackCommandPending();
       play.setAttribute("aria-label", playing ? "Pause" : "Play");
-      play.setAttribute("data-action", playing ? "pause" : "play");
+      play.setAttribute("data-action", toggleAction());
       play.innerHTML = playing
         ? '<svg viewBox="0 0 24 24" aria-hidden="true" width="26" height="26"><path d="M8 5h3v14H8zM13 5h3v14h-3z" fill="currentColor"/></svg>'
         : '<svg viewBox="0 0 24 24" aria-hidden="true" width="26" height="26"><path d="M8 5l11 7-11 7z" fill="currentColor"/></svg>';
     }
-    if (back) back.disabled = !control || room.state === "ended" || playbackCommandPending();
-    if (forward) forward.disabled = !control || room.state === "ended" || playbackCommandPending();
-    if (transport) transport.hidden = view.screen !== "cinema" && room.state === "idle";
+    var control = canAction(toggleAction()) || canAction("seek");
+    // Unsupported/manual/no-room routes expose no active transport.
+    if (transport) transport.hidden = !room.active || !playback.transportAvailable ||
+      ["unknown", "stopped", "ended", "error"].indexOf(playback.state) !== -1 ||
+      ["playing", "paused", "readycheck", "seeking", "buffering", "reconnecting", "pausing"].indexOf(room.state) === -1;
+    updateTransport();
 
     text("playback-readout", describePlayback(playback, room));
+    text("desktop-notice", view.error ? "The desktop reported an error. Check the desktop for details." : "");
+    setHidden("desktop-notice", !view.error);
     var fill = el("progress-fill");
     if (fill) {
       var duration = playback.durationMs || 0;
@@ -476,7 +624,8 @@
       readOnly.hidden = control;
       readOnly.textContent = can("controlPlayback") && room.hostOnlyControls && room.role !== "host"
         ? "Only the host controls playback in this room."
-        : "Playback permission is off for this phone. Change it on the laptop.";
+        : !can("controlPlayback") ? "Playback permission is off for this phone. Change it on the laptop."
+          : "Playback controls are not available in this room state or source.";
     }
 
     renderPeople(view.participants || []);
@@ -489,13 +638,15 @@
     if (chatForm) {
       var chatInput = el("chat-text");
       var chatSend = el("chat-send");
-      var chatAllowed = can("sendChat");
+      var chatAllowed = canAction("chat");
       if (chatInput) {
         chatInput.disabled = !chatAllowed;
         chatInput.placeholder = chatAllowed ? "Say something" : "Chat is off for this phone";
       }
       if (chatSend) chatSend.disabled = !chatAllowed;
     }
+    if (!wasLive) reconcileUncertain();
+    return true;
   }
 
   function handleUnauthorized() {
@@ -508,6 +659,8 @@
   }
 
   function showOffline(reason) {
+    state.live = false;
+    updateTransport();
     setConnection("", "Offline");
     setHidden("room", true);
     setHidden("pairing", true);
@@ -526,15 +679,17 @@
     try {
       var result = await api("/api/state");
       if (token !== state.token || epoch !== state.epoch) return;
-      if (result.status === 401) return handleUnauthorized();
-      if (result.status !== 200 || !result.payload || !result.payload.state) {
+      if (result.status === 401) {
+        if (seq > state.settledSeq) handleUnauthorized();
+        return;
+      }
+      if (result.status !== 200 || !result.payload || !validView(result.payload.state, state.deviceId)) {
         if (seq <= state.settledSeq) return;
         return showOffline(
-          (result.payload && result.payload.error && result.payload.error.message) ||
-            "The desktop answered with something this phone did not understand.",
+          "The desktop answered with something this phone did not understand. Reload the phone page if the desktop was updated.",
         );
       }
-      renderRoom(result.payload.state);
+      renderRoom(result.payload.state, seq);
     } catch {
       if (token !== state.token || epoch !== state.epoch) return;
       // This poll is only allowed to report a loss if nothing live has arrived
@@ -545,93 +700,154 @@
   }
 
   function playbackCommandPending() {
-    return state.pending.has("transport");
-  }
-
-  function send(action, extra) {
-    if (!state.token) return Promise.resolve(false);
-    var transport = action === "play" || action === "pause" || action === "seek";
-    if (transport && (el("toggle") && el("toggle").disabled)) return Promise.resolve(false);
-    var key = transport ? "transport" : action + JSON.stringify(extra || {});
-    if (state.pending.has(key)) return state.pending.get(key);
-    var token = state.token;
-    var epoch = state.epoch;
-    var command = state.queue
-      .then(function () {
-        // A command queued for a session that has since been unpaired or
-        // replaced is dropped rather than sent with a stale credential.
-        if (token !== state.token || epoch !== state.epoch) return false;
-        return runCommand(action, extra, token, epoch);
-      })
-      .catch(function () { return false; })
-      .finally(function () {
-        if (state.pending.get(key) !== command) return;
-        state.pending.delete(key);
-        if (transport) updateTransport();
-      });
-    state.pending.set(key, command);
-    state.queue = command;
-    if (transport) updateTransport();
-    return command;
+    for (var intent of state.pending.values()) {
+      if (transportAction(intent.body.action) && currentIntent(intent)) return true;
+    }
+    return false;
   }
 
   function updateTransport() {
-    var room = state.view && state.view.room;
-    var disabled = !room || !can("controlPlayback") || room.state === "ended" ||
-      (room.hostOnlyControls && room.role !== "host") || playbackCommandPending();
-    ["toggle", "seek-back", "seek-forward"].forEach(function (id) {
+    var play = el("toggle");
+    if (play) play.disabled = !canAction(toggleAction()) || playbackCommandPending();
+    ["seek-back", "seek-forward"].forEach(function (id) {
       var node = el(id);
-      if (node) node.disabled = disabled;
+      if (node) node.disabled = !canAction("seek") || playbackCommandPending();
     });
   }
 
-  async function runCommand(action, extra, token, epoch) {
+  function send(action, extra) {
+    if (!state.token || !canAction(action)) return Promise.resolve(false);
+    var transport = transportAction(action);
+    if (transport && playbackCommandPending()) return Promise.resolve(false);
+    var scope = scopeFor(action, state.view);
+    var key = JSON.stringify([scope.instance, scope.grantEpoch, scope.roomGeneration,
+      scope.roomRole, scope.source, action, extra || {}]);
+    if (state.pending.has(key)) return state.pending.get(key).promise;
+    if (state.pending.size >= MAX_PENDING || (state.uncertain.size >= MAX_PENDING && !state.uncertain.has(key))) {
+      noticeFromCommand("Too many unconfirmed requests. Check the desktop before sending more.");
+      return Promise.resolve(false);
+    }
+    var intent = state.uncertain.get(key);
+    if (!intent) {
+      // Immutable tap-time intent: not whichever room, source or action exists
+      // when an earlier chat finishes or a network retry is dispatched.
+      var body = { action: action, requestId: nextRequestId(), protocolVersion: PROTOCOL_VERSION, scope: scope };
+      Object.keys(extra || {}).forEach(function (name) { body[name] = extra[name]; });
+      intent = { body: body, token: state.token, epoch: state.epoch, key: key,
+        draftRevision: state.draftRevision, reconnectTried: false };
+    }
+    return enqueue(intent);
+  }
+
+  function enqueue(intent) {
+    var key = intent.key;
+    if (state.pending.has(key)) return state.pending.get(key).promise;
+    var command = state.queue.then(function () {
+      if (!currentIntent(intent)) return false;
+      // An offline queued tap remains uncertain until reconnect; it never
+      // silently retargets or executes speculatively.
+      if (!state.live) {
+        intent.reconnectPending = true;
+        state.uncertain.set(key, intent);
+        return false;
+      }
+      return runCommand(intent);
+    }).catch(function () { return false; }).finally(function () {
+      if (state.pending.get(key) !== intent) return;
+      state.pending.delete(key);
+      updateTransport();
+      if (state.live) reconcileUncertain();
+    });
+    intent.promise = command;
+    state.pending.set(key, intent);
+    state.queue = command;
+    updateTransport();
+    return command;
+  }
+
+  function reconcileUncertain() {
+    // At most one automatic recovery attempt per intent after reconnect.
+    state.uncertain.forEach(function (intent, key) {
+      if (currentIntent(intent) && intent.reconnectPending && !intent.reconnectTried && !state.pending.has(key)) {
+        intent.reconnectTried = true;
+        intent.reconnectPending = false;
+        enqueue(intent);
+      }
+    });
+  }
+
+  function receiptMatches(receipt, body) {
+    return !!(receipt && receipt.protocolVersion === PROTOCOL_VERSION && receipt.accepted === true &&
+      receipt.requestId === body.requestId && receipt.action === body.action &&
+      sameScope(receipt.scope, body.scope, true));
+  }
+
+  function rememberUncertain(intent) {
+    if (currentIntent(intent)) {
+      state.uncertain.set(intent.key, intent);
+      noticeFromCommand("The result could not be confirmed. Retry uses the same request; check the desktop before sending a new one.");
+    }
+  }
+
+  async function runCommand(intent) {
+    var body = intent.body;
     state.busy = true;
     setBusy(true);
     try {
-      var body = { action: action, requestId: nextRequestId() };
-      Object.keys(extra || {}).forEach(function (key) {
-        body[key] = extra[key];
-      });
-      var result;
-      try {
-        result = await api("/api/command", { method: "POST", body: body });
-      } catch (first) {
-        if (token !== state.token || epoch !== state.epoch) return false;
-        // A lost response may still have been applied on the desktop. Retry
-        // once, with the same requestId, so the desktop answers the retry
-        // instead of chatting or seeking a second time.
-        if (first && first.name === "AbortError") throw first;
+      for (var attempt = 0; attempt < 2; attempt += 1) {
+        if (!currentIntent(intent)) return false;
+        var seq = ++state.pollSeq;
+        var result;
         try {
           result = await api("/api/command", { method: "POST", body: body });
         } catch {
-          throw first;
+          // Timeout, abort or lost response may follow a committed effect.
+          // Never manufacture a new ID or target, even on the next tap.
+          continue;
         }
-      }
-      if (token !== state.token || epoch !== state.epoch) return false;
-      if (result.status === 401) {
-        handleUnauthorized();
+        if (!currentIntent(intent)) return false;
+        if (result.status === 401) {
+          if (seq > state.settledSeq) handleUnauthorized();
+          return false;
+        }
+        if (result.status === 200 && result.payload && receiptMatches(result.payload.receipt, body)) {
+          state.uncertain.delete(intent.key);
+          if (validView(result.payload.state, state.deviceId)) renderRoom(result.payload.state, seq);
+          else void refresh();
+          // A receipt confirms the old intent, never a newer draft/room.
+          if (!currentIntent(intent)) return false;
+          var input = el("chat-text");
+          if (body.action === "chat" && input && state.draftRevision === intent.draftRevision &&
+              input.value.trim() === body.text) input.value = "";
+          var guest = body.scope.roomRole === "guest";
+          var success = { play: guest ? "Play request queued for the host." : "Play request accepted.",
+            pause: guest ? "Pause request queued for the host." : "Pause request accepted.",
+            seek: guest ? "Seek request queued for the host." : "Seek request accepted.",
+            chat: "Message sent.", react: "Reaction sent." };
+          noticeFromCommand(success[body.action] || "Request accepted.");
+          return true;
+        }
+        // No 2xx status alone is a receipt (including truncated/missing JSON).
+        if (result.status < 400) continue;
+        if (result.status === 400 || result.status === 403) {
+          state.uncertain.delete(intent.key);
+          noticeFromCommand(result.status === 403 ? "The desktop changed this phone's access." : "The desktop refused that request.");
+          if (result.status === 403) void refresh();
+          return false;
+        }
+        // A runtime refusal may include an uncertain peer result, so an
+        // explicit retry preserves its original ID as well.
+        rememberUncertain(intent);
         return false;
       }
-      if (result.status >= 400) {
-        var message =
-          (result.payload && result.payload.error && result.payload.error.message) ||
-          "The desktop refused that.";
-        noticeFromCommand(message);
-        return false;
-      }
-      if (result.payload && result.payload.state) renderRoom(result.payload.state);
-      var success = { play: "Play request accepted.", pause: "Pause request accepted.",
-        seek: "Seek request accepted.", chat: "Message sent.", react: "Reaction sent." };
-      noticeFromCommand(success[action] || "Request accepted.");
-      return true;
-    } catch {
-      if (token === state.token && epoch === state.epoch) {
-        showOffline("The desktop stopped answering. Reopen Movie Party on it, then try again.");
+      intent.reconnectPending = true;
+      rememberUncertain(intent);
+      if (seq > state.settledSeq) {
+        showOffline("The desktop did not confirm that request. Reconnect and check its result before sending a new one.");
       }
       return false;
     } finally {
-      if (token === state.token && epoch === state.epoch) {
+      if (currentIntent(intent) && state.pending.get(intent.key) === intent) {
         state.busy = false;
         setBusy(false);
       }
@@ -677,6 +893,7 @@
     }
     if (pairingInFlight) return;
     pairingInFlight = true;
+    var epoch = state.epoch;
     var submit = el("pair-submit");
     if (submit) submit.disabled = true;
     setConnection("", "Pairing");
@@ -686,9 +903,11 @@
         method: "POST",
         body: { code: digits, deviceName: name || "Phone" },
       });
-      if (result.status === 200 && result.payload && result.payload.token) {
+      if (epoch !== state.epoch) return;
+      if (result.status === 200 && result.payload && typeof result.payload.token === "string" &&
+          result.payload.token && validView(result.payload.state, result.payload.deviceId)) {
         saveCredential(result.payload);
-        if (result.payload.state) renderRoom(result.payload.state);
+        renderRoom(result.payload.state);
         startPolling();
         notice("");
       } else {
@@ -699,6 +918,7 @@
         setConnection("", "Unpaired");
       }
     } catch {
+      if (epoch !== state.epoch) return;
       showOffline("The desktop did not answer. Check the address and that both devices are on your Tailscale network.");
       setConnection("", "Offline");
     } finally {
@@ -729,14 +949,15 @@
     var toggle = el("toggle");
     if (toggle) {
       toggle.addEventListener("click", function () {
-        var playing = state.view && state.view.playback && state.view.playback.state === "playing";
-        send(playing ? "pause" : "play");
+        send(toggleAction());
       });
     }
     var back = el("seek-back");
     if (back) back.addEventListener("click", function () { send("seek", { deltaMs: -15000 }); });
     var forward = el("seek-forward");
     if (forward) forward.addEventListener("click", function () { send("seek", { deltaMs: 15000 }); });
+    var chatInput = el("chat-text");
+    if (chatInput) chatInput.addEventListener("input", function () { state.draftRevision += 1; });
     var chatForm = el("chat-form");
     if (chatForm) {
       chatForm.addEventListener("submit", function (event) {
@@ -744,11 +965,7 @@
         var input = el("chat-text");
         var body = input ? input.value.trim() : "";
         if (!body) return;
-        send("chat", { text: body }).then(function (delivered) {
-          // Keep the typed text when the command did not land, so a queued or
-          // refused message can be sent again without retyping it.
-          if (delivered && input && input.value.trim() === body) input.value = "";
-        });
+        send("chat", { text: body });
       });
     }
     var refreshButton = el("refresh");
@@ -780,7 +997,8 @@
     loadCredential();
     wire();
     if (state.token) {
-      show("room");
+      show("connecting");
+      updateTransport();
       refresh();
       startPolling();
     } else {

@@ -871,6 +871,31 @@ struct HostSession {
     invite_url: String,
 }
 
+#[derive(Clone)]
+struct PendingGuestControl {
+    id: String,
+    owner: guest_media_tx::RoomSource,
+    source: String,
+    grant: u64,
+}
+
+impl PendingGuestControl {
+    fn owns(&self, state: &AppRuntimeState) -> bool {
+        self.owner.owns(state)
+            && !AppRuntime::is_host_role(state)
+            && state.shared_controls
+            && state.guest_shared_control_stamp == Some(self.grant)
+            && AppRuntime::ballot_source(state).as_deref() == Some(self.source.as_str())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum GuestControlDelivery {
+    Granted,
+    Denied,
+    Unconfirmed,
+}
+
 struct AppRuntimeState {
     room_creation: creation_tx::RoomCreationState,
     direct_video: Option<direct_video::DirectRoom>,
@@ -1049,6 +1074,7 @@ struct AppRuntimeState {
     privacy_mode: bool,
     last_recovery: Option<RuntimeRecoverySnapshot>,
     shared_controls: bool,
+    guest_shared_control_stamp: Option<u64>,
     error: Option<String>,
     reaction_limiter: ReactionRateLimiter,
     #[allow(dead_code)]
@@ -1073,7 +1099,7 @@ struct AppRuntimeState {
     // ── M2 closure: distributed protocol orchestration ─────────────────────
     /// Canonical Shared-Controls flag shared with QuicServer for
     /// ControlRequest granting. Host-only toggle via set_shared_controls.
-    shared_controls_flag: Arc<AtomicBool>,
+    shared_controls_flag: Arc<AtomicU64>,
     /// operation_id of the in-flight PREPARE (play/pause/seek) awaiting the
     /// guest READY. Duplicate PREPAREs and stale READYs are rejected against
     /// this.
@@ -1173,7 +1199,7 @@ struct AppRuntimeState {
     calibration_task: Option<tokio::task::JoinHandle<()>>,
     /// Last peer request routed to the host under Shared Controls (guest side,
     /// for ControlDeny surfacing).
-    pending_guest_request_id: Option<String>,
+    pending_guest_control: Option<PendingGuestControl>,
     /// (§56): schedule id the guest most recently accepted
     /// received, awaiting the host's echo before clearing.
     pending_guest_schedule: Option<PendingGuestScheduleSnapshot>,
@@ -1787,6 +1813,7 @@ impl AppRuntime {
                     privacy_mode: false,
                     last_recovery: None,
                     shared_controls: false,
+                    guest_shared_control_stamp: None,
                     error: None,
                     reaction_limiter: ReactionRateLimiter::default(),
                     peer_event_task: None,
@@ -1796,7 +1823,7 @@ impl AppRuntime {
                     party_measured_uplink_at_ms: None,
                     party_measured_uplink_bps: None,
                     member_control: None,
-                    shared_controls_flag: Arc::new(AtomicBool::new(false)),
+                    shared_controls_flag: Arc::new(AtomicU64::new(0)),
                     pending_operation_id: None,
                     pending_operation_kind: None,
                     pending_operation_target_ms: 0,
@@ -1824,7 +1851,7 @@ impl AppRuntime {
                     peer_rtt_p95_us: None,
                     clock_calibrated: false,
                     calibration_task: None,
-                    pending_guest_request_id: None,
+                    pending_guest_control: None,
                     pending_guest_schedule: None,
                     retention_prompt: None,
                     pending_preload_state: None,
@@ -4542,7 +4569,7 @@ impl AppRuntime {
 
         let (event_tx, _) = broadcast::channel::<EventEnvelope>(256);
         let event_tx_arc = Arc::new(event_tx.clone());
-        let shared_controls_flag = Arc::new(AtomicBool::new(false));
+        let shared_controls_flag = Arc::new(AtomicU64::new(0));
 
         let coordinator = {
             let state = self.lock();
@@ -4993,6 +5020,10 @@ impl AppRuntime {
             state.network.connected = true;
             state.room_state = RoomState::Lobby;
             state.screen = "LOBBY".to_string();
+            state.guest_shared_control_stamp = auth_accept.shared_control_stamp;
+            state.shared_controls = auth_accept
+                .shared_control_stamp
+                .is_some_and(|stamp| stamp & 1 == 1);
             state.error = None;
             sync_room_snapshot(&mut state);
             guest_media_tx::RoomSource::capture(&state)
@@ -5295,8 +5326,18 @@ impl AppRuntime {
                 request_id,
                 action,
                 parameters,
+                shared_control_stamp,
+                control_source,
+                considered,
             } => {
-                self.on_guest_control_request(&request_id, &action, parameters);
+                let ok = self.on_guest_control_request(
+                    &request_id,
+                    &action,
+                    parameters,
+                    shared_control_stamp,
+                    &control_source,
+                );
+                considered.store(ok, Ordering::Release);
             }
             QuicHostEvent::ClockResultReceived {
                 broadcaster_device_id: _,
@@ -5718,20 +5759,33 @@ impl AppRuntime {
         request_id: &str,
         action: &str,
         parameters: serde_json::Value,
-    ) {
+        stamp: u64,
+        source: &str,
+    ) -> bool {
+        let generation = self.lock().session_generation;
+        let considered = std::cell::Cell::new(false);
+        let current = |state: &AppRuntimeState| {
+            let permitted = Self::is_host_role(state)
+                && state.session_generation == generation
+                && stamp & 1 == 1
+                && state.shared_controls_flag.load(Ordering::SeqCst) == stamp
+                && Self::ballot_source(state).as_deref() == Some(source);
+            considered.set(permitted);
+            permitted
+        };
         match action {
             "PLAY" => {
-                let _ = self.host_play();
+                let _ = self.host_play_if(None, current);
             }
             "PAUSE" => {
-                let _ = self.host_pause();
+                let _ = self.host_pause_if(current);
             }
             "SEEK_TO" => {
-                let target = parameters
+                if let Some(target) = parameters
                     .get("target_position_ms")
-                    .and_then(|v| v.as_u64());
-                if let Some(target) = target {
-                    let _ = self.host_seek(target, true);
+                    .and_then(|v| v.as_u64())
+                {
+                    let _ = self.host_seek_if(target, true, current);
                 }
             }
             "SEEK_RELATIVE" => {
@@ -5739,21 +5793,28 @@ impl AppRuntime {
                     .get("delta_ms")
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0);
-                let current = self.lock().sync.position_ms;
+                let position = self.lock().sync.position_ms;
                 let next = if delta.is_negative() {
-                    current.saturating_sub(delta.unsigned_abs())
+                    position.saturating_sub(delta.unsigned_abs())
                 } else {
-                    current.saturating_add(delta as u64)
+                    position.saturating_add(delta as u64)
                 };
-                let _ = self.host_seek(next, true);
+                let _ = self.host_seek_if(next, true, current);
             }
             _ => {}
         }
-        let event = QuicServerEvent::ControlGrant {
-            request_id: request_id.to_string(),
-            action: action.to_string(),
-        };
-        Self::send_host_event(&mut self.lock(), event);
+        let mut state = self.lock();
+        if !considered.get() || state.session_generation != generation {
+            return false;
+        }
+        Self::send_host_event(
+            &mut state,
+            QuicServerEvent::ControlGrant {
+                request_id: request_id.to_string(),
+                action: action.to_string(),
+            },
+        );
+        true
     }
 
     fn spawn_reconnect_worker(&self) {
@@ -5878,10 +5939,8 @@ impl AppRuntime {
         } else if self.lock().guest_provider.selection().is_some() {
             return Err(ReconnectFailure::Terminal("Provider selection negotiation was lost. Rejoin with compatible Movie Party versions.".into()));
         }
-        let canonical_room_state = client
-            .heartbeat_room_state()
-            .await
-            .map_err(reconnect_failure)?;
+        let (canonical_room_state, shared_control_stamp) =
+            client.heartbeat_status().await.map_err(reconnect_failure)?;
         let reconnected = {
             let _events = self.inner.room_event_guard();
             let mut state = self.lock();
@@ -5908,7 +5967,10 @@ impl AppRuntime {
             state.network.connected = true;
             state.network.path =
                 format!("Reconnected; waiting for host recovery ({canonical_room_state})");
-            // Transport recovery never grants the guest authority to continue.
+            // This authenticated connection's current host policy is fresh,
+            // but recovery never grants authority to continue playback alone.
+            state.guest_shared_control_stamp = shared_control_stamp;
+            state.shared_controls = shared_control_stamp.is_some_and(|stamp| stamp & 1 == 1);
             state.room_state = RoomState::Reconnecting;
             state.sync.strict_sync_paused = true;
             state.error = None;
@@ -7250,17 +7312,28 @@ impl AppRuntime {
                     return;
                 }
                 QuicServerEvent::ControlGrant { request_id, .. } => {
-                    if state.pending_guest_request_id.as_deref() == Some(&request_id) {
-                        state.pending_guest_request_id = None;
+                    if state
+                        .invite
+                        .as_ref()
+                        .is_some_and(|i| i.host_device_id == envelope.sender)
+                    {
+                        Self::reconcile_guest_control(
+                            &mut state,
+                            &request_id,
+                            GuestControlDelivery::Granted,
+                        );
                     }
                 }
                 QuicServerEvent::ControlDeny { request_id, .. } => {
-                    if state.pending_guest_request_id.as_deref() == Some(&request_id) {
-                        state.pending_guest_request_id = None;
-                        state.error = Some(
-                            "MP-CTRL-001 Shared Controls are disabled; only the host can \
-                             control playback"
-                                .to_string(),
+                    if state
+                        .invite
+                        .as_ref()
+                        .is_some_and(|i| i.host_device_id == envelope.sender)
+                    {
+                        Self::reconcile_guest_control(
+                            &mut state,
+                            &request_id,
+                            GuestControlDelivery::Denied,
                         );
                     }
                 }
@@ -7706,6 +7779,7 @@ impl AppRuntime {
                 // speculatively or make the host repeat a valid click.
                 if let Some(record) = state.last_rendition_commit.as_mut() {
                     record.resume_requested = true;
+                    mobile::mark_transport_admitted(&mut state);
                 }
                 return snapshot_from_state(&state);
             }
@@ -7881,6 +7955,7 @@ impl AppRuntime {
                 record.resume_requested = false;
             }
             state.pending_operation_id = Some(scheduled.operation_id.to_string());
+            mobile::mark_transport_admitted(&mut state);
             if Self::selected_provider(&state).is_some() {
                 state.provider_prepare_started = Some(Instant::now());
             }
@@ -8071,8 +8146,18 @@ impl AppRuntime {
     //   PAUSE_PREPARE (host) → PAUSE_READY (guest) → PAUSE_COMMIT (host)
     // The canonical Paused transition happens at the shared deadline.
     pub fn host_pause(&self) -> AppSnapshot {
+        self.host_pause_if(|_| true)
+    }
+
+    fn host_pause_if(&self, current: impl FnOnce(&AppRuntimeState) -> bool) -> AppSnapshot {
         let snapshot = {
             let mut state = self.lock();
+            if !current(&state) {
+                return snapshot_from_state(&state);
+            }
+            if mobile::stale_room(&state) {
+                return mobile::stale_room_snapshot(&state);
+            }
             if state.youtube.proposed.is_some() {
                 state.error = Some(youtube::PREVIEW_PENDING.into());
                 return snapshot_from_state(&state);
@@ -8080,9 +8165,6 @@ impl AppRuntime {
             if state.provider.mode == MANUAL_WEBSITE {
                 state.error = Some(manual_website::MANUAL_ONLY.into());
                 return snapshot_from_state(&state);
-            }
-            if mobile::stale_room(&state) {
-                return mobile::stale_room_snapshot(&state);
             }
             if state.pending_operation_id.is_some() || state.provider_verifying.is_some() {
                 return snapshot_from_state(&state);
@@ -8102,6 +8184,7 @@ impl AppRuntime {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .begin_pause();
             state.pending_operation_id = Some(operation_id.clone());
+            mobile::mark_transport_admitted(&mut state);
             if Self::selected_provider(&state).is_some() {
                 state.provider_prepare_started = Some(Instant::now());
             }
@@ -8133,8 +8216,23 @@ impl AppRuntime {
     // The host never watches the destination before the guest is ready (§31);
     // with resume_after_seek the play protocol follows the seek commit.
     pub fn host_seek(&self, target_position_ms: u64, resume_after_seek: bool) -> AppSnapshot {
+        self.host_seek_if(target_position_ms, resume_after_seek, |_| true)
+    }
+
+    fn host_seek_if(
+        &self,
+        target_position_ms: u64,
+        resume_after_seek: bool,
+        current: impl FnOnce(&AppRuntimeState) -> bool,
+    ) -> AppSnapshot {
         let snapshot = {
             let mut state = self.lock();
+            if !current(&state) {
+                return snapshot_from_state(&state);
+            }
+            if mobile::stale_room(&state) {
+                return mobile::stale_room_snapshot(&state);
+            }
             if state.youtube.proposed.is_some() {
                 state.error = Some(youtube::PREVIEW_PENDING.into());
                 return snapshot_from_state(&state);
@@ -8142,9 +8240,6 @@ impl AppRuntime {
             if state.provider.mode == MANUAL_WEBSITE {
                 state.error = Some(manual_website::MANUAL_ONLY.into());
                 return snapshot_from_state(&state);
-            }
-            if mobile::stale_room(&state) {
-                return mobile::stale_room_snapshot(&state);
             }
             if state.provider_gesture_required {
                 state.error = Some(
@@ -8182,6 +8277,7 @@ impl AppRuntime {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .begin_seek(target_position_ms);
             state.pending_operation_id = Some(operation_id.clone());
+            mobile::mark_transport_admitted(&mut state);
             if Self::selected_provider(&state).is_some() {
                 state.provider_prepare_started = Some(Instant::now());
             }
@@ -8398,13 +8494,25 @@ impl AppRuntime {
 
     fn host_send_reaction_locked(
         state: &mut AppRuntimeState,
+        id: Uuid,
         reaction: String,
     ) -> Result<AppSnapshot, String> {
         let host_time_us = monotonic_us();
         let message = ReactionMessage {
-            reaction_id: Uuid::now_v7(),
+            reaction_id: id,
             reaction,
         };
+        if let Some(old) = state
+            .reactions
+            .iter()
+            .find(|entry| entry.id == id.to_string())
+        {
+            return if old.reaction == message.reaction {
+                Ok(snapshot_from_state(state))
+            } else {
+                Err("The reaction ID was already used.".into())
+            };
+        }
         validate_reaction(&message).map_err(|error| error.to_string())?;
         let participant_id = state.local_participant.id.clone();
         state
@@ -10082,8 +10190,17 @@ impl AppRuntime {
             state.error = Some("MP-CTRL-002 only the host can change Shared Controls".to_string());
             return snapshot_from_state(&state);
         }
-        state.shared_controls = enabled;
-        state.shared_controls_flag.store(enabled, Ordering::SeqCst);
+        if state.shared_controls != enabled {
+            let previous = state.shared_controls_flag.load(Ordering::SeqCst);
+            // One atomic word is both the monotonic revision and grant bit.
+            // A revoke/regrant is never equivalent to the earlier grant.
+            let next = (previous & !1)
+                .checked_add(2)
+                .map(|revision| revision | u64::from(enabled))
+                .unwrap_or(u64::MAX - 1);
+            state.shared_controls_flag.store(next, Ordering::SeqCst);
+            state.shared_controls = next & 1 == 1;
+        }
         sync_room_snapshot(&mut state);
         snapshot_from_state(&state)
     }
@@ -10842,30 +10959,144 @@ impl AppRuntime {
         action: &str,
         parameters: serde_json::Value,
     ) -> AppSnapshot {
-        let (request_id, client) = {
+        let intent = {
             let mut state = self.lock();
             if mobile::stale_room(&state) {
                 return mobile::stale_room_snapshot(&state);
             }
-            if state.pending_guest_request_id.is_some() {
+            let stamp = state
+                .guest_shared_control_stamp
+                .filter(|stamp| stamp & 1 == 1);
+            let source = Self::ballot_source(&state);
+            let (Some(grant), Some(source)) = (stamp, source) else {
+                state.error = Some(
+                    "MP-CTRL-001 Shared Controls are disabled; only the host can control playback"
+                        .into(),
+                );
+                return snapshot_from_state(&state);
+            };
+            if !state.shared_controls || state.client.is_none() {
+                state.error = Some(
+                    "MP-CTRL-001 Shared Controls are disabled; only the host can control playback"
+                        .into(),
+                );
                 return snapshot_from_state(&state);
             }
-            let request_id = Uuid::now_v7().to_string();
-            state.pending_guest_request_id = Some(request_id.clone());
+            if Self::guest_control_pending(&state) {
+                return snapshot_from_state(&state);
+            }
+            let intent = PendingGuestControl {
+                id: Uuid::now_v7().to_string(),
+                owner: guest_media_tx::RoomSource::capture(&state),
+                source,
+                grant,
+            };
+            state.pending_guest_control = Some(intent.clone());
+            mobile::mark_transport_admitted(&mut state);
             state.error = None;
-            (request_id, state.client.clone())
+            intent
         };
-        if let Some(client) = client {
+        if let Some(client) = intent.owner.client.clone() {
+            let runtime = self.clone();
             let action = action.to_string();
-            tokio::spawn(async move {
-                let _ = client
-                    .send_control_request(request_id, action, parameters)
-                    .await;
+            tauri::async_runtime::spawn(async move {
+                let reply = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    client.send_control_request(
+                        intent.id.clone(),
+                        action,
+                        parameters,
+                        Some(intent.grant),
+                        Some(intent.source.clone()),
+                    ),
+                )
+                .await;
+                let delivery = match reply {
+                    Ok(Ok(quic::ServerResponse::ControlResponse {
+                        request_id,
+                        granted,
+                        ..
+                    })) if request_id == intent.id => {
+                        if granted {
+                            GuestControlDelivery::Granted
+                        } else {
+                            GuestControlDelivery::Denied
+                        }
+                    }
+                    _ => GuestControlDelivery::Unconfirmed,
+                };
+                runtime.finish_guest_control_delivery(&intent, delivery);
             });
         }
-        let mut state = self.lock();
-        sync_room_snapshot(&mut state);
-        snapshot_from_state(&state)
+        self.snapshot()
+    }
+
+    fn guest_control_pending(state: &AppRuntimeState) -> bool {
+        state
+            .pending_guest_control
+            .as_ref()
+            .is_some_and(|pending| pending.owns(state))
+    }
+
+    /// One terminal receipt, either the existing authenticated server event
+    /// or its in-band response. Neither is a playback commit. Old room,
+    /// exact source/grant or connection results cannot affect a successor.
+    fn reconcile_guest_control(
+        state: &mut AppRuntimeState,
+        id: &str,
+        delivery: GuestControlDelivery,
+    ) -> bool {
+        let Some(pending) = state
+            .pending_guest_control
+            .as_ref()
+            .filter(|pending| pending.id == id)
+        else {
+            return false;
+        };
+        let current = pending.owns(state);
+        state.pending_guest_control = None;
+        if current {
+            match delivery {
+                GuestControlDelivery::Granted => {}
+                GuestControlDelivery::Denied => {
+                    state.error = Some("MP-CTRL-001 The host refused that playback request; permission or the movie may have changed.".into());
+                }
+                GuestControlDelivery::Unconfirmed => {
+                    state.error = Some("MP-CTRL-003 The host did not confirm that playback request. Check the room before trying again.".into());
+                }
+            }
+        }
+        true
+    }
+
+    fn finish_guest_control_delivery(
+        &self,
+        intent: &PendingGuestControl,
+        delivery: GuestControlDelivery,
+    ) {
+        let next = {
+            let mut state = self.lock();
+            if !state.pending_guest_control.as_ref().is_some_and(|current| {
+                current.id == intent.id
+                    && current.source == intent.source
+                    && current.grant == intent.grant
+                    && current.owner.generation() == intent.owner.generation()
+                    && match (&current.owner.client, &intent.owner.client) {
+                        (Some(a), Some(b)) => a.is_same_connection(b),
+                        _ => false,
+                    }
+            }) || !intent.owner.same_room(&state)
+            {
+                return;
+            }
+            // If the same ID is now retired, this only drops its own slot.
+            // No stale error can be applied to a new source or transport.
+            if !Self::reconcile_guest_control(&mut state, &intent.id, delivery) {
+                return;
+            }
+            snapshot_from_state(&state)
+        };
+        self.inner.emit(next);
     }
 
     pub fn seek_relative(&self, delta_ms: i64) -> AppSnapshot {
@@ -11074,15 +11305,31 @@ impl AppRuntime {
         tauri::async_runtime::block_on(self.send_reaction_confirmed(reaction))
     }
 
+    pub(super) fn send_mobile_reaction(
+        &self,
+        id: Uuid,
+        reaction: String,
+    ) -> Result<AppSnapshot, String> {
+        tauri::async_runtime::block_on(self.send_reaction_for_id(id, reaction))
+    }
+
     pub async fn send_reaction_confirmed(&self, reaction: String) -> Result<AppSnapshot, String> {
-        let (client, generation, room, id, sender) = {
+        self.send_reaction_for_id(Uuid::now_v7(), reaction).await
+    }
+
+    async fn send_reaction_for_id(
+        &self,
+        id: Uuid,
+        reaction: String,
+    ) -> Result<AppSnapshot, String> {
+        let (client, generation, room, sender) = {
             let mut state = self.lock();
             if mobile::stale_room(&state) {
                 return Err("The party changed before the reaction was sent.".into());
             }
             if Self::is_host_role(&state) {
                 // Admission and journal update belong to the same locked room.
-                let snapshot = Self::host_send_reaction_locked(&mut state, reaction)?;
+                let snapshot = Self::host_send_reaction_locked(&mut state, id, reaction)?;
                 drop(state);
                 self.inner.emit(snapshot.clone());
                 return Ok(snapshot);
@@ -11097,7 +11344,6 @@ impl AppRuntime {
                 .ok_or("The party is no longer connected.")?
                 .room_id
                 .clone();
-            let id = Uuid::now_v7();
             validate_reaction(&ReactionMessage {
                 reaction_id: id,
                 reaction: reaction.clone(),
@@ -11106,7 +11352,7 @@ impl AppRuntime {
             let sender = state.local_participant.display_name.clone();
             // The host charges each accepted ID once. The normal receive path
             // accounts for its authoritative echo; pre-charging here counted it twice.
-            (client, state.session_generation, room, id, sender)
+            (client, state.session_generation, room, sender)
         };
         let mut confirmed = false;
         // If the first ACK alone is lost, retry once with the same stable event ID.

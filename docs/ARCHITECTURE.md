@@ -151,9 +151,20 @@ The phone companion is the same rule from the other side:
 `src-tauri/mobile-web/app.js` is a control surface that only displays what the
 authoritative runtime answers. Pairing creates a device credential with a capability
 set; the page never receives media, invitation codes or desktop-private fields, and
-revocation is enforced on the next command. A poll that started before a newer state
-arrived cannot overwrite it, and a command from an older pairing cannot apply to a
-newer one.
+revocation is enforced at the actual effect boundary. Protocol 2 orders locked
+projections by desktop instance and monotonic revision and binds immutable tap-time
+operation IDs to the device grant, room/role and relevant source. A typed matched
+receipt is required before confirming an effect. The bounded receipt window cannot
+evict a live admissible ID to accept a fresh one. Restarting the listener retires
+prior intents without discarding durable device credentials. Global Watchlist
+mutations deliberately do not inherit a room scope.
+
+The host projects its versioned shared-control policy over the existing authenticated
+join/heartbeat responses. Guest control requests must echo the current approved
+revision and the already-established canonical source key; the host rechecks both
+under the real operation lock. Absence of the additive fields on older peers means
+host-only, not authority inferred from a previous grant. No extra server, network
+listener or browser path is introduced.
 
 ## Boundaries
 

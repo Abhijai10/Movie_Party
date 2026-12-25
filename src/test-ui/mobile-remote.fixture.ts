@@ -36,11 +36,14 @@ const now = Date.now();
 
 const view: MobileRoomView = {
   serverTimeMs: now,
-  protocolVersion: 1,
+  protocolVersion: 2,
+  projection: { instance: "visual-fixture", revision: 1, grantEpoch: 1, roomGeneration: 1, source: "a".repeat(64), issuedAtMs: 1 },
+  actions: ["pause", "seek", "chat", "react", "watchlist.watched"],
   screen: "cinema",
-  room: { state: "playing", role: "host", hostOnlyControls: true },
+  room: { active: true, state: "playing", role: "host", hostOnlyControls: true },
   playback: {
     state: "playing",
+    transportAvailable: true,
     positionMs: 1_832_000,
     durationMs: 6_420_000,
     bufferedAheadMs: 42_000,
@@ -105,20 +108,24 @@ async function main() {
     if (typeof input === "string") return input;
     return input instanceof URL ? input.href : input.url;
   };
-  const readBody = (init?: RequestInit): { action?: string; deltaMs?: number; text?: string } => {
+  const readBody = (init?: RequestInit): { action?: string; deltaMs?: number; text?: string; requestId?: string; scope?: unknown } => {
     const raw = init?.body;
     return typeof raw === "string"
-      ? (JSON.parse(raw) as { action?: string; deltaMs?: number; text?: string })
+      ? (JSON.parse(raw) as { action?: string; deltaMs?: number; text?: string; requestId?: string; scope?: unknown })
       : {};
   };
 
   globalThis.fetch = (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url = urlOf(input);
-    if (url.endsWith("/api/state")) return respond({ state: room, device: room.device });
+    if (url.endsWith("/api/state")) { room.projection.revision += 1; return respond({ state: room, device: room.device }); }
     if (url.endsWith("/api/command")) {
       const body = readBody(init);
-      if (body.action === "pause") room.playback.state = "paused";
-      if (body.action === "play") room.playback.state = "playing";
+      if (body.action === "pause" || body.action === "play") {
+        const next = body.action === "pause" ? "paused" : "playing";
+        room.playback.state = next;
+        room.room.state = next;
+        room.actions = [next === "paused" ? "play" : "pause", "seek", "chat", "react", "watchlist.watched"];
+      }
       if (body.action === "seek") {
         room.playback.positionMs = Math.max(0, room.playback.positionMs + (body.deltaMs ?? 0));
       }
@@ -133,7 +140,10 @@ async function main() {
         const id = "c" + String(room.chat.length + 1);
         room.chat = [...room.chat, { id, sender: "Ann", body: body.text }];
       }
-      return respond({ state: room, device: room.device });
+      room.projection.revision += 1;
+      return respond({ state: room, device: room.device, receipt: {
+        protocolVersion: 2, accepted: true, requestId: body.requestId, action: body.action, scope: body.scope,
+      } });
     }
     return fail();
   };

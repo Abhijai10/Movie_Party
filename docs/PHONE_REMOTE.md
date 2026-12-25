@@ -7,6 +7,14 @@
 
 Keep the listener on Tailscale; do not forward its port, expose it on a public proxy, or publish these files as a remote access service. The code is not part of the copied address or QR. The operational page is served by the desktop at the displayed private HTTP address and only works while that desktop is reachable.
 
+## Scoped phone remote (protocol 2)
+
+The page reads the current desktop instance, ordered state and allowed controls. It does not offer controls for an absent, ended, error, manual/unsupported, loading or unverified movie. A host may grant shared controls to a compatible guest; the host remains the sole authority and checks the exact current source and grant for every request. A guest on an older build lacking the verified shared-control grant/source fields stays host-only. Normal authorized room discovery, membership and host-operated playback are unchanged; mixed-version physical acceptance is not implied.
+
+Every tap is bound to the desktop instance, phone grant, applicable room/role and (for transport) its current source, before it is queued. Watchlist ticks are global to that paired desktop, not to the current room. If a response is lost or malformed, the same intent is used for reconciliation; a successful HTTP status alone never means a message was sent. An ambiguous result is shown honestly. A committed request's bounded retry receipt stays available for five minutes; expired intents, old room/source/grant scopes and previous listener/runtime instances cannot apply to a replacement.
+
+After upgrading the desktop, reload an older phone tab from the same private address. Older page mutations without protocol 2 scope are refused, not silently retargeted; existing valid pairing credentials can be reused on reload. Stopping/restarting the listener retains the paired-device rows but retires old taps. Revoking or forgetting a phone clears its displayed sensitive content and cancels its local pending actions; another authorized paired phone is independent. Drafts are retained after an uncertain failure, never cleared by a stale reply or saved to local storage.
+
 ## Optional browser shortcut
 
 - iPhone Safari: use the Share menu’s **Add to Home Screen** action ([Apple guide](https://support.apple.com/guide/iphone/bookmark-a-website-iph42ab2f3a7/ios)).

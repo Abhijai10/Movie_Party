@@ -65,7 +65,7 @@ describe("phone remote page", () => {
     ]) {
       expect(script).toContain(`"${action}"`);
     }
-    expect(script).toContain("renderRoom(result.payload.state)");
+    expect(script).toContain("renderRoom(result.payload.state, seq)");
   });
 
   it("never asks the desktop for the invitation credential or a schedule media id", () => {
@@ -142,13 +142,17 @@ describe("Settings › Phone remote", () => {
 
 interface RoomView {
   serverTimeMs: number;
+  protocolVersion: number;
+  projection: { instance: string; revision: number; grantEpoch: number; roomGeneration: number; source: string; issuedAtMs: number };
+  actions: string[];
   screen: string;
-  room: { state: string; role: string; hostOnlyControls: boolean };
+  room: { active: boolean; state: string; role: string; hostOnlyControls: boolean };
   playback: {
     state: string;
+    transportAvailable: boolean;
     positionMs: number;
-    durationMs: number;
-    bufferedAheadMs: number;
+    durationMs: number | null;
+    bufferedAheadMs: number | null;
     error: string | null;
   };
   participants: Array<{ name: string; role: string; connected: boolean; ready: boolean }>;
@@ -158,25 +162,51 @@ interface RoomView {
   watchlist: Array<{ entryId: string; title: string; year: number; sourceKind: string; addedBy: string }>;
   schedules: Array<{ scheduleId: string; title: string; startsAtMs: number }>;
   pendingSchedule: null;
-  device: { capabilities: string[] };
+  device: { id: string; capabilities: string[] };
 }
 
 const GUEST_CAPABILITIES = ["viewRoom", "controlPlayback", "sendChat", "react", "watchlist", "schedule"];
 
 function roomView(options: {
   at: number;
+  revision?: number;
+  instance?: string;
+  roomGeneration?: number;
+  grantEpoch?: number;
+  source?: string;
   positionMs?: number;
   state?: string;
   role?: string;
+  hostOnlyControls?: boolean;
+  active?: boolean;
+  transportAvailable?: boolean;
   capabilities?: string[];
 }): RoomView {
   const playbackState = options.state ?? "playing";
+  const active = options.active ?? true;
+  const transportAvailable = options.transportAvailable ?? true;
+  const hostOnlyControls = options.hostOnlyControls ?? true;
+  const role = options.role ?? "host";
+  const capabilities = options.capabilities ?? GUEST_CAPABILITIES;
+  const actions = ["watchlist.watched", "schedule.cancel"];
+  if (active) actions.push("chat", "react");
+  if (active && transportAvailable && capabilities.includes("controlPlayback") && (role === "host" || !hostOnlyControls)) {
+    if (playbackState === "playing") actions.push("pause", "seek");
+    if (playbackState === "paused") actions.push("play", "seek");
+  }
   return {
     serverTimeMs: options.at,
+    protocolVersion: 2,
+    projection: {
+      instance: options.instance ?? "desk-A", revision: options.revision ?? options.at,
+      grantEpoch: options.grantEpoch ?? 1, roomGeneration: options.roomGeneration ?? 1,
+      source: options.source ?? "a".repeat(64), issuedAtMs: Math.max(0, options.at),
+    },
+    actions,
     screen: "cinema",
-    room: { state: playbackState, role: options.role ?? "host", hostOnlyControls: true },
+    room: { active, state: playbackState, role, hostOnlyControls },
     playback: {
-      state: playbackState,
+      state: playbackState, transportAvailable,
       positionMs: options.positionMs ?? 0,
       durationMs: 600_000,
       bufferedAheadMs: 0,
@@ -189,8 +219,28 @@ function roomView(options: {
     watchlist: [],
     schedules: [],
     pendingSchedule: null,
-    device: { capabilities: options.capabilities ?? GUEST_CAPABILITIES },
+    device: { id: "dev-A", capabilities },
   };
+}
+
+interface TapBody {
+  protocolVersion: number;
+  requestId: string;
+  action: string;
+  scope: { instance: string; grantEpoch: number; roomGeneration: number | null; roomRole: string | null; source: string | null; issuedAtMs: number };
+}
+
+function tapBody(phone: RemotePage, index: number): TapBody {
+  return JSON.parse(phone.call(index).body() ?? "{}") as TapBody;
+}
+
+function receipt(phone: RemotePage, index: number) {
+  const body = tapBody(phone, index);
+  return { protocolVersion: 2, accepted: true, requestId: body.requestId, action: body.action, scope: body.scope };
+}
+
+function complete(phone: RemotePage, index: number, view: RoomView | null) {
+  return phone.call(index).respond(200, { state: view, receipt: receipt(phone, index) });
 }
 
 function pairedPhone(): RemotePage {
@@ -244,13 +294,13 @@ describe("phone remote runtime (shipped app.js, synthetic DOM)", () => {
     phone.element("chat-form").dispatch("submit");
     await phone.flush();
     expect(phone.calls).toHaveLength(2);
-    await phone.call(1).respond(200, { state: roomView({ at: 1001, state: "paused" }) });
+    await complete(phone, 1, roomView({ at: 1001, state: "paused" }));
     await phone.flush();
     expect(phone.element("command-notice").textContent).toBe("Pause request accepted.");
     expect(phone.element("toggle").disabled).toBe(false);
     expect(phone.calls).toHaveLength(3);
     expect(phone.call(2).body() ?? "").toContain('"text":"hello"');
-    await phone.call(2).respond(200, { state: roomView({ at: 1002, state: "paused" }) });
+    await complete(phone, 2, roomView({ at: 1002, state: "paused" }));
     await phone.flush();
     expect(phone.calls).toHaveLength(3);
     expect(phone.element("command-notice").textContent).toBe("Message sent.");
@@ -375,14 +425,14 @@ describe("phone remote runtime (shipped app.js, synthetic DOM)", () => {
       token: "tok-B",
       deviceId: "dev-B",
       deviceName: "Phone B",
-      state: roomView({ at: 50, positionMs: 60_000 }),
+      state: { ...roomView({ at: 50, positionMs: 60_000 }), device: { id: "dev-B", capabilities: GUEST_CAPABILITIES } },
     });
     await phone.flush();
     expect(phone.remote.state.token).toBe("tok-B");
     expect(phone.element("playback-readout").textContent).toBe("Playing · 1:00 / 10:00");
 
     // The stale pause finishes with a state from pairing A.
-    await phone.call(1).respond(200, { state: roomView({ at: 1500, positionMs: 0, state: "paused" }) });
+    await complete(phone, 1, roomView({ at: 1500, positionMs: 0, state: "paused" }));
     await phone.flush();
     expect(phone.element("playback-readout").textContent).toBe("Playing · 1:00 / 10:00");
     expect(phone.element("toggle").getAttribute("aria-label")).toBe("Pause");
@@ -391,7 +441,7 @@ describe("phone remote runtime (shipped app.js, synthetic DOM)", () => {
     expect(phone.element("connection").textContent).toBe("Live");
     expect(phone.element("room").hidden).toBe(false);
     expect(phone.remote.state.viewAt).toBe(50);
-    expect(phone.element("chat-text").value).toBe("still there?");
+    expect(phone.element("chat-text").value).toBe("");
 
     // The queued chat from pairing A never reached the desktop under pairing B.
     expect(phone.calls).toHaveLength(3);
@@ -427,11 +477,9 @@ describe("phone remote runtime (shipped app.js, synthetic DOM)", () => {
     const retryBody = JSON.parse(phone.call(2).body() ?? "{}") as { requestId?: string };
     expect(retryBody.requestId).toBe(firstBody.requestId);
 
-    await phone.call(2).respond(200, {
-      state: {
-        ...roomView({ at: 1200, positionMs: 6000 }),
-        chat: [{ id: "m1", sender: "Phone A", body: "on my way" }],
-      },
+    await complete(phone, 2, {
+      ...roomView({ at: 1200, positionMs: 6000 }),
+      chat: [{ id: "m1", sender: "Phone A", body: "on my way" }],
     });
     await phone.flush();
     expect(phone.element("chat-text").value).toBe("");
@@ -439,3 +487,336 @@ describe("phone remote runtime (shipped app.js, synthetic DOM)", () => {
   });
 });
 
+
+describe("M41B versioned phone intents and ordered projections", () => {
+  it("orders equal-wall and rollback projections by locked revision, then accepts a new desktop without reviving the old one", async () => {
+    const phone = pairedPhone();
+    phone.boot();
+    await phone.call(0).respond(200, { state: roomView({ at: 1000, revision: 1 }) });
+    await phone.flush();
+    void phone.remote.refresh();
+    void phone.remote.refresh();
+    await phone.call(2).respond(200, { state: roomView({ at: 1000, revision: 3, state: "paused" }) });
+    await phone.call(1).respond(200, { state: roomView({ at: 1000, revision: 2 }) });
+    await phone.flush();
+    expect(phone.element("toggle").getAttribute("data-action")).toBe("play");
+    void phone.remote.refresh();
+    await phone.call(3).respond(200, { state: roomView({ at: 100, revision: 4 }) });
+    await phone.flush();
+    expect(phone.element("toggle").getAttribute("data-action")).toBe("pause");
+    void phone.remote.refresh();
+    void phone.remote.refresh();
+    await phone.call(5).respond(200, { state: roomView({ at: 10, revision: 1, instance: "desk-B", state: "paused" }) });
+    await phone.call(4).respond(200, { state: roomView({ at: 1001, revision: 999 }) });
+    await phone.flush();
+    expect(phone.element("toggle").getAttribute("data-action")).toBe("play");
+    expect(phone.remote.state.viewAt).toBe(1);
+  });
+
+  it("keeps a queued pause's tap scope and action behind chat, never changes it into play", async () => {
+    const phone = pairedPhone();
+    phone.boot();
+    await phone.call(0).respond(200, { state: roomView({ at: 1000 }) });
+    await phone.flush();
+    phone.element("chat-text").value = "first";
+    phone.element("chat-form").dispatch("submit");
+    phone.element("toggle").dispatch("click");
+    await phone.flush();
+    expect(phone.calls).toHaveLength(2);
+    await complete(phone, 1, roomView({ at: 1001 }));
+    await phone.flush();
+    const pause = tapBody(phone, 2);
+    expect(pause.action).toBe("pause");
+    expect(pause.scope.issuedAtMs).toBe(1000);
+    expect(pause.scope.roomGeneration).toBe(1);
+    expect(pause.scope.roomRole).toBe("host");
+    expect(pause.scope.source).toBe("a".repeat(64));
+    await complete(phone, 2, roomView({ at: 1002, state: "paused" }));
+    await phone.flush();
+    expect(phone.element("toggle").getAttribute("data-action")).toBe("play");
+  });
+
+  it("cancels queued and later replies across room/source/grant replacement while preserving a global watchlist tap", async () => {
+    const phone = pairedPhone();
+    phone.boot();
+    const first = roomView({ at: 1000 });
+    first.watchlist = [{ entryId: "w1", title: "Fixture film", year: 2000, sourceKind: "local", addedBy: "Host" }];
+    await phone.call(0).respond(200, { state: first });
+    await phone.flush();
+    phone.element("chat-text").value = "room A";
+    phone.element("chat-form").dispatch("submit");
+    phone.element("toggle").dispatch("click");
+    await phone.flush();
+    // Earlier in-flight chat and queued pause both belong to room A.
+    void phone.remote.refresh();
+    const next = { ...roomView({ at: 1001, roomGeneration: 2 }), watchlist: first.watchlist };
+    await phone.call(2).respond(200, { state: next });
+    await phone.flush();
+    expect(phone.element("chat-text").value).toBe("");
+    await complete(phone, 1, first);
+    await phone.flush();
+    expect(phone.calls).toHaveLength(3);
+    expect(phone.element("toggle").disabled).toBe(false);
+    // Source replacement alone must also retire a queued transport intent.
+    phone.element("chat-text").value = "room B";
+    phone.element("chat-form").dispatch("submit");
+    phone.element("toggle").dispatch("click");
+    await phone.flush();
+    void phone.remote.refresh();
+    await phone.call(4).respond(200, { state: roomView({ at: 1002, roomGeneration: 2, source: "b".repeat(64) }) });
+    await complete(phone, 3, next);
+    await phone.flush();
+    expect(phone.calls).toHaveLength(5);
+    // A new grant retires the earlier unsent draft, even if role is unchanged.
+    phone.element("chat-text").value = "private draft";
+    void phone.remote.refresh();
+    await phone.call(5).respond(200, { state: roomView({ at: 1003, roomGeneration: 2, grantEpoch: 2, source: "b".repeat(64) }) });
+    await phone.flush();
+    expect(phone.element("chat-text").value).toBe("");
+  });
+
+  it("never treats truncated or mismatched 200 as success; retries exact intent after reconnect and preserves a newer draft", async () => {
+    const phone = pairedPhone();
+    phone.boot();
+    await phone.call(0).respond(200, { state: roomView({ at: 1000 }) });
+    await phone.flush();
+    const input = phone.element("chat-text");
+    input.value = "original";
+    input.dispatch("input");
+    phone.element("chat-form").dispatch("submit");
+    await phone.flush();
+    const original = phone.call(1).body();
+    await phone.call(1).respond(200, null);
+    await phone.flush();
+    expect(phone.call(2).body()).toBe(original);
+    await phone.call(2).respond(200, { state: roomView({ at: 1001 }), receipt: { ...receipt(phone, 2), requestId: "different" } });
+    await phone.flush();
+    expect(input.value).toBe("original");
+    expect(phone.element("command-notice").textContent).toContain("could not be confirmed");
+    input.value = "latest";
+    input.dispatch("input");
+    void phone.remote.refresh();
+    await phone.call(3).respond(200, { state: roomView({ at: 1002 }) });
+    await phone.flush();
+    expect(phone.call(4).body()).toBe(original);
+    await complete(phone, 4, roomView({ at: 1003 }));
+    await phone.flush();
+    expect(input.value).toBe("latest");
+  });
+
+  it("keeps earlier chat scroll on unchanged polling and erases sensitive UI on revoke or Forget", async () => {
+    const phone = pairedPhone();
+    phone.boot();
+    const initial = roomView({ at: 1000 });
+    initial.chat = [{ id: "m1", sender: "Fixture", body: "synthetic text" }];
+    await phone.call(0).respond(200, { state: initial });
+    await phone.flush();
+    const chat = phone.element("chat");
+    chat.scrollHeight = 900;
+    chat.scrollTop = 50;
+    void phone.remote.refresh();
+    await phone.call(1).respond(200, { state: { ...initial, projection: { ...initial.projection, revision: 1001 } } });
+    await phone.flush();
+    expect(chat.scrollTop).toBe(50);
+    phone.element("chat-text").value = "never retain";
+    void phone.remote.refresh();
+    await phone.call(2).respond(401, { error: { code: "MP-MOB-006" } });
+    await phone.flush();
+    expect(phone.element("chat-text").value).toBe("");
+    expect(chat.textContent).toBe("");
+    expect(phone.remote.state.token).toBeNull();
+    expect(phone.window.localStorage.getItem("movieparty.remote.v1")).toBeNull();
+    const second = pairedPhone();
+    second.boot();
+    await second.call(0).respond(200, { state: initial });
+    await second.flush();
+    second.element("chat-text").value = "forget me";
+    second.element("unpair").dispatch("click");
+    expect(second.element("chat-text").value).toBe("");
+    expect(second.element("chat").textContent).toBe("");
+  });
+
+  it("refuses unknown or legacy projections and actions even with apparently enabled buttons", async () => {
+    const phone = pairedPhone();
+    phone.boot();
+    const unknown = roomView({ at: 1000 });
+    unknown.room.state = "new_unrecognized_state";
+    unknown.playback.state = "unknown";
+    unknown.actions = ["play", "pause", "seek"];
+    await phone.call(0).respond(200, { state: unknown });
+    await phone.flush();
+    expect(phone.element("toggle").disabled).toBe(true);
+    phone.element("toggle").dispatch("click");
+    expect(phone.calls).toHaveLength(1);
+    void phone.remote.refresh();
+    await phone.call(1).respond(200, { state: { ...roomView({ at: 2000 }), protocolVersion: 1 } });
+    await phone.flush();
+    expect(phone.element("offline").hidden).toBe(false);
+    expect(phone.element("toggle").disabled).toBe(true);
+  });
+});
+
+
+describe("M41B global watchlist and physical UI authority", () => {
+  it("keeps a global watchlist tap bound to the desktop while dropping the queued old-room transport", async () => {
+    const phone = pairedPhone();
+    phone.boot();
+    const before = roomView({ at: 1000 });
+    before.watchlist = [{ entryId: "w1", title: "Fixture", year: 2000, sourceKind: "local", addedBy: "Host" }];
+    await phone.call(0).respond(200, { state: before });
+    await phone.flush();
+    phone.element("chat-text").value = "room A";
+    phone.element("chat-form").dispatch("submit");
+    phone.element("toggle").dispatch("click");
+    const mark = phone.element("watchlist").findDescendant(node => node.textContent === "Mark watched");
+    expect(mark).toBeDefined();
+    mark?.dispatch("click");
+    await phone.flush();
+    void phone.remote.refresh();
+    const replacement = { ...roomView({ at: 1001, roomGeneration: 2 }), watchlist: before.watchlist };
+    await phone.call(2).respond(200, { state: replacement });
+    await complete(phone, 1, before);
+    await phone.flush();
+    expect(phone.calls).toHaveLength(4);
+    const sent = tapBody(phone, 3);
+    expect(sent.action).toBe("watchlist.watched");
+    expect(sent.scope.roomGeneration).toBeNull();
+    expect(sent.scope.roomRole).toBeNull();
+    expect(sent.scope.source).toBeNull();
+    expect(sent.scope.issuedAtMs).toBe(1000);
+    await complete(phone, 3, { ...replacement, projection: { ...replacement.projection, revision: 1002 }, watchlist: [] });
+    await phone.flush();
+    expect(phone.calls).toHaveLength(4);
+    expect(phone.element("watchlist-count").textContent).toBe("0");
+  });
+
+  it("retains a newer identical draft revision and never regards a refusal as success", async () => {
+    const phone = pairedPhone();
+    phone.boot();
+    await phone.call(0).respond(200, { state: roomView({ at: 1000 }) });
+    await phone.flush();
+    const input = phone.element("chat-text");
+    input.value = "same words";
+    input.dispatch("input");
+    phone.element("chat-form").dispatch("submit");
+    await phone.flush();
+    input.value = "edited";
+    input.dispatch("input");
+    input.value = "same words";
+    input.dispatch("input");
+    await complete(phone, 1, roomView({ at: 1001 }));
+    await phone.flush();
+    expect(input.value).toBe("same words");
+    phone.element("chat-form").dispatch("submit");
+    await phone.flush();
+    await phone.call(2).respond(403, { error: { code: "MP-MOB-007" } });
+    await phone.flush();
+    expect(input.value).toBe("same words");
+    expect(phone.element("command-notice").textContent).toContain("changed this phone's access");
+  });
+});
+
+
+describe("M41B retired queue and lost acknowledgements", () => {
+  it("starts a new room's command without waiting for a superseded request and never lets the late reply clear its busy state", async () => {
+    const phone = pairedPhone();
+    phone.boot();
+    await phone.call(0).respond(200, { state: roomView({ at: 1000 }) });
+    await phone.flush();
+    phone.element("chat-text").value = "old";
+    phone.element("chat-form").dispatch("submit");
+    await phone.flush();
+    void phone.remote.refresh();
+    const replacement = roomView({ at: 1001, roomGeneration: 2 });
+    await phone.call(2).respond(200, { state: replacement });
+    await phone.flush();
+    phone.element("toggle").dispatch("click");
+    await phone.flush();
+    expect(phone.calls).toHaveLength(4);
+    expect(tapBody(phone, 3).scope.roomGeneration).toBe(2);
+    expect(phone.element("toggle").hasAttribute("data-busy")).toBe(true);
+    await complete(phone, 1, roomView({ at: 1002 }));
+    await phone.flush();
+    expect(phone.element("toggle").hasAttribute("data-busy")).toBe(true);
+    await complete(phone, 3, roomView({ at: 1003, roomGeneration: 2, state: "paused" }));
+    await phone.flush();
+    expect(phone.element("toggle").hasAttribute("data-busy")).toBe(false);
+  });
+
+  it("reuses the tap ID and target for timeout-after-commit even when the fetch aborts", async () => {
+    const phone = pairedPhone();
+    phone.boot();
+    await phone.call(0).respond(200, { state: roomView({ at: 1000 }) });
+    await phone.flush();
+    phone.element("chat-text").value = "exact";
+    phone.element("chat-form").dispatch("submit");
+    await phone.flush();
+    const abort = new Error("timeout after commit");
+    abort.name = "AbortError";
+    await phone.call(1).fail(abort);
+    await phone.flush();
+    expect(tapBody(phone, 2)).toEqual(tapBody(phone, 1));
+    await complete(phone, 2, roomView({ at: 1001 }));
+    await phone.flush();
+    expect(phone.element("chat-text").value).toBe("");
+  });
+});
+
+interface GeneratedWireCase {
+  name: string;
+  view: RoomView;
+  expected: string[];
+}
+
+// The checked-in JSON is captured, not a handwritten parallel schema. The
+// native local gate sets MP_PHONE_WIRE_CAPTURE and verifies freshly serialized
+// HTTP responses from the actual Rust projector (including native and guest).
+function generatedWire(): GeneratedWireCase[] {
+  const fresh = process.env.MP_PHONE_WIRE_CAPTURE;
+  const paths = fresh
+    ? [fresh, fresh.slice(0, -5) + ".native.json", fresh.slice(0, -5) + ".guest.json"]
+    : ["src/test-ui/mobileWireV2.generated.json"];
+  return paths.flatMap(path => JSON.parse(readFileSync(path, "utf8")) as GeneratedWireCase[]);
+}
+
+describe("M41B generated Rust -> shipped JS contract", () => {
+  it("runs each actual Rust case, including ready/playing/paused/manual/missing source and authenticated guest policy", async () => {
+    const cases = generatedWire();
+    expect(cases.map(entry => entry.name)).toContain("native-playing");
+    expect(cases.map(entry => entry.name)).toContain("guest-auth-granted");
+    expect(cases.map(entry => entry.name)).toContain("missing-source");
+    expect(cases.length).toBeGreaterThanOrEqual(20);
+    for (const { name, view, expected } of cases) {
+      const phone = loadRemotePage({ html: page, script });
+      phone.seedCredential({ token: "synthetic-contract-token", deviceId: view.device.id });
+      phone.boot();
+      await phone.call(0).respond(200, { state: view });
+      await phone.flush();
+      expect(phone.element("room").hidden, name).toBe(false);
+      const toggle = expected.includes("pause") ? "pause" : expected.includes("play") ? "play" : null;
+      expect(phone.element("toggle").disabled, name).toBe(toggle === null);
+      expect(phone.element("seek-forward").disabled, name).toBe(!expected.includes("seek"));
+      if (["home", "created", "lobby", "ended", "error", "manual", "unknown-player", "missing-source"].includes(name)) {
+        expect(phone.element("transport").hidden, name).toBe(true);
+      }
+      if (toggle) {
+        expect(phone.element("toggle").getAttribute("data-action"), name).toBe(toggle);
+        phone.element("toggle").dispatch("click");
+        await phone.flush();
+        const sent = tapBody(phone, 1);
+        expect(sent.action, name).toBe(toggle);
+        expect(sent.scope.instance, name).toBe(view.projection.instance);
+        expect(sent.scope.roomGeneration, name).toBe(view.projection.roomGeneration);
+        expect(sent.scope.roomRole, name).toBe(view.room.role);
+        expect(sent.scope.source, name).toBe(view.projection.source);
+      } else {
+        phone.element("toggle").dispatch("click");
+        phone.element("seek-forward").dispatch("click");
+        await phone.flush();
+        expect(phone.calls.length, name).toBe(1);
+      }
+      // Explicitly dispose deterministic timers; no real network.
+      phone.element("unpair").dispatch("click");
+    }
+  });
+});

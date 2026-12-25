@@ -23,7 +23,7 @@ const base: MobileStatus = {
   pairingCode: "483921",
   pairingSecondsLeft: 214,
   devices: [],
-  protocolVersion: 1,
+  protocolVersion: 2,
   maxDevices: 8,
   error: null,
 };

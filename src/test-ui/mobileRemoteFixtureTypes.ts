@@ -5,13 +5,17 @@
 export type MobileRoomView = {
   serverTimeMs: number;
   protocolVersion: number;
+  projection: { instance: string; revision: number; grantEpoch: number; roomGeneration: number; source: string; issuedAtMs: number };
+  actions: string[];
   screen: string;
   room: {
+    active: boolean;
     state: string;
     role: string;
     hostOnlyControls: boolean;
   };
   playback: {
+    transportAvailable: boolean;
     state: string;
     positionMs: number;
     durationMs: number | null;

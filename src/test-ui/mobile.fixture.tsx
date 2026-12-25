@@ -42,7 +42,7 @@ const status: MobileStatus = {
       online: false,
     },
   ],
-  protocolVersion: 1,
+  protocolVersion: 2,
   maxDevices: 8,
   error: null,
 };

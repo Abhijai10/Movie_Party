@@ -130,8 +130,9 @@ body {
   box-shadow: var(--shadow);
 }
 
-.panel[hidden] {
-  display: none;
+/* A layout display declaration must not override semantic hidden controls. */
+[hidden] {
+  display: none !important;
 }
 
 .eyebrow {

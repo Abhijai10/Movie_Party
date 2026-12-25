@@ -209,6 +209,9 @@ pub struct AuthAccept {
     pub direct_video: Option<DirectIdentity>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub manual_website: bool,
+    /// Authenticated host grant revision; absence on an older host is deny.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_control_stamp: Option<u64>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -375,6 +378,10 @@ pub enum ClientRequest {
         request_id: String,
         action: String,
         parameters: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shared_control_stamp: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        control_source: Option<String>,
     },
     CallSignal {
         seq: u64,
@@ -434,6 +441,8 @@ pub enum ServerResponse {
     },
     HeartbeatAck {
         room_state: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shared_control_stamp: Option<u64>,
     },
     Pong {
         probe_id: u64,
@@ -906,6 +915,9 @@ pub enum QuicHostEvent {
         request_id: String,
         action: String,
         parameters: serde_json::Value,
+        shared_control_stamp: u64,
+        control_source: String,
+        considered: Arc<AtomicBool>,
     },
     /// (§56): the guest accepted a broadcast schedule. The host
     /// relays acceptance into the room (the scheduling host confirms its
@@ -979,7 +991,7 @@ pub struct QuicServer {
     /// request that names its media id; the active file is untouched.
     pub rendition_media: RenditionMediaHandle,
     event_tx: Option<std::sync::Arc<broadcast::Sender<EventEnvelope>>>,
-    shared_controls: Option<std::sync::Arc<AtomicBool>>,
+    shared_controls: Option<std::sync::Arc<AtomicU64>>,
     /// MP-16: the expiry (epoch ms) of the invite this host issued, if it
     /// issued one. `None` means "no invite to expire" — the loopback and
     /// shared-pipeline harnesses bind a server without going through the
@@ -1168,7 +1180,7 @@ impl QuicServer {
         self
     }
 
-    pub fn with_shared_controls(mut self, flag: std::sync::Arc<AtomicBool>) -> Self {
+    pub fn with_shared_controls(mut self, flag: std::sync::Arc<AtomicU64>) -> Self {
         self.shared_controls = Some(flag);
         self
     }
@@ -1719,6 +1731,10 @@ impl QuicClient {
     /// authenticated transport replacement; it does not authorize a guest to
     /// resume playback on its own.
     pub async fn heartbeat_room_state(&self) -> Result<String, QuicError> {
+        self.heartbeat_status().await.map(|(room, _)| room)
+    }
+
+    pub async fn heartbeat_status(&self) -> Result<(String, Option<u64>), QuicError> {
         let response = self
             .send_request(ClientRequest::Heartbeat {
                 seq: self.next_seq(),
@@ -1730,7 +1746,10 @@ impl QuicClient {
             .await?;
 
         match response {
-            ServerResponse::HeartbeatAck { room_state } => Ok(room_state),
+            ServerResponse::HeartbeatAck {
+                room_state,
+                shared_control_stamp,
+            } => Ok((room_state, shared_control_stamp)),
             _ => Err(QuicError::UnexpectedResponse),
         }
     }
@@ -1854,6 +1873,8 @@ impl QuicClient {
         request_id: String,
         action: String,
         parameters: serde_json::Value,
+        shared_control_stamp: Option<u64>,
+        control_source: Option<String>,
     ) -> Result<ServerResponse, QuicError> {
         self.send_control(ClientRequest::ControlRequest {
             seq: self.next_seq(),
@@ -1861,6 +1882,8 @@ impl QuicClient {
             request_id,
             action,
             parameters,
+            shared_control_stamp,
+            control_source,
         })
         .await
     }
@@ -2466,7 +2489,7 @@ async fn handle_connection(
     coordinator: std::option::Option<
         std::sync::Arc<std::sync::Mutex<crate::sync::local::LocalSyncCoordinator>>,
     >,
-    shared_controls: Option<std::sync::Arc<AtomicBool>>,
+    shared_controls: Option<std::sync::Arc<AtomicU64>>,
     auth_deadline: Duration,
 ) -> Result<(), QuicError> {
     let session = Arc::new(Mutex::new(ConnectionSession::default()));
@@ -2810,7 +2833,7 @@ async fn handle_request(
         std::sync::Arc<std::sync::Mutex<crate::sync::local::LocalSyncCoordinator>>,
     >,
     event_tx: Option<std::sync::Arc<broadcast::Sender<EventEnvelope>>>,
-    shared_controls: Option<std::sync::Arc<AtomicBool>>,
+    shared_controls: Option<std::sync::Arc<AtomicU64>>,
     connection: Connection,
 ) -> Result<(), QuicError> {
     let request = read_request(&mut recv).await?;
@@ -2865,6 +2888,9 @@ async fn handle_request(
                                     .then(|| room.descriptor.clone());
                                     accept.direct_video = authorization.direct_video.clone();
                                     accept.manual_website = authorization.manual_website;
+                                    accept.shared_control_stamp = shared_controls
+                                        .as_ref()
+                                        .map(|flag| flag.load(Ordering::SeqCst));
                                 }
 
                                 if let Some(ref cb) = event_callback {
@@ -2954,6 +2980,9 @@ async fn handle_request(
                                 .map(|c| format!("{:?}", c.room_state).to_ascii_uppercase())
                         })
                         .unwrap_or_else(|| "LOBBY".to_string()),
+                    shared_control_stamp: shared_controls
+                        .as_ref()
+                        .map(|flag| flag.load(Ordering::SeqCst)),
                 },
                 Err(code) => ServerResponse::AuthReject { code },
             }
@@ -3498,25 +3527,36 @@ async fn handle_request(
             request_id,
             action,
             parameters,
+            shared_control_stamp,
+            control_source,
         } => match validate_authenticated_sequence(&session, &sender, seq) {
             Ok(()) => {
-                let granted = direct_connection_ready(&authorization, &session)
-                    && shared_controls
-                        .as_ref()
-                        .map(|flag| flag.load(Ordering::SeqCst))
-                        .unwrap_or(false);
-                if granted {
-                    // GRANT means "host will consider it": the host AppRuntime
-                    // performs the normal authoritative PREPARE/READY/COMMIT
-                    // operation. The guest never commits anything itself.
+                let considered = Arc::new(AtomicBool::new(false));
+                if let (Some(stamp), Some(source)) = (
+                    shared_control_stamp.filter(|stamp| {
+                        stamp & 1 == 1
+                            && direct_connection_ready(&authorization, &session)
+                            && shared_controls
+                                .as_ref()
+                                .is_some_and(|flag| flag.load(Ordering::SeqCst) == *stamp)
+                    }),
+                    control_source.filter(|source| !source.is_empty() && source.len() <= 4096),
+                ) {
+                    // The AppRuntime independently rechecks this *same* grant
+                    // under its room lock before beginning a canonical effect.
                     if let Some(ref cb) = event_callback {
                         cb(QuicHostEvent::GuestControlRequest {
                             broadcaster_device_id: sender,
                             request_id: request_id.clone(),
                             action,
                             parameters,
+                            shared_control_stamp: stamp,
+                            control_source: source,
+                            considered: considered.clone(),
                         });
                     }
+                }
+                if considered.load(Ordering::Acquire) {
                     ServerResponse::ControlResponse {
                         request_id,
                         granted: true,
@@ -3958,6 +3998,7 @@ fn validate_handshake(
         provider_room: None,
         direct_video: None,
         manual_website: false,
+        shared_control_stamp: None,
     })
 }
 

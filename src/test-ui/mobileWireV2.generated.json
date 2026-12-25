@@ -1,0 +1,1553 @@
+[
+  {
+    "expected": [],
+    "name": "home",
+    "view": {
+      "actions": [
+        "watchlist.watched",
+        "schedule.cancel"
+      ],
+      "allowedReactions": [
+        "😂",
+        "❤️",
+        "😮",
+        "🔥",
+        "😭",
+        "👏"
+      ],
+      "chat": [],
+      "device": {
+        "capabilities": [
+          "viewRoom",
+          "controlPlayback",
+          "sendChat",
+          "react",
+          "watchlist",
+          "schedule"
+        ],
+        "id": "01a2aa97-7623-7253-9cf0-99aaf0188022",
+        "name": "Fixture phone",
+        "platform": "iOS"
+      },
+      "error": null,
+      "participants": [
+        {
+          "connected": false,
+          "name": "movie-party-fixture",
+          "ready": false,
+          "role": "host"
+        }
+      ],
+      "pendingSchedule": null,
+      "playback": {
+        "bufferedAheadMs": null,
+        "durationMs": null,
+        "error": null,
+        "positionMs": 0,
+        "state": "stopped",
+        "transportAvailable": false
+      },
+      "projection": {
+        "grantEpoch": 1,
+        "instance": "qNb26XfqInl-HtuZmDzfZEqWml3w8uwM7EjWIcxSC78",
+        "issuedAtMs": 154,
+        "revision": 132,
+        "roomGeneration": 0,
+        "source": "350272f4c9f0c8982d55185d74319ab3afe7f85912adf4c8ef0ba5c70722871c"
+      },
+      "protocolVersion": 2,
+      "reactions": [],
+      "room": {
+        "active": false,
+        "hostOnlyControls": true,
+        "role": "host",
+        "state": "created"
+      },
+      "schedules": [],
+      "screen": "home",
+      "serverTimeMs": 1798158382782,
+      "watchlist": []
+    }
+  },
+  {
+    "expected": [],
+    "name": "created",
+    "view": {
+      "actions": [
+        "chat",
+        "react",
+        "watchlist.watched",
+        "schedule.cancel"
+      ],
+      "allowedReactions": [
+        "😂",
+        "❤️",
+        "😮",
+        "🔥",
+        "😭",
+        "👏"
+      ],
+      "chat": [],
+      "device": {
+        "capabilities": [
+          "viewRoom",
+          "controlPlayback",
+          "sendChat",
+          "react",
+          "watchlist",
+          "schedule"
+        ],
+        "id": "01a2aa97-7623-7253-9cf0-99aaf0188022",
+        "name": "Fixture phone",
+        "platform": "iOS"
+      },
+      "error": null,
+      "participants": [
+        {
+          "connected": false,
+          "name": "movie-party-fixture",
+          "ready": false,
+          "role": "host"
+        }
+      ],
+      "pendingSchedule": null,
+      "playback": {
+        "bufferedAheadMs": null,
+        "durationMs": 600000,
+        "error": null,
+        "positionMs": 5000,
+        "state": "stopped",
+        "transportAvailable": true
+      },
+      "projection": {
+        "grantEpoch": 1,
+        "instance": "qNb26XfqInl-HtuZmDzfZEqWml3w8uwM7EjWIcxSC78",
+        "issuedAtMs": 320,
+        "revision": 133,
+        "roomGeneration": 1,
+        "source": "616ce674148c3f67d9adb53279d40043f6c58ab18098040eae097409edc0aa49"
+      },
+      "protocolVersion": 2,
+      "reactions": [],
+      "room": {
+        "active": true,
+        "hostOnlyControls": true,
+        "role": "host",
+        "state": "created"
+      },
+      "schedules": [],
+      "screen": "cinema",
+      "serverTimeMs": 1798158382948,
+      "watchlist": []
+    }
+  },
+  {
+    "expected": [],
+    "name": "lobby",
+    "view": {
+      "actions": [
+        "chat",
+        "react",
+        "watchlist.watched",
+        "schedule.cancel"
+      ],
+      "allowedReactions": [
+        "😂",
+        "❤️",
+        "😮",
+        "🔥",
+        "😭",
+        "👏"
+      ],
+      "chat": [],
+      "device": {
+        "capabilities": [
+          "viewRoom",
+          "controlPlayback",
+          "sendChat",
+          "react",
+          "watchlist",
+          "schedule"
+        ],
+        "id": "01a2aa97-7623-7253-9cf0-99aaf0188022",
+        "name": "Fixture phone",
+        "platform": "iOS"
+      },
+      "error": null,
+      "participants": [
+        {
+          "connected": false,
+          "name": "movie-party-fixture",
+          "ready": false,
+          "role": "host"
+        }
+      ],
+      "pendingSchedule": null,
+      "playback": {
+        "bufferedAheadMs": null,
+        "durationMs": 600000,
+        "error": null,
+        "positionMs": 5000,
+        "state": "stopped",
+        "transportAvailable": true
+      },
+      "projection": {
+        "grantEpoch": 1,
+        "instance": "qNb26XfqInl-HtuZmDzfZEqWml3w8uwM7EjWIcxSC78",
+        "issuedAtMs": 484,
+        "revision": 134,
+        "roomGeneration": 1,
+        "source": "fc79ad653d343ae94285b041177cb163e0260297e6b3cc50f05fb838d4318cee"
+      },
+      "protocolVersion": 2,
+      "reactions": [],
+      "room": {
+        "active": true,
+        "hostOnlyControls": true,
+        "role": "host",
+        "state": "lobby"
+      },
+      "schedules": [],
+      "screen": "lobby",
+      "serverTimeMs": 1798158383112,
+      "watchlist": []
+    }
+  },
+  {
+    "expected": [
+      "play"
+    ],
+    "name": "ready",
+    "view": {
+      "actions": [
+        "play",
+        "chat",
+        "react",
+        "watchlist.watched",
+        "schedule.cancel"
+      ],
+      "allowedReactions": [
+        "😂",
+        "❤️",
+        "😮",
+        "🔥",
+        "😭",
+        "👏"
+      ],
+      "chat": [],
+      "device": {
+        "capabilities": [
+          "viewRoom",
+          "controlPlayback",
+          "sendChat",
+          "react",
+          "watchlist",
+          "schedule"
+        ],
+        "id": "01a2aa97-7623-7253-9cf0-99aaf0188022",
+        "name": "Fixture phone",
+        "platform": "iOS"
+      },
+      "error": null,
+      "participants": [
+        {
+          "connected": false,
+          "name": "movie-party-fixture",
+          "ready": false,
+          "role": "host"
+        }
+      ],
+      "pendingSchedule": null,
+      "playback": {
+        "bufferedAheadMs": null,
+        "durationMs": 600000,
+        "error": null,
+        "positionMs": 5000,
+        "state": "ready",
+        "transportAvailable": true
+      },
+      "projection": {
+        "grantEpoch": 1,
+        "instance": "qNb26XfqInl-HtuZmDzfZEqWml3w8uwM7EjWIcxSC78",
+        "issuedAtMs": 648,
+        "revision": 135,
+        "roomGeneration": 1,
+        "source": "3d45e2d0253a7c61085699532600f25ca36b84c7d6992f0a954fae0094c06fec"
+      },
+      "protocolVersion": 2,
+      "reactions": [],
+      "room": {
+        "active": true,
+        "hostOnlyControls": true,
+        "role": "host",
+        "state": "readycheck"
+      },
+      "schedules": [],
+      "screen": "cinema",
+      "serverTimeMs": 1798158383276,
+      "watchlist": []
+    }
+  },
+  {
+    "expected": [
+      "pause",
+      "seek"
+    ],
+    "name": "playing",
+    "view": {
+      "actions": [
+        "pause",
+        "seek",
+        "chat",
+        "react",
+        "watchlist.watched",
+        "schedule.cancel"
+      ],
+      "allowedReactions": [
+        "😂",
+        "❤️",
+        "😮",
+        "🔥",
+        "😭",
+        "👏"
+      ],
+      "chat": [],
+      "device": {
+        "capabilities": [
+          "viewRoom",
+          "controlPlayback",
+          "sendChat",
+          "react",
+          "watchlist",
+          "schedule"
+        ],
+        "id": "01a2aa97-7623-7253-9cf0-99aaf0188022",
+        "name": "Fixture phone",
+        "platform": "iOS"
+      },
+      "error": null,
+      "participants": [
+        {
+          "connected": false,
+          "name": "movie-party-fixture",
+          "ready": false,
+          "role": "host"
+        }
+      ],
+      "pendingSchedule": null,
+      "playback": {
+        "bufferedAheadMs": null,
+        "durationMs": 600000,
+        "error": null,
+        "positionMs": 5000,
+        "state": "playing",
+        "transportAvailable": true
+      },
+      "projection": {
+        "grantEpoch": 1,
+        "instance": "qNb26XfqInl-HtuZmDzfZEqWml3w8uwM7EjWIcxSC78",
+        "issuedAtMs": 804,
+        "revision": 136,
+        "roomGeneration": 1,
+        "source": "9ee714838c47ee02b5307939b239c2dc00a6a891291131b1f7136f4d9b3bf7a3"
+      },
+      "protocolVersion": 2,
+      "reactions": [],
+      "room": {
+        "active": true,
+        "hostOnlyControls": true,
+        "role": "host",
+        "state": "playing"
+      },
+      "schedules": [],
+      "screen": "cinema",
+      "serverTimeMs": 1798158383432,
+      "watchlist": []
+    }
+  },
+  {
+    "expected": [
+      "play",
+      "seek"
+    ],
+    "name": "paused",
+    "view": {
+      "actions": [
+        "play",
+        "seek",
+        "chat",
+        "react",
+        "watchlist.watched",
+        "schedule.cancel"
+      ],
+      "allowedReactions": [
+        "😂",
+        "❤️",
+        "😮",
+        "🔥",
+        "😭",
+        "👏"
+      ],
+      "chat": [],
+      "device": {
+        "capabilities": [
+          "viewRoom",
+          "controlPlayback",
+          "sendChat",
+          "react",
+          "watchlist",
+          "schedule"
+        ],
+        "id": "01a2aa97-7623-7253-9cf0-99aaf0188022",
+        "name": "Fixture phone",
+        "platform": "iOS"
+      },
+      "error": null,
+      "participants": [
+        {
+          "connected": false,
+          "name": "movie-party-fixture",
+          "ready": false,
+          "role": "host"
+        }
+      ],
+      "pendingSchedule": null,
+      "playback": {
+        "bufferedAheadMs": null,
+        "durationMs": 600000,
+        "error": null,
+        "positionMs": 5000,
+        "state": "paused",
+        "transportAvailable": true
+      },
+      "projection": {
+        "grantEpoch": 1,
+        "instance": "qNb26XfqInl-HtuZmDzfZEqWml3w8uwM7EjWIcxSC78",
+        "issuedAtMs": 963,
+        "revision": 137,
+        "roomGeneration": 1,
+        "source": "8a4f852478a556edad0cde38a9e977d7b2f7a763db8453420f553e31e21ff1e6"
+      },
+      "protocolVersion": 2,
+      "reactions": [],
+      "room": {
+        "active": true,
+        "hostOnlyControls": true,
+        "role": "host",
+        "state": "paused"
+      },
+      "schedules": [],
+      "screen": "cinema",
+      "serverTimeMs": 1798158383592,
+      "watchlist": []
+    }
+  },
+  {
+    "expected": [],
+    "name": "seeking",
+    "view": {
+      "actions": [
+        "chat",
+        "react",
+        "watchlist.watched",
+        "schedule.cancel"
+      ],
+      "allowedReactions": [
+        "😂",
+        "❤️",
+        "😮",
+        "🔥",
+        "😭",
+        "👏"
+      ],
+      "chat": [],
+      "device": {
+        "capabilities": [
+          "viewRoom",
+          "controlPlayback",
+          "sendChat",
+          "react",
+          "watchlist",
+          "schedule"
+        ],
+        "id": "01a2aa97-7623-7253-9cf0-99aaf0188022",
+        "name": "Fixture phone",
+        "platform": "iOS"
+      },
+      "error": null,
+      "participants": [
+        {
+          "connected": false,
+          "name": "movie-party-fixture",
+          "ready": false,
+          "role": "host"
+        }
+      ],
+      "pendingSchedule": null,
+      "playback": {
+        "bufferedAheadMs": null,
+        "durationMs": 600000,
+        "error": null,
+        "positionMs": 5000,
+        "state": "seeking",
+        "transportAvailable": true
+      },
+      "projection": {
+        "grantEpoch": 1,
+        "instance": "qNb26XfqInl-HtuZmDzfZEqWml3w8uwM7EjWIcxSC78",
+        "issuedAtMs": 1124,
+        "revision": 138,
+        "roomGeneration": 1,
+        "source": "bbda34fb2d6233b4d58b613a66938318cd9bc0d981cb87241958a3aea39edfdb"
+      },
+      "protocolVersion": 2,
+      "reactions": [],
+      "room": {
+        "active": true,
+        "hostOnlyControls": true,
+        "role": "host",
+        "state": "seeking"
+      },
+      "schedules": [],
+      "screen": "cinema",
+      "serverTimeMs": 1798158383752,
+      "watchlist": []
+    }
+  },
+  {
+    "expected": [],
+    "name": "buffering",
+    "view": {
+      "actions": [
+        "chat",
+        "react",
+        "watchlist.watched",
+        "schedule.cancel"
+      ],
+      "allowedReactions": [
+        "😂",
+        "❤️",
+        "😮",
+        "🔥",
+        "😭",
+        "👏"
+      ],
+      "chat": [],
+      "device": {
+        "capabilities": [
+          "viewRoom",
+          "controlPlayback",
+          "sendChat",
+          "react",
+          "watchlist",
+          "schedule"
+        ],
+        "id": "01a2aa97-7623-7253-9cf0-99aaf0188022",
+        "name": "Fixture phone",
+        "platform": "iOS"
+      },
+      "error": null,
+      "participants": [
+        {
+          "connected": false,
+          "name": "movie-party-fixture",
+          "ready": false,
+          "role": "host"
+        }
+      ],
+      "pendingSchedule": null,
+      "playback": {
+        "bufferedAheadMs": null,
+        "durationMs": 600000,
+        "error": null,
+        "positionMs": 5000,
+        "state": "buffering",
+        "transportAvailable": true
+      },
+      "projection": {
+        "grantEpoch": 1,
+        "instance": "qNb26XfqInl-HtuZmDzfZEqWml3w8uwM7EjWIcxSC78",
+        "issuedAtMs": 1286,
+        "revision": 139,
+        "roomGeneration": 1,
+        "source": "f41b344213bc4a4941e18ce43fa5c2153e704c77e9395b8427351f689dacefe0"
+      },
+      "protocolVersion": 2,
+      "reactions": [],
+      "room": {
+        "active": true,
+        "hostOnlyControls": true,
+        "role": "host",
+        "state": "buffering"
+      },
+      "schedules": [],
+      "screen": "cinema",
+      "serverTimeMs": 1798158383915,
+      "watchlist": []
+    }
+  },
+  {
+    "expected": [],
+    "name": "reconnecting",
+    "view": {
+      "actions": [
+        "chat",
+        "react",
+        "watchlist.watched",
+        "schedule.cancel"
+      ],
+      "allowedReactions": [
+        "😂",
+        "❤️",
+        "😮",
+        "🔥",
+        "😭",
+        "👏"
+      ],
+      "chat": [],
+      "device": {
+        "capabilities": [
+          "viewRoom",
+          "controlPlayback",
+          "sendChat",
+          "react",
+          "watchlist",
+          "schedule"
+        ],
+        "id": "01a2aa97-7623-7253-9cf0-99aaf0188022",
+        "name": "Fixture phone",
+        "platform": "iOS"
+      },
+      "error": null,
+      "participants": [
+        {
+          "connected": false,
+          "name": "movie-party-fixture",
+          "ready": false,
+          "role": "host"
+        }
+      ],
+      "pendingSchedule": null,
+      "playback": {
+        "bufferedAheadMs": null,
+        "durationMs": 600000,
+        "error": null,
+        "positionMs": 5000,
+        "state": "paused",
+        "transportAvailable": true
+      },
+      "projection": {
+        "grantEpoch": 1,
+        "instance": "qNb26XfqInl-HtuZmDzfZEqWml3w8uwM7EjWIcxSC78",
+        "issuedAtMs": 1442,
+        "revision": 140,
+        "roomGeneration": 1,
+        "source": "a11891f15e9a8d9e59fc9e2e7f231be8f29df5e9aee4e5e6de190bf53b76c662"
+      },
+      "protocolVersion": 2,
+      "reactions": [],
+      "room": {
+        "active": true,
+        "hostOnlyControls": true,
+        "role": "host",
+        "state": "reconnecting"
+      },
+      "schedules": [],
+      "screen": "cinema",
+      "serverTimeMs": 1798158384070,
+      "watchlist": []
+    }
+  },
+  {
+    "expected": [],
+    "name": "ended",
+    "view": {
+      "actions": [
+        "watchlist.watched",
+        "schedule.cancel"
+      ],
+      "allowedReactions": [
+        "😂",
+        "❤️",
+        "😮",
+        "🔥",
+        "😭",
+        "👏"
+      ],
+      "chat": [],
+      "device": {
+        "capabilities": [
+          "viewRoom",
+          "controlPlayback",
+          "sendChat",
+          "react",
+          "watchlist",
+          "schedule"
+        ],
+        "id": "01a2aa97-7623-7253-9cf0-99aaf0188022",
+        "name": "Fixture phone",
+        "platform": "iOS"
+      },
+      "error": null,
+      "participants": [
+        {
+          "connected": false,
+          "name": "movie-party-fixture",
+          "ready": false,
+          "role": "host"
+        }
+      ],
+      "pendingSchedule": null,
+      "playback": {
+        "bufferedAheadMs": null,
+        "durationMs": 600000,
+        "error": null,
+        "positionMs": 5000,
+        "state": "ended",
+        "transportAvailable": true
+      },
+      "projection": {
+        "grantEpoch": 1,
+        "instance": "qNb26XfqInl-HtuZmDzfZEqWml3w8uwM7EjWIcxSC78",
+        "issuedAtMs": 1600,
+        "revision": 141,
+        "roomGeneration": 1,
+        "source": "fad711ebfa94e954773b00f4efd9666748519b3ea12c850410b15d311047db80"
+      },
+      "protocolVersion": 2,
+      "reactions": [],
+      "room": {
+        "active": false,
+        "hostOnlyControls": true,
+        "role": "host",
+        "state": "ended"
+      },
+      "schedules": [],
+      "screen": "cinema",
+      "serverTimeMs": 1798158384228,
+      "watchlist": []
+    }
+  },
+  {
+    "expected": [],
+    "name": "error",
+    "view": {
+      "actions": [
+        "watchlist.watched",
+        "schedule.cancel"
+      ],
+      "allowedReactions": [
+        "😂",
+        "❤️",
+        "😮",
+        "🔥",
+        "😭",
+        "👏"
+      ],
+      "chat": [],
+      "device": {
+        "capabilities": [
+          "viewRoom",
+          "controlPlayback",
+          "sendChat",
+          "react",
+          "watchlist",
+          "schedule"
+        ],
+        "id": "01a2aa97-7623-7253-9cf0-99aaf0188022",
+        "name": "Fixture phone",
+        "platform": "iOS"
+      },
+      "error": null,
+      "participants": [
+        {
+          "connected": false,
+          "name": "movie-party-fixture",
+          "ready": false,
+          "role": "host"
+        }
+      ],
+      "pendingSchedule": null,
+      "playback": {
+        "bufferedAheadMs": null,
+        "durationMs": 600000,
+        "error": null,
+        "positionMs": 5000,
+        "state": "error",
+        "transportAvailable": true
+      },
+      "projection": {
+        "grantEpoch": 1,
+        "instance": "qNb26XfqInl-HtuZmDzfZEqWml3w8uwM7EjWIcxSC78",
+        "issuedAtMs": 1762,
+        "revision": 142,
+        "roomGeneration": 1,
+        "source": "56ff00942c398df25ba2c0068b17897a3aaf897b543f9c5faf13f593f2623638"
+      },
+      "protocolVersion": 2,
+      "reactions": [],
+      "room": {
+        "active": false,
+        "hostOnlyControls": true,
+        "role": "host",
+        "state": "error"
+      },
+      "schedules": [],
+      "screen": "cinema",
+      "serverTimeMs": 1798158384391,
+      "watchlist": []
+    }
+  },
+  {
+    "expected": [],
+    "name": "unknown-player",
+    "view": {
+      "actions": [
+        "chat",
+        "react",
+        "watchlist.watched",
+        "schedule.cancel"
+      ],
+      "allowedReactions": [
+        "😂",
+        "❤️",
+        "😮",
+        "🔥",
+        "😭",
+        "👏"
+      ],
+      "chat": [],
+      "device": {
+        "capabilities": [
+          "viewRoom",
+          "controlPlayback",
+          "sendChat",
+          "react",
+          "watchlist",
+          "schedule"
+        ],
+        "id": "01a2aa97-7623-7253-9cf0-99aaf0188022",
+        "name": "Fixture phone",
+        "platform": "iOS"
+      },
+      "error": null,
+      "participants": [
+        {
+          "connected": false,
+          "name": "movie-party-fixture",
+          "ready": false,
+          "role": "host"
+        }
+      ],
+      "pendingSchedule": null,
+      "playback": {
+        "bufferedAheadMs": null,
+        "durationMs": 600000,
+        "error": null,
+        "positionMs": 5000,
+        "state": "unknown",
+        "transportAvailable": true
+      },
+      "projection": {
+        "grantEpoch": 1,
+        "instance": "qNb26XfqInl-HtuZmDzfZEqWml3w8uwM7EjWIcxSC78",
+        "issuedAtMs": 1923,
+        "revision": 143,
+        "roomGeneration": 1,
+        "source": "492bb779d6cabfaec10162c26e93b36ff333047d86823896fe360e062037ddf5"
+      },
+      "protocolVersion": 2,
+      "reactions": [],
+      "room": {
+        "active": true,
+        "hostOnlyControls": true,
+        "role": "host",
+        "state": "playing"
+      },
+      "schedules": [],
+      "screen": "cinema",
+      "serverTimeMs": 1798158384552,
+      "watchlist": []
+    }
+  },
+  {
+    "expected": [],
+    "name": "manual",
+    "view": {
+      "actions": [
+        "chat",
+        "react",
+        "watchlist.watched",
+        "schedule.cancel"
+      ],
+      "allowedReactions": [
+        "😂",
+        "❤️",
+        "😮",
+        "🔥",
+        "😭",
+        "👏"
+      ],
+      "chat": [],
+      "device": {
+        "capabilities": [
+          "viewRoom",
+          "controlPlayback",
+          "sendChat",
+          "react",
+          "watchlist",
+          "schedule"
+        ],
+        "id": "01a2aa97-7623-7253-9cf0-99aaf0188022",
+        "name": "Fixture phone",
+        "platform": "iOS"
+      },
+      "error": null,
+      "participants": [
+        {
+          "connected": false,
+          "name": "movie-party-fixture",
+          "ready": false,
+          "role": "host"
+        }
+      ],
+      "pendingSchedule": null,
+      "playback": {
+        "bufferedAheadMs": null,
+        "durationMs": 600000,
+        "error": null,
+        "positionMs": 5000,
+        "state": "playing",
+        "transportAvailable": false
+      },
+      "projection": {
+        "grantEpoch": 1,
+        "instance": "qNb26XfqInl-HtuZmDzfZEqWml3w8uwM7EjWIcxSC78",
+        "issuedAtMs": 2086,
+        "revision": 144,
+        "roomGeneration": 1,
+        "source": "f2c04cf9c0df683125ec986c129a7f13dcab516db86cfe7f1dcc504802e521c1"
+      },
+      "protocolVersion": 2,
+      "reactions": [],
+      "room": {
+        "active": true,
+        "hostOnlyControls": true,
+        "role": "host",
+        "state": "playing"
+      },
+      "schedules": [],
+      "screen": "cinema",
+      "serverTimeMs": 1798158384714,
+      "watchlist": []
+    }
+  },
+  {
+    "expected": [],
+    "name": "missing-source",
+    "view": {
+      "actions": [
+        "chat",
+        "react",
+        "watchlist.watched",
+        "schedule.cancel"
+      ],
+      "allowedReactions": [
+        "😂",
+        "❤️",
+        "😮",
+        "🔥",
+        "😭",
+        "👏"
+      ],
+      "chat": [],
+      "device": {
+        "capabilities": [
+          "viewRoom",
+          "controlPlayback",
+          "sendChat",
+          "react",
+          "watchlist",
+          "schedule"
+        ],
+        "id": "01a2aa97-7623-7253-9cf0-99aaf0188022",
+        "name": "Fixture phone",
+        "platform": "iOS"
+      },
+      "error": null,
+      "participants": [
+        {
+          "connected": false,
+          "name": "movie-party-fixture",
+          "ready": false,
+          "role": "host"
+        }
+      ],
+      "pendingSchedule": null,
+      "playback": {
+        "bufferedAheadMs": null,
+        "durationMs": 600000,
+        "error": null,
+        "positionMs": 5000,
+        "state": "playing",
+        "transportAvailable": false
+      },
+      "projection": {
+        "grantEpoch": 1,
+        "instance": "qNb26XfqInl-HtuZmDzfZEqWml3w8uwM7EjWIcxSC78",
+        "issuedAtMs": 2238,
+        "revision": 145,
+        "roomGeneration": 1,
+        "source": "9e81d7cfae8daf10a65fbb00a735cfe1f271480d4db026ff1365bcde2ed267d1"
+      },
+      "protocolVersion": 2,
+      "reactions": [],
+      "room": {
+        "active": true,
+        "hostOnlyControls": true,
+        "role": "host",
+        "state": "playing"
+      },
+      "schedules": [],
+      "screen": "cinema",
+      "serverTimeMs": 1798158384866,
+      "watchlist": []
+    }
+  },
+  {
+    "expected": [],
+    "name": "guest-host-only",
+    "view": {
+      "actions": [
+        "chat",
+        "react",
+        "watchlist.watched"
+      ],
+      "allowedReactions": [
+        "😂",
+        "❤️",
+        "😮",
+        "🔥",
+        "😭",
+        "👏"
+      ],
+      "chat": [],
+      "device": {
+        "capabilities": [
+          "viewRoom",
+          "controlPlayback",
+          "sendChat",
+          "react",
+          "watchlist",
+          "schedule"
+        ],
+        "id": "01a2aa97-7623-7253-9cf0-99aaf0188022",
+        "name": "Fixture phone",
+        "platform": "iOS"
+      },
+      "error": null,
+      "participants": [
+        {
+          "connected": false,
+          "name": "movie-party-fixture",
+          "ready": false,
+          "role": "guest"
+        }
+      ],
+      "pendingSchedule": null,
+      "playback": {
+        "bufferedAheadMs": null,
+        "durationMs": 600000,
+        "error": null,
+        "positionMs": 5000,
+        "state": "playing",
+        "transportAvailable": true
+      },
+      "projection": {
+        "grantEpoch": 1,
+        "instance": "qNb26XfqInl-HtuZmDzfZEqWml3w8uwM7EjWIcxSC78",
+        "issuedAtMs": 2404,
+        "revision": 146,
+        "roomGeneration": 1,
+        "source": "aaf412f4942ec02a9f8d40bb1a012130f7c8d5bf27e305bd723545697ad9d37e"
+      },
+      "protocolVersion": 2,
+      "reactions": [],
+      "room": {
+        "active": true,
+        "hostOnlyControls": true,
+        "role": "guest",
+        "state": "playing"
+      },
+      "schedules": [],
+      "screen": "cinema",
+      "serverTimeMs": 1798158385032,
+      "watchlist": []
+    }
+  },
+  {
+    "expected": [
+      "play"
+    ],
+    "name": "native-ready",
+    "view": {
+      "actions": [
+        "play",
+        "chat",
+        "react",
+        "watchlist.watched",
+        "schedule.cancel"
+      ],
+      "allowedReactions": [
+        "😂",
+        "❤️",
+        "😮",
+        "🔥",
+        "😭",
+        "👏"
+      ],
+      "chat": [],
+      "device": {
+        "capabilities": [
+          "viewRoom",
+          "controlPlayback",
+          "sendChat",
+          "react",
+          "watchlist",
+          "schedule"
+        ],
+        "id": "01a2aa97-6581-7493-8772-9e07fd598cfa",
+        "name": "Actual native fixture phone",
+        "platform": "iOS"
+      },
+      "error": null,
+      "participants": [
+        {
+          "connected": false,
+          "name": "movie-party-fixture",
+          "ready": false,
+          "role": "host"
+        }
+      ],
+      "pendingSchedule": null,
+      "playback": {
+        "bufferedAheadMs": null,
+        "durationMs": 3000,
+        "error": null,
+        "positionMs": 0,
+        "state": "paused",
+        "transportAvailable": true
+      },
+      "projection": {
+        "grantEpoch": 1,
+        "instance": "BtxkELhsyys1iowdcDhWYEFrFJAQPjcx4hn27vnQBMg",
+        "issuedAtMs": 153,
+        "revision": 109,
+        "roomGeneration": 1,
+        "source": "f8d96fdcb66d1d09a9971bbb900e6a96bfa6260ddcbc8fa7a1bf3b7725ff8545"
+      },
+      "protocolVersion": 2,
+      "reactions": [],
+      "room": {
+        "active": true,
+        "hostOnlyControls": true,
+        "role": "host",
+        "state": "readycheck"
+      },
+      "schedules": [],
+      "screen": "cinema",
+      "serverTimeMs": 1798158378523,
+      "watchlist": []
+    }
+  },
+  {
+    "expected": [
+      "pause",
+      "seek"
+    ],
+    "name": "native-playing",
+    "view": {
+      "actions": [
+        "pause",
+        "seek",
+        "chat",
+        "react",
+        "watchlist.watched",
+        "schedule.cancel"
+      ],
+      "allowedReactions": [
+        "😂",
+        "❤️",
+        "😮",
+        "🔥",
+        "😭",
+        "👏"
+      ],
+      "chat": [],
+      "device": {
+        "capabilities": [
+          "viewRoom",
+          "controlPlayback",
+          "sendChat",
+          "react",
+          "watchlist",
+          "schedule"
+        ],
+        "id": "01a2aa97-6581-7493-8772-9e07fd598cfa",
+        "name": "Actual native fixture phone",
+        "platform": "iOS"
+      },
+      "error": null,
+      "participants": [
+        {
+          "connected": false,
+          "name": "movie-party-fixture",
+          "ready": false,
+          "role": "host"
+        }
+      ],
+      "pendingSchedule": null,
+      "playback": {
+        "bufferedAheadMs": null,
+        "durationMs": 3000,
+        "error": null,
+        "positionMs": 33,
+        "state": "playing",
+        "transportAvailable": true
+      },
+      "projection": {
+        "grantEpoch": 1,
+        "instance": "BtxkELhsyys1iowdcDhWYEFrFJAQPjcx4hn27vnQBMg",
+        "issuedAtMs": 331,
+        "revision": 110,
+        "roomGeneration": 1,
+        "source": "f8d96fdcb66d1d09a9971bbb900e6a96bfa6260ddcbc8fa7a1bf3b7725ff8545"
+      },
+      "protocolVersion": 2,
+      "reactions": [],
+      "room": {
+        "active": true,
+        "hostOnlyControls": true,
+        "role": "host",
+        "state": "playing"
+      },
+      "schedules": [],
+      "screen": "cinema",
+      "serverTimeMs": 1798158378701,
+      "watchlist": []
+    }
+  },
+  {
+    "expected": [
+      "play",
+      "seek"
+    ],
+    "name": "native-paused",
+    "view": {
+      "actions": [
+        "play",
+        "seek",
+        "chat",
+        "react",
+        "watchlist.watched",
+        "schedule.cancel"
+      ],
+      "allowedReactions": [
+        "😂",
+        "❤️",
+        "😮",
+        "🔥",
+        "😭",
+        "👏"
+      ],
+      "chat": [],
+      "device": {
+        "capabilities": [
+          "viewRoom",
+          "controlPlayback",
+          "sendChat",
+          "react",
+          "watchlist",
+          "schedule"
+        ],
+        "id": "01a2aa97-6581-7493-8772-9e07fd598cfa",
+        "name": "Actual native fixture phone",
+        "platform": "iOS"
+      },
+      "error": null,
+      "participants": [
+        {
+          "connected": false,
+          "name": "movie-party-fixture",
+          "ready": false,
+          "role": "host"
+        }
+      ],
+      "pendingSchedule": null,
+      "playback": {
+        "bufferedAheadMs": null,
+        "durationMs": 3000,
+        "error": null,
+        "positionMs": 100,
+        "state": "paused",
+        "transportAvailable": true
+      },
+      "projection": {
+        "grantEpoch": 1,
+        "instance": "BtxkELhsyys1iowdcDhWYEFrFJAQPjcx4hn27vnQBMg",
+        "issuedAtMs": 487,
+        "revision": 111,
+        "roomGeneration": 1,
+        "source": "f8d96fdcb66d1d09a9971bbb900e6a96bfa6260ddcbc8fa7a1bf3b7725ff8545"
+      },
+      "protocolVersion": 2,
+      "reactions": [],
+      "room": {
+        "active": true,
+        "hostOnlyControls": true,
+        "role": "host",
+        "state": "paused"
+      },
+      "schedules": [],
+      "screen": "cinema",
+      "serverTimeMs": 1798158378857,
+      "watchlist": []
+    }
+  },
+  {
+    "expected": [],
+    "name": "guest-auth-denied",
+    "view": {
+      "actions": [
+        "chat",
+        "react",
+        "watchlist.watched"
+      ],
+      "allowedReactions": [
+        "😂",
+        "❤️",
+        "😮",
+        "🔥",
+        "😭",
+        "👏"
+      ],
+      "chat": [],
+      "device": {
+        "capabilities": [
+          "viewRoom",
+          "controlPlayback",
+          "sendChat",
+          "react",
+          "watchlist",
+          "schedule"
+        ],
+        "id": "01a2aa97-8073-7ab2-b6f6-55f37fa8f3fb",
+        "name": "Guest fixture phone",
+        "platform": "iOS"
+      },
+      "error": null,
+      "participants": [
+        {
+          "connected": false,
+          "name": "movie-party-fixture",
+          "ready": false,
+          "role": "guest"
+        },
+        {
+          "connected": true,
+          "name": "movie-party-fixture",
+          "ready": false,
+          "role": "host"
+        }
+      ],
+      "pendingSchedule": null,
+      "playback": {
+        "bufferedAheadMs": null,
+        "durationMs": 600000,
+        "error": null,
+        "positionMs": 5000,
+        "state": "playing",
+        "transportAvailable": true
+      },
+      "projection": {
+        "grantEpoch": 1,
+        "instance": "y0pH6v2mSPyGYhHEo0eY4c7qJYfoXrdpIe-r2s8MSlE",
+        "issuedAtMs": 154,
+        "revision": 156,
+        "roomGeneration": 1,
+        "source": "4b1692bfa41f36ff68e2c9d0b12be24d4f649ed93bda165ef9f12db16c45509b"
+      },
+      "protocolVersion": 2,
+      "reactions": [],
+      "room": {
+        "active": true,
+        "hostOnlyControls": true,
+        "role": "guest",
+        "state": "playing"
+      },
+      "schedules": [],
+      "screen": "cinema",
+      "serverTimeMs": 1798158385422,
+      "watchlist": []
+    }
+  },
+  {
+    "expected": [
+      "pause",
+      "seek"
+    ],
+    "name": "guest-auth-granted",
+    "view": {
+      "actions": [
+        "pause",
+        "seek",
+        "chat",
+        "react",
+        "watchlist.watched"
+      ],
+      "allowedReactions": [
+        "😂",
+        "❤️",
+        "😮",
+        "🔥",
+        "😭",
+        "👏"
+      ],
+      "chat": [],
+      "device": {
+        "capabilities": [
+          "viewRoom",
+          "controlPlayback",
+          "sendChat",
+          "react",
+          "watchlist",
+          "schedule"
+        ],
+        "id": "01a2aa97-8073-7ab2-b6f6-55f37fa8f3fb",
+        "name": "Guest fixture phone",
+        "platform": "iOS"
+      },
+      "error": null,
+      "participants": [
+        {
+          "connected": false,
+          "name": "movie-party-fixture",
+          "ready": false,
+          "role": "guest"
+        },
+        {
+          "connected": true,
+          "name": "movie-party-fixture",
+          "ready": false,
+          "role": "host"
+        }
+      ],
+      "pendingSchedule": null,
+      "playback": {
+        "bufferedAheadMs": null,
+        "durationMs": 600000,
+        "error": null,
+        "positionMs": 5000,
+        "state": "playing",
+        "transportAvailable": true
+      },
+      "projection": {
+        "grantEpoch": 1,
+        "instance": "y0pH6v2mSPyGYhHEo0eY4c7qJYfoXrdpIe-r2s8MSlE",
+        "issuedAtMs": 2018,
+        "revision": 207,
+        "roomGeneration": 1,
+        "source": "92332fcbd8c1590cefa86f0c6ee0e0d69af113e87a478c47ee4590f7531943b9"
+      },
+      "protocolVersion": 2,
+      "reactions": [],
+      "room": {
+        "active": true,
+        "hostOnlyControls": false,
+        "role": "guest",
+        "state": "playing"
+      },
+      "schedules": [],
+      "screen": "cinema",
+      "serverTimeMs": 1798158387286,
+      "watchlist": []
+    }
+  },
+  {
+    "expected": [],
+    "name": "guest-auth-revoked",
+    "view": {
+      "actions": [
+        "chat",
+        "react",
+        "watchlist.watched"
+      ],
+      "allowedReactions": [
+        "😂",
+        "❤️",
+        "😮",
+        "🔥",
+        "😭",
+        "👏"
+      ],
+      "chat": [],
+      "device": {
+        "capabilities": [
+          "viewRoom",
+          "controlPlayback",
+          "sendChat",
+          "react",
+          "watchlist",
+          "schedule"
+        ],
+        "id": "01a2aa97-8073-7ab2-b6f6-55f37fa8f3fb",
+        "name": "Guest fixture phone",
+        "platform": "iOS"
+      },
+      "error": null,
+      "participants": [
+        {
+          "connected": false,
+          "name": "movie-party-fixture",
+          "ready": false,
+          "role": "guest"
+        },
+        {
+          "connected": true,
+          "name": "movie-party-fixture",
+          "ready": false,
+          "role": "host"
+        }
+      ],
+      "pendingSchedule": null,
+      "playback": {
+        "bufferedAheadMs": null,
+        "durationMs": 600000,
+        "error": null,
+        "positionMs": 5000,
+        "state": "playing",
+        "transportAvailable": true
+      },
+      "projection": {
+        "grantEpoch": 1,
+        "instance": "y0pH6v2mSPyGYhHEo0eY4c7qJYfoXrdpIe-r2s8MSlE",
+        "issuedAtMs": 6018,
+        "revision": 283,
+        "roomGeneration": 1,
+        "source": "cdbc081c1008549c83a1115f7b224e0173ecbe2886ffd66db6c56e5e7857089a"
+      },
+      "protocolVersion": 2,
+      "reactions": [],
+      "room": {
+        "active": true,
+        "hostOnlyControls": true,
+        "role": "guest",
+        "state": "playing"
+      },
+      "schedules": [],
+      "screen": "cinema",
+      "serverTimeMs": 1798158391286,
+      "watchlist": []
+    }
+  }
+]

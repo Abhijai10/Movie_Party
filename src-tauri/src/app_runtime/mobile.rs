@@ -18,8 +18,9 @@ use crate::mobile::{
     PairedDevice, PairingCode, DEVICE_IDLE, MAX_BODY_BYTES, MAX_DEVICES, MAX_PAIRING_ATTEMPTS,
     PROTOCOL_VERSION,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -47,11 +48,9 @@ const MAX_SEEK_DELTA_MS: i64 = 10 * 60 * 1000;
 /// sends a handful of commands a minute; 256 covers any realistic retry
 /// window without growing without bound.
 const APPLIED_COMMANDS_CAP: usize = 256;
-/// How long a completed command id is remembered. A retry or a reloaded tab
-/// inside this window is answered without running the effect again; after it
-/// the id is forgotten. This is a live-process cache, not a durable log: after
-/// a desktop restart the table is empty, so a retry that outlives a restart can
-/// apply again. Schedule and watchlist changes are constrained by durable rows.
+/// An intent is admissible only within this desktop instance and monotonic
+/// age window. Keep completed IDs for at least that window; never evict a
+/// younger receipt for a new request. Old instances/expired taps fail closed.
 const COMMAND_DEDUP_TTL: Duration = Duration::from_secs(300);
 /// Commands allowed to be in flight at once across all devices. Past this a
 /// new command is refused with 429 rather than growing the table.
@@ -88,6 +87,7 @@ const MOBILE_REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 /// a revoked phone stays revoked across a restart.
 #[derive(Default)]
 pub(super) struct MobileState {
+    clock: std::sync::OnceLock<ProjectionClock>,
     pub listening: bool,
     pub port: u16,
     pub address: Option<Ipv4Addr>,
@@ -110,6 +110,9 @@ pub(super) struct MobileState {
     /// worker under the runtime lock. Unrelated desktop tasks cannot take or
     /// clear this stamp; it remains valid until the owning commit guard drops.
     commit_room: Option<(std::thread::ThreadId, RoomStamp)>,
+    /// Only the owning HTTP thread's real canonical transport admission
+    /// marks this. A snapshot error or unrelated operation is not a receipt.
+    transport_admitted: bool,
     /// Remembered command ids, keyed `device_id` + `request_id`. A request
     /// reserves its slot atomically before its effect can run, so two
     /// simultaneous requests with one id cannot both execute; the second waits
@@ -158,10 +161,8 @@ pub(super) fn stale_room(state: &AppRuntimeState) -> bool {
     let Some((owner, room)) = state.mobile.commit_room.as_ref() else {
         return false;
     };
-    if *owner != std::thread::current().id() || room.0 == state.session_generation {
-        return false;
-    }
-    true
+    *owner == std::thread::current().id()
+        && (!room.owns(state) || room.2.is_some_and(|action| !action.allowed(state)))
 }
 
 pub(super) fn stale_room_snapshot(state: &AppRuntimeState) -> AppSnapshot {
@@ -177,6 +178,32 @@ pub(super) fn stale_room_snapshot(state: &AppRuntimeState) -> AppSnapshot {
 struct MobileCommit<'a> {
     runtime: &'a AppRuntime,
     _gate: std::sync::MutexGuard<'a, ()>,
+}
+
+impl MobileCommit<'_> {
+    fn transport_receipt(&self, snapshot: AppSnapshot) -> Result<AppSnapshot, MobileError> {
+        if self.runtime.lock().mobile.transport_admitted {
+            Ok(snapshot)
+        } else {
+            Err(runtime_refusal(
+                snapshot
+                    .error
+                    .as_deref()
+                    .unwrap_or("No canonical operation was admitted."),
+            ))
+        }
+    }
+}
+
+/// Mark only a genuine accepted canonical intent, under the same state lock
+/// as its admission. It is not a play/seek-completed ACK. Never let desktop
+/// tasks or a retired/mismatched room thread spend this phone's receipt.
+pub(super) fn mark_transport_admitted(state: &mut AppRuntimeState) {
+    if state.mobile.commit_room.is_some_and(|(thread, room)| {
+        thread == std::thread::current().id() && room.2.is_some_and(MobileAction::is_transport)
+    }) {
+        state.mobile.transport_admitted = true;
+    }
 }
 
 impl Drop for MobileCommit<'_> {
@@ -217,6 +244,8 @@ struct MobileAuthorization {
     device_id: String,
     grant: DeviceGrant,
     room: Option<RoomStamp>,
+    instance: String,
+    issued_at_ms: Option<u64>,
 }
 
 impl MobileAuthorization {
@@ -232,6 +261,8 @@ impl MobileAuthorization {
                 .copied()
                 .unwrap_or_default(),
             room,
+            instance: state.mobile.clock().instance.clone(),
+            issued_at_ms: None,
         }
     }
 
@@ -243,6 +274,18 @@ impl MobileAuthorization {
     /// The grant and the room are still the ones this command was authorized
     /// against. Runs with the runtime lock held, immediately before the effect.
     fn verify(&self, state: &AppRuntimeState) -> Result<(), MobileError> {
+        if self.instance != state.mobile.clock().instance {
+            return Err(room_changed());
+        }
+        if self.issued_at_ms.is_some_and(|issued| {
+            state.mobile.clock().age_ms().saturating_sub(issued)
+                >= COMMAND_DEDUP_TTL.as_millis() as u64
+        }) {
+            return Err(MobileError::with_message(
+                ErrorCode::RoomRefused,
+                "That command expired. Refresh before sending a new command.",
+            ));
+        }
         let current = state
             .mobile
             .grants
@@ -262,7 +305,7 @@ impl MobileAuthorization {
             ));
         }
         if let Some(room) = self.room {
-            if room.0 != state.session_generation {
+            if !room.owns(state) {
                 return Err(MobileError::with_message(
                     ErrorCode::RoomRefused,
                     "The room changed before this command was applied.",
@@ -301,6 +344,10 @@ struct CommandRequest {
     /// reuses it, and the server applies the effect once.
     #[serde(default)]
     request_id: String,
+    #[serde(default)]
+    protocol_version: u8,
+    #[serde(default)]
+    scope: Option<CommandScope>,
 }
 
 /// The room a phone command was authorized against.
@@ -309,7 +356,160 @@ struct CommandRequest {
 /// room starts and when one ends, so a command that outlives its generation
 /// belongs to a room that is no longer current.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RoomStamp(u64);
+struct RoomStamp(u64, Option<[u8; 32]>, Option<MobileAction>, Option<bool>);
+
+impl RoomStamp {
+    fn owns(self, state: &AppRuntimeState) -> bool {
+        self.0 == state.session_generation
+            && self.1.is_none_or(|source| source == source_stamp(state))
+            && self
+                .3
+                .is_none_or(|host| host == AppRuntime::is_host_role(state))
+    }
+}
+
+/// Random desktop-instance identity, not a credential. Its age uses Instant,
+/// independently of wall time and the display timestamp. A new desktop
+/// runtime cannot spend an intent captured by a previous runtime.
+struct ProjectionClock {
+    instance: String,
+    origin: Instant,
+}
+
+impl MobileState {
+    fn clock(&self) -> &ProjectionClock {
+        self.clock.get_or_init(|| ProjectionClock {
+            instance: crate::mobile::generate_token(),
+            origin: Instant::now(),
+        })
+    }
+
+    fn grant(&self, device_id: &str) -> DeviceGrant {
+        self.grants.get(device_id).copied().unwrap_or_default()
+    }
+}
+
+impl ProjectionClock {
+    fn age_ms(&self) -> u64 {
+        self.origin.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+}
+
+/// Opaque digest of actual adapter and source ownership; never serialize
+/// provider credentials, raw media IDs, invite codes, paths or URLs.
+fn stamp_hex(bytes: [u8; 32]) -> String {
+    const HEX: &[u8] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 15) as usize] as char);
+    }
+    out
+}
+
+fn source_stamp(state: &AppRuntimeState) -> [u8; 32] {
+    let material = json!([
+        state.mobile.clock().instance,
+        state.session_generation,
+        state.playback.generation(),
+        state.playback.media(),
+        state.media.as_ref().map(|m| (&m.media_id, &m.full_hash)),
+        state.provider.mode,
+        state.provider.provider_id,
+        state.provider.url,
+        state.local_participant.role,
+        state.guest_shared_control_stamp,
+        state.ready_source,
+        AppRuntime::ballot_source(state),
+        state.guest_media_epoch,
+        state.generic_source_generation,
+        state.provider_decision_sequence,
+        state.youtube.lease,
+    ]);
+    Sha256::digest(material.to_string().as_bytes()).into()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CommandScope {
+    instance: String,
+    grant_epoch: u64,
+    room_generation: Option<u64>,
+    room_role: Option<String>,
+    source: Option<String>,
+    issued_at_ms: u64,
+}
+
+fn room_changed() -> MobileError {
+    MobileError::with_message(
+        ErrorCode::RoomRefused,
+        "The room changed before this command was applied.",
+    )
+}
+
+/// Check the exact destination at the point of first arrival, *before* the
+/// dedup reservation. A tap never acquires a replacement room or new grant.
+fn authorize_intent(
+    state: &AppRuntimeState,
+    device: &PairedDevice,
+    action: MobileAction,
+    command: &CommandRequest,
+) -> Result<MobileAuthorization, MobileError> {
+    let scope = command
+        .scope
+        .as_ref()
+        .filter(|_| command.protocol_version == PROTOCOL_VERSION)
+        .ok_or_else(|| {
+            MobileError::with_message(
+                ErrorCode::BadRequest,
+                "Reload the phone page to use the updated remote.",
+            )
+        })?;
+    if command.request_id.is_empty()
+        || command.request_id.len() > 128
+        || !command
+            .request_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(MobileError::new(ErrorCode::BadRequest));
+    }
+    let clock = state.mobile.clock();
+    let now = clock.age_ms();
+    if scope.instance != clock.instance
+        || scope.issued_at_ms > now
+        || now - scope.issued_at_ms >= COMMAND_DEDUP_TTL.as_millis() as u64
+    {
+        return Err(MobileError::with_message(
+            ErrorCode::RoomRefused,
+            "That command belongs to an earlier desktop or expired. Refresh before sending a new command.",
+        ));
+    }
+    let grant = state.mobile.grant(&device.device_id);
+    if grant.revoked {
+        return Err(MobileError::new(ErrorCode::Unauthorized));
+    }
+    if grant.epoch != scope.grant_epoch {
+        return Err(MobileError::new(ErrorCode::CapabilityDenied));
+    }
+    let expected_room = action.acts_on_room().then_some(state.session_generation);
+    let host = AppRuntime::is_host_role(state);
+    let expected_role = expected_room.map(|_| if host { "host" } else { "guest" });
+    let source = action.is_transport().then(|| source_stamp(state));
+    if scope.room_generation != expected_room
+        || scope.room_role.as_deref() != expected_role
+        || scope.source != source.map(stamp_hex)
+    {
+        return Err(room_changed());
+    }
+    let mut authorization = MobileAuthorization::capture(
+        state,
+        &device.device_id,
+        expected_room.map(|generation| RoomStamp(generation, source, Some(action), Some(host))),
+    );
+    authorization.issued_at_ms = Some(scope.issued_at_ms);
+    Ok(authorization)
+}
 
 /// What a phone asked for, parsed once so the authorization recheck and the
 /// side effect cannot disagree about which capability the action needs.
@@ -336,10 +536,100 @@ impl MobileAction {
             "watchlist.watched" => Ok(Self::WatchlistWatched),
             "schedule.cancel" => Ok(Self::ScheduleCancel),
             "schedule.respond" => Ok(Self::ScheduleRespond),
-            other => Err(MobileError::with_message(
+            _ => Err(MobileError::with_message(
                 ErrorCode::BadRequest,
-                format!("Unknown action \"{other}\"."),
+                "Unknown action.",
             )),
+        }
+    }
+
+    const ALL: [Self; 8] = [
+        Self::Play,
+        Self::Pause,
+        Self::Seek,
+        Self::Chat,
+        Self::React,
+        Self::WatchlistWatched,
+        Self::ScheduleCancel,
+        Self::ScheduleRespond,
+    ];
+
+    fn wire(self) -> &'static str {
+        match self {
+            Self::Play => "play",
+            Self::Pause => "pause",
+            Self::Seek => "seek",
+            Self::Chat => "chat",
+            Self::React => "react",
+            Self::WatchlistWatched => "watchlist.watched",
+            Self::ScheduleCancel => "schedule.cancel",
+            Self::ScheduleRespond => "schedule.respond",
+        }
+    }
+
+    fn is_transport(self) -> bool {
+        matches!(self, Self::Play | Self::Pause | Self::Seek)
+    }
+
+    /// Shared server-side render/dispatch policy; no optimistic phone player.
+    /// A receipt reconciles an earlier accepted request even when that request
+    /// changed the phase; this gate applies to fresh effects only.
+    fn allowed(self, state: &AppRuntimeState) -> bool {
+        let live = AppRuntime::has_live_room(state)
+            && !matches!(state.room_state, RoomState::Ended | RoomState::Error);
+        let host = AppRuntime::is_host_role(state);
+        match self {
+            Self::WatchlistWatched => true,
+            Self::ScheduleCancel => host,
+            Self::ScheduleRespond => !host && state.pending_guest_schedule.is_some(),
+            Self::Chat | Self::React => live,
+            Self::Play | Self::Pause | Self::Seek => {
+                use playback::PlaybackCapability as C;
+                if !live
+                    || (!host
+                        && (!state.shared_controls
+                            || state
+                                .guest_shared_control_stamp
+                                .is_none_or(|stamp| stamp & 1 == 0)
+                            || state.client.is_none()))
+                    || state.provider.mode == MANUAL_WEBSITE
+                    || state.provider.manual_sync
+                    || state.youtube.proposed.is_some()
+                    || state.pending_operation_id.is_some()
+                    || AppRuntime::guest_control_pending(state)
+                    || state.provider_verifying.is_some()
+                {
+                    return false;
+                }
+                if AppRuntime::ballot_source(state).is_none() {
+                    return false;
+                }
+                let view = media_owner::playback_view(state);
+                let player = normalized_player_state(&state.player_snapshot.state);
+                if matches!(player, "stopped" | "ended" | "error" | "unknown") {
+                    return false;
+                }
+                // A browser/website route without proven capabilities is
+                // intentionally not a transport, even with a phone grant.
+                match self {
+                    Self::Play => {
+                        matches!(state.room_state, RoomState::Paused | RoomState::ReadyCheck)
+                            && matches!(player, "paused" | "ready")
+                            && view.capabilities.supports(C::Play)
+                    }
+                    Self::Pause => {
+                        state.room_state == RoomState::Playing
+                            && player == "playing"
+                            && view.capabilities.supports(C::Pause)
+                    }
+                    Self::Seek => {
+                        matches!(state.room_state, RoomState::Playing | RoomState::Paused)
+                            && matches!(player, "playing" | "paused")
+                            && view.capabilities.supports(C::Seek)
+                    }
+                    _ => false,
+                }
+            }
         }
     }
 
@@ -359,6 +649,43 @@ impl MobileAction {
     fn acts_on_room(self) -> bool {
         !matches!(self, Self::WatchlistWatched)
     }
+}
+
+fn transport_available(state: &AppRuntimeState) -> bool {
+    use playback::PlaybackCapability as C;
+    if state.provider.mode == MANUAL_WEBSITE
+        || state.provider.manual_sync
+        || AppRuntime::ballot_source(state).is_none()
+    {
+        return false;
+    }
+    let view = media_owner::playback_view(state);
+    [C::Play, C::Pause, C::Seek]
+        .into_iter()
+        .any(|c| view.capabilities.supports(c))
+}
+
+fn normalized_player_state(raw: &str) -> &'static str {
+    match raw {
+        "STOPPED" => "stopped",
+        "READY" => "ready",
+        "PLAYING" => "playing",
+        "PAUSED" => "paused",
+        "BUFFERING" => "buffering",
+        "SEEKING" => "seeking",
+        "COMPLETED" => "ended",
+        "PLAYER_ERROR" => "error",
+        _ => "unknown",
+    }
+}
+
+/// Runtime/decoder/network/storage messages can contain arbitrary data.
+/// A typed mobile refusal is the only text crossing that boundary.
+fn runtime_refusal(_message: impl std::fmt::Display) -> MobileError {
+    MobileError::with_message(
+        ErrorCode::RoomRefused,
+        "The desktop could not apply that command. Check the desktop for details.",
+    )
 }
 
 fn mobile_error(error: MobileError) -> Vec<u8> {
@@ -425,6 +752,29 @@ fn canonical_command_payload(action: MobileAction, command: &CommandRequest) -> 
         ])
         .to_string(),
     }
+}
+
+fn mobile_event_id(
+    key: Option<&str>,
+    scope: Option<&CommandScope>,
+    room: Option<RoomStamp>,
+    action: MobileAction,
+) -> Uuid {
+    key.map_or_else(Uuid::now_v7, |key| {
+        let digest = Sha256::digest(
+            json!([
+                "movie-party-mobile-event-v2",
+                action.wire(),
+                scope.map(|s| s.instance.as_str()),
+                room.map(|room| room.0),
+                key,
+            ])
+            .to_string(),
+        );
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        Uuid::from_bytes(bytes)
+    })
 }
 
 /// The longest one read may wait before the absolute deadline is re-checked.
@@ -598,8 +948,13 @@ impl AppRuntime {
     }
 
     pub fn mobile_stop(&self) {
-        let task = {
+        let (task, old_instance) = {
+            // Drain an already-committing action before disabling the listener.
+            // Queued first arrivals retain their old instance and fail closed.
+            let _gate = self.lock_mobile_commit_gate();
             let mut state = self.lock();
+            let old_instance = state.mobile.clock().instance.clone();
+            state.mobile.clock = std::sync::OnceLock::new();
             state.mobile.listening = false;
             state.mobile.port = 0;
             state.mobile.address = None;
@@ -609,11 +964,16 @@ impl AppRuntime {
             if let Some(stop) = state.mobile.stop.take() {
                 stop.store(true, Ordering::Release);
             }
-            state.mobile.task.take()
+            (state.mobile.task.take(), old_instance)
         };
         if let Some(task) = task {
             let _ = task.join();
         }
+        let prefix = format!("{old_instance}:");
+        self.lock()
+            .mobile
+            .applied_commands
+            .retain(|key, _| !key.starts_with(&prefix));
     }
 
     /// Issue a fresh code. The previous one stops working immediately, so the
@@ -819,7 +1179,7 @@ impl AppRuntime {
                 return mobile_error(MobileError::with_message(
                     ErrorCode::PairingRefused,
                     "No pairing is open. Ask the desktop for a new code.",
-                ))
+                ));
             }
         };
 
@@ -844,7 +1204,10 @@ impl AppRuntime {
             Some(db) => db,
             None => return mobile_error(MobileError::new(ErrorCode::RoomRefused)),
         };
-        let devices = db.list_mobile_devices().unwrap_or_default();
+        let devices = match db.list_mobile_devices() {
+            Ok(devices) => devices,
+            Err(_) => return mobile_error(MobileError::new(ErrorCode::RoomRefused)),
+        };
         if devices.len() >= MAX_DEVICES {
             return mobile_error(MobileError::new(ErrorCode::TooManyDevices));
         }
@@ -874,7 +1237,7 @@ impl AppRuntime {
         bump_device_grant(&mut state, &device.device_id, false);
         drop(state);
 
-        let state = match self.mobile_room(&device) {
+        let state = match self.protected_mobile_room(&device) {
             Ok(state) => state,
             Err(error) => return mobile_error(error),
         };
@@ -899,19 +1262,11 @@ impl AppRuntime {
         if let Err(error) = require(device.capabilities, Capability::ViewRoom) {
             return mobile_error(error);
         }
-        // M28B: read-side authorization is re-checked immediately before the
-        // protected projection is built and returned.
-        if let Err(error) = self.recheck_mobile_command(&device, Capability::ViewRoom, None) {
-            return mobile_error(error);
-        }
-        let room = match self.mobile_room(&device) {
+        let room = match self.protected_mobile_room(&device) {
             Ok(room) => room,
             Err(error) => return mobile_error(error),
         };
-        http::json(
-            200,
-            &json!({ "state": room, "device": device_view(&device) }),
-        )
+        http::json(200, &json!({ "state": room, "device": room["device"] }))
     }
 
     fn command_from_mobile(&self, request: &Request) -> Vec<u8> {
@@ -919,36 +1274,63 @@ impl AppRuntime {
             Ok(device) => device,
             Err(error) => return mobile_error(error),
         };
-        // M16B R-04: the room this request is authorized against, captured at
-        // the same moment as the device, so the side effect can tell whether
-        // that room is still the one it would change.
-        let room = self.mobile_room_stamp();
         let command: CommandRequest = match serde_json::from_slice(&request.body) {
             Ok(command) => command,
             Err(_) => return bad_request("A command needs an action."),
         };
 
-        let outcome = self.dispatch_mobile_command(&device, &command, room);
-        let snapshot = match outcome {
-            Ok(snapshot) => snapshot,
+        let action = match MobileAction::parse(&command.action) {
+            Ok(action) => action,
             Err(error) => return mobile_error(error),
         };
-        // The runtime is the authority: if it recorded a refusal, the phone is
-        // told about it rather than shown a success it did not get.
-        if let Some(reason) = snapshot.error.clone() {
-            return mobile_error(MobileError::with_message(ErrorCode::RoomRefused, reason));
-        }
-        // M28B: re-check before serving the protected state after the effect.
-        if let Err(error) = self.recheck_mobile_command(&device, Capability::ViewRoom, None) {
+        if let Err(error) = require(device.capabilities, action.capability()) {
             return mobile_error(error);
         }
-        let state = match self.mobile_room(&device) {
-            Ok(state) => state,
+        let authorization = match authorize_intent(&self.lock(), &device, action, &command) {
+            Ok(authorization) => authorization,
             Err(error) => return mobile_error(error),
+        };
+        let instance = authorization.instance.clone();
+        let outcome = self.dispatch_mobile_command(&device, &command, action, authorization);
+        if let Err(error) = outcome {
+            return mobile_error(error);
+        }
+        // Recheck the device before showing protected state after the effect.
+        let same_instance = self.lock().mobile.clock().instance == instance;
+        let state = if !same_instance {
+            serde_json::Value::Null
+        } else {
+            match self.protected_mobile_room(&device) {
+                Ok(state)
+                    if state["projection"]["instance"].as_str() == Some(instance.as_str()) =>
+                {
+                    state
+                }
+                Err(error)
+                    if error.code == ErrorCode::Unauthorized
+                        || error.code == ErrorCode::CapabilityDenied =>
+                {
+                    return mobile_error(error)
+                }
+                // The effect was already accepted. A transient projection
+                // failure or listener retirement must not invent a refusal or
+                // serve protected state from the replacement listener.
+                _ => serde_json::Value::Null,
+            }
         };
         http::json(
             200,
-            &json!({ "state": state, "device": device_view(&device) }),
+            &json!({
+                "state": state,
+                "device": state["device"],
+                "receipt": {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "requestId": command.request_id,
+                    "action": command.action,
+                    "scope": command.scope,
+                    "accepted": true,
+                },
+            }),
         )
     }
 
@@ -956,10 +1338,11 @@ impl AppRuntime {
         &self,
         device: &PairedDevice,
         command: &CommandRequest,
-        room: RoomStamp,
+        action: MobileAction,
+        authorization: MobileAuthorization,
     ) -> Result<AppSnapshot, MobileError> {
-        let action = MobileAction::parse(&command.action)?;
         require(device.capabilities, action.capability())?;
+        let room = authorization.room();
         // M28B: a lost response is retried with the same requestId, and a
         // retry must not chat twice, seek twice or answer an invitation twice.
         // The id is reserved atomically before any effect can run, bound to
@@ -970,18 +1353,23 @@ impl AppRuntime {
         let record = if request_id.is_empty() {
             None
         } else {
-            let key = format!("{}:{request_id}", device.device_id);
-            let payload = canonical_command_payload(action, command);
-            let generation = action.acts_on_room().then_some(room.0);
+            let key = format!(
+                "{}:{}:{request_id}",
+                authorization.instance, device.device_id
+            );
+            let payload = stamp_hex(
+                Sha256::digest(
+                    json!([canonical_command_payload(action, command), command.scope]).to_string(),
+                )
+                .into(),
+            );
+            let generation = room.map(|room| room.0);
             if !self.reserve_mobile_command(&key, &payload, generation)? {
                 // M16B R-04 / M28B: authorization is re-checked before a cached
                 // success is served, so a revoked, expired or narrowed device
                 // cannot read an earlier protected response.
-                self.recheck_mobile_command(
-                    device,
-                    action.capability(),
-                    action.acts_on_room().then_some(room),
-                )?;
+                self.recheck_mobile_command(device, action.capability(), room)?;
+                authorization.verify(&self.lock())?;
                 return Ok(self.snapshot());
             }
             Some(key)
@@ -993,26 +1381,17 @@ impl AppRuntime {
             // first and re-verified under the commit gate, so a change landing
             // between the SQLite read and the effect is caught rather than
             // raced.
-            let authorization = MobileAuthorization::capture(
-                &self.lock(),
-                &device.device_id,
-                action.acts_on_room().then_some(room),
-            );
-            self.recheck_mobile_command(
-                device,
-                action.capability(),
-                action.acts_on_room().then_some(room),
-            )?;
+            self.recheck_mobile_command(device, action.capability(), room)?;
             #[cfg(test)]
             self.run_mobile_commit_hook();
             match action {
                 MobileAction::Play => {
-                    let _commit = self.begin_mobile_commit(&authorization)?;
-                    Ok(self.resume_playback())
+                    let commit = self.begin_mobile_commit(&authorization)?;
+                    commit.transport_receipt(self.resume_playback())
                 }
                 MobileAction::Pause => {
-                    let _commit = self.begin_mobile_commit(&authorization)?;
-                    Ok(self.pause_playback())
+                    let commit = self.begin_mobile_commit(&authorization)?;
+                    commit.transport_receipt(self.pause_playback())
                 }
                 MobileAction::Seek => {
                     let delta = command
@@ -1024,8 +1403,8 @@ impl AppRuntime {
                             "A seek needs a non-zero deltaMs.",
                         ));
                     }
-                    let _commit = self.begin_mobile_commit(&authorization)?;
-                    Ok(self.seek_relative(delta))
+                    let commit = self.begin_mobile_commit(&authorization)?;
+                    commit.transport_receipt(self.seek_relative(delta))
                 }
                 MobileAction::Chat => {
                     let body = command.text.trim().to_string();
@@ -1037,19 +1416,9 @@ impl AppRuntime {
                     }
                     let _commit = self.begin_mobile_commit(&authorization)?;
                     // Keep the wire ID across retries of the same authorized request.
-                    let id = record.as_ref().map_or_else(uuid::Uuid::now_v7, |key| {
-                        use sha2::{Digest, Sha256};
-                        let mut hasher = Sha256::new();
-                        hasher.update(b"movie-party-mobile-chat-v1\0");
-                        hasher.update(room.0.to_be_bytes());
-                        hasher.update(key.as_bytes());
-                        let digest = hasher.finalize();
-                        let mut bytes = [0; 16];
-                        bytes.copy_from_slice(&digest[..16]);
-                        uuid::Uuid::from_bytes(bytes)
-                    });
-                    self.send_mobile_chat(id, body)
-                        .map_err(|reason| MobileError::with_message(ErrorCode::RoomRefused, reason))
+                    let id =
+                        mobile_event_id(record.as_deref(), command.scope.as_ref(), room, action);
+                    self.send_mobile_chat(id, body).map_err(runtime_refusal)
                 }
                 MobileAction::React => {
                     let reaction = command.text.trim().to_string();
@@ -1060,9 +1429,10 @@ impl AppRuntime {
                         ));
                     }
                     let _commit = self.begin_mobile_commit(&authorization)?;
-                    self.send_reaction(reaction).map_err(|reason| {
-                        MobileError::with_message(ErrorCode::RoomRefused, reason.to_string())
-                    })
+                    let id =
+                        mobile_event_id(record.as_deref(), command.scope.as_ref(), room, action);
+                    self.send_mobile_reaction(id, reaction)
+                        .map_err(runtime_refusal)
                 }
                 MobileAction::WatchlistWatched => {
                     if command.entry_id.trim().is_empty() {
@@ -1074,9 +1444,7 @@ impl AppRuntime {
                     let _commit = self.begin_mobile_commit(&authorization)?;
                     self.set_watchlist_watched(command.entry_id.trim(), command.watched)
                         .map(|_| self.snapshot())
-                        .map_err(|reason| {
-                            MobileError::with_message(ErrorCode::RoomRefused, reason.to_string())
-                        })
+                        .map_err(runtime_refusal)
                 }
                 MobileAction::ScheduleCancel => {
                     let schedule_id = command.schedule_id.trim().to_string();
@@ -1098,9 +1466,7 @@ impl AppRuntime {
                         ));
                     }
                     self.cancel_and_broadcast_schedule(&schedule_id)
-                        .map_err(|reason| {
-                            MobileError::with_message(ErrorCode::RoomRefused, reason)
-                        })?;
+                        .map_err(runtime_refusal)?;
                     Ok(self.snapshot())
                 }
                 MobileAction::ScheduleRespond => {
@@ -1133,7 +1499,7 @@ impl AppRuntime {
                     tauri::async_runtime::block_on(
                         self.guest_accept_schedule(&schedule_id, command.accepted),
                     )
-                    .map_err(|reason| MobileError::with_message(ErrorCode::RoomRefused, reason))
+                    .map_err(runtime_refusal)
                 }
             }
         })();
@@ -1141,12 +1507,7 @@ impl AppRuntime {
             // A failed command releases its reservation so a later retry can
             // be validated and attempted again; a success stays recorded so a
             // retry is answered without running the effect a second time.
-            self.finish_mobile_command(
-                &key,
-                outcome
-                    .as_ref()
-                    .is_ok_and(|snapshot| snapshot.error.is_none()),
-            );
+            self.finish_mobile_command(&key, outcome.is_ok());
         }
         outcome
     }
@@ -1155,21 +1516,6 @@ impl AppRuntime {
         state.mobile.applied_commands.retain(|_, record| {
             record.in_flight || now.saturating_duration_since(record.at) < COMMAND_DEDUP_TTL
         });
-        while state.mobile.applied_commands.len() >= APPLIED_COMMANDS_CAP {
-            let oldest = state
-                .mobile
-                .applied_commands
-                .iter()
-                .filter(|(_, record)| !record.in_flight)
-                .min_by_key(|(_, record)| record.at)
-                .map(|(key, _)| key.clone());
-            match oldest {
-                Some(key) => {
-                    state.mobile.applied_commands.remove(&key);
-                }
-                None => break,
-            }
-        }
     }
 
     /// Reserve `key` for a fresh command, or report that the same request has
@@ -1228,7 +1574,9 @@ impl AppRuntime {
                         .values()
                         .filter(|record| record.in_flight)
                         .count();
-                    if in_flight >= MAX_IN_FLIGHT_COMMANDS {
+                    if in_flight >= MAX_IN_FLIGHT_COMMANDS
+                        || state.mobile.applied_commands.len() >= APPLIED_COMMANDS_CAP
+                    {
                         return Err(MobileError::with_message(
                             ErrorCode::RateLimited,
                             "The desktop is busy with earlier commands; try again.",
@@ -1262,9 +1610,10 @@ impl AppRuntime {
         state.mobile.commands_done.notify_all();
     }
 
-    /// The room a command arriving now would be authorized against.
+    /// Direct internal lifecycle-test seam; production uses the tap scope.
+    #[cfg(test)]
     fn mobile_room_stamp(&self) -> RoomStamp {
-        RoomStamp(self.lock().session_generation)
+        RoomStamp(self.lock().session_generation, None, None, None)
     }
 
     /// The commit gate, poisoned or not: a panic elsewhere must not wedge phone
@@ -1289,6 +1638,17 @@ impl AppRuntime {
         {
             let mut state = self.lock();
             authorization.verify(&state)?;
+            if authorization
+                .room()
+                .and_then(|room| room.2)
+                .is_some_and(|action| !action.allowed(&state))
+            {
+                return Err(MobileError::with_message(
+                    ErrorCode::RoomRefused,
+                    "That control is not available in the current room state.",
+                ));
+            }
+            state.mobile.transport_admitted = false;
             state.mobile.commit_room = authorization
                 .room()
                 .map(|room| (std::thread::current().id(), room));
@@ -1307,7 +1667,9 @@ impl AppRuntime {
 
     /// Release the room a commit was stamped with.
     fn finish_mobile_commit(&self) {
-        self.lock().mobile.commit_room = None;
+        let mut state = self.lock();
+        state.mobile.commit_room = None;
+        state.mobile.transport_admitted = false;
     }
 
     /// Test seam: run one desktop action between the recheck and the commit,
@@ -1345,7 +1707,7 @@ impl AppRuntime {
         device: &PairedDevice,
         capability: Capability,
         room: Option<RoomStamp>,
-    ) -> Result<(), MobileError> {
+    ) -> Result<PairedDevice, MobileError> {
         // The lock is released before SQLite is touched: the runtime lock is
         // held by every other task in the room.
         let (db, generation) = {
@@ -1371,13 +1733,13 @@ impl AppRuntime {
             return Err(MobileError::new(ErrorCode::Unauthorized));
         }
         require(current.capabilities, capability)?;
-        if room.is_some_and(|stamp| stamp.0 != generation) {
+        if room.is_some_and(|stamp| stamp.0 != generation || !stamp.owns(&self.lock())) {
             return Err(MobileError::with_message(
                 ErrorCode::RoomRefused,
                 "The room changed before this command was applied.",
             ));
         }
-        Ok(())
+        Ok(current)
     }
 
     /// Turn a bearer token into a device, and keep its `last_seen` fresh so the
@@ -1424,11 +1786,63 @@ impl AppRuntime {
     /// write failure on the database is reported as an error rather than as an
     /// empty collection, so the phone never mistakes an unreadable desktop for
     /// an empty schedule or watchlist.
-    pub(super) fn mobile_room(
+    fn protected_mobile_room(
         &self,
         device: &PairedDevice,
     ) -> Result<serde_json::Value, MobileError> {
-        let snapshot = self.snapshot();
+        let auth = {
+            let state = self.lock();
+            if !state.mobile.listening {
+                return Err(MobileError::new(ErrorCode::Disabled));
+            }
+            MobileAuthorization::capture(&state, &device.device_id, None)
+        };
+        let current = self.recheck_mobile_command(device, Capability::ViewRoom, None)?;
+        self.mobile_room_checked(&current, Some(&auth))
+    }
+
+    #[cfg(test)]
+    fn mobile_room(&self, device: &PairedDevice) -> Result<serde_json::Value, MobileError> {
+        self.mobile_room_checked(device, None)
+    }
+
+    fn mobile_room_checked(
+        &self,
+        device: &PairedDevice,
+        author: Option<&MobileAuthorization>,
+    ) -> Result<serde_json::Value, MobileError> {
+        let (snapshot, projection, actions, active, transport_available) = {
+            let state = self.lock();
+            if let Some(auth) = author {
+                auth.verify(&state)?;
+            }
+            let snap = snapshot_from_state(&state);
+            let clock = state.mobile.clock();
+            let projection = json!({
+                "instance": clock.instance,
+                "revision": snap.revision,
+                "grantEpoch": state.mobile.grant(&device.device_id).epoch,
+                "roomGeneration": state.session_generation,
+                "source": stamp_hex(source_stamp(&state)),
+                "issuedAtMs": clock.age_ms(),
+            });
+            let actions = MobileAction::ALL
+                .into_iter()
+                .filter(|a| {
+                    crate::mobile::has(device.capabilities, a.capability()) && a.allowed(&state)
+                })
+                .map(MobileAction::wire)
+                .collect::<Vec<_>>();
+            let active = snap.room.active
+                && !matches!(state.room_state, RoomState::Ended | RoomState::Error);
+            (
+                snap,
+                projection,
+                actions,
+                active,
+                transport_available(&state),
+            )
+        };
         let watchlist = self.list_watchlist().map_err(|_| {
             MobileError::with_message(
                 ErrorCode::RoomRefused,
@@ -1540,17 +1954,25 @@ impl AppRuntime {
                 })
             });
 
+        // No raw runtime diagnostics or stale durable grant in the response.
+        if let Some(auth) = author {
+            auth.verify(&self.lock())?;
+        }
         Ok(json!({
             "serverTimeMs": wall_now_ms(),
+            "projection": projection,
+            "actions": actions,
             "protocolVersion": PROTOCOL_VERSION,
-            "screen": snapshot.screen,
+            "screen": snapshot.screen.to_ascii_lowercase(),
             "room": {
-                "state": snapshot.room.state,
+                "active": active,
+                "state": snapshot.room.state.to_ascii_lowercase(),
                 "role": snapshot.room.role.to_ascii_lowercase(),
                 "hostOnlyControls": snapshot.room.host_only_controls,
             },
             "playback": {
-                "state": snapshot.player.state,
+                "state": normalized_player_state(&snapshot.player.state),
+                "transportAvailable": transport_available,
                 "positionMs": snapshot.player.position_ms,
                 "durationMs": snapshot.player.duration_ms,
                 "bufferedAheadMs": snapshot.player.buffered_ahead_ms,
@@ -1581,21 +2003,7 @@ fn phone_safe_diagnostic(message: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let lowered = trimmed.to_ascii_lowercase();
-    let sensitive = lowered.contains("://")
-        || lowered.contains("file:")
-        || lowered.contains("magnet:")
-        || lowered.contains("/users/")
-        || lowered.contains("/volumes/")
-        || lowered.contains("/private/")
-        || lowered.contains("token=")
-        || lowered.contains("secret=")
-        || lowered.contains("password=");
-    if sensitive {
-        Some("The desktop reported an error. Check the desktop for details.".to_string())
-    } else {
-        Some(trimmed.chars().take(240).collect())
-    }
+    Some("The desktop reported an error. Check the desktop for details.".to_string())
 }
 
 fn device_view(device: &PairedDevice) -> serde_json::Value {
@@ -1633,6 +2041,9 @@ fn schedule_title(
 }
 
 fn media_name(media_id: &str) -> String {
+    if media_id.contains("://") || media_id.contains('?') || media_id.contains('#') {
+        return "A scheduled film".to_string();
+    }
     let base = media_id.rsplit(['/', '\\']).next().unwrap_or(media_id);
     let stem = base.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(base);
     let spaced = stem.replace(['.', '_'], " ");
@@ -1713,6 +2124,78 @@ mod tests {
             MoviePartyDb::open_in_memory().expect("in-memory db"),
         ));
         runtime
+    }
+
+    // Only an inert synthetic room: no peer discovery or provider traffic.
+    fn open_fixture_room(runtime: &AppRuntime) {
+        let mut state = runtime.lock();
+        let credentials = RoomCredentials::generate();
+        state.session_generation += 1;
+        state.screen = "CINEMA".into();
+        state.room_state = RoomState::Lobby;
+        state.local_participant.role = "Host".into();
+        state.invite = Some(crate::room::MoviePartyInvite {
+            v: 1,
+            protocol_major: 1,
+            protocol_minor: 0,
+            room_id: credentials.room_id.clone(),
+            join_secret: credentials.join_secret.clone(),
+            host_device_id: "fixture-host".into(),
+            host_ip: "127.0.0.1".into(),
+            host_port: 47821,
+            server_certificate_fingerprint: "3VJR83iDjJSTGaBR8Ywkwm5e1eNRTLnDfdrIsEc2Plw".into(),
+            expires_at_ms: i64::MAX,
+        });
+        state.credentials = Some(credentials);
+    }
+
+    fn scope_body(view: &serde_json::Value, mut body: serde_json::Value) -> serde_json::Value {
+        let projection = &view["projection"];
+        let action = MobileAction::parse(body["action"].as_str().unwrap_or_default());
+        body["protocolVersion"] = json!(PROTOCOL_VERSION);
+        if body["requestId"].is_null() {
+            body["requestId"] = json!(Uuid::now_v7().to_string());
+        }
+        body["scope"] = json!({
+            "instance": projection["instance"],
+            "grantEpoch": projection["grantEpoch"],
+            "roomGeneration": if action.as_ref().is_ok_and(|a| a.acts_on_room()) {
+                projection["roomGeneration"].clone()
+            } else { serde_json::Value::Null },
+            "roomRole": if action.as_ref().is_ok_and(|a| a.acts_on_room()) {
+                view["room"]["role"].clone()
+            } else { serde_json::Value::Null },
+            "source": if action.as_ref().is_ok_and(|a| a.is_transport()) {
+                projection["source"].clone()
+            } else { serde_json::Value::Null },
+            "issuedAtMs": projection["issuedAtMs"],
+        });
+        body
+    }
+
+    // Capture actual loopback projector before constructing the immutable tap.
+    fn tap(port: u16, token: &str, body: serde_json::Value) -> String {
+        let (status, response) = call(port, "GET", "/api/state", Some(token), None);
+        assert_eq!(status, 200, "fixture projection");
+        scope_body(&response["state"], body).to_string()
+    }
+
+    // Convenience for a *fresh*, one-off tap in the pre-v2 regression tests.
+    // Lost/retried or delayed tap tests below always explicitly use tap() once.
+    fn call_v2(
+        port: u16,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, serde_json::Value) {
+        let raw: serde_json::Value = serde_json::from_str(body.unwrap()).unwrap();
+        if raw["scope"].is_object() {
+            return call(port, method, path, token, body);
+        }
+        let token = token.unwrap();
+        let body = tap(port, token, raw);
+        call(port, method, path, Some(token), Some(&body))
     }
 
     fn start_server(runtime: &AppRuntime) -> u16 {
@@ -1970,7 +2453,7 @@ mod tests {
         let (token, _) = pair(port, &runtime, "Phone");
         let body = json!({ "action": "schedule.cancel", "scheduleId": "sched-h" }).to_string();
 
-        let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&body));
+        let (status, response) = call_v2(port, "POST", "/api/command", Some(&token), Some(&body));
         assert_eq!(status, 409, "a guest cannot cancel: {response}");
         assert_eq!(
             runtime.list_schedules().expect("schedules")[0].status,
@@ -1978,7 +2461,7 @@ mod tests {
         );
 
         runtime.lock().local_participant.role = "Host".to_string();
-        let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&body));
+        let (status, response) = call_v2(port, "POST", "/api/command", Some(&token), Some(&body));
         assert_eq!(status, 200, "the host cancels: {response}");
         assert_eq!(
             runtime.list_schedules().expect("schedules")[0].status,
@@ -2010,13 +2493,13 @@ mod tests {
         let wrong =
             json!({ "action": "schedule.respond", "scheduleId": "sched-other", "accepted": true })
                 .to_string();
-        let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&wrong));
+        let (status, response) = call_v2(port, "POST", "/api/command", Some(&token), Some(&wrong));
         assert_eq!(status, 409, "a stale invitation is refused: {response}");
 
         let accept =
             json!({ "action": "schedule.respond", "scheduleId": "sched-g", "accepted": true })
                 .to_string();
-        let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&accept));
+        let (status, response) = call_v2(port, "POST", "/api/command", Some(&token), Some(&accept));
         assert_eq!(
             status, 409,
             "a guest without a host connection cannot claim an answer: {response}"
@@ -2024,7 +2507,7 @@ mod tests {
         assert!(runtime.lock().pending_guest_schedule.is_some());
 
         runtime.lock().local_participant.role = "Host".to_string();
-        let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&accept));
+        let (status, response) = call_v2(port, "POST", "/api/command", Some(&token), Some(&accept));
         assert_eq!(
             status, 409,
             "the host cannot answer its own invitation: {response}"
@@ -2051,7 +2534,7 @@ mod tests {
             .expect("narrow the phone");
 
         let body = json!({ "action": "schedule.cancel", "scheduleId": "sched-c" }).to_string();
-        let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&body));
+        let (status, response) = call_v2(port, "POST", "/api/command", Some(&token), Some(&body));
         assert_eq!(status, 403, "the capability gates the control: {response}");
         assert_eq!(
             runtime.list_schedules().expect("schedules")[0].status,
@@ -2099,7 +2582,7 @@ mod tests {
         runtime
             .mobile_set_device_capabilities(&device_id, vec![Capability::ViewRoom])
             .expect("narrowed");
-        let (status, body) = call(
+        let (status, body) = call_v2(
             port,
             "POST",
             "/api/command",
@@ -2110,7 +2593,7 @@ mod tests {
         assert_eq!(body["error"]["code"], "MP-MOB-007");
 
         // Chat is also gone, and a room read still works.
-        let (status, _) = call(
+        let (status, _) = call_v2(
             port,
             "POST",
             "/api/command",
@@ -2137,7 +2620,7 @@ mod tests {
         let (token, _) = pair(port, &runtime, "Synthetic phone");
         runtime.set_privacy_mode(true);
         for action in ["camera", "microphone", "privacy"] {
-            let (status, body) = call(
+            let (status, body) = call_v2(
                 port,
                 "POST",
                 "/api/command",
@@ -2258,22 +2741,19 @@ mod tests {
 
         // With no room and no media the runtime refuses; the phone must see the
         // refusal rather than a green tick.
-        let (status, body) = call(
+        let (status, body) = call_v2(
             port,
             "POST",
             "/api/command",
             Some(&token),
             Some(&json!({ "action": "pause" }).to_string()),
         );
-        assert!(
-            status == 409 || status == 200,
-            "unexpected answer {status} {body}"
-        );
+        assert!(status == 409, "unexpected answer {status} {body}");
         if status == 409 {
             assert_eq!(body["error"]["code"], "MP-MOB-009");
         }
 
-        let (status, body) = call(
+        let (status, body) = call_v2(
             port,
             "POST",
             "/api/command",
@@ -2283,7 +2763,7 @@ mod tests {
         assert_eq!(status, 400);
         assert_eq!(body["error"]["code"], "MP-MOB-010");
 
-        let (status, body) = call(
+        let (status, body) = call_v2(
             port,
             "POST",
             "/api/command",
@@ -2298,10 +2778,11 @@ mod tests {
     #[test]
     fn the_command_response_carries_the_completed_state() {
         let runtime = runtime_with_db();
+        open_fixture_room(&runtime);
         let port = start_server(&runtime);
         let (token, _) = pair(port, &runtime, "Ann's iPhone");
 
-        let (status, body) = call(
+        let (status, body) = call_v2(
             port,
             "POST",
             "/api/command",
@@ -2334,7 +2815,7 @@ mod tests {
         let (token, _) = pair(port, &runtime, "Ann's iPhone");
 
         // An entry the runtime does not have is refused, not silently accepted.
-        let (status, body) = call(
+        let (status, body) = call_v2(
             port,
             "POST",
             "/api/command",
@@ -2576,6 +3057,7 @@ mod tests {
             created_at_ms: now,
             last_seen_at_ms: now,
         };
+        runtime.lock().mobile.listening = true;
         runtime
             .lock()
             .db
@@ -2594,7 +3076,14 @@ mod tests {
         )
     }
 
-    fn command_request(token: &str, body: serde_json::Value) -> Request {
+    fn command_request(runtime: &AppRuntime, token: &str, body: serde_json::Value) -> Request {
+        let db = runtime.lock().db.clone().expect("db");
+        let device = db
+            .mobile_device_by_token_hash(&crate::mobile::token_hash(token))
+            .expect("db")
+            .expect("fixture device");
+        let view = runtime.mobile_room(&device).expect("fixture projection");
+        let body = scope_body(&view, body);
         Request {
             method: "POST".to_string(),
             path: "/api/command".to_string(),
@@ -2618,6 +3107,21 @@ mod tests {
         serde_json::from_str(body).expect("json body")
     }
 
+    fn dispatch_after_capture(
+        runtime: &AppRuntime,
+        device: &PairedDevice,
+        command: &CommandRequest,
+        room: RoomStamp,
+    ) -> Result<AppSnapshot, MobileError> {
+        let action = MobileAction::parse(&command.action)?;
+        let auth = MobileAuthorization::capture(
+            &runtime.lock(),
+            &device.device_id,
+            action.acts_on_room().then_some(room),
+        );
+        runtime.dispatch_mobile_command(device, command, action, auth)
+    }
+
     fn chat_command(text: &str) -> CommandRequest {
         CommandRequest {
             action: "chat".to_string(),
@@ -2628,17 +3132,21 @@ mod tests {
             schedule_id: String::new(),
             accepted: false,
             request_id: String::new(),
+            protocol_version: PROTOCOL_VERSION,
+            scope: None,
         }
     }
 
     #[test]
     fn an_authorized_command_still_applies_through_the_real_path() {
         let runtime = runtime_with_db();
+        open_fixture_room(&runtime);
         let (token, _) = paired_phone(&runtime, Capability::default_grant());
 
         // The production path end to end, minus the socket: authenticate,
         // stamp the room, dispatch.
         let response = runtime.command_from_mobile(&command_request(
+            &runtime,
             &token,
             json!({ "action": "chat", "text": "starting in five" }),
         ));
@@ -2658,8 +3166,13 @@ mod tests {
     #[test]
     fn a_capability_withdrawn_mid_command_applies_nothing() {
         let runtime = runtime_with_db();
+        open_fixture_room(&runtime);
         let (token, device) = paired_phone(&runtime, Capability::default_grant());
-        let request = command_request(&token, json!({ "action": "chat", "text": "are you there" }));
+        let request = command_request(
+            &runtime,
+            &token,
+            json!({ "action": "chat", "text": "are you there" }),
+        );
 
         // The request arrives and is authorized against the row as it is now.
         let authorized = runtime
@@ -2673,7 +3186,7 @@ mod tests {
             .mobile_set_device_capabilities(&device.device_id, vec![Capability::ViewRoom])
             .expect("narrowed");
 
-        let outcome = runtime.dispatch_mobile_command(&authorized, &command, room);
+        let outcome = dispatch_after_capture(&runtime, &authorized, &command, room);
         let error = outcome.expect_err("a withdrawn capability must refuse");
         assert_eq!(error.code, ErrorCode::CapabilityDenied, "{}", error.message);
         assert!(
@@ -2689,7 +3202,12 @@ mod tests {
                 vec![Capability::ViewRoom, Capability::SendChat],
             )
             .expect("granted");
-        let response = runtime.command_from_mobile(&request);
+        assert_eq!(status_of(&runtime.command_from_mobile(&request)), 403);
+        let response = runtime.command_from_mobile(&command_request(
+            &runtime,
+            &token,
+            json!({"action":"chat","text":"are you there"}),
+        ));
         assert_eq!(
             status_of(&response),
             200,
@@ -2702,8 +3220,13 @@ mod tests {
     #[test]
     fn a_revoked_device_cannot_finish_a_command_it_started() {
         let runtime = runtime_with_db();
+        open_fixture_room(&runtime);
         let (token, device) = paired_phone(&runtime, Capability::default_grant());
-        let request = command_request(&token, json!({ "action": "chat", "text": "hello" }));
+        let request = command_request(
+            &runtime,
+            &token,
+            json!({ "action": "chat", "text": "hello" }),
+        );
 
         let authorized = runtime
             .authenticate_mobile(&request)
@@ -2716,7 +3239,7 @@ mod tests {
             .mobile_revoke_device(&device.device_id)
             .expect("revoked");
 
-        let outcome = runtime.dispatch_mobile_command(&authorized, &command, room);
+        let outcome = dispatch_after_capture(&runtime, &authorized, &command, room);
         let error = outcome.expect_err("a revoked device must refuse");
         assert_eq!(error.code, ErrorCode::Unauthorized, "{}", error.message);
         assert!(runtime.snapshot().chat.is_empty());
@@ -2725,8 +3248,13 @@ mod tests {
     #[test]
     fn a_command_that_outlives_its_room_applies_nothing() {
         let runtime = runtime_with_db();
+        open_fixture_room(&runtime);
         let (token, _device) = paired_phone(&runtime, Capability::default_grant());
-        let request = command_request(&token, json!({ "action": "chat", "text": "wait for me" }));
+        let request = command_request(
+            &runtime,
+            &token,
+            json!({ "action": "chat", "text": "wait for me" }),
+        );
 
         let authorized = runtime
             .authenticate_mobile(&request)
@@ -2743,7 +3271,7 @@ mod tests {
         );
 
         let outcome =
-            runtime.dispatch_mobile_command(&authorized, &chat_command("wait for me"), room);
+            dispatch_after_capture(&runtime, &authorized, &chat_command("wait for me"), room);
         let error = outcome.expect_err("a finished room must refuse the command");
         assert_eq!(error.code, ErrorCode::RoomRefused, "{}", error.message);
         assert_eq!(
@@ -2755,8 +3283,15 @@ mod tests {
             "a message must not be written into the room that just ended"
         );
 
-        // A command authorized against the current generation still works.
-        let response = runtime.command_from_mobile(&request);
+        // The old first arrival is refused. A *new* tap in room B is valid.
+        let rejected = runtime.command_from_mobile(&request);
+        assert_eq!(status_of(&rejected), 409);
+        open_fixture_room(&runtime);
+        let response = runtime.command_from_mobile(&command_request(
+            &runtime,
+            &token,
+            json!({"action":"chat","text":"wait for me"}),
+        ));
         assert_eq!(
             status_of(&response),
             200,
@@ -2779,8 +3314,14 @@ mod tests {
             schedule_id: String::new(),
             accepted: false,
             request_id: String::new(),
+            protocol_version: PROTOCOL_VERSION,
+            scope: None,
         };
-        let request = command_request(&token, json!({ "action": "seek", "deltaMs": 5_000 }));
+        let request = command_request(
+            &runtime,
+            &token,
+            json!({ "action": "seek", "deltaMs": 5_000 }),
+        );
 
         let authorized = runtime
             .authenticate_mobile(&request)
@@ -2788,7 +3329,7 @@ mod tests {
         let room = runtime.mobile_room_stamp();
         runtime.leave_party();
 
-        let outcome = runtime.dispatch_mobile_command(&authorized, &command, room);
+        let outcome = dispatch_after_capture(&runtime, &authorized, &command, room);
         let error = outcome.expect_err("a finished room must refuse the command");
         assert_eq!(error.code, ErrorCode::RoomRefused, "{}", error.message);
 
@@ -2807,8 +3348,13 @@ mod tests {
     #[test]
     fn a_revocation_that_lands_after_the_recheck_applies_nothing() {
         let runtime = runtime_with_db();
+        open_fixture_room(&runtime);
         let (token, device) = paired_phone(&runtime, Capability::default_grant());
-        let request = command_request(&token, json!({ "action": "chat", "text": "one more" }));
+        let request = command_request(
+            &runtime,
+            &token,
+            json!({ "action": "chat", "text": "one more" }),
+        );
         let authorized = runtime
             .authenticate_mobile(&request)
             .expect("authenticated");
@@ -2823,7 +3369,8 @@ mod tests {
             }));
         });
 
-        let outcome = runtime.dispatch_mobile_command(&authorized, &chat_command("one more"), room);
+        let outcome =
+            dispatch_after_capture(&runtime, &authorized, &chat_command("one more"), room);
         let error = outcome.expect_err("a revocation in the window must refuse");
         assert_eq!(error.code, ErrorCode::Unauthorized, "{}", error.message);
         assert!(
@@ -2835,6 +3382,7 @@ mod tests {
         let other = "test-token-still-paired";
         phone(&runtime, "dev-other", other, Capability::default_grant());
         let response = runtime.command_from_mobile(&command_request(
+            &runtime,
             other,
             json!({ "action": "chat", "text": "still here" }),
         ));
@@ -2850,8 +3398,13 @@ mod tests {
     #[test]
     fn a_capability_narrowed_after_the_recheck_applies_nothing() {
         let runtime = runtime_with_db();
+        open_fixture_room(&runtime);
         let (token, device) = paired_phone(&runtime, Capability::default_grant());
-        let request = command_request(&token, json!({ "action": "chat", "text": "are you there" }));
+        let request = command_request(
+            &runtime,
+            &token,
+            json!({ "action": "chat", "text": "are you there" }),
+        );
         let authorized = runtime
             .authenticate_mobile(&request)
             .expect("authenticated");
@@ -2867,7 +3420,7 @@ mod tests {
         });
 
         let outcome =
-            runtime.dispatch_mobile_command(&authorized, &chat_command("are you there"), room);
+            dispatch_after_capture(&runtime, &authorized, &chat_command("are you there"), room);
         let error = outcome.expect_err("a narrowed capability in the window must refuse");
         assert_eq!(error.code, ErrorCode::CapabilityDenied, "{}", error.message);
         assert!(runtime.snapshot().chat.is_empty());
@@ -2880,7 +3433,12 @@ mod tests {
                 vec![Capability::ViewRoom, Capability::SendChat],
             )
             .expect("granted");
-        let response = runtime.command_from_mobile(&request);
+        assert_eq!(status_of(&runtime.command_from_mobile(&request)), 403);
+        let response = runtime.command_from_mobile(&command_request(
+            &runtime,
+            &token,
+            json!({"action":"chat","text":"are you there"}),
+        ));
         assert_eq!(
             status_of(&response),
             200,
@@ -2893,6 +3451,7 @@ mod tests {
     #[test]
     fn m40a_narrowing_cannot_authorize_new_epoch_against_old_db_rights() {
         let runtime = runtime_with_db();
+        open_fixture_room(&runtime);
         let (_, device) = paired_phone(&runtime, Capability::default_grant());
         let captured = StdArc::new(Mutex::new(None::<MobileAuthorization>));
         let held = captured.clone();
@@ -2920,8 +3479,10 @@ mod tests {
     #[test]
     fn m40a_desktop_action_cannot_consume_another_threads_phone_room_stamp() {
         let runtime = runtime_with_db();
+        open_fixture_room(&runtime);
         let (token, _) = paired_phone(&runtime, Capability::default_grant());
         let request = command_request(
+            &runtime,
             &token,
             json!({ "action": "chat", "text": "old phone room" }),
         );
@@ -2950,8 +3511,13 @@ mod tests {
     #[test]
     fn a_room_that_ends_after_the_authorization_check_refuses_the_effect() {
         let runtime = runtime_with_db();
+        open_fixture_room(&runtime);
         let (token, _) = paired_phone(&runtime, Capability::default_grant());
-        let request = command_request(&token, json!({ "action": "chat", "text": "wait for me" }));
+        let request = command_request(
+            &runtime,
+            &token,
+            json!({ "action": "chat", "text": "wait for me" }),
+        );
 
         // The party ends after the grant was verified and while the command
         // still holds the commit gate: the window the effect-level room check
@@ -2989,6 +3555,7 @@ mod tests {
         let runtime = runtime_with_db();
         let (token, _) = paired_phone(&runtime, Capability::default_grant());
         let request = command_request(
+            &runtime,
             &token,
             json!({ "action": "watchlist.watched", "entryId": "nope", "watched": true }),
         );
@@ -3007,12 +3574,15 @@ mod tests {
             schedule_id: String::new(),
             accepted: false,
             request_id: String::new(),
+            protocol_version: PROTOCOL_VERSION,
+            scope: None,
         };
-        let outcome = runtime.dispatch_mobile_command(&authorized, &command, room);
+        let outcome = dispatch_after_capture(&runtime, &authorized, &command, room);
         let error = outcome.expect_err("an unknown entry is still refused");
         // Room-exempt by design: the refusal is about the entry, not the room.
         assert_eq!(
-            error.message, "MP-WATCH-008 unknown entry",
+            error.message,
+            "The desktop could not apply that command. Check the desktop for details.",
             "the room half must not gate a watchlist tick"
         );
     }
@@ -3023,17 +3593,21 @@ mod tests {
     #[test]
     fn a_retried_command_with_the_same_request_id_is_applied_once() {
         let runtime = runtime_with_db();
+        open_fixture_room(&runtime);
         let port = start_server(&runtime);
         let (token, _) = pair(port, &runtime, "Ann's iPhone");
 
-        let body = json!({
-            "action": "chat",
-            "text": "coming in now",
-            "requestId": "retry-1",
-        })
-        .to_string();
-        let (first, _) = call(port, "POST", "/api/command", Some(&token), Some(&body));
-        let (retry, _) = call(port, "POST", "/api/command", Some(&token), Some(&body));
+        let body = tap(
+            port,
+            &token,
+            json!({
+                "action": "chat",
+                "text": "coming in now",
+                "requestId": "retry-1",
+            }),
+        );
+        let (first, _) = call_v2(port, "POST", "/api/command", Some(&token), Some(&body));
+        let (retry, _) = call_v2(port, "POST", "/api/command", Some(&token), Some(&body));
         assert_eq!(first, 200);
         assert_eq!(retry, 200, "the retry is answered, not refused");
         let chat = runtime.snapshot().chat;
@@ -3053,7 +3627,7 @@ mod tests {
             "requestId": "retry-2",
         })
         .to_string();
-        let (status, _) = call(port, "POST", "/api/command", Some(&token), Some(&next));
+        let (status, _) = call_v2(port, "POST", "/api/command", Some(&token), Some(&next));
         assert_eq!(status, 200);
         let chat = runtime.snapshot().chat;
         assert_eq!(
@@ -3072,17 +3646,21 @@ mod tests {
     #[test]
     fn a_refused_command_is_not_remembered_as_applied() {
         let runtime = runtime_with_db();
+        open_fixture_room(&runtime);
         let port = start_server(&runtime);
         let (token, _) = pair(port, &runtime, "Ann's iPhone");
 
-        let body = json!({
-            "action": "chat",
-            "text": "",
-            "requestId": "empty-1",
-        })
-        .to_string();
-        let (first, first_body) = call(port, "POST", "/api/command", Some(&token), Some(&body));
-        let (retry, retry_body) = call(port, "POST", "/api/command", Some(&token), Some(&body));
+        let body = tap(
+            port,
+            &token,
+            json!({
+                "action": "chat",
+                "text": "",
+                "requestId": "empty-1",
+            }),
+        );
+        let (first, first_body) = call_v2(port, "POST", "/api/command", Some(&token), Some(&body));
+        let (retry, retry_body) = call_v2(port, "POST", "/api/command", Some(&token), Some(&body));
         assert_eq!(first, 400, "{first_body}");
         assert_eq!(
             retry, 400,
@@ -3111,13 +3689,21 @@ mod tests {
     #[test]
     fn simultaneous_requests_with_one_request_id_execute_once() {
         let runtime = runtime_with_db();
+        open_fixture_room(&runtime);
         let (token, _) = paired_phone(&runtime, Capability::default_grant());
         let barrier = StdArc::new(std::sync::Barrier::new(2));
         let runtime_ref = &runtime;
+        let original = command_request(
+            &runtime,
+            &token,
+            json!({
+                "action": "chat", "text": "exactly once", "requestId": "race-1"
+            }),
+        );
         let statuses = std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for _ in 0..2 {
-                let token = token.clone();
+                let request = original.clone();
                 let barrier = barrier.clone();
                 handles.push(scope.spawn(move || {
                     COMMIT_HOOK.with(|slot| {
@@ -3126,14 +3712,7 @@ mod tests {
                         }));
                     });
                     barrier.wait();
-                    let response = runtime_ref.command_from_mobile(&command_request(
-                        &token,
-                        json!({
-                            "action": "chat",
-                            "text": "exactly once",
-                            "requestId": "race-1",
-                        }),
-                    ));
+                    let response = runtime_ref.command_from_mobile(&request);
                     response_status(&response)
                 }));
             }
@@ -3157,24 +3736,25 @@ mod tests {
     #[test]
     fn reusing_a_request_id_with_a_different_payload_is_refused_over_http() {
         let runtime = runtime_with_db();
+        open_fixture_room(&runtime);
         let port = start_server(&runtime);
         let (token, _) = pair(port, &runtime, "Ann's iPhone");
-        let original = json!({
-            "action": "chat",
-            "text": "the first payload",
-            "requestId": "bound-1",
-        })
-        .to_string();
-        let (status, body) = call(port, "POST", "/api/command", Some(&token), Some(&original));
+        let original = tap(
+            port,
+            &token,
+            json!({
+                "action": "chat",
+                "text": "the first payload",
+                "requestId": "bound-1",
+            }),
+        );
+        let (status, body) = call_v2(port, "POST", "/api/command", Some(&token), Some(&original));
         assert_eq!(status, 200, "{body}");
 
-        let changed_text = json!({
-            "action": "chat",
-            "text": "the second payload",
-            "requestId": "bound-1",
-        })
-        .to_string();
-        let (status, body) = call(
+        let mut changed_text: serde_json::Value = serde_json::from_str(&original).unwrap();
+        changed_text["text"] = json!("the second payload");
+        let changed_text = changed_text.to_string();
+        let (status, body) = call_v2(
             port,
             "POST",
             "/api/command",
@@ -3190,7 +3770,7 @@ mod tests {
             "requestId": "bound-1",
         })
         .to_string();
-        let (status, body) = call(
+        let (status, body) = call_v2(
             port,
             "POST",
             "/api/command",
@@ -3201,7 +3781,7 @@ mod tests {
         assert_eq!(body["error"]["code"], "MP-MOB-010");
         assert_eq!(runtime.snapshot().player.position_ms, 0);
 
-        let (status, body) = call(port, "POST", "/api/command", Some(&token), Some(&original));
+        let (status, body) = call_v2(port, "POST", "/api/command", Some(&token), Some(&original));
         assert_eq!(
             status, 200,
             "the original retry is still a duplicate: {body}"
@@ -3221,19 +3801,24 @@ mod tests {
     #[test]
     fn reusing_a_request_id_in_a_replacement_room_is_refused() {
         let runtime = runtime_with_db();
+        open_fixture_room(&runtime);
         let port = start_server(&runtime);
         let (token, _) = pair(port, &runtime, "Ann's iPhone");
-        let body = json!({
-            "action": "chat",
-            "text": "room one only",
-            "requestId": "room-bound-1",
-        })
-        .to_string();
-        let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&body));
+        let body = tap(
+            port,
+            &token,
+            json!({
+                "action": "chat",
+                "text": "room one only",
+                "requestId": "room-bound-1",
+            }),
+        );
+        let (status, response) = call_v2(port, "POST", "/api/command", Some(&token), Some(&body));
         assert_eq!(status, 200, "{response}");
 
         runtime.leave_party();
-        let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&body));
+        open_fixture_room(&runtime);
+        let (status, response) = call_v2(port, "POST", "/api/command", Some(&token), Some(&body));
         assert_eq!(status, 409, "{response}");
         assert_eq!(response["error"]["code"], "MP-MOB-009");
         runtime.mobile_stop();
@@ -3245,21 +3830,25 @@ mod tests {
     #[test]
     fn a_narrowed_or_revoked_device_cannot_read_a_cached_success() {
         let runtime = runtime_with_db();
+        open_fixture_room(&runtime);
         let port = start_server(&runtime);
         let (token, device_id) = pair(port, &runtime, "Ann's iPhone");
-        let body = json!({
-            "action": "chat",
-            "text": "before narrowing",
-            "requestId": "auth-bound-1",
-        })
-        .to_string();
-        let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&body));
+        let body = tap(
+            port,
+            &token,
+            json!({
+                "action": "chat",
+                "text": "before narrowing",
+                "requestId": "auth-bound-1",
+            }),
+        );
+        let (status, response) = call_v2(port, "POST", "/api/command", Some(&token), Some(&body));
         assert_eq!(status, 200, "{response}");
 
         runtime
             .mobile_set_device_capabilities(&device_id, vec![Capability::ViewRoom])
             .expect("narrow");
-        let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&body));
+        let (status, response) = call_v2(port, "POST", "/api/command", Some(&token), Some(&body));
         assert_eq!(status, 403, "{response}");
         assert_eq!(response["error"]["code"], "MP-MOB-007");
 
@@ -3268,14 +3857,14 @@ mod tests {
             .expect("restore");
         let (status, response) = call(port, "GET", "/api/state", Some(&token), None);
         assert_eq!(status, 200, "{response}");
-        let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&body));
+        let (status, response) = call_v2(port, "POST", "/api/command", Some(&token), Some(&body));
         assert_eq!(
-            status, 200,
-            "the restored grant can still read the room: {response}"
+            status, 403,
+            "restoring access cannot resurrect an old grant: {response}"
         );
 
         runtime.mobile_revoke_device(&device_id).expect("revoke");
-        let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&body));
+        let (status, response) = call_v2(port, "POST", "/api/command", Some(&token), Some(&body));
         assert_eq!(status, 401, "{response}");
         let (status, response) = call(port, "GET", "/api/state", Some(&token), None);
         assert_eq!(status, 401, "{response}");
@@ -3308,7 +3897,7 @@ mod tests {
                     in_flight: true,
                 },
             );
-            for index in 0..APPLIED_COMMANDS_CAP {
+            for index in 0..(APPLIED_COMMANDS_CAP - 1) {
                 state.mobile.applied_commands.insert(
                     format!("dev:recent-{index}"),
                     CommandRecord {
@@ -3322,8 +3911,18 @@ mod tests {
             AppRuntime::prune_completed_commands(&mut state, now);
             assert!(!state.mobile.applied_commands.contains_key("dev:old"));
             assert!(state.mobile.applied_commands.contains_key("dev:running"));
-            assert!(state.mobile.applied_commands.len() < APPLIED_COMMANDS_CAP);
+            assert_eq!(state.mobile.applied_commands.len(), APPLIED_COMMANDS_CAP);
         }
+        assert_eq!(
+            runtime
+                .reserve_mobile_command("dev:new", "[]", None)
+                .unwrap_err()
+                .code,
+            ErrorCode::RateLimited
+        );
+        assert!(!runtime
+            .reserve_mobile_command("dev:recent-0", "[]", None)
+            .unwrap());
     }
 
     /// M28B: the phone projection hides Deleted tombstones as well as
@@ -3357,6 +3956,888 @@ mod tests {
         assert!(!text.contains("/Users/owner"), "{text}");
         assert!(!text.contains("private.example"), "{text}");
         assert!(!text.contains("secret"), "{text}");
+    }
+
+    // M41B: generated *actual* Rust -> shipped JS contract, using the real
+    // HTTP listener and a deliberately synthetic adapter. No website is
+    // contacted, no decoder or physical phone is inferred from this fixture.
+    fn fixture_playback(
+        runtime: &AppRuntime,
+        room: RoomState,
+        raw: &str,
+        lifecycle: playback::PlaybackLifecycle,
+    ) {
+        use playback::{runtime::PlaybackRoute, CommandOutcome, MediaId, PlaybackEventKind};
+        let mut state = runtime.lock();
+        state.room_state = room;
+        state.screen = if room == RoomState::Lobby {
+            "LOBBY"
+        } else {
+            "CINEMA"
+        }
+        .into();
+        state.provider.mode = "LOCAL_PERFECT".into();
+        state.provider.provider_id = None;
+        state.provider.manual_sync = false;
+        if state.media.is_none() {
+            let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/movie_party_test_320x240.mp4");
+            state.media = Some(
+                crate::media::manifest::build_manifest(&path).expect("owned fixture manifest"),
+            );
+        }
+        state.playback.detach();
+        state
+            .playback
+            .install_remote(PlaybackRoute::YoutubeEmbed, |_| CommandOutcome::Applied);
+        state
+            .playback
+            .set_media(MediaId::new("synthetic-fixture-media"));
+        use playback::PlaybackLifecycle as L;
+        if lifecycle != L::Idle {
+            for phase in [L::Loading, L::Preparing, L::Ready] {
+                state
+                    .playback
+                    .observe(PlaybackEventKind::Lifecycle { state: phase });
+            }
+            if matches!(
+                lifecycle,
+                L::Playing | L::Paused | L::Buffering | L::Seeking | L::Ended
+            ) {
+                state
+                    .playback
+                    .observe(PlaybackEventKind::Lifecycle { state: L::Playing });
+            }
+            if lifecycle != L::Playing {
+                state
+                    .playback
+                    .observe(PlaybackEventKind::Lifecycle { state: lifecycle });
+            }
+        }
+        assert_eq!(
+            state.playback.lifecycle(),
+            lifecycle,
+            "valid synthetic adapter observations"
+        );
+        state.player_snapshot.state = raw.into();
+        state.player_snapshot.duration_ms = Some(600_000);
+        state.player_snapshot.position_ms = 5_000;
+        state.player_snapshot.error_message = None;
+        state.error = None;
+    }
+
+    fn projected(port: u16, token: &str) -> serde_json::Value {
+        let (status, result) = call(port, "GET", "/api/state", Some(token), None);
+        assert_eq!(status, 200, "synthetic projection");
+        result["state"].clone()
+    }
+
+    fn transport_actions(view: &serde_json::Value) -> Vec<String> {
+        view["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a.as_str())
+            .filter(|a| matches!(*a, "play" | "pause" | "seek"))
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn save_wire_cases(extra: Option<&str>, cases: &[serde_json::Value]) {
+        if let Some(path) = std::env::var_os("MP_PHONE_WIRE_CAPTURE") {
+            let mut path = PathBuf::from(path);
+            if let Some(extra) = extra {
+                path.set_extension(format!("{extra}.json"));
+            }
+            let mut output = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .unwrap();
+            output
+                .write_all(&serde_json::to_vec_pretty(cases).unwrap())
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn m41b_generated_production_wire_contract() {
+        use playback::PlaybackLifecycle as L;
+        let runtime = runtime_with_db();
+        let port = start_server(&runtime);
+        let (token, _) = pair(port, &runtime, "Fixture phone");
+        let mut cases = Vec::new();
+        let home = projected(port, &token);
+        assert_eq!(home["room"]["active"], false);
+        assert!(transport_actions(&home).is_empty());
+        cases.push(json!({"name":"home", "view":home, "expected":[]}));
+        open_fixture_room(&runtime);
+        for (name, room, raw, lifecycle, expected) in [
+            ("created", RoomState::Created, "STOPPED", L::Idle, vec![]),
+            ("lobby", RoomState::Lobby, "STOPPED", L::Idle, vec![]),
+            (
+                "ready",
+                RoomState::ReadyCheck,
+                "READY",
+                L::Ready,
+                vec!["play"],
+            ),
+            (
+                "playing",
+                RoomState::Playing,
+                "PLAYING",
+                L::Playing,
+                vec!["pause", "seek"],
+            ),
+            (
+                "paused",
+                RoomState::Paused,
+                "PAUSED",
+                L::Paused,
+                vec!["play", "seek"],
+            ),
+            ("seeking", RoomState::Seeking, "SEEKING", L::Seeking, vec![]),
+            (
+                "buffering",
+                RoomState::Buffering,
+                "BUFFERING",
+                L::Buffering,
+                vec![],
+            ),
+            (
+                "reconnecting",
+                RoomState::Reconnecting,
+                "PAUSED",
+                L::Disconnected,
+                vec![],
+            ),
+            ("ended", RoomState::Ended, "COMPLETED", L::Ended, vec![]),
+            ("error", RoomState::Error, "PLAYER_ERROR", L::Failed, vec![]),
+            (
+                "unknown-player",
+                RoomState::Playing,
+                "FUTURE_PLAYER",
+                L::Playing,
+                vec![],
+            ),
+        ] {
+            fixture_playback(&runtime, room, raw, lifecycle);
+            let view = projected(port, &token);
+            assert_eq!(transport_actions(&view), expected, "{name}: {view}");
+            cases.push(json!({"name":name, "view":view, "expected":expected}));
+        }
+        fixture_playback(&runtime, RoomState::Playing, "PLAYING", L::Playing);
+        runtime.lock().provider.manual_sync = true;
+        let manual = projected(port, &token);
+        assert!(transport_actions(&manual).is_empty());
+        assert_eq!(manual["playback"]["transportAvailable"], false);
+        cases.push(json!({"name":"manual", "view":manual, "expected":[]}));
+        fixture_playback(&runtime, RoomState::Playing, "PLAYING", L::Playing);
+        runtime.lock().media = None;
+        let missing = projected(port, &token);
+        assert!(transport_actions(&missing).is_empty());
+        assert_eq!(missing["playback"]["transportAvailable"], false);
+        cases.push(json!({"name":"missing-source", "view":missing, "expected":[]}));
+        fixture_playback(&runtime, RoomState::Playing, "PLAYING", L::Playing);
+        runtime.lock().local_participant.role = "Guest".into();
+        let guest = projected(port, &token);
+        assert!(transport_actions(&guest).is_empty());
+        cases.push(json!({"name":"guest-host-only", "view":guest, "expected":[]}));
+        for pair in cases.windows(2) {
+            assert!(
+                pair[0]["view"]["projection"]["revision"].as_u64().unwrap()
+                    < pair[1]["view"]["projection"]["revision"].as_u64().unwrap()
+            );
+        }
+        // The caller may explicitly retain the actual JSON for the JS gate.
+        // The only device ID, session stamps and chat data are local fixtures.
+        save_wire_cases(None, &cases);
+        eprintln!(
+            "M41B generated synthetic production projections: {} cases",
+            cases.len()
+        );
+        runtime.mobile_stop();
+    }
+
+    #[cfg(all(feature = "mpv", target_os = "macos"))]
+    #[test]
+    fn m41b_actual_offscreen_native_player_projects_its_real_play_pause_capability() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/movie_party_test_320x240.mp4");
+        assert!(path.is_file());
+        let mut native = MpvPlayer::new();
+        native.open(&path).expect("owned video-only fixture");
+        native
+            .prepare_native_decoder(&AtomicBool::new(false))
+            .expect("real offscreen frame");
+        assert!(native.native_frame_proven());
+        let runtime = runtime_with_db();
+        open_fixture_room(&runtime);
+        {
+            let mut state = runtime.lock();
+            state.room_state = RoomState::ReadyCheck;
+            state.media = Some(crate::media::manifest::build_manifest(&path).unwrap());
+            state.player_snapshot = PlayerSnapshot::from_player(&native);
+            let player: Arc<Mutex<dyn LocalPlayer + Send + Sync>> = Arc::new(Mutex::new(native));
+            state.player = Some(player.clone());
+            state.playback.install_native(player);
+            // Existing native adoption is already open; the real decoder,
+            // not a synthetic adapter lifecycle, proves its capabilities.
+            eprintln!(
+                "M41B already-open actual native adapter lifecycle: {:?}",
+                state.playback.lifecycle()
+            );
+        }
+        let port = start_server(&runtime);
+        let (token, _) = pair(port, &runtime, "Actual native fixture phone");
+        let ready = projected(port, &token);
+        assert_eq!(
+            transport_actions(&ready),
+            vec!["play"],
+            "actual ready projection"
+        );
+        let player = runtime.lock().player.clone().unwrap();
+        player.lock().unwrap().play().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let observed = {
+                let mut decoder = player.lock().unwrap();
+                let _ = decoder.render_next_frame();
+                decoder.snapshot()
+            };
+            if observed.state == PlayerState::Playing && observed.position_ms > 0 {
+                let mut state = runtime.lock();
+                state.room_state = RoomState::Playing;
+                state.player_snapshot = PlayerSnapshot::from(&observed);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "native decoder did not actually advance"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let playing = projected(port, &token);
+        assert_eq!(transport_actions(&playing), vec!["pause", "seek"]);
+        player.lock().unwrap().pause().unwrap();
+        {
+            let snap = player.lock().unwrap().snapshot();
+            let mut state = runtime.lock();
+            state.room_state = RoomState::Paused;
+            state.player_snapshot = PlayerSnapshot::from(&snap);
+        }
+        let paused = projected(port, &token);
+        assert_eq!(transport_actions(&paused), vec!["play", "seek"]);
+        save_wire_cases(
+            Some("native"),
+            &[
+                json!({"name":"native-ready","view":ready,"expected":["play"]}),
+                json!({"name":"native-playing","view":playing,"expected":["pause","seek"]}),
+                json!({"name":"native-paused","view":paused,"expected":["play","seek"]}),
+            ],
+        );
+        runtime.mobile_stop();
+        runtime.leave_party();
+    }
+
+    #[test]
+    fn m41b_actual_http_one_effect_and_stale_first_arrival_zero_in_both_rooms() {
+        let runtime = runtime_with_db();
+        open_fixture_room(&runtime);
+        let port = start_server(&runtime);
+        let (token, _) = pair(port, &runtime, "Fixture phone");
+        let initial = projected(port, &token);
+        // A tap from the former local role cannot acquire the new role in
+        // the same generation. Actual room changes also move generation.
+        let prior_role = scope_body(
+            &initial,
+            json!({"action":"chat","text":"old role","requestId":"old-role"}),
+        )
+        .to_string();
+        runtime.lock().local_participant.role = "Guest".into();
+        assert_eq!(
+            call(
+                port,
+                "POST",
+                "/api/command",
+                Some(&token),
+                Some(&prior_role)
+            )
+            .0,
+            409
+        );
+        assert!(runtime.snapshot().chat.is_empty());
+        runtime.lock().local_participant.role = "Host".into();
+        // The raw v1 request cannot acquire v2 authority.
+        let legacy = json!({"action":"chat","text":"legacy", "requestId":"old-1"}).to_string();
+        assert_eq!(
+            call(port, "POST", "/api/command", Some(&token), Some(&legacy)).0,
+            400
+        );
+        assert!(runtime.snapshot().chat.is_empty());
+        let accepted = scope_body(
+            &initial,
+            json!({"action":"chat","text":"one accepted","requestId":"one"}),
+        )
+        .to_string();
+        let delayed = scope_body(
+            &initial,
+            json!({"action":"chat","text":"never deliver","requestId":"late"}),
+        )
+        .to_string();
+        // A committed effect followed by a lost client response: discard
+        // the first receipt, then resend precisely the same body and target.
+        let (status, _) = call(port, "POST", "/api/command", Some(&token), Some(&accepted));
+        assert_eq!(status, 200);
+        let (status, confirmed) = call(port, "POST", "/api/command", Some(&token), Some(&accepted));
+        assert_eq!(status, 200);
+        assert_eq!(confirmed["receipt"]["accepted"], true);
+        let original: serde_json::Value = serde_json::from_str(&accepted).unwrap();
+        assert_eq!(confirmed["receipt"]["requestId"], original["requestId"]);
+        assert_eq!(confirmed["receipt"]["scope"], original["scope"]);
+        assert_eq!(confirmed["receipt"]["action"], "chat");
+        assert_eq!(runtime.snapshot().chat.len(), 1);
+        assert_eq!(runtime.snapshot().chat[0].body, "one accepted");
+        let entry = runtime
+            .add_watchlist_entry(crate::watchlist::WatchlistInput {
+                title: "Synthetic authorized film".into(),
+                year: None,
+                tmdb_id: None,
+                poster_path: None,
+                source_kind: "localFile".into(),
+                media_id: None,
+            })
+            .unwrap()
+            .remove(0);
+        let global = tap(
+            port,
+            &token,
+            json!({"action":"watchlist.watched","entryId":entry.entry_id,"watched":true}),
+        );
+        runtime.leave_party();
+        open_fixture_room(&runtime);
+        let before = runtime.snapshot();
+        assert!(before.chat.is_empty());
+        // The request has never arrived before, unlike a dedup replay.
+        assert_eq!(
+            call(port, "POST", "/api/command", Some(&token), Some(&delayed)).0,
+            409
+        );
+        assert_eq!(
+            call(port, "POST", "/api/command", Some(&token), Some(&accepted)).0,
+            409
+        );
+        let after = runtime.snapshot();
+        assert!(after.chat.is_empty());
+        assert_eq!(after.room.room_id, before.room.room_id);
+        assert_eq!(after.sync.position_ms, before.sync.position_ms);
+        // A global Watchlist tap is not silently retargeted to a room.
+        let (status, receipt) = call(port, "POST", "/api/command", Some(&token), Some(&global));
+        assert_eq!(status, 200, "{receipt}");
+        assert!(receipt["receipt"]["scope"]["roomGeneration"].is_null());
+        assert!(runtime.list_watchlist().unwrap()[0].watched);
+        assert!(runtime.snapshot().chat.is_empty());
+        runtime.mobile_stop();
+    }
+
+    #[test]
+    fn m41b_transport_receipt_requires_actual_admission_not_snapshot_error() {
+        use playback::PlaybackLifecycle as L;
+        let runtime = runtime_with_db();
+        open_fixture_room(&runtime);
+        fixture_playback(&runtime, RoomState::Playing, "PLAYING", L::Playing);
+        runtime.lock().error = Some("An unrelated earlier desktop warning.".into());
+        let port = start_server(&runtime);
+        let (token, _) = pair(port, &runtime, "Fixture phone");
+        let pause = tap(port, &token, json!({"action":"pause"}));
+        let (status, first) = call(port, "POST", "/api/command", Some(&token), Some(&pause));
+        assert_eq!(
+            status, 200,
+            "an admitted action is accepted despite the old warning: {first}"
+        );
+        assert_eq!(first["receipt"]["accepted"], true);
+        let admitted = runtime
+            .lock()
+            .pending_operation_id
+            .clone()
+            .expect("real canonical Pause admitted");
+        assert_eq!(
+            runtime.lock().pending_operation_kind.as_deref(),
+            Some("PAUSE")
+        );
+        let (status, duplicate) = call(port, "POST", "/api/command", Some(&token), Some(&pause));
+        assert_eq!(status, 200, "exact retry reconciles the admitted request");
+        assert_eq!(first["receipt"], duplicate["receipt"]);
+        assert_eq!(
+            runtime.lock().pending_operation_id.as_deref(),
+            Some(admitted.as_str())
+        );
+        runtime.mobile_stop();
+
+        let denied = runtime_with_db();
+        open_fixture_room(&denied);
+        fixture_playback(&denied, RoomState::ReadyCheck, "READY", L::Ready);
+        // The source and capability exist, but there is no genuine decoder/
+        // readiness quorum to start. The canonical Play gate must refuse.
+        let port = start_server(&denied);
+        let (token, _) = pair(port, &denied, "Not ready fixture phone");
+        let play = tap(port, &token, json!({"action":"play"}));
+        let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&play));
+        assert_eq!(status, 409, "{response}");
+        assert!(response.get("receipt").is_none());
+        assert!(denied.lock().pending_operation_id.is_none());
+        assert!(denied.lock().mobile.applied_commands.is_empty());
+        denied.mobile_stop();
+    }
+
+    #[test]
+    fn m41b_compiled_http_assets_exactly_match_packaged_inputs() {
+        let runtime = runtime_with_db();
+        let port = start_server(&runtime);
+        for (path, expected) in [
+            ("/", PAGE_HTML),
+            ("/app.js", PAGE_SCRIPT),
+            ("/styles.css", PAGE_STYLES),
+        ] {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+            stream
+                .write_all(
+                    format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes(),
+                )
+                .unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).unwrap();
+            let head_end = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            assert!(response.starts_with(b"HTTP/1.1 200"));
+            assert_eq!(&response[head_end..], expected.as_bytes(), "{path}");
+        }
+        runtime.mobile_stop();
+    }
+
+    #[test]
+    fn m41b_same_room_source_replacement_rejects_first_arrival_and_post_grant_window() {
+        use playback::{MediaId, PlaybackLifecycle as L};
+        let runtime = runtime_with_db();
+        open_fixture_room(&runtime);
+        fixture_playback(&runtime, RoomState::Playing, "PLAYING", L::Playing);
+        let port = start_server(&runtime);
+        let (token, _) = pair(port, &runtime, "Fixture phone");
+        let old = tap(port, &token, json!({"action":"pause"}));
+        let generation = runtime.lock().session_generation;
+        runtime
+            .lock()
+            .playback
+            .set_media(MediaId::new("replacement-with-same-room"));
+        let before = runtime.snapshot();
+        assert_eq!(generation, before.session_generation);
+        let (status, _) = call(port, "POST", "/api/command", Some(&token), Some(&old));
+        assert_eq!(status, 409);
+        let after = runtime.snapshot();
+        assert!(after.error.is_none());
+        assert!(after.sync.pending_operation.is_none());
+        assert_eq!(after.player.position_ms, before.player.position_ms);
+
+        let fresh = tap(port, &token, json!({"action":"pause"}));
+        let request = Request {
+            method: "POST".into(),
+            path: "/api/command".into(),
+            query: Vec::new(),
+            headers: vec![("authorization".into(), format!("Bearer {token}"))],
+            body: fresh.into_bytes(),
+        };
+        ROOM_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(|runtime| {
+                runtime
+                    .lock()
+                    .playback
+                    .set_media(MediaId::new("replacement-after-grant"));
+            }))
+        });
+        let response = runtime.command_from_mobile(&request);
+        assert_eq!(status_of(&response), 409);
+        assert!(runtime.snapshot().error.is_none());
+        assert!(runtime.snapshot().sync.pending_operation.is_none());
+        runtime.mobile_stop();
+    }
+
+    #[test]
+    fn m41b_expired_and_restarted_scopes_fail_closed_while_other_phone_survives() {
+        let runtime = runtime_with_db();
+        open_fixture_room(&runtime);
+        let port = start_server(&runtime);
+        let (a, id_a) = pair(port, &runtime, "Fixture A");
+        runtime.mobile_new_code().unwrap();
+        let (b, _) = pair(port, &runtime, "Fixture B");
+        let old = tap(port, &a, json!({"action":"chat","text":"expired tap"}));
+        runtime.lock().mobile.clock.get_mut().unwrap().origin =
+            Instant::now() - COMMAND_DEDUP_TTL - Duration::from_secs(1);
+        assert_eq!(
+            call(port, "POST", "/api/command", Some(&a), Some(&old)).0,
+            409
+        );
+        assert!(runtime.snapshot().chat.is_empty());
+        let stale = tap(port, &b, json!({"action":"chat","text":"before stop"}));
+        let instance = projected(port, &b)["projection"]["instance"].clone();
+        runtime.mobile_stop();
+        assert!(!runtime.mobile_status().enabled);
+        let port = start_server(&runtime);
+        // Credentials survive an intentional listener restart. Tap scope does not.
+        let new = projected(port, &b);
+        assert_ne!(new["projection"]["instance"], instance);
+        assert_eq!(
+            call(port, "POST", "/api/command", Some(&b), Some(&stale)).0,
+            409
+        );
+        runtime.mobile_revoke_device(&id_a).unwrap();
+        assert_eq!(call(port, "GET", "/api/state", Some(&a), None).0, 401);
+        let valid = tap(port, &b, json!({"action":"chat","text":"only B remains"}));
+        assert_eq!(
+            call(port, "POST", "/api/command", Some(&b), Some(&valid)).0,
+            200
+        );
+        assert_eq!(runtime.snapshot().chat.len(), 1);
+        runtime.mobile_stop();
+    }
+
+    #[test]
+    fn m41b_diagnostics_do_not_echo_paths_queries_credentials_or_unknown_actions() {
+        let runtime = runtime_with_db();
+        let port = start_server(&runtime);
+        let (token, _) = pair(port, &runtime, "Fixture phone");
+        for secret in [
+            "/Users/SYNTHETIC_MAC_CANARY/private.mov",
+            r"C:\SYNTHETIC_WINDOWS_CANARY\film.mkv",
+            r"\\SYNTHETIC_UNC_CANARY\share\movie",
+            "https://example.invalid/private?x=SYNTHETIC_QUERY_CANARY",
+            "Authorization: Bearer SYNTHETIC_CREDENTIAL_CANARY",
+        ] {
+            {
+                let mut state = runtime.lock();
+                state.error = Some(secret.into());
+                state.player_snapshot.error_message = Some(secret.into());
+            }
+            let view = projected(port, &token);
+            let text = view.to_string();
+            assert!(!text.contains("SYNTHETIC_"), "untrusted diagnostic leaked");
+            assert_eq!(
+                view["error"],
+                "The desktop reported an error. Check the desktop for details."
+            );
+            let body = json!({"action":secret}).to_string();
+            let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&body));
+            assert_eq!(status, 400);
+            assert!(!response.to_string().contains("SYNTHETIC_"));
+        }
+        runtime.mobile_stop();
+    }
+
+    #[test]
+    fn m41b_existing_peer_messages_decode_additive_policy_and_missing_is_deny() {
+        let old: quic::AuthAccept = serde_json::from_value(json!({
+            "session_id":"fixture", "room_role":"guest", "host_display_name":"Fixture",
+            "host_device_id":"fixture-host"
+        }))
+        .unwrap();
+        assert!(old.shared_control_stamp.is_none());
+        let heartbeat: quic::ServerResponse = serde_json::from_value(json!({
+            "type":"HeartbeatAck", "payload":{"room_state":"PLAYING"}
+        }))
+        .unwrap();
+        assert!(matches!(
+            heartbeat,
+            quic::ServerResponse::HeartbeatAck {
+                shared_control_stamp: None,
+                ..
+            }
+        ));
+        let request: quic::ClientRequest = serde_json::from_value(json!({
+            "type":"ControlRequest","payload":{
+                "seq":1,"sender":"fixture","request_id":"fixture","action":"PAUSE","parameters":{}
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            request,
+            quic::ClientRequest::ControlRequest {
+                shared_control_stamp: None,
+                control_source: None,
+                ..
+            }
+        ));
+    }
+
+    // Actual authenticated loopback host/guest connection and phone HTTP,
+    // with synthetic media observation only. No external player/account.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m41b_guest_phone_tracks_authentic_host_policy_and_rejects_retired_grant() {
+        use playback::PlaybackLifecycle as L;
+        let guard = super::super::tests::loopback_env_lock().lock().await;
+        struct ScopedEnv(Option<std::ffi::OsString>);
+        impl Drop for ScopedEnv {
+            fn drop(&mut self) {
+                if let Some(value) = &self.0 {
+                    std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", value);
+                } else {
+                    std::env::remove_var("MOVIE_PARTY_DEV_LOOPBACK");
+                }
+            }
+        }
+        let _env = ScopedEnv(std::env::var_os("MOVIE_PARTY_DEV_LOOPBACK"));
+        std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", "1");
+        let host = runtime_with_db();
+        let guest = runtime_with_db();
+        let created = host
+            .create_local_party(None, false)
+            .await
+            .expect("synthetic host");
+        guest
+            .join_party(created.room.invite_code.unwrap())
+            .await
+            .expect("authenticated loopback guest");
+        fixture_playback(&guest, RoomState::Playing, "PLAYING", L::Playing);
+        host.lock().media = guest.lock().media.clone();
+        let source_key = AppRuntime::ballot_source(&guest.lock()).unwrap();
+        assert_eq!(
+            AppRuntime::ballot_source(&host.lock()).as_deref(),
+            Some(source_key.as_str())
+        );
+        let source_generation = guest.lock().playback.generation();
+        assert!(guest.lock().client.is_some());
+        assert_eq!(guest.lock().guest_shared_control_stamp, Some(0));
+        let port = start_server(&guest);
+        let (token, _) = pair(port, &guest, "Guest fixture phone");
+        let denied = projected(port, &token);
+        assert!(transport_actions(&denied).is_empty());
+        assert!(denied["room"]["hostOnlyControls"].as_bool().unwrap());
+        let prohibited = tap(port, &token, json!({"action":"pause"}));
+        assert_eq!(
+            call(
+                port,
+                "POST",
+                "/api/command",
+                Some(&token),
+                Some(&prohibited)
+            )
+            .0,
+            409
+        );
+        let before = host.snapshot();
+        assert_eq!(
+            guest.set_shared_controls(true).error.as_deref(),
+            Some("MP-CTRL-002 only the host can change Shared Controls")
+        );
+        assert!(!guest.snapshot().room.shared_controls);
+
+        host.set_shared_controls(true);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !guest.snapshot().room.shared_controls {
+            assert!(
+                Instant::now() < deadline,
+                "authenticated guest grant not projected"
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        {
+            let mut state = guest.lock();
+            assert_eq!(state.playback.generation(), source_generation);
+            state.room_state = RoomState::Playing;
+            state.player_snapshot.state = "PLAYING".into();
+            state.error = None;
+        }
+        let allowed = projected(port, &token);
+        assert_eq!(transport_actions(&allowed), vec!["pause", "seek"]);
+        let grant_stamp = guest.lock().guest_shared_control_stamp.unwrap();
+        let legacy_client = guest.lock().client.clone().unwrap();
+        let legacy = legacy_client
+            .send_control_request("legacy-grant".into(), "PAUSE".into(), json!({}), None, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            legacy,
+            quic::ServerResponse::ControlResponse { granted: false, .. }
+        ));
+        let old = tap(port, &token, json!({"action":"pause"}));
+
+        // Host revokes then regrants before the earlier guest intent can
+        // arrive. Even if its cached local projection still says granted,
+        // the authenticated host rejects that *exact* retired revision.
+        host.set_shared_controls(false);
+        host.set_shared_controls(true);
+        let client = guest.lock().client.clone().unwrap();
+        let denial = client
+            .send_control_request(
+                "old-grant".into(),
+                "PAUSE".into(),
+                json!({}),
+                Some(grant_stamp),
+                Some(source_key.clone()),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            denial,
+            quic::ServerResponse::ControlResponse { granted: false, .. }
+        ));
+        assert_eq!(host.snapshot().sync.position_ms, before.sync.position_ms);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while guest.lock().guest_shared_control_stamp == Some(grant_stamp) {
+            assert!(Instant::now() < deadline, "new host stamp not projected");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        {
+            let mut state = guest.lock();
+            assert_eq!(state.playback.generation(), source_generation);
+            state.room_state = RoomState::Playing;
+            state.player_snapshot.state = "PLAYING".into();
+            state.error = None;
+        }
+        assert_eq!(
+            call(port, "POST", "/api/command", Some(&token), Some(&old)).0,
+            409
+        );
+        let current_stamp = guest.lock().guest_shared_control_stamp.unwrap();
+        // The current grant is valid, but the host actually switched to a
+        // different owned source before this earlier request arrived.
+        let prior_manifest = host.lock().media.clone().unwrap();
+        let alternative = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/movie_party_test_with_audio_320x240.mp4");
+        host.lock().media = Some(crate::media::manifest::build_manifest(&alternative).unwrap());
+        assert_ne!(
+            AppRuntime::ballot_source(&host.lock()).as_deref(),
+            Some(source_key.as_str())
+        );
+        let wrong = client
+            .send_control_request(
+                "old-source".into(),
+                "PAUSE".into(),
+                json!({}),
+                Some(current_stamp),
+                Some(source_key.clone()),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            wrong,
+            quic::ServerResponse::ControlResponse { granted: false, .. }
+        ));
+        assert_eq!(host.snapshot().sync.position_ms, before.sync.position_ms);
+        assert!(host.snapshot().sync.pending_operation.is_none());
+        host.lock().media = Some(prior_manifest);
+        // Lose only the separate event path. The actual authenticated HTTP
+        // request and QUIC in-band reply remain, proving pending clears even
+        // when ControlGrant cannot arrive at the guest event listener.
+        let event_listener = guest
+            .lock()
+            .peer_event_task
+            .take()
+            .expect("real event listener");
+        event_listener.abort();
+        let guest_before = guest.snapshot();
+        let fresh = tap(port, &token, json!({"action":"pause"}));
+        let (status, response) = call(port, "POST", "/api/command", Some(&token), Some(&fresh));
+        assert_eq!(status, 200, "accepted guest request: {response}");
+        assert_eq!(response["receipt"]["accepted"], true);
+        // Host can consider the canonical request; actual decoder state is
+        // intentionally not claimed by this synthetic-media test.
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while guest.lock().pending_guest_control.is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "guest in-band request not reconciled without an event listener"
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert_eq!(
+            guest.snapshot().sync.position_ms,
+            guest_before.sync.position_ms,
+            "an ACK did not locally commit playback"
+        );
+        // Deterministic terminal-handler seams on this actual owned client:
+        // a wrong/late old ID cannot clear a successor or change its error,
+        // and an unconfirmed timeout only retires the matching intent.
+        let (old_intent, successor) = {
+            let mut state = guest.lock();
+            let owner = guest_media_tx::RoomSource::capture(&state);
+            let grant = state.guest_shared_control_stamp.unwrap();
+            let old = PendingGuestControl {
+                id: "old-fixture".into(),
+                owner: owner.clone(),
+                source: source_key.clone(),
+                grant,
+            };
+            let next = PendingGuestControl {
+                id: "new-fixture".into(),
+                owner,
+                source: source_key.clone(),
+                grant,
+            };
+            state.pending_guest_control = Some(next.clone());
+            (old, next)
+        };
+        guest.finish_guest_control_delivery(&old_intent, GuestControlDelivery::Denied);
+        assert_eq!(
+            guest.lock().pending_guest_control.as_ref().unwrap().id,
+            successor.id
+        );
+        guest.finish_guest_control_delivery(&successor, GuestControlDelivery::Unconfirmed);
+        assert!(guest.lock().pending_guest_control.is_none());
+        assert!(guest
+            .snapshot()
+            .error
+            .as_deref()
+            .unwrap()
+            .starts_with("MP-CTRL-003"));
+        guest.finish_guest_control_delivery(&successor, GuestControlDelivery::Granted);
+        assert!(guest
+            .snapshot()
+            .error
+            .as_deref()
+            .unwrap()
+            .starts_with("MP-CTRL-003"));
+        // Same pending identity, but its source has retired: a late denial
+        // drops only that old slot and cannot inject an error into the source.
+        {
+            let mut state = guest.lock();
+            state.error = None;
+            state.pending_guest_control = Some(successor.clone());
+            state.media = Some(crate::media::manifest::build_manifest(&alternative).unwrap());
+        }
+        guest.finish_guest_control_delivery(&successor, GuestControlDelivery::Denied);
+        assert!(guest.lock().pending_guest_control.is_none());
+        assert!(guest.snapshot().error.is_none());
+        guest.lock().media = host.lock().media.clone();
+        host.set_shared_controls(false);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while guest.snapshot().room.shared_controls {
+            assert!(Instant::now() < deadline, "host revoke not projected");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        {
+            let mut state = guest.lock();
+            assert_eq!(state.playback.generation(), source_generation);
+            state.room_state = RoomState::Playing;
+            state.player_snapshot.state = "PLAYING".into();
+            state.error = None;
+        }
+        let revoked = projected(port, &token);
+        assert!(transport_actions(&revoked).is_empty());
+        save_wire_cases(
+            Some("guest"),
+            &[
+                json!({"name":"guest-auth-denied","view":denied,"expected":[]}),
+                json!({"name":"guest-auth-granted","view":allowed,"expected":["pause","seek"]}),
+                json!({"name":"guest-auth-revoked","view":revoked,"expected":[]}),
+            ],
+        );
+        guest.mobile_stop();
+        guest.leave_party();
+        host.leave_party();
+        drop(_env);
+        drop(guard);
     }
 
     /// A Deleted or Cancelled schedule cannot win the preload claim, so a
