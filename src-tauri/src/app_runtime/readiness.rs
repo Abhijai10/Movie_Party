@@ -62,7 +62,65 @@ pub(super) struct GuestPlayPreparation {
     pub(super) minimum_buffer_ms: u64,
 }
 
+/// A current paused HLS frame is a native observation, not the canonical
+/// source-ready ballot or commanded playhead. Bind a positive vote to the
+/// exact current owner, source and actual frame epoch across async work.
+#[derive(Clone)]
+pub(super) struct HlsFrameProof {
+    owner: media_owner::NativePlayerOwner,
+    source: String,
+    epoch: u64,
+}
+impl HlsFrameProof {
+    pub(super) fn matches(&self, s: &AppRuntimeState, target: u64) -> bool {
+        self.owner.owns(s)
+            && AppRuntime::ballot_source(s).as_ref() == Some(&self.source)
+            && self
+                .owner
+                .player
+                .as_ref()
+                .and_then(|p| p.try_lock().ok())
+                .is_some_and(|p| {
+                    let actual = p.snapshot();
+                    hls_ready_epoch(&*p, &actual) == Some(self.epoch)
+                        && actual.position_ms.abs_diff(target) <= NATIVE_PLAY_TARGET_TOLERANCE_MS
+                })
+    }
+    #[cfg(test)]
+    pub(super) fn capture_current(s: &AppRuntimeState) -> Option<Self> {
+        let owner = media_owner::NativePlayerOwner::capture(s);
+        let epoch = {
+            let p = owner.player.as_ref()?.try_lock().ok()?;
+            hls_ready_epoch(&*p, &p.snapshot())?
+        };
+        Some(Self {
+            owner,
+            source: AppRuntime::ballot_source(s)?,
+            epoch,
+        })
+    }
+}
+fn hls_ready_epoch(p: &dyn LocalPlayer, actual: &LibPlayerSnapshot) -> Option<u64> {
+    (p.native_frame_proven()
+        && p.property_text("pause").as_deref() == Some("yes")
+        && p.property_text("seeking").as_deref() == Some("no")
+        && matches!(actual.state, PlayerState::Paused | PlayerState::Ready)
+        && actual.error_message.is_none()
+        && actual.duration_ms.is_some_and(|d| d > 0))
+    .then(|| p.native_frame_epoch())
+}
+
 impl AppRuntime {
+    pub(super) fn hls_frame_required(s: &AppRuntimeState) -> bool {
+        s.direct_video.as_ref().is_some_and(|d| {
+            matches!(
+                d.expected.version,
+                crate::media::direct::DIRECT_HLS_VERSION
+                    | crate::media::direct::DIRECT_HLS_LONG_VERSION
+                    | crate::media::direct::DIRECT_HLS_MASTER_VERSION
+            )
+        })
+    }
     pub(super) fn native_preflight_satisfied(state: &AppRuntimeState) -> bool {
         if !state.native_preflight_required
             || state.provider.mode != "LOCAL_PERFECT"
@@ -127,7 +185,8 @@ impl AppRuntime {
     /// 200 ms poll or a UI-supplied position. Never block the room waiting
     /// for a busy renderer, or announce a false ready position.
     pub(super) fn native_play_target(state: &mut AppRuntimeState) -> Result<u64, String> {
-        if !state.native_preflight_required
+        let hls = Self::hls_frame_required(state);
+        if (!state.native_preflight_required && !hls)
             || state.provider.mode != "LOCAL_PERFECT"
             || (state.media.is_none() && state.direct_video.is_none())
         {
@@ -143,11 +202,17 @@ impl AppRuntime {
         let actual = player
             .try_lock()
             .map_err(|_| "MP-SYNC-004 The movie is preparing. Try Play again.")?;
-        let actual = PlayerSnapshot::from_player(&*actual);
-        if !matches!(actual.state.as_str(), "PAUSED" | "READY")
+        let snapshot = actual.snapshot();
+        let hls_ready = !hls || hls_ready_epoch(&*actual, &snapshot).is_some();
+        let actual = PlayerSnapshot::from_parts(snapshot, actual.presentation_status());
+        if !hls_ready
+            || !matches!(actual.state.as_str(), "PAUSED" | "READY")
             || actual.error_message.is_some()
             || !actual.duration_ms.is_some_and(|duration| duration > 0)
         {
+            if hls {
+                state.player_snapshot.observe(actual);
+            } // observed pending, not canonical target
             return Err("MP-SYNC-004 Wait for the current movie frame before starting.".into());
         }
         state.player_snapshot.observe(actual);
@@ -278,7 +343,8 @@ impl AppRuntime {
         let end = tokio::time::Instant::now() + Duration::from_secs(7);
         let mut aligned_seek = false;
         let mut rate_reset = false;
-        let answer = loop {
+        let mut hls_answer = None;
+        let mut answer = loop {
             let capture = {
                 let s = self.lock();
                 if !owns(&s) {
@@ -314,17 +380,26 @@ impl AppRuntime {
                             media_owner::NativePlayerOwner::capture(&s),
                             s.guest_cache.clone(),
                             s.media.clone(),
+                            Self::hls_frame_required(&s),
                         ))
                     }
                 }
             };
-            if let Some((owner, cache, manifest)) = capture {
+            if let Some((owner, cache, manifest, hls)) = capture {
                 let observation = owner
                     .player
                     .as_ref()
                     .and_then(|p| p.try_lock().ok())
-                    .map(|p| (p.snapshot(), p.presentation_status()));
-                if let Some((actual, presentation)) = observation {
+                    .map(|p| {
+                        let actual = p.snapshot();
+                        let epoch = if hls {
+                            hls_ready_epoch(&*p, &actual)
+                        } else {
+                            None
+                        };
+                        (actual, p.presentation_status(), epoch)
+                    });
+                if let Some((actual, presentation, epoch)) = observation {
                     let headroom = tokio::time::timeout_at(
                         end,
                         media_owner::observed_buffer_ahead_ms(&actual, cache, manifest),
@@ -346,7 +421,26 @@ impl AppRuntime {
                     {
                         break (false, actual.position_ms, 0);
                     }
-                    let settled = matches!(actual.state, PlayerState::Paused | PlayerState::Ready);
+                    let proof = epoch.and_then(|epoch| {
+                        request.source.clone().map(|source| HlsFrameProof {
+                            owner: owner.clone(),
+                            source,
+                            epoch,
+                        })
+                    });
+                    // Headroom observation above was outside the state lock.
+                    // Recheck any HLS witness against this exact current
+                    // owner/epoch before dispatching or admitting a vote.
+                    let native_current = !hls
+                        || proof
+                            .as_ref()
+                            .is_some_and(|p| p.matches(&s, actual.position_ms));
+                    #[cfg(test)]
+                    if hls && epoch.is_none() {
+                        s.hls_frame_wait_test.0 += 1;
+                    }
+                    let settled = native_current
+                        && matches!(actual.state, PlayerState::Paused | PlayerState::Ready);
                     if settled
                         && actual.position_ms.abs_diff(request.target_ms)
                             > NATIVE_PLAY_TARGET_TOLERANCE_MS
@@ -373,6 +467,7 @@ impl AppRuntime {
                         let evidence = Self::readiness_evidence(&s);
                         if evidence.satisfies(request.minimum_buffer_ms) {
                             s.drift_controller.reset();
+                            hls_answer = proof;
                             break (true, actual.position_ms, evidence.buffer_ahead_ms);
                         }
                     }
@@ -386,14 +481,39 @@ impl AppRuntime {
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         };
-        {
-            let mut s = self.lock();
-            if !owns(&s) {
-                return;
+        loop {
+            let retry = {
+                let mut s = self.lock();
+                if !owns(&s) {
+                    return;
+                }
+                // The final positive receipt still belongs to this actual
+                // current frame. Brief native lock contention may resolve
+                // within the original 7s preparation window; a replaced
+                // epoch/owner or unavailable proof cannot send a positive.
+                let stale = answer.0
+                    && Self::hls_frame_required(&s)
+                    && !hls_answer
+                        .as_ref()
+                        .is_some_and(|proof| proof.matches(&s, request.target_ms));
+                if stale && tokio::time::Instant::now() < end {
+                    true
+                } else {
+                    if stale {
+                        answer = (false, s.player_snapshot.position_ms, 0);
+                    }
+                    if !answer.0 {
+                        s.error = Some("MP-SYNC-004 The current movie position is not ready. Wait for it to buffer and try Play again.".into());
+                    }
+                    false
+                }
+            };
+            if !retry {
+                break;
             }
-            if !answer.0 {
-                s.error = Some("MP-SYNC-004 The current movie position is not ready. Wait for it to buffer and try Play again.".into());
-            }
+            // Never hold the room or decoder lock across this existing
+            // preparation cadence; no new operation or Play request.
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
         let _ = tokio::time::timeout(
             Duration::from_secs(2),
@@ -879,31 +999,69 @@ impl AppRuntime {
         };
         let end = tokio::time::Instant::now() + Duration::from_secs(7);
         loop {
-            let owner = {
+            let (owner, hls, source) = {
                 let s = self.lock();
                 if !current(&s) {
                     return;
                 }
-                if !s.native_preflight_required || Self::provider_browser_is_media(&s) {
+                let hls = Self::hls_frame_required(&s);
+                if (!s.native_preflight_required && !hls) || Self::provider_browser_is_media(&s) {
                     drop(s);
                     self.host_play_if(None, current);
                     return;
                 }
-                media_owner::NativePlayerOwner::capture(&s)
+                (
+                    media_owner::NativePlayerOwner::capture(&s),
+                    hls,
+                    Self::ballot_source(&s),
+                )
             };
-            let settled = owner
+            let observation = owner
                 .player
                 .as_ref()
                 .and_then(|p| p.try_lock().ok())
-                .map(|p| p.snapshot())
-                .is_some_and(|actual| {
-                    matches!(actual.state, PlayerState::Paused | PlayerState::Ready)
-                        && actual.error_message.is_none()
-                        && actual.duration_ms.is_some_and(|duration| duration > 0)
-                        && actual.position_ms.abs_diff(target) <= NATIVE_PLAY_TARGET_TOLERANCE_MS
+                .map(|p| {
+                    let actual = p.snapshot();
+                    let epoch = if hls {
+                        hls_ready_epoch(&*p, &actual)
+                    } else {
+                        None
+                    };
+                    (actual, epoch)
                 });
+            let proof = observation
+                .as_ref()
+                .and_then(|(_, epoch)| *epoch)
+                .zip(source)
+                .map(|(epoch, source)| HlsFrameProof {
+                    owner: owner.clone(),
+                    source,
+                    epoch,
+                });
+            let settled = observation.as_ref().is_some_and(|(actual, _)| {
+                (!hls || proof.is_some())
+                    && matches!(actual.state, PlayerState::Paused | PlayerState::Ready)
+                    && actual.error_message.is_none()
+                    && actual.duration_ms.is_some_and(|duration| duration > 0)
+                    && actual.position_ms.abs_diff(target) <= NATIVE_PLAY_TARGET_TOLERANCE_MS
+            });
+            #[cfg(test)]
+            if hls
+                && observation
+                    .as_ref()
+                    .is_some_and(|(_, epoch)| epoch.is_none())
+            {
+                let mut s = self.lock();
+                if current(&s) && owner.owns(&s) {
+                    s.hls_frame_wait_test.1 += 1;
+                }
+            }
             if settled {
-                let result = self.host_play_if(None, |s| current(s) && owner.owns(s));
+                let result = self.host_play_if(None, |s| {
+                    current(s)
+                        && owner.owns(s)
+                        && (!hls || proof.as_ref().is_some_and(|p| p.matches(s, target)))
+                });
                 if result
                     .sync
                     .pending_operation

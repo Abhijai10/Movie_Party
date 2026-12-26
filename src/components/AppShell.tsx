@@ -1490,6 +1490,8 @@ function createRoomErrorMessage(error: unknown): string {
 
 function joinFailureMessage(error: unknown): string {
   if (error instanceof BackendCommandError) {
+    if (error.message.includes("DIRECT_HLS_MAC_ONLY")) return "This HLS room requires Mac + mpv on each device.";
+    if (error.message.includes("DIRECT_HLS_UPDATE_REQUIRED")) return "Update both Macs for full-length HLS.";
     if (error.message.includes("DIRECT_VIDEO_UPDATE_REQUIRED")) return "Update Movie Party to join this video link room.";
     if (error.code === "MP-ROOM-001") {
       return "That invite is invalid, expired, or incomplete. Ask the host to copy a fresh invite.";

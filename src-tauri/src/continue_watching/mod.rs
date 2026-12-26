@@ -541,7 +541,17 @@ mod tests {
             ("3", true),
             ("4", true),
             ("5", true),
-            ("6", false),
+            // W2 introduces the separately negotiated sampled full-length
+            // HLS identity; syntactic history eligibility is not a claim of
+            // local platform playback. Native CheckDirect revalidates both.
+            ("6", true),
+            ("06", false),
+            // Canonical v7 selected-master history is an opaque offer only.
+            // Re-supply still needs the same supported native identity,
+            // edition, timeline, current frame and independent audio proof.
+            ("7", true),
+            ("07", false),
+            ("8", false),
         ] {
             let media_id = format!("direct-v{version}:{}", "a".repeat(64));
             input.session_id = format!("media:{media_id}");

@@ -496,7 +496,7 @@ export function CreatePartyView({
                   <p className={sourceBodyNoteClass} data-testid="paste-link-route" role="status">
                     {linkHint}
                   </p>
-                  {direct && !directResumeId && <details className="mt-2 create-advanced text-xs mp-text-muted">
+                  {linkChoice?.exactFileCheck && !directResumeId && <details className="mt-2 create-advanced text-xs mp-text-muted">
                     <summary>Optional full-file check</summary>
                     <p>MP4/WebM default: sampled. Add trusted <code>#sha256=&lt;64 hex characters&gt;</code> to check all bytes. {exactCost}</p>
                   </details>}

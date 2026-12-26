@@ -84,6 +84,11 @@ jobs:
         shell: pwsh
         run: |
           $env:MOVIE_PARTY_LIBMPV_PATH = (Resolve-Path src-tauri/mpv_runtime/mpv-2.dll).Path
+          $gate = "media::direct::windows_w2::w2_windows_owned_direct_link_transport_and_hls_refusal"
+          $listed = cargo test --locked -p movie-party --lib $gate -- --list
+          if ($LASTEXITCODE -ne 0 -or -not ($listed -match ([regex]::Escape($gate)))) { throw "Missing Windows W2 direct-media gate" }
+          cargo test --locked -p movie-party --lib $gate -- --exact --test-threads=1 --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --test windows_native_surface_e2e -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --test real_playback_smoke_test --test real_sw_render_test --test real_range_server_playback_test --test real_audio_test --test real_eof_detection_test -- --test-threads=1

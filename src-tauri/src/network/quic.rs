@@ -202,6 +202,10 @@ pub struct HelloPayload {
     pub direct_exact_version: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct_hls_version: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_hls_long_version: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_hls_master_version: Option<u16>,
 }
 
 impl HelloPayload {
@@ -220,6 +224,8 @@ impl HelloPayload {
             direct_video_version: direct.mp4,
             direct_webm_version: direct.webm,
             direct_hls_version: direct.hls,
+            direct_hls_long_version: direct.hls_long,
+            direct_hls_master_version: direct.hls_master,
             direct_exact_version: direct.exact,
         }
     }
@@ -4147,16 +4153,37 @@ fn validate_handshake(
         mp4: hello.direct_video_version,
         webm: hello.direct_webm_version,
         exact: hello.direct_exact_version,
-        hls: hello.direct_hls_version,
+        hls: hello
+            .direct_hls_version
+            .filter(|_| hello.platform == "macos"),
+        hls_long: hello
+            .direct_hls_long_version
+            .filter(|_| hello.platform == "macos"),
+        hls_master: hello
+            .direct_hls_master_version
+            .filter(|_| hello.platform == "macos"),
     };
-    if authorization
-        .direct_video
-        .as_ref()
-        .is_some_and(|direct| !direct.valid() || !capabilities.supports(direct.version))
-    {
-        return ServerResponse::AuthReject {
-            code: "DIRECT_VIDEO_UPDATE_REQUIRED".to_string(),
+    if let Some(direct) = authorization.direct_video.as_ref() {
+        use crate::media::direct::{
+            DIRECT_HLS_LONG_VERSION, DIRECT_HLS_MASTER_VERSION, DIRECT_HLS_VERSION,
         };
+        if !direct.valid() || !capabilities.supports(direct.version) {
+            let code = if matches!(
+                direct.version,
+                DIRECT_HLS_VERSION | DIRECT_HLS_LONG_VERSION | DIRECT_HLS_MASTER_VERSION
+            ) && hello.platform != "macos"
+            {
+                "DIRECT_HLS_MAC_ONLY"
+            } else if matches!(
+                direct.version,
+                DIRECT_HLS_LONG_VERSION | DIRECT_HLS_MASTER_VERSION
+            ) {
+                "DIRECT_HLS_UPDATE_REQUIRED"
+            } else {
+                "DIRECT_VIDEO_UPDATE_REQUIRED"
+            };
+            return ServerResponse::AuthReject { code: code.into() };
+        }
     }
     if !is_uuid_v7(&hello.device_id) {
         return ServerResponse::AuthReject {
@@ -6770,18 +6797,78 @@ mod tests {
         use crate::media::direct::{DIRECT_EXACT_MP4_VERSION, DIRECT_EXACT_WEBM_VERSION};
         let mut legacy = newer.clone();
         legacy.direct_hls_version = None;
+        legacy.direct_hls_long_version = None;
+        legacy.direct_hls_master_version = None;
         let v = crate::media::direct::DIRECT_HLS_VERSION;
+        let long = crate::media::direct::DIRECT_HLS_LONG_VERSION;
+        let master = crate::media::direct::DIRECT_HLS_MASTER_VERSION;
+        let hls_reject = if cfg!(target_os = "macos") {
+            "DIRECT_VIDEO_UPDATE_REQUIRED"
+        } else {
+            "DIRECT_HLS_MAC_ONLY"
+        };
         assert_eq!(
             outcome(legacy.clone(), v),
             ServerResponse::AuthReject {
-                code: "DIRECT_VIDEO_UPDATE_REQUIRED".into()
+                code: hls_reject.into()
             }
         );
         if cfg!(target_os = "macos") {
             assert!(matches!(
                 outcome(newer.clone(), v),
                 ServerResponse::AuthAccept(_)
-            ))
+            ));
+            assert!(matches!(
+                outcome(newer.clone(), long),
+                ServerResponse::AuthAccept(_)
+            ));
+            assert!(matches!(
+                outcome(newer.clone(), master),
+                ServerResponse::AuthAccept(_)
+            ));
+            let mut legacy_v6 = newer.clone();
+            legacy_v6.direct_hls_master_version = None;
+            assert!(serde_json::to_value(&legacy_v6)
+                .unwrap()
+                .get("direct_hls_master_version")
+                .is_none());
+            assert!(matches!(
+                outcome(legacy_v6.clone(), long),
+                ServerResponse::AuthAccept(_)
+            ));
+            assert_eq!(
+                outcome(legacy_v6, master),
+                ServerResponse::AuthReject {
+                    code: "DIRECT_HLS_UPDATE_REQUIRED".into()
+                }
+            );
+            let mut legacy_v5 = newer.clone();
+            legacy_v5.direct_hls_long_version = None;
+            assert!(matches!(
+                outcome(legacy_v5.clone(), v),
+                ServerResponse::AuthAccept(_)
+            ));
+            assert_eq!(
+                outcome(legacy_v5, long),
+                ServerResponse::AuthReject {
+                    code: "DIRECT_HLS_UPDATE_REQUIRED".into()
+                }
+            );
+        }
+        // All platforms reject a Windows declaration even if the handshake
+        // falsely claims the new Mac-only HLS capability.
+        let mut windows = newer.clone();
+        windows.platform = "windows".into();
+        windows.direct_hls_version = Some(v);
+        windows.direct_hls_long_version = Some(long);
+        windows.direct_hls_master_version = Some(master);
+        for version in [v, long, master] {
+            assert_eq!(
+                outcome(windows.clone(), version),
+                ServerResponse::AuthReject {
+                    code: "DIRECT_HLS_MAC_ONLY".into()
+                }
+            );
         }
         legacy.direct_exact_version = None;
         for version in [DIRECT_EXACT_MP4_VERSION, DIRECT_EXACT_WEBM_VERSION] {

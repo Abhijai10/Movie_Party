@@ -7,7 +7,9 @@ export function DirectCheckProgress({ progress }: { progress?: ExactProgress }) 
   if (!progress) return null;
   const mb=(bytes:number)=>(bytes/1e6).toFixed(1);
   return <p role="status" className="mp-text-muted text-xs mt-2">
-    {`${mb(progress.verifiedBytes)} / ${mb(progress.totalBytes)} MB hashed · ${mb(progress.measuredBytesPerSecond*8)} Mbps · ~${String(progress.estimatedSeconds)}s left (120s limit)`}
+    {progress.playlistIndex
+      ? `Indexed ${progress.playlistIndex.join(" / ")} fragments · sampled · ${String(Math.ceil(progress.elapsedMs/1000))}s / 180s limit`
+      : `${mb(progress.verifiedBytes)} / ${mb(progress.totalBytes)} MB hashed · ${mb(progress.measuredBytesPerSecond*8)} Mbps · ~${String(progress.estimatedSeconds)}s left (120s limit)`}
   </p>;
 }
 export function DirectVideoLink({ room, sessionGeneration, onSnapshot }: {
@@ -33,7 +35,7 @@ export function DirectVideoLink({ room, sessionGeneration, onSnapshot }: {
     <p className="mp-text-muted text-xs mt-2">{room
       ? /^direct-v[34]:/.test(room.mediaId)
         ? "Own MP4/WebM: exact bytes. "+exactCost+" Retry faster link."
-        : room.mediaId.startsWith("direct-v5:")
+        : /^direct-v[567]:/.test(room.mediaId)
           ? "Own link, same clear VOD. Both Mac + mpv; sampled fragments/timing."
           : "Same-version own MP4/WebM. Sampled bytes/timeline, not full hash."
       : "Video plays outside Movie Party. Check access/edition/ads; sign in if needed. Manual sync; chat/calls here."}</p>

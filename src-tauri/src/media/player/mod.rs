@@ -105,6 +105,30 @@ pub trait LocalPlayer {
         false
     }
 
+    /// Native HLS actual seek/decoder frame epoch. No remote or ordinary
+    /// format substitutes this for genuine frame proof.
+    fn native_frame_epoch(&self) -> u64 {
+        0
+    }
+
+    #[cfg(test)]
+    fn w2_set_synthetic_frame_trace_label(&mut self, _label: &'static str) {}
+    #[cfg(test)]
+    fn w2_frame_phase_for_test(&self) -> Option<String> {
+        None
+    }
+    #[cfg(test)]
+    fn w2_terminal_frame_probe_for_test(&self) -> Option<String> {
+        None
+    }
+
+    /// Local-only native demux presentation invalidation, even if the
+    /// existing owning player handle and room source are unchanged.
+    /// Other backends never change this value.
+    fn native_presentation_epoch(&self) -> u64 {
+        0
+    }
+
     /// ReadyCheck may remove a preview surface without retiring its one
     /// decoder. Other backends keep their existing detach behavior.
     fn release_surface_preserving_decoder(&mut self) {

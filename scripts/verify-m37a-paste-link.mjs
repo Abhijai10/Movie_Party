@@ -50,6 +50,9 @@ try {
       const classification = page.getByTestId("paste-link-route");
       await page.waitForFunction(text=>new RegExp(text,"i").test(document.querySelector('[data-testid="paste-link-route"]')?.textContent??""),text);
       assert.match(await classification.textContent(), new RegExp(text, "i"));
+      const wholeFile = page.getByText("Optional full-file check", { exact: true });
+      const wantsWholeFile = url === "https://media.example/movie.mp4?token=synthetic" || url === "https://media.example/extensionless";
+      assert.equal(await wholeFile.count(), wantsWholeFile ? 1 : 0, "only file/unknown candidates expose exact whole-file verification");
       const note = page.getByTestId("fixture-note");
       assert.equal(await note.textContent(), "", "paste never creates, opens or changes type");
       const primary = page.getByTestId("prepare-cinema-btn");

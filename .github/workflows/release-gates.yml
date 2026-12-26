@@ -60,5 +60,7 @@ jobs:
             --skip direct_webm_party_independent_origins_ready_play_pause_seek_chat_call_and_rejoin \
               --skip hls_muxed_fixture_preserves_video_and_existing_aac_through_seek \
               --skip hls_verified_native_decode_cross_fragment_and_random_seek \
-              --skip hls_room_requires_independent_native_sources_and_real_ready_ack
-          echo "EXPLICIT SKIP: 10 lib-suite cases require a staged libmpv runtime and did not run in this gate; native runtime, two encodes, and four MP4/WebM decoder and room cases. They run against the staged macOS runtime in release verification."
+              --skip hls_room_requires_independent_native_sources_and_real_ready_ack \
+              --skip w2_current_boundaries_decode_and_profile_refusal \
+              --skip w2_long_hls_two_real_owned_runtimes_quorum_seek_and_rejoin
+          echo "EXPLICIT SKIP: the named lib-suite cases (including applicable W2 native cases) require a staged libmpv runtime and did not run in this gate; native runtime, two encodes, and four MP4/WebM decoder and room cases. They run against the staged macOS runtime in release verification."

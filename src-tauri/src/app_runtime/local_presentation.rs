@@ -465,7 +465,7 @@ impl AppRuntime {
     /// frame, readback or decoder lock is unavailable, retry; no success latch
     /// is written before a property read on the still-current owner.
     pub(super) fn retry_presentation_if_needed(&self) {
-        let (owner, desired, revision, target_volume) = {
+        let (owner, desired, revision, target_volume, direct) = {
             let mut s = self.lock();
             let owner = media_owner::NativePlayerOwner::capture(&s);
             let p = &s.presentation;
@@ -494,10 +494,11 @@ impl AppRuntime {
                 s.movie_base_volume,
                 s.call.ducking.active,
             );
+            let direct = s.direct_video.is_some();
             let p = &mut s.presentation;
             p.in_flight = true;
             p.attempted_at = Some(Instant::now());
-            (owner, p.desired.clone(), p.revision, target_volume)
+            (owner, p.desired.clone(), p.revision, target_volume, direct)
         };
         let runtime = self.clone();
         tauri::async_runtime::spawn_blocking(move || {
@@ -505,7 +506,26 @@ impl AppRuntime {
                 .player
                 .as_ref()
                 .and_then(|p| p.try_lock().ok())
-                .map(|mut p| apply_preferences(&mut *p, &desired, &owner.source, target_volume));
+                .and_then(|mut p| {
+                    if direct && !desired.external.is_empty() {
+                        // Revalidate the exact room/source/revision before
+                        // reopening a local caption on a direct core. Busy
+                        // state is a transient retry, not a new authority.
+                        let current = runtime.inner.state.try_lock().ok()?;
+                        if !owner.owns(&current)
+                            || current.presentation.revision != revision
+                            || current.direct_video.is_none()
+                        {
+                            return None;
+                        }
+                    }
+                    Some(apply_preferences(
+                        &mut *p,
+                        &desired,
+                        &owner.source,
+                        target_volume,
+                    ))
+                });
             let mut s = runtime.lock();
             s.presentation.in_flight = false;
             if owner.owns(&s) && s.presentation.revision == revision {

@@ -791,9 +791,50 @@ impl AppRuntime {
         Some((state.db.clone()?, candidate))
     }
 
+    /// Sample the current owned native decoder immediately before retirement.
+    /// The projection poll may lag a committed Pause; never persist that lag
+    /// when a fresh, genuinely observed frame is immediately available.
+    /// Busy or ineligible owners keep their last proven observation. There is
+    /// no wait, player command, projected-clock fallback or new source.
+    fn refresh_native_watch_for_retirement(s: &mut AppRuntimeState) {
+        if !s.native_preflight_required
+            || Self::provider_browser_is_media(s)
+            || s.committed_playback.is_none()
+            || s.pending_operation_id.is_some()
+            || (s.media.is_none() && s.direct_video.is_none())
+            || !matches!(s.room_state, RoomState::Playing | RoomState::Paused)
+            || (s.room_state == RoomState::Paused
+                && !s
+                    .native_watch_observation
+                    .as_ref()
+                    .is_some_and(|old| old.matches(s)))
+        {
+            return;
+        }
+        let Some(player) = s.player.clone() else {
+            return;
+        };
+        if let Ok(p) = player.try_lock() {
+            if p.native_frame_proven() {
+                let actual = p.snapshot();
+                Self::observe_native_watch(s, &player, &actual, p.native_frame_proven());
+            }
+        };
+    }
+
+    /// Shared ordinary leave, remote close, app shutdown and test retirement
+    /// record: update only from the same currently owned genuine native frame.
+    pub(super) fn retirement_watch_record(
+        &self,
+        state: &mut AppRuntimeState,
+    ) -> Option<(Arc<MoviePartyDb>, ContinueCandidate)> {
+        Self::refresh_native_watch_for_retirement(state);
+        self.interrupted_session_record(state)
+    }
+
     #[cfg(test)]
     pub(super) fn capture_interrupted_session(&self, state: &mut AppRuntimeState) {
-        if let Some((db, candidate)) = self.interrupted_session_record(state) {
+        if let Some((db, candidate)) = self.retirement_watch_record(state) {
             let _ = db.upsert_continue_watching(&candidate);
             let _ = db.prune_continue_watching(MAX_RECORDED_SESSIONS);
         }
@@ -1051,6 +1092,287 @@ mod tests {
             crate::media::player::LibMpvPlayer::new(),
         )));
         assert!(runtime.interrupted_session_record(&s).is_none());
+    }
+
+    type RetirementProbeOwner = Arc<Mutex<dyn LocalPlayer + Send + Sync>>;
+
+    struct RetirementProbe {
+        actual: crate::media::player::PlayerSnapshot,
+        proven: bool,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl LocalPlayer for RetirementProbe {
+        fn open(&mut self, _: &std::path::Path) -> Result<(), PlayerError> {
+            panic!("retirement must not open a player")
+        }
+        fn play(&mut self) -> Result<(), PlayerError> {
+            panic!("retirement must not play")
+        }
+        fn pause(&mut self) -> Result<(), PlayerError> {
+            panic!("retirement observation must not pause")
+        }
+        fn seek(&mut self, _: u64) -> Result<(), PlayerError> {
+            panic!("retirement must not seek")
+        }
+        fn set_volume(&mut self, _: f32) -> Result<(), PlayerError> {
+            panic!("retirement must not change volume")
+        }
+        fn set_playback_rate(&mut self, _: f32) -> Result<(), PlayerError> {
+            panic!("retirement must not change rate")
+        }
+        fn snapshot(&self) -> crate::media::player::PlayerSnapshot {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.actual.clone()
+        }
+        fn native_frame_proven(&self) -> bool {
+            self.proven
+        }
+        fn duration(&self) -> Option<u64> {
+            self.actual.duration_ms
+        }
+        fn buffered_ahead_ms(&self) -> Option<u64> {
+            None
+        }
+        fn error_message(&self) -> Option<String> {
+            self.actual.error_message.clone()
+        }
+        fn close(&mut self) {}
+    }
+
+    fn retirement_probe(
+        actual: crate::media::player::PlayerSnapshot,
+        proven: bool,
+    ) -> (RetirementProbeOwner, Arc<std::sync::atomic::AtomicUsize>) {
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let owner: RetirementProbeOwner = Arc::new(Mutex::new(RetirementProbe {
+            actual,
+            proven,
+            reads: reads.clone(),
+        }));
+        (owner, reads)
+    }
+
+    fn paused_retirement_snapshot() -> crate::media::player::PlayerSnapshot {
+        crate::media::player::PlayerSnapshot {
+            state: PlayerState::Paused,
+            position_ms: 8200,
+            duration_ms: Some(90000),
+            ..Default::default()
+        }
+    }
+
+    fn retirement_fixture(
+        actual: crate::media::player::PlayerSnapshot,
+        proven: bool,
+    ) -> (
+        AppRuntime,
+        RetirementProbeOwner,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let runtime = runtime_with_db();
+        let (owner, reads) = retirement_probe(actual, proven);
+        {
+            let mut s = runtime.lock();
+            s.native_preflight_required = true;
+            s.media = Some(MediaManifest {
+                media_id: "retirement-owned-history".into(),
+                filename: "retirement-owned.mp4".into(),
+                file_size: 12,
+                container: Some("mp4".into()),
+                full_hash: "source".into(),
+                quick_fingerprint: QuickFingerprint {
+                    file_size: 12,
+                    first_hash: "a".into(),
+                    last_hash: "b".into(),
+                },
+                chunk_size: 12,
+                chunk_count: 1,
+            });
+            s.player = Some(owner.clone());
+            s.room_state = RoomState::Playing;
+            s.committed_playback = Some(ScheduledPlayback {
+                operation_id: Uuid::now_v7(),
+                target_position_ms: 0,
+                execute_at_host_mono_us: 0,
+            });
+            // Previous observation is independently accepted by the exact
+            // existing guard, not seeded through the retirement sampler.
+            AppRuntime::observe_native_watch(
+                &mut s,
+                &owner,
+                &crate::media::player::PlayerSnapshot {
+                    state: PlayerState::Playing,
+                    position_ms: 7000,
+                    duration_ms: Some(90000),
+                    ..Default::default()
+                },
+                true,
+            );
+            s.room_state = RoomState::Paused;
+        }
+        (runtime, owner, reads)
+    }
+
+    #[test]
+    fn w2_retirement_history_samples_same_current_real_frame_and_no_clock_fallback() {
+        let (runtime, owner, reads) = retirement_fixture(paused_retirement_snapshot(), true);
+        let mut s = runtime.lock();
+        // A misleading projected value is never the sampled history clock.
+        s.player_snapshot.position_ms = 44000;
+        s.sync.position_ms = 55555;
+        assert_eq!(
+            runtime
+                .interrupted_session_record(&s)
+                .unwrap()
+                .1
+                .position_ms,
+            7000
+        );
+        let (_, saved) = runtime.retirement_watch_record(&mut s).unwrap();
+        assert_eq!(saved.position_ms, 8200);
+        assert_eq!(saved.media_id.as_deref(), Some("retirement-owned-history"));
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(s.player.as_ref().unwrap(), &owner));
+
+        // A first genuine *committed* Playing frame remains valid even if
+        // the background poll has not yet created a previous observation.
+        let mut playing = paused_retirement_snapshot();
+        playing.state = PlayerState::Playing;
+        let (runtime, _, reads) = retirement_fixture(playing, true);
+        let mut s = runtime.lock();
+        s.room_state = RoomState::Playing;
+        s.native_watch_observation = None;
+        assert_eq!(
+            runtime
+                .retirement_watch_record(&mut s)
+                .unwrap()
+                .1
+                .position_ms,
+            8200
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn w2_retirement_history_pending_never_played_and_provider_do_not_sample() {
+        let (runtime, _, reads) = retirement_fixture(paused_retirement_snapshot(), true);
+        let mut s = runtime.lock();
+        s.pending_operation_id = Some("pending-uncommitted".into());
+        assert_eq!(
+            runtime
+                .retirement_watch_record(&mut s)
+                .unwrap()
+                .1
+                .position_ms,
+            7000
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        s.pending_operation_id = None;
+        let prior = s.native_watch_observation.take();
+        let committed_play = s.committed_playback.take();
+        assert!(runtime.retirement_watch_record(&mut s).is_none());
+        s.committed_playback = committed_play;
+        assert!(
+            runtime.retirement_watch_record(&mut s).is_none(),
+            "paused preview is not played history"
+        );
+        s.native_watch_observation = prior;
+        s.room_state = RoomState::ReadyCheck;
+        assert_eq!(
+            runtime
+                .retirement_watch_record(&mut s)
+                .unwrap()
+                .1
+                .position_ms,
+            7000
+        );
+        s.room_state = RoomState::Paused;
+        s.provider.mode = "GENERIC_LINK".into();
+        s.provider.manual_sync = true;
+        assert!(runtime.retirement_watch_record(&mut s).is_none());
+        assert_eq!(
+            s.native_watch_observation.as_ref().unwrap().position_ms,
+            7000
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn w2_retirement_history_unproven_error_and_invalid_clock_keep_only_prior() {
+        let (runtime, _, reads) = retirement_fixture(paused_retirement_snapshot(), false);
+        assert_eq!(
+            runtime
+                .retirement_watch_record(&mut runtime.lock())
+                .unwrap()
+                .1
+                .position_ms,
+            7000
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        let mut errored = paused_retirement_snapshot();
+        errored.error_message = Some("owned diagnostic".into());
+        let mut bad_duration = paused_retirement_snapshot();
+        bad_duration.duration_ms = None;
+        let mut bad_position = paused_retirement_snapshot();
+        bad_position.position_ms = 90000;
+        for actual in [errored, bad_duration, bad_position] {
+            let (runtime, _, reads) = retirement_fixture(actual, true);
+            assert_eq!(
+                runtime
+                    .retirement_watch_record(&mut runtime.lock())
+                    .unwrap()
+                    .1
+                    .position_ms,
+                7000
+            );
+            assert_eq!(reads.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn w2_retirement_history_replacement_source_generation_and_owner_cannot_claim_old() {
+        let (runtime, _, reads) = retirement_fixture(paused_retirement_snapshot(), true);
+        let mut s = runtime.lock();
+        let generation = s.session_generation;
+        s.session_generation = generation.wrapping_add(1);
+        assert!(runtime.retirement_watch_record(&mut s).is_none());
+        s.session_generation = generation;
+        s.media.as_mut().unwrap().media_id = "replacement".into();
+        assert!(runtime.retirement_watch_record(&mut s).is_none());
+        s.media.as_mut().unwrap().media_id = "retirement-owned-history".into();
+        let (replacement, replacement_reads) = retirement_probe(paused_retirement_snapshot(), true);
+        s.player = Some(replacement);
+        assert!(runtime.retirement_watch_record(&mut s).is_none());
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert_eq!(replacement_reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn w2_retirement_history_busy_current_owner_is_nonblocking_and_prior_only() {
+        let (runtime, owner, reads) = retirement_fixture(paused_retirement_snapshot(), true);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let busy = std::thread::spawn(move || {
+            let _held = owner.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_millis(450));
+        });
+        locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let started = Instant::now();
+        let saved = runtime
+            .retirement_watch_record(&mut runtime.lock())
+            .unwrap()
+            .1;
+        let elapsed = started.elapsed();
+        let _ = release_tx.send(());
+        busy.join().unwrap();
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "busy retirement must not wait for native ownership"
+        );
+        assert_eq!(saved.position_ms, 7000);
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

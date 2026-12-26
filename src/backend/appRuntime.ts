@@ -227,7 +227,7 @@ export type PartyCapacity = {
   seatCeiling: number;
 };
 
-export type ExactProgress = { totalBytes: number; verifiedBytes: number; estimatedSeconds: number; measuredBytesPerSecond: number; elapsedMs: number };
+export type ExactProgress = { totalBytes: number; verifiedBytes: number; estimatedSeconds: number; measuredBytesPerSecond: number; elapsedMs: number; playlistIndex?: [number, number] };
 export type AppSnapshot = {
   readyVote?: string;
   /** Process-lifetime ordering stamp assigned while reading the authoritative runtime. */

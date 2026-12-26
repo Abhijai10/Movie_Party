@@ -342,13 +342,6 @@ impl AppRuntime {
         let (retirement, process_workers, flush) = {
             let _events = self.inner.room_event_guard();
             let mut s = self.lock();
-            let player = s.player.clone();
-            if let Some(player) = player.as_ref() {
-                if let Ok(p) = player.try_lock() {
-                    let actual = p.snapshot();
-                    Self::observe_native_watch(&mut s, player, &actual, p.native_frame_proven());
-                }
-            }
             let live = Self::has_live_room(&s);
             let flush = live && Self::is_host_role(&s) && !s.peers.is_empty();
             if flush {

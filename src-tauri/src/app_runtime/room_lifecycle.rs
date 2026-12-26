@@ -232,7 +232,7 @@ impl EndedRoom {
         remote_reason: Option<String>,
     ) -> Self {
         let history = runtime
-            .interrupted_session_record(state)
+            .retirement_watch_record(state)
             .map(|(db, c)| (db, c, runtime.inner.history_epoch.load(Ordering::Acquire)));
         let retention = if state.guest_cache.is_some() && state.local_participant.role == "Guest" {
             state

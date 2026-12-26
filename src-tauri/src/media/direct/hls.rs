@@ -1,12 +1,18 @@
 //! A constrained media playlist, never an executable playlist for libavformat.
-//! Resolve only clear, finite, single-rendition VOD. Every URL stays native.
+//! Resolve only clear, finite VOD; a narrow master selects one immutable rendition. Every URL stays native.
 use super::*;
 use std::time::{Duration, Instant};
+mod audio_proof;
 mod boxes;
+mod index;
+mod master;
 use boxes::Timeline;
 
 const MANIFEST_LIMIT: usize = 64 * 1024;
-const PART_LIMIT: usize = 256;
+const LEGACY_PART_LIMIT: usize = 256;
+const PART_LIMIT: usize = 2048;
+const INDEX_WORKERS: usize = 4;
+const INDEX_LIMIT: Duration = Duration::from_secs(180);
 const PREFIX: usize = 16 * 1024;
 const TIME_LIMIT_MS: u64 = 4 * 60 * 60 * 1000;
 const OBJECT_LIMIT: u64 = 32 * 1024 * 1024;
@@ -14,7 +20,12 @@ const BAD: DirectError = DirectError::Hls;
 
 pub(super) struct Plan {
     init: Url,
-    parts: Vec<(Url, u64)>,
+    parts: Vec<PartSpec>,
+}
+struct PartSpec {
+    url: Url,
+    micros: u64,
+    ms: u64,
 }
 fn url_at(base: &Url, text: &str, route: Destination) -> Result<Url, DirectError> {
     if text.is_empty()
@@ -36,7 +47,7 @@ fn url_at(base: &Url, text: &str, route: Destination) -> Result<Url, DirectError
     reject_known_pages(&url)?;
     Ok(url)
 }
-fn millis(s: &str) -> Result<u64, DirectError> {
+fn parse_duration(s: &str) -> Result<(u64, u64), DirectError> {
     let (whole, frac) = s.split_once('.').unwrap_or((s, ""));
     if whole.is_empty()
         || whole.len() > 3
@@ -48,12 +59,13 @@ fn millis(s: &str) -> Result<u64, DirectError> {
     {
         return Err(BAD);
     }
-    let ms = whole.parse::<u64>().map_err(|_| BAD)? * 1000
-        + (frac.parse::<u64>().unwrap_or(0) * 10_u64.pow(6 - frac.len() as u32) + 500) / 1000;
+    let micros = whole.parse::<u64>().map_err(|_| BAD)? * 1_000_000
+        + frac.parse::<u64>().unwrap_or(0) * 10_u64.pow(6 - frac.len() as u32);
+    let ms = (micros + 500) / 1000;
     if !(1..=120000).contains(&ms) {
         return Err(BAD);
     }
-    Ok(ms)
+    Ok((micros, ms))
 }
 fn parse(bytes: &[u8], base: &Url, route: Destination) -> Result<Plan, DirectError> {
     if bytes.len() > MANIFEST_LIMIT {
@@ -67,9 +79,10 @@ fn parse(bytes: &[u8], base: &Url, route: Destination) -> Result<Plan, DirectErr
     let (mut vod, mut independent, mut ended, mut version, mut sequence) =
         (false, false, false, false, false);
     let mut parts = Vec::new();
-    let mut total = 0;
+    let (mut total, mut exact_total, mut count_lines) = (0, 0, 0);
     for (n, l) in lines.enumerate() {
-        if n > 1024 || l.len() > 2048 || l.chars().any(char::is_control) {
+        count_lines = n;
+        if n > PART_LIMIT * 2 + 128 || l.len() > 2048 || l.chars().any(char::is_control) {
             return Err(BAD);
         }
         if l.is_empty() {
@@ -115,25 +128,38 @@ fn parse(bytes: &[u8], base: &Url, route: Destination) -> Result<Plan, DirectErr
             }
             _ if l.starts_with("#EXTINF:") && duration.is_none() && init.is_some() => {
                 let (s, _title) = l[8..].split_once(',').ok_or(BAD)?;
-                let ms = millis(s)?;
+                let (micros, ms) = parse_duration(s)?;
                 if (ms + 500) / 1000 > target.ok_or(BAD)? {
                     return Err(BAD);
                 }
-                duration = Some(ms);
+                duration = Some((micros, ms));
             }
             _ if !l.starts_with('#') => {
-                let ms = duration.take().ok_or(BAD)?;
+                let (micros, ms) = duration.take().ok_or(BAD)?;
                 total += ms;
-                if parts.len() >= PART_LIMIT || total > TIME_LIMIT_MS {
+                exact_total += micros;
+                if parts.len() >= PART_LIMIT
+                    || exact_total > TIME_LIMIT_MS * 1000 + LEGACY_PART_LIMIT as u64 * 500
+                {
                     return Err(BAD);
                 }
-                parts.push((url_at(base, l, route)?, ms));
+                parts.push(PartSpec {
+                    url: url_at(base, l, route)?,
+                    micros,
+                    ms,
+                });
             }
             _ if l.starts_with('#') && !l.starts_with("#EXT") => {}
             _ => return Err(BAD), // including KEY, master, byte ranges, discontinuities, and new tags
         }
     }
-    if !ended || !vod || !independent || !version {
+    if !ended
+        || !vod
+        || !independent
+        || !version
+        || (parts.len() <= LEGACY_PART_LIMIT && (count_lines > 1024 || total > TIME_LIMIT_MS))
+        || (parts.len() > LEGACY_PART_LIMIT && exact_total > TIME_LIMIT_MS * 1000)
+    {
         return Err(BAD);
     }
     Ok(Plan {
@@ -154,7 +180,72 @@ pub(super) struct Source {
     header: Vec<u8>,
     parts: Vec<Part>,
     pub duration_ms: u64,
+    pub version: u16,
+    /// Exact validated native video-clock start of the last fragment. Local
+    /// decoder recovery only; never changes peer identity or readiness.
+    pub tail_start_ticks: u64,
+    pub video_scale: u32,
+    // Already validated single avc1 init geometry; local decoder only.
+    pub video_dimensions: (u32, u32),
+    master_audio: Option<audio_proof::MasterAudio>,
 }
+// All HLS indexing requests, including redirects and concurrent checks,
+// share the per-origin active request bound. Entries exist only while owned
+// requests are active (two probes × four sessions, plus the current player).
+static ACTIVE_ORIGINS: Mutex<Vec<(url::Origin, usize)>> = Mutex::new(Vec::new());
+struct OriginPermit(url::Origin);
+impl OriginPermit {
+    fn acquire(url: &Url, c: &AtomicBool, deadline: Option<Instant>) -> Result<Self, DirectError> {
+        let key = url.origin();
+        let until = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(7));
+        loop {
+            if c.load(Ordering::Relaxed) {
+                return Err(DirectError::Superseded);
+            }
+            if Instant::now() >= until {
+                return Err(if deadline.is_some() {
+                    DirectError::PlaylistIndexTimeout
+                } else {
+                    DirectError::Connection
+                });
+            }
+            {
+                let mut active = ACTIVE_ORIGINS.lock().map_err(|_| DirectError::Connection)?;
+                match active.iter_mut().find(|(k, _)| k == &key) {
+                    Some((_, n)) if *n < INDEX_WORKERS => {
+                        *n += 1;
+                        return Ok(Self(key));
+                    }
+                    None => {
+                        active.push((key.clone(), 1));
+                        return Ok(Self(key));
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+impl Drop for OriginPermit {
+    fn drop(&mut self) {
+        let mut active = ACTIVE_ORIGINS.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(i) = active.iter().position(|(key, _)| key == &self.0) {
+            active[i].1 -= 1;
+            if active[i].1 == 0 {
+                active.swap_remove(i);
+            }
+        }
+    }
+}
+fn index_error(error: DirectError) -> DirectError {
+    if error == DirectError::VerificationTimeout {
+        DirectError::PlaylistIndexTimeout
+    } else {
+        error
+    }
+}
+
 fn activate(session: &mut RangeSession, url: Url, c: &AtomicBool) -> Result<(), DirectError> {
     let pin = session
         .destination
@@ -169,16 +260,23 @@ fn first(
     n: usize,
     c: &AtomicBool,
     deadline: Instant,
+    origin: Option<&url::Origin>,
 ) -> Result<(RangeResponse, u64), DirectError> {
     for hop in 0..=REDIRECTS {
-        if Instant::now() >= deadline {
-            return Err(DirectError::VerificationTimeout);
+        if let Some(origin) = origin {
+            master::same_origin(&url, origin)?;
         }
-        activate(session, url, c)?;
         if Instant::now() >= deadline {
-            return Err(DirectError::VerificationTimeout);
+            return Err(DirectError::PlaylistIndexTimeout);
         }
-        let r = session.request(0, n as u64 - 1, None, c)?;
+        let _permit = OriginPermit::acquire(&url, c, Some(deadline))?;
+        activate(session, url, c).map_err(index_error)?;
+        if Instant::now() >= deadline {
+            return Err(DirectError::PlaylistIndexTimeout);
+        }
+        let r = session
+            .request(0, n as u64 - 1, None, c)
+            .map_err(index_error)?;
         if matches!(r.status, 301 | 302 | 303 | 307 | 308) {
             if hop == REDIRECTS {
                 return Err(DirectError::Restricted);
@@ -190,97 +288,64 @@ fn first(
             )?;
             continue;
         }
+        normalize_status(&r)?;
         let len = raw_range_total(&r, 0, n as u64 - 1)?;
         return Ok((r, len));
     }
     Err(BAD)
 }
 impl Source {
+    #[cfg(feature = "mpv")]
+    pub(super) fn master_audio_rate(&self) -> Option<u32> {
+        self.master_audio.as_ref().map(|a| a.config.rate)
+    }
+    #[cfg(feature = "mpv")]
+    pub(super) fn master_runtime_path(&self) -> Result<Option<std::path::PathBuf>, DirectError> {
+        self.master_audio
+            .as_ref()
+            .map(|a| a.runtime.verified_mpv_path())
+            .transpose()
+    }
+    #[cfg(feature = "mpv")]
+    pub(super) fn verify_master_runtime_symbol(
+        &self,
+        symbol: *const std::ffi::c_void,
+    ) -> Result<(), DirectError> {
+        if let Some(a) = &self.master_audio {
+            a.runtime.matches_mpv_symbol(symbol)?;
+        }
+        Ok(())
+    }
+    #[cfg(feature = "mpv")]
+    pub(super) fn master_cached_sample(
+        &self,
+        cache: &RangeCache,
+    ) -> Result<Option<Vec<u8>>, DirectError> {
+        if let Some(a) = &self.master_audio {
+            Ok(Some(
+                a.cached_sample(self.parts.first().ok_or(BAD)?, cache)?,
+            ))
+        } else {
+            Ok(None)
+        }
+    }
+    #[cfg(feature = "mpv")]
+    pub(super) fn prove_master_sample(
+        &self,
+        raw: &[u8],
+        cancel: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<(), DirectError> {
+        let a = self.master_audio.as_ref().ok_or(BAD)?;
+        a.runtime.prove(a.config, raw, cancel, deadline)
+    }
     pub(super) fn load(
-        mut s: RangeSession,
+        s: RangeSession,
         r: RangeResponse,
         c: &AtomicBool,
+        report: &mut impl FnMut(ExactProgress),
     ) -> Result<Arc<DirectMedia>, DirectError> {
-        let base = url_at(&s.target.url, s.target.url.as_str(), s.destination)?;
-        let manifest_len = raw_range_total(&r, 0, SAMPLE - 1)?;
-        if manifest_len != r.bytes.len() as u64 {
-            return Err(BAD);
-        }
-        let plan = parse(&r.bytes, &base, s.destination)?;
-        let deadline = Instant::now() + Duration::from_secs(12);
-        s.deadline = Some(deadline);
-        let (r, len) = first(&mut s, plan.init, MANIFEST_LIMIT, c, deadline)?;
-        if len != r.bytes.len() as u64 {
-            return Err(BAD);
-        }
-        let mut header = r.bytes;
-        let mut timeline = Timeline::from_init(&header)?;
-        let mut fingerprint = Sha256::new();
-        fingerprint.update(b"MovieParty clear muxed fMP4 HLS VOD sampled v5");
-        fingerprint.update(Sha256::digest(&header));
-        let mut parts = Vec::new();
-        let mut entries = Vec::new();
-        let mut offset = 0u64;
-        let mut duration_ms = 0;
-        for (url, ms) in plan.parts {
-            if Instant::now() >= deadline {
-                return Err(DirectError::VerificationTimeout);
-            }
-            let (r, len) = first(&mut s, url, PREFIX, c, deadline)?;
-            if len > OBJECT_LIMIT {
-                return Err(BAD);
-            }
-            let before = timeline.video_clock().1;
-            let skip = timeline.segment(&r.bytes, len, ms)?;
-            let ticks = u32::try_from(timeline.video_clock().1 - before).map_err(|_| BAD)?;
-            duration_ms += ms;
-            let size = len - skip;
-            entries.push((size as u32, ticks));
-            fingerprint.update(size.to_be_bytes());
-            fingerprint.update(ms.to_be_bytes());
-            fingerprint.update(Sha256::digest(&r.bytes[skip as usize..]));
-            let tag = r
-                .etag
-                .filter(|v| valid_etag(v))
-                .ok_or(DirectError::NotSeekable)?;
-            parts.push(Part {
-                url: s.target.url.clone(),
-                tag,
-                physical_len: len,
-                skip,
-                start: offset,
-                inspected: r.bytes[skip as usize..].to_vec(),
-            });
-            offset = offset.checked_add(size).ok_or(BAD)?;
-        }
-        if Instant::now() >= deadline {
-            return Err(DirectError::VerificationTimeout);
-        }
-        s.deadline = None;
-        header.extend(boxes::sidx(
-            timeline.video,
-            timeline.video_clock().0,
-            &entries,
-        ));
-        for part in &mut parts {
-            part.start += header.len() as u64;
-        }
-        let length = offset + header.len() as u64;
-        Ok(Arc::new(DirectMedia {
-            format: DirectFormat::Mp4,
-            session: Mutex::new(s),
-            length,
-            etag: String::new(),
-            fingerprint: format!("{:x}", fingerprint.finalize()),
-            exact_blocks: None,
-            cache: Mutex::new(RangeCache::new()),
-            failure: Mutex::new(None),
-            hls: Some(Self {
-                header,
-                parts,
-                duration_ms,
-            }),
-        }))
+        index::load(s, r, c, report)
     }
     /// Never turn a single tiny decoder read into synchronous downloads of hundreds of fragments.
     pub(super) fn bounds(&self, offset: u64) -> Result<(u64, u64), DirectError> {
@@ -320,11 +385,13 @@ impl Source {
         if b >= p.physical_len {
             return Err(BAD);
         }
+        let _permit = OriginPermit::acquire(&p.url, c, s.deadline)?;
         activate(s, p.url.clone(), c)?;
         let r = s.request(a, b, Some(&p.tag), c)?;
         if r.status == 412 || matches!(r.status, 301 | 302 | 303 | 307 | 308) {
             return Err(DirectError::Changed);
         }
+        normalize_status(&r)?;
         if raw_range_total(&r, a, b)? != p.physical_len || r.etag.as_ref() != Some(&p.tag) {
             return Err(DirectError::Changed);
         }
@@ -372,6 +439,14 @@ mod tests {
     fn m41e_hls_256_fractional_muxed_fragments_boundary_terminal_and_late_failure() {
         use crate::media::direct::fixtures::Origin;
         use crate::media::player::{LocalPlayer, MpvPlayer, PlayerState};
+        struct TerminalRing;
+        impl Drop for TerminalRing {
+            fn drop(&mut self) {
+                MpvPlayer::w2_dump_ring_for_test();
+            }
+        }
+        MpvPlayer::w2_begin_ring_for_test();
+        let _terminal_ring = TerminalRing;
         let origin = Origin::with_reuse(Vec::new(), r#""owned-long""#, false, true);
         let start = Instant::now();
         let media =
@@ -441,6 +516,504 @@ mod tests {
             Err(DirectError::Changed)
         );
     }
+    // This test-only causal comparison records actual outcomes; the original
+    // legacy gate above still requires successful seek and remains unchanged.
+    #[cfg(all(feature = "mpv", target_os = "macos"))]
+    #[test]
+    fn w2_legacy_fractional_seek_causal_same_owner_triple() {
+        use crate::media::direct::fixtures::Origin;
+        use crate::media::player::{LocalPlayer, MpvPlayer, PlayerState};
+        let mut identity = None;
+        for (label, fresh, preroll) in [
+            ("ordinary", false, false),
+            ("explicit-owned-reopen", true, false),
+            ("native-demux-preroll", false, true),
+        ] {
+            let origin = Origin::with_reuse(Vec::new(), r#""owned-long""#, false, true);
+            let media =
+                DirectMedia::probe(&origin.url("/long-good/clip.m3u8"), origin.route()).unwrap();
+            assert_eq!(origin.calls(), 258);
+            let mut p = MpvPlayer::prepare_direct(media.clone()).unwrap();
+            p.w2_set_synthetic_frame_trace_label(label);
+            p.set_volume(0.0).unwrap();
+            p.set_properties(&[("ao".into(), "null".into()), ("aid".into(), "1".into())])
+                .unwrap();
+            let duration = p.duration().unwrap();
+            let actual_identity = media.identity(duration);
+            assert_eq!(actual_identity.version, 5);
+            if let Some(previous) = identity.as_ref() {
+                assert_eq!(previous, &actual_identity);
+            } else {
+                identity = Some(actual_identity.clone());
+            }
+            let callbacks = p.w2_callback_counts_for_test().unwrap();
+            let generation = p.native_decoder_generation_for_test();
+            let before_entry = p.w2_playlist_entry_for_test().unwrap();
+            assert_eq!(callbacks.snapshot(), (1, 0, 1, 1));
+            // The previous diagnostic actually failed at 127787; retain
+            // the proven prior 998ms as the shared starting observation.
+            p.verify_direct_seek(998).unwrap();
+            assert!(p.native_frame_proven());
+            assert!(p.snapshot().position_ms.abs_diff(998) <= 150);
+            assert_eq!(p.property_text("pause").as_deref(), Some("yes"));
+            let previous = p.snapshot().position_ms;
+            let paths_before = p.hls_seek_paths_for_test();
+            eprintln!("W2 legacy causal {label} identity={actual_identity:?} previous={previous} actualBefore={:?} cacheBefore={:?} pathsBefore={paths_before:?} callbackBefore={:?} entryBefore={before_entry}",p.property_text("time-pos"),p.hls_cache_ranges_for_test(),callbacks.snapshot());
+
+            let target = 127_787;
+            let began = Instant::now();
+            let outcome = if fresh {
+                p.w2_legacy_fractional_explicit_reopen_for_test(&media, target)
+                    .unwrap();
+                assert_eq!(p.snapshot().state, PlayerState::Seeking);
+                assert_eq!(p.snapshot().position_ms, previous);
+                assert!(!p.native_frame_proven());
+                let deadline = began + Duration::from_secs(5);
+                let mut success = false;
+                while Instant::now() < deadline {
+                    if p.render_next_frame().is_some() && p.native_frame_proven() {
+                        let snap = p.snapshot();
+                        if snap.state != PlayerState::Seeking
+                            && snap.position_ms.abs_diff(target) <= 150
+                            && p.property_text("pause").as_deref() == Some("yes")
+                            && p.property_text("seeking").as_deref() == Some("no")
+                        {
+                            success = true;
+                            break;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                if success {
+                    Ok(())
+                } else {
+                    Err(DirectError::NotSeekable)
+                }
+            } else if preroll {
+                p.w2_legacy_fractional_offset_seek_for_test(&media, target)
+                    .unwrap()
+            } else {
+                p.verify_direct_seek(target)
+            };
+            let phase = p.w2_legacy_fractional_terminal_probe_for_test();
+            eprintln!("W2 legacy causal {label} target={target} result={outcome:?} elapsedMs={} actualProof={} snapshot={:?}/{} terminal={phase:?} callbacks={:?} requests={}",began.elapsed().as_millis(),p.native_frame_proven(),p.snapshot().state,p.snapshot().position_ms,callbacks.snapshot(),origin.calls());
+            if outcome.is_ok() {
+                assert!(p.native_frame_proven());
+                assert!(p.snapshot().position_ms.abs_diff(target) <= 150);
+                assert_eq!(p.property_text("pause").as_deref(), Some("yes"));
+                assert_eq!(p.property_text("seeking").as_deref(), Some("no"));
+                if fresh {
+                    assert!(p.w2_playlist_entry_for_test().unwrap() > before_entry);
+                } else {
+                    assert_eq!(p.w2_playlist_entry_for_test(), Some(before_entry));
+                }
+            } else {
+                assert_eq!(outcome, Err(DirectError::NotSeekable));
+                assert!(!p.native_frame_proven());
+                assert_eq!(p.snapshot().position_ms, previous);
+            }
+            assert_eq!(p.native_decoder_generation_for_test(), generation);
+            assert_eq!(callbacks.snapshot().3, 1);
+            let expected_opens = if fresh { 2 } else { 1 };
+            p.close();
+            assert_eq!(callbacks.snapshot(), (expected_opens, expected_opens, 0, 1));
+            eprintln!("W2 legacy causal {label} teardown={:?}; diagnostic observations only, not ordinary seek acceptance",callbacks.snapshot());
+        }
+    }
+
+    #[cfg(all(feature = "mpv", target_os = "macos"))]
+    #[test]
+    fn w2_legacy_fractional_actual_query_order_cause() {
+        use crate::media::direct::fixtures::Origin;
+        use crate::media::player::{LocalPlayer, MpvPlayer};
+        let origin = Origin::with_reuse(Vec::new(), r#""owned-long""#, false, true);
+        let media =
+            DirectMedia::probe(&origin.url("/long-good/clip.m3u8"), origin.route()).unwrap();
+        assert_eq!(origin.calls(), 258);
+        let mut p = MpvPlayer::prepare_direct(media.clone()).unwrap();
+        p.w2_set_synthetic_frame_trace_label("legacy-existing-query-order");
+        p.set_volume(0.0).unwrap();
+        p.set_properties(&[("ao".into(), "null".into()), ("aid".into(), "1".into())])
+            .unwrap();
+        let duration = p.duration().unwrap();
+        let identity = media.identity(duration);
+        assert_eq!(identity.version, 5);
+        assert_eq!(
+            identity.fingerprint,
+            "2bff8a4bc2ec557461e490c648443fcd8c166931e5723a7d2e7e8430471f1e0e"
+        );
+        let callbacks = p.w2_callback_counts_for_test().unwrap();
+        let generation = p.native_decoder_generation_for_test();
+        p.verify_direct_seek(998).unwrap();
+        assert!(p.native_frame_proven());
+        assert!(p.snapshot().position_ms.abs_diff(998) <= 150);
+        let prior = p.snapshot().position_ms;
+        eprintln!("W2 legacy query order exact source {identity:?} previous={prior} pathsBefore={:?} priorRanges={:?}",p.hls_seek_paths_for_test(),p.hls_cache_ranges_for_test());
+        let started = Instant::now();
+        let result = p.verify_direct_seek(127_787);
+        let terminal = p.w2_legacy_fractional_terminal_probe_for_test();
+        eprintln!("W2 legacy query order requested=127787 result={result:?} elapsedMs={} proof={} snapshot={:?}/{} terminal={terminal:?}",started.elapsed().as_millis(),p.native_frame_proven(),p.snapshot().state,p.snapshot().position_ms);
+        if result.is_ok() {
+            assert!(p.native_frame_proven());
+            assert!(p.snapshot().position_ms.abs_diff(127_787) <= 150);
+        } else {
+            assert_eq!(result, Err(DirectError::NotSeekable));
+            assert!(!p.native_frame_proven());
+            assert_eq!(p.snapshot().position_ms, prior);
+        }
+        assert_eq!(p.native_decoder_generation_for_test(), generation);
+        p.close();
+        assert_eq!(callbacks.snapshot(), (1, 1, 0, 1));
+        eprintln!("W2 legacy query order causal observation only; no ordinary seek acceptance");
+    }
+
+    #[cfg(all(feature = "mpv", target_os = "macos"))]
+    #[test]
+    fn w2_legacy_fractional_per_owner_decoder_framedrop_pair() {
+        use crate::media::direct::fixtures::Origin;
+        use crate::media::player::{LocalPlayer, MpvPlayer};
+        struct ArmRing(&'static str);
+        impl Drop for ArmRing {
+            fn drop(&mut self) {
+                eprintln!("W2 framedrop causal terminal arm={}", self.0);
+                MpvPlayer::w2_dump_ring_for_test();
+            }
+        }
+        MpvPlayer::w2_begin_ring_for_test();
+        let mut identity = None;
+        for (label, disable) in [("normal", false), ("native-hr-seek-framedrop-no", true)] {
+            let _terminal = ArmRing(label);
+            let origin = Origin::with_reuse(Vec::new(), r#""owned-long""#, false, true);
+            let media =
+                DirectMedia::probe(&origin.url("/long-good/clip.m3u8"), origin.route()).unwrap();
+            assert_eq!(origin.calls(), 258);
+            let mut p = MpvPlayer::prepare_direct(media.clone()).unwrap();
+            p.set_volume(0.0).unwrap();
+            p.set_properties(&[("ao".into(), "null".into()), ("aid".into(), "1".into())])
+                .unwrap();
+            let actual_identity = media.identity(p.duration().unwrap());
+            assert_eq!(actual_identity.version, 5);
+            assert_eq!(
+                actual_identity.fingerprint,
+                "2bff8a4bc2ec557461e490c648443fcd8c166931e5723a7d2e7e8430471f1e0e"
+            );
+            if let Some(old) = identity.as_ref() {
+                assert_eq!(old, &actual_identity)
+            } else {
+                identity = Some(actual_identity.clone())
+            }
+            let callbacks = p.w2_callback_counts_for_test().unwrap();
+            let generation = p.native_decoder_generation_for_test();
+            assert_eq!(callbacks.snapshot(), (1, 0, 1, 1));
+            p.verify_direct_seek(998).unwrap();
+            assert!(p.native_frame_proven());
+            assert!(p.snapshot().position_ms.abs_diff(998) <= 150);
+            let previous = p.snapshot().position_ms;
+            assert_eq!(p.property_text("pause").as_deref(), Some("yes"));
+            let before_decoder_drops = p.property_text("decoder-frame-drop-count");
+            let before_vo_drops = p.property_text("frame-drop-count");
+            let before_option = p.property_text("options/hr-seek-framedrop");
+            assert_eq!(before_option.as_deref(), Some("yes"));
+            let started = Instant::now();
+            let result = if disable {
+                p.w2_legacy_fractional_no_framedrop_seek_for_test(&media, 127_787)
+                    .unwrap()
+            } else {
+                p.w2_verify_without_cache_correction_for_test(127_787)
+            };
+            let terminal = p.w2_legacy_fractional_terminal_probe_for_test();
+            // No terminal synchronous option/clock query while any output
+            // is still queued, even in an unsuccessful diagnostic arm.
+            assert!(p.w2_terminal_no_queued_output_for_test());
+            let elapsed = started.elapsed().as_millis();
+            let proof = p.native_frame_proven();
+            let snapshot = p.snapshot();
+            if result.is_ok() {
+                assert!(proof && snapshot.position_ms.abs_diff(127_787) <= 150);
+                assert_eq!(p.property_text("pause").as_deref(), Some("yes"));
+                assert_eq!(p.property_text("seeking").as_deref(), Some("no"));
+            } else {
+                assert_eq!(result, Err(DirectError::NotSeekable));
+                assert!(!proof);
+                assert_eq!(snapshot.position_ms, previous);
+            }
+            assert_eq!(p.property_text("options/hr-seek-framedrop"), before_option);
+            assert_eq!(p.native_decoder_generation_for_test(), generation);
+            p.close();
+            assert_eq!(callbacks.snapshot(), (1, 1, 0, 1));
+            eprintln!("W2 framedrop causal arm={label} identity={actual_identity:?} previous={previous} target=127787 outcome={result:?} elapsedMs={elapsed} proof={proof} observed={:?}/{} beforeDecoderDrops={before_decoder_drops:?} beforeVoDrops={before_vo_drops:?} terminal={terminal:?} restored={before_option:?} callbacks={:?}; diagnostic only",snapshot.state,snapshot.position_ms,callbacks.snapshot());
+        }
+    }
+
+    #[cfg(all(feature = "mpv", target_os = "macos"))]
+    #[test]
+    fn w2_legacy_fractional_actual_same_cache_correction_pair() {
+        use crate::media::direct::fixtures::Origin;
+        use crate::media::player::{LocalPlayer, MpvPlayer};
+        struct ArmRing(&'static str);
+        impl Drop for ArmRing {
+            fn drop(&mut self) {
+                eprintln!("W2 same-cache causal terminal arm={}", self.0);
+                MpvPlayer::w2_dump_ring_for_test();
+            }
+        }
+        MpvPlayer::w2_begin_ring_for_test();
+        let mut identity = None;
+        for (label, correct) in [("normal", false), ("one-same-cache-exact", true)] {
+            let _terminal = ArmRing(label);
+            let origin = Origin::with_reuse(Vec::new(), r#""owned-long""#, false, true);
+            let media =
+                DirectMedia::probe(&origin.url("/long-good/clip.m3u8"), origin.route()).unwrap();
+            assert_eq!(origin.calls(), 258);
+            let mut p = MpvPlayer::prepare_direct(media.clone()).unwrap();
+            p.set_volume(0.0).unwrap();
+            p.set_properties(&[("ao".into(), "null".into()), ("aid".into(), "1".into())])
+                .unwrap();
+            let actual_identity = media.identity(p.duration().unwrap());
+            assert_eq!(actual_identity.version, 5);
+            assert_eq!(
+                actual_identity.fingerprint,
+                "2bff8a4bc2ec557461e490c648443fcd8c166931e5723a7d2e7e8430471f1e0e"
+            );
+            if let Some(old) = identity.as_ref() {
+                assert_eq!(old, &actual_identity);
+            } else {
+                identity = Some(actual_identity.clone());
+            }
+            let callbacks = p.w2_callback_counts_for_test().unwrap();
+            let generation = p.native_decoder_generation_for_test();
+            assert_eq!(callbacks.snapshot(), (1, 0, 1, 1));
+            p.verify_direct_seek(998).unwrap();
+            assert!(p.native_frame_proven());
+            assert!(p.snapshot().position_ms.abs_diff(998) <= 150);
+            let previous = p.snapshot().position_ms;
+            assert_eq!(p.property_text("pause").as_deref(), Some("yes"));
+            let before_decoder_drops = p.property_text("decoder-frame-drop-count");
+            let before_vo_drops = p.property_text("frame-drop-count");
+            let before_option = p.property_text("options/hr-seek-framedrop");
+            assert_eq!(before_option.as_deref(), Some("yes"));
+            let started = Instant::now();
+            let (result, receipt) = if correct {
+                let (outcome, receipt) = p
+                    .w2_same_cache_correction_for_test(&media, 127_787)
+                    .unwrap();
+                (outcome, Some(receipt))
+            } else {
+                (p.w2_verify_without_cache_correction_for_test(127_787), None)
+            };
+            let elapsed = started.elapsed().as_millis();
+            let terminal = p.w2_legacy_fractional_terminal_probe_for_test();
+            assert!(p.w2_terminal_no_queued_output_for_test());
+            let proof = p.native_frame_proven();
+            let snapshot = p.snapshot();
+            if let Some(r) = receipt.as_ref() {
+                if r.command_result.is_some() {
+                    assert!(r.considered);
+                    assert!(r.observed.unwrap().abs_diff(127_787) > 150);
+                    assert_eq!(
+                        r.after_epoch.unwrap(),
+                        r.before_epoch.unwrap().wrapping_add(1)
+                    );
+                    assert!(r.ranges.as_ref().is_some_and(|ranges| !ranges.is_empty()));
+                }
+                if r.command_result.is_some_and(|code| code >= 0) && result.is_ok() {
+                    assert!(elapsed <= 5000, "correction exceeded original deadline");
+                }
+            }
+            if result.is_ok() {
+                assert!(proof && snapshot.position_ms.abs_diff(127_787) <= 150);
+                assert_eq!(p.property_text("pause").as_deref(), Some("yes"));
+                assert_eq!(p.property_text("seeking").as_deref(), Some("no"));
+            } else {
+                assert_eq!(result, Err(DirectError::NotSeekable));
+                assert!(!proof);
+                assert_eq!(snapshot.position_ms, previous);
+            }
+            assert_eq!(p.property_text("options/hr-seek-framedrop"), before_option);
+            assert_eq!(p.native_decoder_generation_for_test(), generation);
+            // The existing exact owner remains the sole active decoder.
+            assert_eq!(callbacks.snapshot(), (1, 0, 1, 1));
+            p.close();
+            assert_eq!(callbacks.snapshot(), (1, 1, 0, 1));
+            eprintln!("W2 same-cache causal arm={label} identity={actual_identity:?} previous={previous} target=127787 outcome={result:?} elapsedMs={elapsed} proof={proof} observed={:?}/{} beforeDecoderDrops={before_decoder_drops:?} beforeVoDrops={before_vo_drops:?} correction={receipt:?} terminal={terminal:?} callback={:?}; diagnostic only", snapshot.state, snapshot.position_ms, callbacks.snapshot());
+        }
+    }
+
+    #[cfg(all(feature = "mpv", target_os = "macos"))]
+    #[test]
+    fn w2_legacy_same_cache_actual_varied_boundaries_directions_noop_stop() {
+        use crate::media::direct::fixtures::Origin;
+        use crate::media::player::{LocalPlayer, MpvPlayer, PlayerState};
+        struct ArmRing(&'static str);
+        impl Drop for ArmRing {
+            fn drop(&mut self) {
+                eprintln!("W2 varied terminal arm={}", self.0);
+                MpvPlayer::w2_dump_ring_for_test();
+            }
+        }
+
+        // Three genuinely independent owned legacy streams; two actual
+        // boundary-adjacent times, an interior forward seek, a backward
+        // seek to the former failure. No provider URLs or new media paths.
+        let trials: [(&str, &[u64]); 3] = [
+            ("boundary-before", &[127_786]),
+            ("boundary-after", &[127_788]),
+            ("forward-interior-backward-boundary", &[250_110, 127_787]),
+        ];
+        MpvPlayer::w2_begin_ring_for_test();
+        let mut failures = Vec::new();
+        let mut executed = 0usize;
+        let mut noops = 0usize;
+        let mut fresh_ops = 0u64;
+        let mut ordinary_same_cache = 0usize;
+        for (label, targets) in trials {
+            let _terminal = ArmRing(label);
+            let origin = Origin::with_reuse(Vec::new(), r#""owned-long""#, false, true);
+            let media =
+                DirectMedia::probe(&origin.url("/long-good/clip.m3u8"), origin.route()).unwrap();
+            assert_eq!(origin.calls(), 258);
+            let mut p = MpvPlayer::prepare_direct(media.clone()).unwrap();
+            p.set_volume(0.0).unwrap();
+            p.set_properties(&[("ao".into(), "null".into()), ("aid".into(), "1".into())])
+                .unwrap();
+            let identity = media.identity(p.duration().unwrap());
+            assert_eq!(identity.version, 5);
+            assert_eq!(
+                identity.fingerprint,
+                "2bff8a4bc2ec557461e490c648443fcd8c166931e5723a7d2e7e8430471f1e0e"
+            );
+            let generation = p.native_decoder_generation_for_test();
+            let callbacks = p.w2_callback_counts_for_test().unwrap();
+            assert_eq!(callbacks.snapshot(), (1, 0, 1, 1));
+            p.verify_direct_seek(998).unwrap();
+            assert!(p.native_frame_proven() && p.snapshot().position_ms.abs_diff(998) <= 150);
+
+            for &target in targets {
+                let prior = p.snapshot().position_ms;
+                let before = p.w2_varied_operation_counts_for_test();
+                let started = Instant::now();
+                let (result, r) = p.w2_same_cache_correction_for_test(&media, target).unwrap();
+                let elapsed = started.elapsed().as_millis();
+                let after = p.w2_varied_operation_counts_for_test();
+                let terminal = p.w2_legacy_fractional_terminal_probe_for_test();
+                assert!(p.w2_terminal_no_queued_output_for_test());
+                let snapshot = p.snapshot();
+                let proof = p.native_frame_proven();
+                let issued = r.command_result.is_some_and(|c| c >= 0);
+                let cached_delta = after.1 - before.1;
+                let fresh_delta = after.2 - before.2;
+                fresh_ops += fresh_delta;
+                // Exact current ordinary command plus at most one cache
+                // correction. At most one original fresh/drop-buffers path;
+                // correction must not increase it, and must not Play.
+                assert_eq!(cached_delta + fresh_delta, 1 + u64::from(issued));
+                assert!(fresh_delta <= 1);
+                assert_eq!(after.3, before.3);
+                if let Some(code) = r.command_result {
+                    assert!(r.considered && r.observed.unwrap().abs_diff(target) > 150);
+                    assert_eq!(
+                        r.after_epoch.unwrap(),
+                        r.before_epoch.unwrap().wrapping_add(1)
+                    );
+                    let actual = r.observed.unwrap() as f64 / 1000.0;
+                    let requested = target as f64 / 1000.0;
+                    let ranges = r.ranges.as_ref().unwrap();
+                    // Independent range witness, not the helper's verdict.
+                    assert_eq!(
+                        ranges
+                            .iter()
+                            .filter(|(a, b)| {
+                                *a <= requested
+                                    && requested <= *b
+                                    && *a <= actual
+                                    && actual + 0.001 <= *b
+                            })
+                            .count(),
+                        1
+                    );
+                    assert_eq!(after.0, before.0.wrapping_add(2));
+                    assert_eq!(code >= 0, r.reason == "native cache seek submitted once");
+                    if issued {
+                        assert!(cached_delta >= 1);
+                    }
+                } else {
+                    assert_eq!(after.0, before.0.wrapping_add(1));
+                }
+                executed += 1;
+                eprintln!("W2 varied seek arm={label} from={prior} target={target} result={result:?} elapsedMs={elapsed} proof={proof} observed={:?}/{} correction={r:?} counters={before:?}->{after:?} terminal={terminal:?}", snapshot.state, snapshot.position_ms);
+                assert_eq!(p.native_decoder_generation_for_test(), generation);
+                assert_eq!(callbacks.snapshot(), (1, 0, 1, 1));
+                if result.is_ok() {
+                    assert!(proof && snapshot.position_ms.abs_diff(target) <= 150);
+                    assert_eq!(snapshot.state, PlayerState::Paused);
+                    assert_eq!(p.property_text("pause").as_deref(), Some("yes"));
+                    assert_eq!(p.property_text("seeking").as_deref(), Some("no"));
+                    if issued {
+                        assert!(elapsed <= 5000);
+                    }
+                    // Actual exactly-current request on the same native
+                    // owner after every accepted target. It is a NO-OP.
+                    let confirmed = snapshot.position_ms;
+                    let (noop, no_r) = p
+                        .w2_same_cache_correction_for_test(&media, confirmed)
+                        .unwrap();
+                    assert!(noop.is_ok() && p.native_frame_proven());
+                    assert!(!no_r.considered && no_r.command_result.is_none());
+                    assert_eq!(p.w2_varied_operation_counts_for_test(), after);
+                    assert_eq!(p.snapshot().position_ms, confirmed);
+                    noops += 1;
+                    eprintln!(
+                        "W2 varied exact-noop arm={label} at={confirmed} countersUnchanged=true"
+                    );
+                } else {
+                    assert_eq!(result, Err(DirectError::NotSeekable));
+                    assert!(!proof);
+                    assert_eq!(snapshot.position_ms, prior);
+                    failures.push((label, target));
+                    // Do not use an unproven position for the next seek.
+                    break;
+                }
+            }
+
+            if label == "boundary-before" && p.native_frame_proven() {
+                let actual = p.snapshot().position_ms;
+                let target = actual + 60;
+                let ranges = p.hls_cache_ranges_for_test().unwrap();
+                let containing: Vec<_> = ranges
+                    .iter()
+                    .filter(|(a, b)| *a <= actual as f64 / 1000.0 && (target as f64 / 1000.0) <= *b)
+                    .collect();
+                assert_eq!(containing.len(), 1);
+                let before = p.w2_varied_operation_counts_for_test();
+                let (result, receipt) =
+                    p.w2_same_cache_correction_for_test(&media, target).unwrap();
+                let after = p.w2_varied_operation_counts_for_test();
+                assert!(result.is_ok() && p.native_frame_proven());
+                assert!(!receipt.considered && receipt.command_result.is_none());
+                assert_eq!(after, (before.0 + 1, before.1 + 1, before.2, before.3));
+                assert!(p.snapshot().position_ms.abs_diff(target) <= 150);
+                assert_eq!(p.property_text("pause").as_deref(), Some("yes"));
+                assert_eq!(p.property_text("seeking").as_deref(), Some("no"));
+                ordinary_same_cache += 1;
+                eprintln!("W2 varied ordinary-cache target={target} observed={} correction=false counters={before:?}->{after:?}", p.snapshot().position_ms);
+            }
+            p.close();
+            let stopped = p.w2_varied_operation_counts_for_test();
+            assert_eq!(callbacks.snapshot(), (1, 1, 0, 1));
+            assert!(!p.native_frame_proven());
+            assert!(p.verify_direct_seek(127_787).is_err());
+            assert_eq!(p.w2_varied_operation_counts_for_test(), stopped);
+            assert_eq!(callbacks.snapshot(), (1, 1, 0, 1));
+            eprintln!("W2 varied stopped arm={label} correctionOrSeekOrPlayAfterStop=false");
+        }
+        eprintln!("W2 varied summary executed={executed} noops={noops} actualFreshPaths={fresh_ops} failures={failures:?}");
+        assert_eq!(executed, 4, "a supported setup or target was not proven");
+        assert!(failures.is_empty());
+        assert_eq!(noops, 4);
+        assert!(fresh_ops > 0);
+        assert_eq!(ordinary_same_cache, 1);
+    }
+
     #[test]
     fn hls_profile_never_promotes_unknown_or_unbounded_manifests() {
         let base = Url::parse("https://video.example/media/vod.m3u8").unwrap();
@@ -554,7 +1127,7 @@ mod tests {
                 good.route()
             )
             .err(),
-            Some(DirectError::InvalidDigest)
+            Some(DirectError::PlaylistDigest)
         );
         let full = DirectMedia::probe(&good.url("/clip.m3u8"), good.route()).unwrap();
         let n = full.length();
@@ -621,6 +1194,12 @@ mod tests {
         let preflight = time.elapsed().as_millis();
         assert_eq!(origin.calls(), 8);
         assert_eq!(media.identity(6000).version, DIRECT_HLS_VERSION);
+        // Calculated independently from the original accepted v5 hash domain
+        // and exact checked-in six-fragment bytes, not the new implementation.
+        assert_eq!(
+            media.identity(6000).fingerprint,
+            "6a4600b2708ce75d735b4a6799c0a982059a7fdcf5c256011e2556875384a235"
+        );
         assert!(!media.identity(6000).is_exact());
         let mut player =
             MpvPlayer::prepare_direct(media.clone()).expect("real offscreen H264 decoded frame");
@@ -666,3 +1245,6 @@ mod tests {
         eprintln!("HLS native synthetic 320x240 6x1s: preflight={preflight}ms exactly 8 requests; first-frame={startup}ms; four confirmed random seek ms={seek_ms:?}; rendered frames={frames}, final pos={:?}, HTTP requests={}, TCP sockets={}, bytes virtual={}",samples.last(),origin.calls(),origin.connections(),media.length());
     }
 }
+
+#[cfg(all(test, feature = "mpv", target_os = "macos"))]
+pub(crate) mod w2_fixture;

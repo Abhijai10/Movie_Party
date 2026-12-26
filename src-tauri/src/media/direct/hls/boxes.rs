@@ -38,6 +38,136 @@ fn one<'a>(b: &'a [u8], key: &[u8]) -> R<&'a [u8]> {
     }
     found.ok_or(BAD)
 }
+// Master-only codec proof. Legacy single-rendition parsing is unchanged.
+// ISO-BMFF descriptor variable lengths are at most four 7-bit groups.
+fn descriptor<'a>(data: &mut &'a [u8], tag: u8) -> R<&'a [u8]> {
+    if data.first() != Some(&tag) {
+        return Err(BAD);
+    }
+    let mut length = 0usize;
+    for i in 1..=4 {
+        let octet = *data.get(i).ok_or(BAD)?;
+        length = length
+            .checked_mul(128)
+            .and_then(|n| n.checked_add(usize::from(octet & 127)))
+            .ok_or(BAD)?;
+        if octet & 128 == 0 {
+            let start = i + 1;
+            let end = start.checked_add(length).ok_or(BAD)?;
+            let value = data.get(start..end).ok_or(BAD)?;
+            *data = &data[end..];
+            return Ok(value);
+        }
+    }
+    Err(BAD)
+}
+fn aac_lc(entry: &[u8]) -> R<super::audio_proof::AudioConfig> {
+    // Base mp4a audio sample entry, no versioned/alternative extensions.
+    if entry.get(8..10) != Some(&[0, 0]) {
+        return Err(BAD);
+    }
+    let channels = u32at(entry, 16)? >> 16;
+    if !(1..=2).contains(&channels) {
+        return Err(BAD);
+    }
+    let rate = u32at(entry, 24)?;
+    let full = one(entry.get(28..).ok_or(BAD)?, b"esds")?;
+    if full.get(..4) != Some(&[0, 0, 0, 0]) {
+        return Err(BAD);
+    }
+    let mut body = &full[4..];
+    let es = descriptor(&mut body, 3)?;
+    if !body.is_empty() || es.get(2) != Some(&0) {
+        return Err(BAD);
+    }
+    let mut es = es.get(3..).ok_or(BAD)?;
+    let decoder = descriptor(&mut es, 4)?;
+    if decoder.first() != Some(&0x40) || decoder.get(1).is_none_or(|&v| v >> 2 != 5 || v & 2 != 0) {
+        return Err(BAD);
+    }
+    let mut decoder = decoder.get(13..).ok_or(BAD)?;
+    let config = descriptor(&mut decoder, 5)?;
+    if config.len() != 2 || !decoder.is_empty() || descriptor(&mut es, 6)? != [2] || !es.is_empty()
+    {
+        return Err(BAD);
+    }
+    let asc = <[u8; 2]>::try_from(config).map_err(|_| BAD)?;
+    let config = u16::from_be_bytes(asc);
+    let frequency_index = ((config >> 7) & 15) as usize;
+    let frequency = *[
+        96000u32, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
+    ]
+    .get(frequency_index)
+    .ok_or(BAD)?;
+    // LC object type2, one or two real config channels, no explicit frequency,
+    // PCE, frame-size/core-coder/extension/SBR. MP4's channelcount is often a
+    // generic 2 even for mono; the authoritative ASC is in the decoder config.
+    if config >> 11 != 2
+        || !(1..=2).contains(&((config >> 3) & 15))
+        || config & 7 != 0
+        || u64::from(rate) != u64::from(frequency) * 65536
+    {
+        return Err(BAD);
+    }
+    Ok(super::audio_proof::AudioConfig {
+        asc,
+        rate: frequency,
+    })
+}
+fn avc_configuration(entry: &[u8], expected: [u8; 3]) -> R<()> {
+    let avcc = one(entry.get(78..).ok_or(BAD)?, b"avcC")?;
+    if avcc.first() != Some(&1)
+        || avcc.get(1..4) != Some(expected.as_slice())
+        || avcc.get(4) != Some(&0xff)
+    {
+        return Err(BAD);
+    }
+    let header = *avcc.get(5).ok_or(BAD)?;
+    let sps = header & 31;
+    if header & 0xe0 != 0xe0 || !(1..=8).contains(&sps) {
+        return Err(BAD);
+    }
+    let mut rest = avcc.get(6..).ok_or(BAD)?;
+    fn nal<'a>(rest: &mut &'a [u8]) -> R<&'a [u8]> {
+        let n = usize::from(u16::from_be_bytes(
+            rest.get(..2).ok_or(BAD)?.try_into().map_err(|_| BAD)?,
+        ));
+        let body = rest.get(2..2 + n).ok_or(BAD)?;
+        *rest = &rest[2 + n..];
+        Ok(body)
+    }
+    for _ in 0..sps {
+        let unit = nal(&mut rest)?;
+        if unit.first().is_none_or(|v| v & 0x9f != 7) || unit.get(1..4) != Some(expected.as_slice())
+        {
+            return Err(BAD);
+        }
+    }
+    let pps = *rest.first().ok_or(BAD)?;
+    rest = &rest[1..];
+    if !(1..=16).contains(&pps) {
+        return Err(BAD);
+    }
+    for _ in 0..pps {
+        if nal(&mut rest)?.first().is_none_or(|v| v & 0x9f != 8) {
+            return Err(BAD);
+        }
+    }
+    // Permit the common High profile chroma/depth descriptor only, with no
+    // supplemental SPS extension (unsupported profile variants fail closed).
+    if !rest.is_empty()
+        && !(matches!(expected[0], 100 | 110 | 122 | 144)
+            && rest.len() == 4
+            && rest[0] & 0xfc == 0xfc
+            && rest[1] & 0xf8 == 0xf8
+            && rest[2] & 0xf8 == 0xf8
+            && rest[3] == 0)
+    {
+        return Err(BAD);
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Track {
     id: u32,
@@ -50,10 +180,50 @@ struct Track {
 }
 pub(super) struct Timeline {
     pub video: u32,
+    pub(super) video_dimensions: (u32, u32),
     tracks: Vec<Track>,
     sequence: Option<u32>,
 }
 impl Timeline {
+    #[cfg(test)]
+    pub(super) fn validate_master_profile(b: &[u8], expected: super::master::Descriptor) -> R<u32> {
+        Ok(Self::master_audio_config(b, expected)?.rate)
+    }
+    pub(super) fn master_audio_config(
+        b: &[u8],
+        expected: super::master::Descriptor,
+    ) -> R<super::audio_proof::AudioConfig> {
+        let moov = one(b, b"moov")?;
+        let (mut video, mut audio) = (false, None);
+        for (_, track) in children(moov)?.into_iter().filter(|&(k, _)| k == b"trak") {
+            let md = one(track, b"mdia")?;
+            let handler = one(md, b"hdlr")?.get(8..12).ok_or(BAD)?;
+            let stsd = one(one(one(md, b"minf")?, b"stbl")?, b"stsd")?;
+            let entries = children(stsd.get(8..).ok_or(BAD)?)?;
+            if u32at(stsd, 4)? != 1 || entries.len() != 1 {
+                return Err(BAD);
+            }
+            let (kind, entry) = entries[0];
+            match (handler, kind) {
+                (b"vide", b"avc1") if !video => {
+                    let dims = u32at(entry, 24)?;
+                    if (dims >> 16, dims & 65535) != (expected.width, expected.height) {
+                        return Err(DirectError::HlsGeometry);
+                    }
+                    avc_configuration(entry, expected.avc)?;
+                    video = true;
+                }
+                (b"soun", b"mp4a") if audio.is_none() => {
+                    audio = Some(aac_lc(entry)?);
+                }
+                _ => return Err(BAD),
+            }
+        }
+        if !video {
+            return Err(BAD);
+        }
+        audio.ok_or(BAD)
+    }
     pub fn video_clock(&self) -> (u32, u64) {
         let t = self
             .tracks
@@ -79,6 +249,7 @@ impl Timeline {
         let defaults = children(one(moov, b"mvex")?)?;
         let mut tracks = Vec::<Track>::new();
         let mut video = None;
+        let mut video_dimensions = None;
         for (_, tr) in children(moov)?.into_iter().filter(|&(k, _)| k == b"trak") {
             let tk = one(tr, b"tkhd")?;
             let id = u32at(
@@ -125,6 +296,7 @@ impl Timeline {
                 if video.replace(id).is_some() {
                     return Err(BAD);
                 }
+                video_dimensions = Some((w, h));
             } else if !(handler == b"soun" && entries[0].0 == b"mp4a") {
                 return Err(BAD);
             }
@@ -151,6 +323,7 @@ impl Timeline {
         }
         Ok(Self {
             video: video.ok_or(BAD)?,
+            video_dimensions: video_dimensions.ok_or(BAD)?,
             tracks,
             sequence: None,
         })
@@ -317,6 +490,87 @@ impl Timeline {
         }
         Ok(pos as u64)
     }
+    // Master-only exact first AAC access-unit span, after segment() has
+    // validated this same prefix's full tables, timeline and mdat spans.
+    // Coordinates are relative to the retained virtual moof, not raw URL.
+    pub(super) fn first_master_audio_span(
+        &self,
+        prefix: &[u8],
+        skip: u64,
+        length: u64,
+    ) -> R<(u64, usize)> {
+        if self.tracks.len() != 2 {
+            return Err(BAD);
+        }
+        let audio = self.tracks.iter().find(|t| t.id != self.video).ok_or(BAD)?;
+        let pos = usize::try_from(skip).map_err(|_| BAD)?;
+        let n = u32at(prefix, pos)? as usize;
+        if n < 8 || prefix.get(pos + 4..pos + 8) != Some(b"moof") {
+            return Err(BAD);
+        }
+        let moof = prefix
+            .get(pos + 8..pos.checked_add(n).ok_or(BAD)?)
+            .ok_or(BAD)?;
+        for (_, traf) in children(moof)?.into_iter().filter(|&(k, _)| k == b"traf") {
+            let mut tf = one(traf, b"tfhd")?;
+            let flags = pop(&mut tf)?;
+            let id = pop(&mut tf)?;
+            if id != audio.id {
+                continue;
+            }
+            if flags & !0x020038 != 0 || flags & 0x020000 == 0 {
+                return Err(BAD);
+            }
+            if flags & 8 != 0 {
+                pop(&mut tf)?;
+            }
+            let default_size = if flags & 16 != 0 {
+                pop(&mut tf)?
+            } else {
+                audio.size
+            };
+            if flags & 32 != 0 {
+                pop(&mut tf)?;
+            }
+            if !tf.is_empty() {
+                return Err(BAD);
+            }
+            let mut tr = one(traf, b"trun")?;
+            let flags = pop(&mut tr)?;
+            if flags >> 24 > 1
+                || flags & 0xffffff & !0xf05 != 0
+                || flags & 1 == 0
+                || flags & 0x404 == 0x404
+            {
+                return Err(BAD);
+            }
+            if !(1..=4096).contains(&pop(&mut tr)?) {
+                return Err(BAD);
+            }
+            let begin = u64::from(pop(&mut tr)?);
+            if flags & 4 != 0 {
+                pop(&mut tr)?;
+            }
+            if flags & 0x100 != 0 {
+                pop(&mut tr)?;
+            }
+            let bytes = if flags & 0x200 != 0 {
+                pop(&mut tr)?
+            } else {
+                default_size
+            };
+            if !(1..=super::audio_proof::RAW_LIMIT as u32).contains(&bytes)
+                || begin < (n as u64 + 8)
+                || begin
+                    .checked_add(u64::from(bytes))
+                    .is_none_or(|end| end > length.saturating_sub(skip))
+            {
+                return Err(BAD);
+            }
+            return Ok((begin, bytes as usize));
+        }
+        Err(BAD)
+    }
 }
 pub(super) fn sidx(id: u32, scale: u32, entries: &[(u32, u32)]) -> Vec<u8> {
     let mut s = Vec::new();
@@ -333,4 +587,63 @@ pub(super) fn sidx(id: u32, scale: u32, entries: &[(u32, u32)]) -> Vec<u8> {
         s.extend(0x90000000u32.to_be_bytes());
     }
     s
+}
+
+#[cfg(test)]
+#[test]
+fn w2_master_actual_selected_init_codec_and_track_proof() {
+    let init = include_bytes!("../../../../tests/fixtures/hls-clear/av/init.mp4");
+    let expected = super::master::Descriptor {
+        bandwidth: 400000,
+        width: 320,
+        height: 240,
+        avc: [0x64, 0, 0x0d],
+    };
+    assert!(Timeline::from_init(init).is_ok());
+    assert_eq!(Timeline::validate_master_profile(init, expected), Ok(44100));
+    assert_eq!(
+        Timeline::validate_master_profile(
+            init,
+            super::master::Descriptor {
+                width: 321,
+                ..expected
+            }
+        ),
+        Err(DirectError::HlsGeometry)
+    );
+    assert_eq!(
+        Timeline::validate_master_profile(
+            init,
+            super::master::Descriptor {
+                avc: [0x64, 0, 0x0e],
+                ..expected
+            }
+        ),
+        Err(BAD)
+    );
+    let avcc = init.windows(4).position(|v| v == b"avcC").unwrap();
+    let sps = init[avcc + 4..]
+        .windows(4)
+        .position(|v| v == [0x27, 0x64, 0, 0x0d])
+        .unwrap()
+        + avcc
+        + 4;
+    let asc = init
+        .windows(6)
+        .position(|v| v == [0x05, 0x80, 0x80, 0x80, 0x02, 0x12])
+        .unwrap()
+        + 5;
+    let esds = init.windows(4).position(|v| v == b"esds").unwrap();
+    let sound = init.windows(4).position(|v| v == b"soun").unwrap();
+    for (index, value) in [
+        (sps + 1, 0x4d),
+        (asc, 0x2a),
+        (asc + 1, 0),
+        (esds + 12, 0xff),
+        (sound, b'v'),
+    ] {
+        let mut bad = init.to_vec();
+        bad[index] = value;
+        assert!(Timeline::validate_master_profile(&bad, expected).is_err());
+    }
 }

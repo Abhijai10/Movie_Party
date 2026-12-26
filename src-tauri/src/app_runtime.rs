@@ -983,6 +983,9 @@ struct AppRuntimeState {
     ready_delivery_test: (bool, u64),
     #[cfg(test)]
     prepare_delivery_gate: Option<std::sync::Arc<tokio::sync::Notify>>,
+    #[cfg(test)]
+    // Actual HLS negative observations in guest preparation/explicit host seek-resume respectively.
+    hls_frame_wait_test: (u64, u64),
     ballots: HashMap<String, (u64, quic::ReadinessBallot)>,
     operation_votes: (String, std::collections::BTreeSet<String>),
     room_state: RoomState,
@@ -1780,6 +1783,8 @@ impl AppRuntime {
                     ready_delivery_test: (false, 0),
                     #[cfg(test)]
                     prepare_delivery_gate: None,
+                    #[cfg(test)]
+                    hls_frame_wait_test: (0, 0),
                     ballots: Default::default(),
                     operation_votes: Default::default(),
                     recommendations: Vec::new(),
@@ -9713,6 +9718,7 @@ impl AppRuntime {
             let mut last_state_name = String::new();
             let mut last_headroom = None;
             let mut last_eligible = None;
+            let mut last_presentation_epoch = 0;
             let mut was_buffering = false;
             let mut sent_native_anchor: Option<(Uuid, u64)> = None;
             loop {
@@ -9724,7 +9730,7 @@ impl AppRuntime {
                     }
                     (state.pending_movie_volume.take(), state.playback_commit_seq)
                 };
-                let (snap, presentation, native_proven, dimensions) = {
+                let (snap, presentation, native_proven, dimensions, presentation_epoch) = {
                     let Ok(mut player) = player_arc.try_lock() else {
                         // The dedicated preflight may be waiting for a frame.
                         // Do not block the async runtime or its range server.
@@ -9744,6 +9750,7 @@ impl AppRuntime {
                         player.presentation_status(),
                         player.native_frame_proven(),
                         (player.video_height(), player.dropped_frames()),
+                        player.native_presentation_epoch(),
                     )
                 };
                 let sampled_mono_us = monotonic_us();
@@ -9762,6 +9769,7 @@ impl AppRuntime {
                     media_owner::observed_buffer_ahead_ms(&snap, cache, manifest).await;
                 let position_changed = snap.position_ms != last_position;
                 let state_changed = format!("{:?}", snap.state) != last_state_name;
+                let presentation_changed = presentation_epoch != last_presentation_epoch;
                 let threshold_changed = last_headroom.is_some_and(|old: u64| {
                     (old < READY_MINIMUM_BUFFER_MS) != (headroom_ms < READY_MINIMUM_BUFFER_MS)
                 });
@@ -9787,6 +9795,7 @@ impl AppRuntime {
                     || state_changed
                     || buffer_changed
                     || direct_projection_changed
+                    || presentation_changed
                     || pending_volume.is_some()
                 {
                     last_headroom = Some(headroom_ms);
@@ -9801,6 +9810,16 @@ impl AppRuntime {
                     if observed_commit != state.playback_commit_seq {
                         // This decoder sample predates a newer Play/Pause/Seek.
                         continue;
+                    }
+                    if presentation_changed {
+                        last_presentation_epoch = presentation_epoch;
+                        // A same-owned native file reload invalidates only
+                        // device-local application/readback. The existing
+                        // presentation worker restores previously selected
+                        // track, validated local caption and style without a
+                        // new room command or copying any path to peers.
+                        state.presentation.updated();
+                        state.player_tracks = None;
                     }
                     if state.direct_video.is_some()
                         && snap.state == crate::media::player::PlayerState::Error
@@ -9833,7 +9852,13 @@ impl AppRuntime {
                     if Self::is_host_role(&state) {
                         // The host owns the canonical position, so its live
                         // player position *is* the canonical one.
-                        state.sync.position_ms = snap.position_ms;
+                        // During a pending finite HLS frame the canonical
+                        // committed seek target is distinct from the last
+                        // observed native picture. Only a current genuine
+                        // frame may advance or correct that canonical clock.
+                        if !Self::hls_frame_required(&state) || native_proven {
+                            state.sync.position_ms = snap.position_ms;
+                        }
                         // At most 2 Hz from the actual native timeline; the
                         // first sample follows each fresh committed Play.
                         // Headless protocol doubles do not advertise clocks.

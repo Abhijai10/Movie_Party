@@ -15,6 +15,7 @@ export type LinkDecision = {
   title: null;
   edition: "notObserved" | "sameVerifiedSourceRequired" | "independentAccessRequired";
   observedControls: string[];
+  exactFileCheck?: boolean;
 };
 export const exactCost = "120s limit; 4 GiB at 10 Mbps ~57 min.";
 

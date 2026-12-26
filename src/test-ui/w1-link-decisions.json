@@ -5,6 +5,7 @@
         "createManual"
       ],
       "edition": "notObserved",
+      "exactFileCheck": false,
       "hint": "Paste an authorized video or website link.",
       "observedControls": [],
       "platform": "macos",
@@ -23,6 +24,7 @@
         "checkDirect"
       ],
       "edition": "notObserved",
+      "exactFileCheck": true,
       "hint": "Native video candidate. File, timeline and edition checked before room publication.",
       "observedControls": [],
       "platform": "macos",
@@ -41,6 +43,7 @@
         "checkDirect"
       ],
       "edition": "notObserved",
+      "exactFileCheck": true,
       "hint": "Native video candidate. File, timeline and edition checked before room publication.",
       "observedControls": [],
       "platform": "macos",
@@ -59,6 +62,7 @@
         "checkDirect"
       ],
       "edition": "notObserved",
+      "exactFileCheck": true,
       "hint": "Native video candidate. File, timeline and edition checked before room publication.",
       "observedControls": [],
       "platform": "macos",
@@ -78,6 +82,7 @@
         "createManual"
       ],
       "edition": "notObserved",
+      "exactFileCheck": true,
       "hint": "Unrecognized address. Check only if it is an authorized direct video link, not a webpage.",
       "observedControls": [],
       "platform": "macos",
@@ -96,6 +101,7 @@
         "checkDirect"
       ],
       "edition": "notObserved",
+      "exactFileCheck": true,
       "hint": "Unrecognized address. Check only if it is an authorized direct video link, not a webpage.",
       "observedControls": [],
       "platform": "macos",
@@ -114,6 +120,7 @@
         "createManual"
       ],
       "edition": "independentAccessRequired",
+      "exactFileCheck": false,
       "hint": "This is a webpage, not an approved in-app source. Authorized manual playback only.",
       "observedControls": [],
       "platform": "macos",
@@ -132,6 +139,7 @@
         "createManual"
       ],
       "edition": "independentAccessRequired",
+      "exactFileCheck": false,
       "hint": "This is a webpage, not an approved in-app source. Authorized manual playback only.",
       "observedControls": [],
       "platform": "macos",
@@ -150,6 +158,7 @@
         "prepareYoutube"
       ],
       "edition": "notObserved",
+      "exactFileCheck": false,
       "hint": "Official YouTube; title/edition unconfirmed until its player verifies the video.",
       "observedControls": [],
       "platform": "macos",
@@ -168,6 +177,7 @@
         "prepareYoutube"
       ],
       "edition": "notObserved",
+      "exactFileCheck": false,
       "hint": "Official YouTube; title/edition unconfirmed until its player verifies the video.",
       "observedControls": [],
       "platform": "macos",
@@ -186,6 +196,7 @@
         "createManual"
       ],
       "edition": "independentAccessRequired",
+      "exactFileCheck": false,
       "hint": "No approved in-app player for this page. Browser/manual only; each viewer verifies their access.",
       "observedControls": [],
       "platform": "macos",
@@ -202,6 +213,7 @@
     "decision": {
       "actions": [],
       "edition": "notObserved",
+      "exactFileCheck": false,
       "hint": "Choose one valid HTTPS YouTube video, not a channel or playlist.",
       "observedControls": [],
       "platform": "macos",
@@ -220,6 +232,7 @@
         "checkDirect"
       ],
       "edition": "notObserved",
+      "exactFileCheck": true,
       "hint": "Unrecognized address. Check only if it is an authorized direct video link, not a webpage.",
       "observedControls": [],
       "platform": "macos",
@@ -236,6 +249,7 @@
     "decision": {
       "actions": [],
       "edition": "notObserved",
+      "exactFileCheck": false,
       "hint": "Choose one valid HTTPS YouTube video, not a channel or playlist.",
       "observedControls": [],
       "platform": "macos",
@@ -252,6 +266,7 @@
     "decision": {
       "actions": [],
       "edition": "notObserved",
+      "exactFileCheck": false,
       "hint": "Choose one valid HTTPS YouTube video, not a channel or playlist.",
       "observedControls": [],
       "platform": "macos",
@@ -270,7 +285,8 @@
         "checkDirect"
       ],
       "edition": "notObserved",
-      "hint": "Clear HLS candidate; both Mac + mpv, 256 fragments max, sampled. No title/edition verified yet.",
+      "exactFileCheck": false,
+      "hint": "Clear HLS candidate; Mac + mpv on both devices. Up to 2048 fragments; over 256 requires v6 support; selected clear master requires v7. Sampled index, not whole-file hash.",
       "observedControls": [],
       "platform": "macos",
       "platformSupport": "nativeCandidate",
@@ -288,7 +304,8 @@
         "checkDirect"
       ],
       "edition": "notObserved",
-      "hint": "Clear HLS candidate; both Mac + mpv, 256 fragments max, sampled. No title/edition verified yet.",
+      "exactFileCheck": false,
+      "hint": "Clear HLS candidate; Mac + mpv on both devices. Up to 2048 fragments; over 256 requires v6 support; selected clear master requires v7. Sampled index, not whole-file hash.",
       "observedControls": [],
       "platform": "macos",
       "platformSupport": "nativeCandidate",
@@ -306,7 +323,8 @@
         "checkDirect"
       ],
       "edition": "notObserved",
-      "hint": "Clear HLS candidate; both Mac + mpv, 256 fragments max, sampled. No title/edition verified yet.",
+      "exactFileCheck": false,
+      "hint": "Clear HLS candidate; Mac + mpv on both devices. Up to 2048 fragments; over 256 requires v6 support; selected clear master requires v7. Sampled index, not whole-file hash.",
       "observedControls": [],
       "platform": "macos",
       "platformSupport": "nativeCandidate",
@@ -322,6 +340,7 @@
     "decision": {
       "actions": [],
       "edition": "notObserved",
+      "exactFileCheck": false,
       "hint": "Use authorized MP4/WebM or compatible clear HTTPS fMP4 HLS. No DASH/live/protected stream.",
       "observedControls": [],
       "platform": "macos",
@@ -338,6 +357,7 @@
     "decision": {
       "actions": [],
       "edition": "notObserved",
+      "exactFileCheck": false,
       "hint": "Use authorized MP4/WebM or compatible clear HTTPS fMP4 HLS. No DASH/live/protected stream.",
       "observedControls": [],
       "platform": "macos",
@@ -354,6 +374,7 @@
     "decision": {
       "actions": [],
       "edition": "notObserved",
+      "exactFileCheck": false,
       "hint": "Use authorized MP4/WebM or compatible clear HTTPS fMP4 HLS. No DASH/live/protected stream.",
       "observedControls": [],
       "platform": "macos",
@@ -370,6 +391,7 @@
     "decision": {
       "actions": [],
       "edition": "notObserved",
+      "exactFileCheck": false,
       "hint": "Access parameters require HTTPS.",
       "observedControls": [],
       "platform": "macos",
@@ -386,6 +408,7 @@
     "decision": {
       "actions": [],
       "edition": "notObserved",
+      "exactFileCheck": false,
       "hint": "Enter a valid HTTP(S) link without sign-in details.",
       "observedControls": [],
       "platform": "macos",
@@ -402,6 +425,7 @@
     "decision": {
       "actions": [],
       "edition": "notObserved",
+      "exactFileCheck": false,
       "hint": "Enter a valid HTTP(S) link without sign-in details.",
       "observedControls": [],
       "platform": "macos",
@@ -418,6 +442,7 @@
     "decision": {
       "actions": [],
       "edition": "notObserved",
+      "exactFileCheck": false,
       "hint": "Use a public address, not a private or local network address.",
       "observedControls": [],
       "platform": "macos",
@@ -436,6 +461,7 @@
         "checkDirect"
       ],
       "edition": "notObserved",
+      "exactFileCheck": true,
       "hint": "Native video candidate. File, timeline and edition checked before room publication.",
       "observedControls": [],
       "platform": "macos",
@@ -452,6 +478,7 @@
     "decision": {
       "actions": [],
       "edition": "notObserved",
+      "exactFileCheck": false,
       "hint": "This website is not an approved source. Choose an authorized video or compatible service.",
       "observedControls": [],
       "platform": "macos",
@@ -468,6 +495,7 @@
     "decision": {
       "actions": [],
       "edition": "notObserved",
+      "exactFileCheck": false,
       "hint": "This website is not an approved source. Choose an authorized video or compatible service.",
       "observedControls": [],
       "platform": "macos",
@@ -487,6 +515,7 @@
         "createManual"
       ],
       "edition": "notObserved",
+      "exactFileCheck": true,
       "hint": "Unrecognized address. Check only if it is an authorized direct video link, not a webpage.",
       "observedControls": [],
       "platform": "macos",
@@ -505,6 +534,7 @@
         "createManual"
       ],
       "edition": "independentAccessRequired",
+      "exactFileCheck": false,
       "hint": "This is a webpage, not an approved in-app source. Authorized manual playback only.",
       "observedControls": [],
       "platform": "macos",
@@ -523,6 +553,7 @@
         "createManual"
       ],
       "edition": "independentAccessRequired",
+      "exactFileCheck": false,
       "hint": "No approved in-app player for this page. Browser/manual only; each viewer verifies their access.",
       "observedControls": [],
       "platform": "macos",
@@ -541,6 +572,7 @@
         "checkDirect"
       ],
       "edition": "sameVerifiedSourceRequired",
+      "exactFileCheck": true,
       "hint": "Paste an authorized link to the same verified file/edition. No browser is opened.",
       "observedControls": [],
       "platform": "macos",
@@ -557,6 +589,7 @@
     "decision": {
       "actions": [],
       "edition": "notObserved",
+      "exactFileCheck": false,
       "hint": "Use the same authorized direct file, not a YouTube page.",
       "observedControls": [],
       "platform": "macos",
@@ -573,6 +606,7 @@
     "decision": {
       "actions": [],
       "edition": "notObserved",
+      "exactFileCheck": false,
       "hint": "This is a website, not the same authorized direct file.",
       "observedControls": [],
       "platform": "macos",
@@ -591,6 +625,7 @@
         "checkDirect"
       ],
       "edition": "sameVerifiedSourceRequired",
+      "exactFileCheck": true,
       "hint": "Paste an authorized link to the same verified file/edition. No browser is opened.",
       "observedControls": [],
       "platform": "macos",
@@ -609,6 +644,7 @@
         "openExternal"
       ],
       "edition": "independentAccessRequired",
+      "exactFileCheck": false,
       "hint": "External playback only. Each viewer verifies access, title and edition; no automatic sync.",
       "observedControls": [],
       "platform": "macos",
@@ -627,6 +663,7 @@
         "openExternal"
       ],
       "edition": "independentAccessRequired",
+      "exactFileCheck": false,
       "hint": "Open the official service separately. Access and playback are independent.",
       "observedControls": [],
       "platform": "macos",
@@ -645,6 +682,7 @@
         "openExternal"
       ],
       "edition": "independentAccessRequired",
+      "exactFileCheck": false,
       "hint": "Open the official service separately. Access and playback are independent.",
       "observedControls": [],
       "platform": "macos",
@@ -663,6 +701,7 @@
         "prepareYoutube"
       ],
       "edition": "notObserved",
+      "exactFileCheck": false,
       "hint": "Official YouTube; title/edition unconfirmed until its player verifies the video.",
       "observedControls": [],
       "platform": "macos",
@@ -679,6 +718,7 @@
     "decision": {
       "actions": [],
       "edition": "notObserved",
+      "exactFileCheck": false,
       "hint": "This website is not an approved source. Choose an authorized video or compatible service.",
       "observedControls": [],
       "platform": "macos",
@@ -695,6 +735,7 @@
     "decision": {
       "actions": [],
       "edition": "notObserved",
+      "exactFileCheck": false,
       "hint": "This website is not an approved source. Choose an authorized video or compatible service.",
       "observedControls": [],
       "platform": "macos",
@@ -711,6 +752,7 @@
     "decision": {
       "actions": [],
       "edition": "notObserved",
+      "exactFileCheck": false,
       "hint": "This website is not an approved source. Choose an authorized video or compatible service.",
       "observedControls": [],
       "platform": "macos",
@@ -727,6 +769,7 @@
     "decision": {
       "actions": [],
       "edition": "notObserved",
+      "exactFileCheck": false,
       "hint": "This website is not an approved source. Choose an authorized video or compatible service.",
       "observedControls": [],
       "platform": "macos",
@@ -743,6 +786,7 @@
     "decision": {
       "actions": [],
       "edition": "notObserved",
+      "exactFileCheck": false,
       "hint": "This website is not an approved source. Choose an authorized video or compatible service.",
       "observedControls": [],
       "platform": "macos",

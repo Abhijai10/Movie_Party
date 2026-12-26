@@ -315,12 +315,15 @@ impl AppRuntime {
         path: &Path,
         select: bool,
     ) -> Result<crate::media::player::PlayerTracks, String> {
-        let owner = {
+        let (owner, direct) = {
             let state = self.lock();
             if !state.presentation.can_add_external(path) {
                 return Err("MP-MEDIA-011 At most 16 local subtitle files per movie.".into());
             }
-            NativePlayerOwner::capture(&state)
+            (
+                NativePlayerOwner::capture(&state),
+                state.direct_video.is_some(),
+            )
         };
         crate::media::player::tracks::validate_external_subtitle(path)
             .map_err(|e| e.to_string())?;
@@ -328,6 +331,18 @@ impl AppRuntime {
             return Err("MP-MEDIA-012 start the movie before loading a subtitle file".into());
         }
         let tracks = owner.with_player(|p| {
+            if direct {
+                // Confirm admission after acquiring the exact native owner,
+                // without ever waiting for global state under a player lock.
+                // A later room transition retires this old owner and cannot
+                // commit its local caption to the new player.
+                let current = self.inner.state.try_lock().map_err(|_| {
+                    "MP-MEDIA-012 The decoder is busy. Try the subtitle again.".to_string()
+                })?;
+                if !owner.owns(&current) || current.direct_video.is_none() {
+                    return Err(STALE_PLAYER.into());
+                }
+            }
             if let Some(id) = local_presentation::external_id(p, path) {
                 if select {
                     p.set_properties(&crate::media::player::tracks::selection_properties(

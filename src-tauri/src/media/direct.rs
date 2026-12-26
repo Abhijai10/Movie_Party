@@ -20,6 +20,8 @@ use std::{
     process::{Child, Stdio},
 };
 mod hls;
+#[cfg(all(test, feature = "mpv", target_os = "macos"))]
+pub(crate) use hls::w2_fixture::Origin as W2OwnedOrigin;
 #[cfg(target_os = "macos")]
 mod macos_http;
 
@@ -42,6 +44,8 @@ const CACHE_BLOCKS: usize = 4;
 #[cfg(test)]
 static RANGE_SUBPROCESSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub const DIRECT_HLS_VERSION: u16 = 5;
+pub const DIRECT_HLS_LONG_VERSION: u16 = 6;
+pub const DIRECT_HLS_MASTER_VERSION: u16 = 7;
 pub const DIRECT_VERSION: u16 = 1;
 pub const DIRECT_WEBM_VERSION: u16 = 2;
 pub const DIRECT_EXACT_MP4_VERSION: u16 = 3;
@@ -110,6 +114,12 @@ pub enum DirectError {
     VerificationTimeout,
     #[error("MP-DIRECT-018 This website is not an approved source. Choose an authorized video or compatible service.")]
     SiteUnapproved,
+    #[error("MP-DIRECT-019 Playlist indexing exceeded 180 seconds. Choose a faster authorized link or a smaller clear VOD playlist. No source was admitted.")]
+    PlaylistIndexTimeout,
+    #[error("MP-DIRECT-020 A playlist cannot be checked against a whole-file SHA-256. Use the same authorized MP4/WebM when exact verification is required.")]
+    PlaylistDigest,
+    #[error("MP-DIRECT-021 The HLS video dimensions do not match its checked initialization. Changing video geometry is unsupported; choose a compatible clear video.")]
+    HlsGeometry,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,6 +153,8 @@ impl DirectIdentity {
                 | DIRECT_EXACT_MP4_VERSION
                 | DIRECT_EXACT_WEBM_VERSION
                 | DIRECT_HLS_VERSION
+                | DIRECT_HLS_LONG_VERSION
+                | DIRECT_HLS_MASTER_VERSION
         ) && version == number.to_string()
             && valid_fingerprint(fingerprint)
     }
@@ -162,6 +174,8 @@ impl DirectIdentity {
                 | DIRECT_EXACT_MP4_VERSION
                 | DIRECT_EXACT_WEBM_VERSION
                 | DIRECT_HLS_VERSION
+                | DIRECT_HLS_LONG_VERSION
+                | DIRECT_HLS_MASTER_VERSION
         ) && valid_fingerprint(&self.fingerprint)
             && (16..=MAX_MEDIA_LEN).contains(&self.byte_length)
             && (1..=24 * 60 * 60 * 1_000).contains(&self.duration_ms)
@@ -194,7 +208,7 @@ impl DirectIdentity {
 }
 
 // Not serialized or Debug: carries a participant's original/redirected URL.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct PinnedTarget {
     url: Url,
     addresses: Vec<IpAddr>,
@@ -317,11 +331,28 @@ fn resolve_with_deadline(
     }
     use std::sync::{atomic::AtomicUsize, mpsc};
     static ACTIVE: AtomicUsize = AtomicUsize::new(0);
-    ACTIVE
-        .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
-            (n < 2).then_some(n + 1)
-        })
-        .map_err(|_| DirectError::Connection)?;
+    let until = (Instant::now() + Duration::from_secs(3))
+        .min(deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(3)));
+    // Index workers share the existing process-wide two-lookup bound. A
+    // queued worker can wait briefly rather than amplifying system DNS work.
+    loop {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(DirectError::Superseded);
+        }
+        if Instant::now() >= until {
+            remaining_budget(deadline)?;
+            return Err(DirectError::Connection);
+        }
+        if ACTIVE
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
+                (n < 2).then_some(n + 1)
+            })
+            .is_ok()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     struct Permit;
     impl Drop for Permit {
         fn drop(&mut self) {
@@ -338,8 +369,6 @@ fn resolve_with_deadline(
             let _ = tx.send(resolve_destination_addresses(&host, port));
         })
         .map_err(|_| DirectError::Connection)?;
-    let until = (Instant::now() + Duration::from_secs(3))
-        .min(deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(3)));
     loop {
         if cancelled.load(Ordering::Relaxed) {
             return Err(DirectError::Superseded);
@@ -620,6 +649,9 @@ pub struct ExactProgress {
     pub elapsed_ms: u64,
     pub estimated_seconds: u64,
     pub measured_bytes_per_second: u64,
+    /// A complete *sampled* playlist index, not whole-file hashed bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playlist_index: Option<[u16; 2]>,
 }
 
 fn exact_progress(
@@ -637,6 +669,7 @@ fn exact_progress(
             .saturating_sub(verified_bytes)
             .div_ceil(measured_bytes_per_second.max(1)),
         measured_bytes_per_second,
+        playlist_index: None,
     }
 }
 // One serial request at a time, with a private client cache per exact
@@ -661,6 +694,19 @@ impl RangeSession {
             target: destination.pin_cancellable(url, cancelled, None)?,
             needs_refresh: false,
             deadline: None,
+            #[cfg(target_os = "macos")]
+            client: macos_http::Client::new()?,
+        })
+    }
+
+    fn fork(&self) -> Result<Self, DirectError> {
+        // No shared handle, no request until an independent pinned-destination
+        // decision. Every worker owns one connection cache and deadline.
+        Ok(Self {
+            destination: self.destination,
+            target: self.target.clone(),
+            needs_refresh: true,
+            deadline: self.deadline,
             #[cfg(target_os = "macos")]
             client: macos_http::Client::new()?,
         })
@@ -1003,6 +1049,9 @@ impl DirectMedia {
         let declared = media_type(&response);
         let signature = check_signature(&response.bytes);
         if declared == Err(DirectError::Hls) || signature == Err(DirectError::Hls) {
+            if expected.is_some() && matches!(response.status, 200 | 206) {
+                return Err(DirectError::PlaylistDigest);
+            }
             normalize_status(&response)?;
             let plain = response
                 .content_type
@@ -1019,10 +1068,7 @@ impl DirectMedia {
             if !cfg!(all(feature = "mpv", target_os = "macos")) {
                 return Err(DirectError::Hls);
             }
-            if expected.is_some() {
-                return Err(DirectError::InvalidDigest);
-            }
-            return hls::Source::load(session, response, cancelled);
+            return hls::Source::load(session, response, cancelled, &mut report);
         }
         normalize_status(&response)?;
         let declared = declared?;
@@ -1148,6 +1194,91 @@ impl DirectMedia {
     pub(crate) fn is_hls(&self) -> bool {
         self.hls.is_some()
     }
+    /// Local-only exact final fragment start from the admitted rational video
+    /// index. Not a sampled fingerprint, clock projection or new peer field.
+    pub(crate) fn hls_tail_start_seconds(&self) -> Option<f64> {
+        self.hls
+            .as_ref()
+            .filter(|h| h.tail_start_ticks > 0 && h.video_scale > 0)
+            .map(|h| h.tail_start_ticks as f64 / f64::from(h.video_scale))
+    }
+    #[cfg(feature = "mpv")]
+    pub(crate) fn hls_master_audio_rate(&self) -> Option<u32> {
+        self.hls.as_ref().and_then(|h| h.master_audio_rate())
+    }
+
+    #[cfg(feature = "mpv")]
+    pub(crate) fn hls_master_runtime_path(
+        &self,
+    ) -> Result<Option<std::path::PathBuf>, DirectError> {
+        self.hls
+            .as_ref()
+            .map_or(Ok(None), |h| h.master_runtime_path())
+    }
+    #[cfg(feature = "mpv")]
+    pub(crate) fn verify_hls_master_runtime_symbol(
+        &self,
+        symbol: *const std::ffi::c_void,
+    ) -> Result<(), DirectError> {
+        if let Some(h) = &self.hls {
+            h.verify_master_runtime_symbol(symbol)?;
+        }
+        Ok(())
+    }
+    #[cfg(feature = "mpv")]
+    pub(crate) fn prove_hls_master_audio_cached(
+        &self,
+        cancel: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<(), DirectError> {
+        let check = || {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(DirectError::Superseded);
+            }
+            if let Some(error) = self.failure() {
+                return Err(error);
+            }
+            if Instant::now() >= deadline {
+                return Err(DirectError::NotSeekable);
+            }
+            Ok(())
+        };
+        check()?;
+        let hls = self
+            .hls
+            .as_ref()
+            .filter(|h| h.master_audio_rate().is_some())
+            .ok_or(DirectError::Unsupported)?;
+        let raw = {
+            let cache = self.cache.lock().map_err(|_| DirectError::Connection)?;
+            hls.master_cached_sample(&cache)?
+                .ok_or(DirectError::Unsupported)?
+        };
+        check()?;
+        // No read(), no cache miss/fetch, no room/player command. Decode
+        // only these immutable selected bytes from this exact current lease.
+        let proof = hls.prove_master_sample(&raw, cancel, deadline);
+        check()?;
+        proof
+    }
+
+    #[cfg(any(feature = "mpv", test))]
+    pub(crate) fn hls_render_dimensions(&self) -> Option<(usize, usize)> {
+        self.hls
+            .as_ref()
+            .map(|h| (h.video_dimensions.0 as usize, h.video_dimensions.1 as usize))
+    }
+
+    #[cfg(any(feature = "mpv", test))]
+    pub(crate) fn reject_hls_geometry(&self) {
+        if self.is_hls() {
+            let mut failure = self.failure.lock().unwrap_or_else(|p| p.into_inner());
+            if failure.is_none() {
+                *failure = Some(DirectError::HlsGeometry);
+            }
+        }
+    }
+
     pub(crate) fn timeline_matches(&self, duration: u64) -> bool {
         self.hls
             .as_ref()
@@ -1155,11 +1286,10 @@ impl DirectMedia {
     }
     pub fn identity(&self, duration_ms: u64) -> DirectIdentity {
         DirectIdentity {
-            version: if self.hls.is_some() {
-                DIRECT_HLS_VERSION
-            } else {
-                self.format.version(self.exact_blocks.is_some())
-            },
+            version: self.hls.as_ref().map_or_else(
+                || self.format.version(self.exact_blocks.is_some()),
+                |h| h.version,
+            ),
             fingerprint: self.fingerprint.clone(),
             byte_length: self.length,
             duration_ms,
@@ -1648,25 +1778,53 @@ pub(crate) mod fixtures {
             let tcp = connections.clone();
             let blocks_worker = first_block.clone();
             let worker = std::thread::spawn(move || {
+                let bytes = Arc::new(bytes);
+                let mut children: Vec<std::thread::JoinHandle<()>> = Vec::new();
                 while !stop_worker.load(Ordering::Relaxed) {
+                    let mut i = 0;
+                    while i < children.len() {
+                        if children[i].is_finished() {
+                            children.swap_remove(i).join().unwrap();
+                        } else {
+                            i += 1;
+                        }
+                    }
                     match listener.accept() {
                         Ok((socket, _)) => {
                             tcp.fetch_add(1, Ordering::Relaxed);
-                            let _ = respond(
-                                socket,
-                                &bytes,
-                                etag,
-                                slow_retry,
-                                &blocks_worker,
-                                &calls_worker,
-                                reuse,
-                            );
+                            // The owned fixture permits bounded simultaneous
+                            // reusable connections for the W2 real index pool;
+                            // single-request fault fixtures remain serial.
+                            if reuse {
+                                assert!(children.len() < 16);
+                                let bytes = bytes.clone();
+                                let blocks = blocks_worker.clone();
+                                let calls = calls_worker.clone();
+                                children.push(std::thread::spawn(move || {
+                                    let _ = respond(
+                                        socket, &bytes, etag, slow_retry, &blocks, &calls, true,
+                                    );
+                                }));
+                            } else {
+                                let _ = respond(
+                                    socket,
+                                    &bytes,
+                                    etag,
+                                    slow_retry,
+                                    &blocks_worker,
+                                    &calls_worker,
+                                    false,
+                                );
+                            }
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(3));
                         }
                         Err(error) => panic!("fixture listener: {error}"),
                     }
+                }
+                for child in children {
+                    child.join().unwrap();
                 }
             });
             Self {
@@ -2146,3 +2304,6 @@ pub(crate) mod fixtures {
 
 #[cfg(all(test, feature = "mpv", target_os = "macos"))]
 pub(crate) mod performance;
+
+#[cfg(all(test, feature = "mpv", target_os = "windows"))]
+mod windows_w2;

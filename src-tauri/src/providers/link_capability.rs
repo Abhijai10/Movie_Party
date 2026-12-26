@@ -8,7 +8,8 @@ use url::Url;
 use super::{content, destination::is_public_host, generic_source::SafeDestination};
 use crate::media::direct::{
     DIRECT_EXACT_CAPABILITY, DIRECT_EXACT_MP4_VERSION, DIRECT_EXACT_WEBM_VERSION,
-    DIRECT_HLS_VERSION, DIRECT_VERSION, DIRECT_WEBM_VERSION,
+    DIRECT_HLS_LONG_VERSION, DIRECT_HLS_MASTER_VERSION, DIRECT_HLS_VERSION, DIRECT_VERSION,
+    DIRECT_WEBM_VERSION,
 };
 
 const MAX_LINK: usize = 8_192;
@@ -112,6 +113,7 @@ pub(crate) struct LinkDecision {
     pub title: Option<String>,
     pub edition: Edition,
     pub observed_controls: Vec<&'static str>,
+    pub exact_file_check: bool,
 }
 impl LinkDecision {
     pub fn permits(&self, action: LinkAction) -> bool {
@@ -191,6 +193,8 @@ pub(crate) struct DirectCapabilities {
     pub webm: Option<u16>,
     pub exact: Option<u16>,
     pub hls: Option<u16>,
+    pub hls_long: Option<u16>,
+    pub hls_master: Option<u16>,
 }
 impl DirectCapabilities {
     pub(crate) fn local() -> Self {
@@ -203,6 +207,8 @@ impl DirectCapabilities {
             webm: native.then_some(DIRECT_WEBM_VERSION),
             exact: native.then_some(DIRECT_EXACT_CAPABILITY),
             hls: (native && cfg!(target_os = "macos")).then_some(DIRECT_HLS_VERSION),
+            hls_long: (native && cfg!(target_os = "macos")).then_some(DIRECT_HLS_LONG_VERSION),
+            hls_master: (native && cfg!(target_os = "macos")).then_some(DIRECT_HLS_MASTER_VERSION),
         }
     }
 
@@ -217,6 +223,15 @@ impl DirectCapabilities {
                         && self.exact == Some(DIRECT_EXACT_CAPABILITY)
                 }
                 DIRECT_HLS_VERSION => self.hls == Some(DIRECT_HLS_VERSION),
+                DIRECT_HLS_LONG_VERSION => {
+                    self.hls == Some(DIRECT_HLS_VERSION)
+                        && self.hls_long == Some(DIRECT_HLS_LONG_VERSION)
+                }
+                DIRECT_HLS_MASTER_VERSION => {
+                    self.hls == Some(DIRECT_HLS_VERSION)
+                        && self.hls_long == Some(DIRECT_HLS_LONG_VERSION)
+                        && self.hls_master == Some(DIRECT_HLS_MASTER_VERSION)
+                }
                 _ => false,
             }
     }
@@ -242,6 +257,7 @@ fn make(
         title: None,
         edition,
         observed_controls: Vec::new(),
+        exact_file_check: false,
     }
 }
 fn refuse(reason: LinkReason, hint: &'static str) -> LinkDecision {
@@ -443,6 +459,16 @@ fn decide_on(
     } else {
         None
     };
+    if version == Some(DIRECT_HLS_VERSION)
+        && url
+            .fragment()
+            .is_some_and(|f| f.get(..6).is_some_and(|v| v.eq_ignore_ascii_case("sha256")))
+    {
+        return refuse(
+            LinkReason::UnsupportedFormat,
+            "A playlist cannot use whole-file SHA-256. Use an authorized exact MP4 or WebM.",
+        );
+    }
     if version == Some(DIRECT_HLS_VERSION) && !native.supports(DIRECT_HLS_VERSION) {
         return refuse(
             LinkReason::HlsPlatform,
@@ -456,7 +482,7 @@ fn decide_on(
         );
     }
     let hint = if version == Some(DIRECT_HLS_VERSION) {
-        "Clear HLS candidate; both Mac + mpv, 256 fragments max, sampled. No title/edition verified yet."
+        "Clear HLS candidate; Mac + mpv on both devices. Up to 2048 fragments; over 256 requires v6 support; selected clear master requires v7. Sampled index, not whole-file hash."
     } else if direct_only {
         "Paste an authorized link to the same verified file/edition. No browser is opened."
     } else if version.is_none() {
@@ -477,7 +503,7 @@ fn decide_on(
     } else {
         vec![LinkAction::CheckDirect]
     };
-    make(
+    let mut decision = make(
         kind,
         if direct_only {
             LinkReason::SameEditionRequired
@@ -495,7 +521,13 @@ fn decide_on(
         } else {
             Edition::NotObserved
         },
-    )
+    );
+    decision.exact_file_check = version != Some(DIRECT_HLS_VERSION)
+        && !matches!(
+            expected_version,
+            Some(DIRECT_HLS_VERSION | DIRECT_HLS_LONG_VERSION | DIRECT_HLS_MASTER_VERSION)
+        );
+    decision
 }
 
 #[cfg(test)]
@@ -507,6 +539,8 @@ mod tests {
             webm: Some(DIRECT_WEBM_VERSION),
             exact: Some(DIRECT_EXACT_CAPABILITY),
             hls: Some(DIRECT_HLS_VERSION),
+            hls_long: Some(DIRECT_HLS_LONG_VERSION),
+            hls_master: Some(DIRECT_HLS_MASTER_VERSION),
         }
     }
     #[test]
@@ -632,11 +666,136 @@ mod tests {
         );
     }
     #[test]
+    fn w2_master_saved_identity_not_a_local_platform_or_ready_grant() {
+        let mut windows = mac();
+        windows.hls = None;
+        windows.hls_long = None;
+        windows.hls_master = None;
+        let mut legacy_v5 = mac();
+        legacy_v5.hls_long = None;
+        legacy_v5.hls_master = None;
+        let mut legacy_v6 = mac();
+        legacy_v6.hls_master = None;
+        for url in [
+            "https://owned.example/vod.m3u8",
+            "https://owned.example/extensionless",
+        ] {
+            for unsupported in [windows, legacy_v5, legacy_v6] {
+                let decision = decide_on(
+                    url,
+                    LinkIntent::DirectResume,
+                    Some(DIRECT_HLS_MASTER_VERSION),
+                    unsupported,
+                );
+                assert_eq!(decision.reason, LinkReason::IncompatibleGuest);
+                assert!(decision.actions.is_empty());
+            }
+            let current = decide_on(
+                url,
+                LinkIntent::DirectResume,
+                Some(DIRECT_HLS_MASTER_VERSION),
+                mac(),
+            );
+            assert!(current.permits(LinkAction::CheckDirect));
+            assert!(!current.exact_file_check);
+        }
+    }
+
+    #[test]
     fn w1_peer_capabilities_are_exact_versions_and_hls_not_windows() {
         let mut windows = mac();
         windows.hls = None;
+        windows.hls_long = None;
+        windows.hls_master = None;
+        assert!(!windows.supports(DIRECT_HLS_MASTER_VERSION));
         assert!(windows.supports(DIRECT_VERSION));
         assert!(!windows.supports(DIRECT_HLS_VERSION));
+        assert!(!windows.supports(DIRECT_HLS_LONG_VERSION));
+        let mut old_mac = mac();
+        old_mac.hls_long = None;
+        assert!(old_mac.supports(DIRECT_HLS_VERSION));
+        assert!(!old_mac.supports(DIRECT_HLS_LONG_VERSION));
+        assert!(mac().supports(DIRECT_HLS_LONG_VERSION));
+        assert!(!old_mac.supports(DIRECT_HLS_MASTER_VERSION));
+        let mut old_v6 = mac();
+        old_v6.hls_master = None;
+        assert!(old_v6.supports(DIRECT_HLS_LONG_VERSION));
+        assert!(!old_v6.supports(DIRECT_HLS_MASTER_VERSION));
+        assert!(mac().supports(DIRECT_HLS_MASTER_VERSION));
+        assert!(!decide_on(
+            "https://owned.example/vod.m3u8",
+            LinkIntent::DirectResume,
+            Some(DIRECT_HLS_MASTER_VERSION),
+            old_v6
+        )
+        .permits(LinkAction::CheckDirect));
+        let v7 = decide_on(
+            "https://owned.example/extensionless",
+            LinkIntent::DirectRoom,
+            Some(DIRECT_HLS_MASTER_VERSION),
+            mac(),
+        );
+        assert!(v7.permits(LinkAction::CheckDirect) && !v7.exact_file_check);
+        // Saved history v5/v6 is only an opaque identity offer. The native
+        // re-supply route has no CheckDirect action on unsupported Windows
+        // or old Mac v6, even for extensionless or explicit playlist input.
+        for version in [
+            DIRECT_HLS_VERSION,
+            DIRECT_HLS_LONG_VERSION,
+            DIRECT_HLS_MASTER_VERSION,
+        ] {
+            for url in [
+                "https://owned.example/vod.m3u8",
+                "https://owned.example/extensionless",
+            ] {
+                assert_eq!(
+                    decide_on(url, LinkIntent::DirectResume, Some(version), windows).reason,
+                    LinkReason::IncompatibleGuest
+                );
+                assert!(
+                    !decide_on(url, LinkIntent::DirectResume, Some(version), windows)
+                        .permits(LinkAction::CheckDirect)
+                );
+                assert!(
+                    decide_on(url, LinkIntent::DirectResume, Some(version), mac())
+                        .permits(LinkAction::CheckDirect)
+                );
+            }
+        }
+        assert!(!decide_on(
+            "https://owned.example/vod.m3u8",
+            LinkIntent::DirectResume,
+            Some(DIRECT_HLS_LONG_VERSION),
+            old_mac
+        )
+        .permits(LinkAction::CheckDirect));
+        assert!(
+            !decide_on(
+                "https://owned.example/video.m3u8",
+                LinkIntent::HostPaste,
+                None,
+                mac()
+            )
+            .exact_file_check
+        );
+        assert!(
+            decide_on(
+                "https://owned.example/video.mp4",
+                LinkIntent::HostPaste,
+                None,
+                mac()
+            )
+            .exact_file_check
+        );
+        assert!(
+            decide_on(
+                "https://owned.example/file",
+                LinkIntent::HostPaste,
+                None,
+                mac()
+            )
+            .exact_file_check
+        );
         assert_eq!(
             decide_on(
                 "https://owned.example/video.m3u8",

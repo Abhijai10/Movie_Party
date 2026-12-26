@@ -144,17 +144,74 @@ async fn prepare(
                         #[cfg(test)]
                         eprintln!("P1 inspect: {error}");
                     })?;
-            let player = MpvPlayer::prepare_direct_cancellable(media.clone(), &_cancel)
-                .inspect_err(|error| {
-                    tracing::debug!(%error, "direct source preroll refused");
-                    #[cfg(test)]
-                    eprintln!("P1 decode: {error}");
-                })?;
+            // v7's independent actual audio proof must fit the existing
+            // initial 12s native preparation budget, conservatively counted
+            // from before preparation. Legacy direct paths are unchanged.
+            let master_deadline = media
+                .hls_master_audio_rate()
+                .map(|_| Instant::now() + Duration::from_secs(12));
+            let prepared = if master_deadline.is_some() {
+                MpvPlayer::prepare_direct_cancellable_until(
+                    media.clone(),
+                    &_cancel,
+                    master_deadline,
+                )
+            } else {
+                MpvPlayer::prepare_direct_cancellable(media.clone(), &_cancel)
+            };
+            let mut player = prepared.inspect_err(|error| {
+                tracing::debug!(%error, "direct source preroll refused");
+                #[cfg(test)]
+                eprintln!("P1 decode: {error}");
+            })?;
+            if let Some(deadline) = master_deadline {
+                // Real current paused video proof and independently decoded
+                // actual AAC bytes are both required. Audio driver activation
+                // is not a paused readiness oracle (C41/C42 actual negative).
+                // The same private prepared source remains owned here, no
+                // room/peer state or replacement player exists yet.
+                if _cancel.load(Ordering::Relaxed) {
+                    return Err(DirectError::Superseded);
+                }
+                if !player.proves_current_direct_source(&media)
+                    || player.property_text("pause").as_deref() != Some("yes")
+                    || player.property_text("seeking").as_deref() != Some("no")
+                {
+                    return Err(DirectError::Unsupported);
+                }
+                let epoch = player.native_frame_epoch();
+                let position = player.snapshot().position_ms;
+                let clock = player
+                    .property_text("time-pos")
+                    .ok_or(DirectError::Unsupported)?;
+                if !clock
+                    .parse::<f64>()
+                    .is_ok_and(|v| v.is_finite() && v >= 0.0)
+                {
+                    return Err(DirectError::Unsupported);
+                }
+                media.prove_hls_master_audio_cached(&_cancel, deadline)?;
+                if _cancel.load(Ordering::Relaxed) {
+                    return Err(DirectError::Superseded);
+                }
+                if let Some(error) = media.failure() {
+                    return Err(error);
+                }
+                if Instant::now() >= deadline
+                    || !player.proves_current_direct_source(&media)
+                    || player.native_frame_epoch() != epoch
+                    || player.snapshot().position_ms != position
+                    || player.property_text("pause").as_deref() != Some("yes")
+                    || player.property_text("seeking").as_deref() != Some("no")
+                    || player.property_text("time-pos").as_deref() != Some(clock.as_str())
+                {
+                    return Err(DirectError::Unsupported);
+                }
+            }
             let identity = media.identity(player.duration().ok_or(DirectError::NotSeekable)?);
             if !identity.valid() || !media.timeline_matches(identity.duration_ms) {
                 return Err(DirectError::NotSeekable);
             }
-            let mut player = player;
             if let Some((media_id, duration, position)) = _resume {
                 if identity.media_id() != media_id
                     || identity.duration_ms.abs_diff(duration) > 150
@@ -813,6 +870,7 @@ mod tests {
                         elapsed_ms: 1,
                         estimated_seconds: 1,
                         measured_bytes_per_second: 1000,
+                        playlist_index: None,
                     };
                     report(progress.clone());
                     let _ = started.send(());
@@ -1610,6 +1668,2360 @@ mod tests {
         .await;
         guest.leave_party();
         host.leave_party();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn w2_owned_master_real_two_peers_negotiation_and_current_ready() {
+        use crate::media::direct::W2OwnedOrigin;
+        let _serial = crate::app_runtime::tests::loopback_env_lock().lock().await;
+        let fixture = FixtureDirectory::new();
+        let host = fixture.runtime("owned-master-host");
+        let guest = fixture.runtime("owned-master-guest");
+        host.require_native_preflight_for_test();
+        guest.require_native_preflight_for_test();
+        let a = W2OwnedOrigin::new(1, false, 0, None, None);
+        let b = W2OwnedOrigin::new(1, false, 0, None, None);
+        let wrong_descriptor = W2OwnedOrigin::new(1, false, 0, None, None);
+        wrong_descriptor.set_multivariant_fault(21);
+        let wrong_edition = W2OwnedOrigin::alternate(1);
+        let attempt = host
+            .begin_owned_creation("bcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbc")
+            .unwrap();
+        let created = host
+            .create_direct_with_destination(
+                &attempt,
+                a.multivariant_master_url(false),
+                a.route(),
+                None,
+            )
+            .await
+            .unwrap();
+        let host_direct = created.direct_video.as_ref().unwrap();
+        assert!(host_direct.ready && host_direct.media_id.starts_with("direct-v7:"));
+        assert_eq!(host_direct.duration_ms, 6000);
+        let media_id = host_direct.media_id.clone();
+        assert!(!serde_json::to_string(&created)
+            .unwrap()
+            .contains("master-owned.m3u8"));
+        let joined = guest
+            .join_party(created.room.invite_code.unwrap())
+            .await
+            .unwrap();
+        assert!(!joined.direct_video.unwrap().ready);
+        assert_eq!(b.multivariant_counts(), (0, 0, 0));
+        for wrong in [&wrong_descriptor, &wrong_edition] {
+            assert_eq!(
+                guest
+                    .supply_direct_with_destination(
+                        wrong.multivariant_master_url(true),
+                        wrong.route()
+                    )
+                    .await
+                    .unwrap_err(),
+                DirectError::Mismatch.to_string()
+            );
+            assert!(guest.lock().player.is_none());
+            assert!(!guest.snapshot().direct_video.unwrap().ready);
+            let counts = wrong.multivariant_counts();
+            assert_eq!(counts.0, 2);
+            assert_eq!(counts.2, 0);
+        }
+        // Cancellation is owned by the guest's exact current check, not the
+        // old result or the host. A replacement may subsequently be checked.
+        let blocked = W2OwnedOrigin::new(1, false, 0, None, None);
+        blocked.set_multivariant_fault(19);
+        let blocked_url = blocked.multivariant_master_url(false);
+        let blocked_destination = blocked.route();
+        let g = guest.clone();
+        let pending = tokio::spawn(async move {
+            g.supply_direct_with_destination(blocked_url, blocked_destination)
+                .await
+        });
+        check(
+            "owned multivariant guest current selected child pending",
+            || blocked.multivariant_counts() == (1, 1, 0),
+        )
+        .await;
+        let check_id = guest.snapshot().direct_video.unwrap().check_id.unwrap();
+        assert!(guest.cancel_direct_check("retired-check").is_err());
+        guest.cancel_direct_check(&check_id).unwrap();
+        assert_eq!(
+            pending.await.unwrap().unwrap_err(),
+            DirectError::Superseded.to_string()
+        );
+        assert!(guest.lock().player.is_none());
+        assert!(!guest.snapshot().direct_video.unwrap().ready);
+        let g = guest
+            .supply_direct_with_destination(b.multivariant_master_url(true), b.route())
+            .await
+            .unwrap();
+        assert!(g.direct_video.as_ref().unwrap().ready);
+        assert_eq!(g.direct_video.unwrap().media_id, media_id);
+        assert!(g.media.is_none() && g.transfer.is_none());
+        assert!(guest.cancel_direct_check(&check_id).is_err());
+        for app in [&host, &guest] {
+            let owner = app.lock().player.clone().unwrap();
+            let mut p = owner.lock().unwrap();
+            p.set_volume(0.0).unwrap();
+            p.set_properties(&[("ao".into(), "null".into())]).unwrap();
+        }
+        host.set_ready();
+        guest.set_ready();
+        check(
+            "actual v7 current native frame and authenticated host/guest ready quorum",
+            || {
+                let h = host.snapshot();
+                let g = guest.snapshot();
+                h.ready_vote == "accepted"
+                    && g.ready_vote == "accepted"
+                    && h.participants.len() == 2
+                    && h.participants.iter().all(|p| p.connected && p.media_ready)
+                    && w2_owned_paused_frame(&host).is_some()
+                    && w2_owned_paused_frame(&guest).is_some()
+            },
+        )
+        .await;
+        // Ordinary synchronized Play only after the existing actual frame gate.
+        host.host_play();
+        check("v7 synchronized host and guest play", || {
+            host.snapshot().sync.room_state == "PLAYING"
+                && guest.snapshot().sync.room_state == "PLAYING"
+        })
+        .await;
+        for counts in [a.multivariant_counts(), b.multivariant_counts()] {
+            assert_eq!(counts.0, 2);
+            assert_eq!(counts.2, 0);
+        }
+        assert_eq!(blocked.multivariant_counts(), (1, 1, 0));
+        guest.leave_party();
+        host.leave_party();
+        assert!(
+            !guest.debug_session_owned().player_owned && !host.debug_session_owned().player_owned
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn w2_master_actual_url_free_played_history_and_same_edition_resume() {
+        use crate::media::direct::W2OwnedOrigin;
+        use crate::providers::link_capability::{LinkAction, LinkIntent, LinkReason};
+        let _serial = crate::app_runtime::tests::loopback_env_lock().lock().await;
+        let fixture = FixtureDirectory::new();
+        let host = fixture.runtime("master-history-host");
+        let guest = fixture.runtime("master-history-guest");
+        host.require_native_preflight_for_test();
+        guest.require_native_preflight_for_test();
+        let a = W2OwnedOrigin::new(3, false, 0, None, None);
+        let b = W2OwnedOrigin::new(3, false, 0, None, None);
+        let attempt = host
+            .begin_owned_creation("abbcabcdabcdabcdabcdabcdabcdabcd")
+            .unwrap();
+        let opened = host
+            .create_direct_with_destination(
+                &attempt,
+                a.multivariant_master_url(false),
+                a.route(),
+                None,
+            )
+            .await
+            .unwrap();
+        let initial = opened.direct_video.as_ref().unwrap();
+        assert!(initial.ready && initial.media_id.starts_with("direct-v7:"));
+        assert_eq!(initial.duration_ms, 18_000);
+        let expected = initial.media_id.clone();
+        guest
+            .join_party(opened.room.invite_code.unwrap())
+            .await
+            .unwrap();
+        assert!(!guest.snapshot().direct_video.unwrap().ready);
+        let joined = guest
+            .supply_direct_with_destination(b.multivariant_master_url(true), b.route())
+            .await
+            .unwrap();
+        assert_eq!(joined.direct_video.as_ref().unwrap().media_id, expected);
+        assert!(joined.direct_video.unwrap().ready);
+        for app in [&host, &guest] {
+            let owner = app.lock().player.clone().unwrap();
+            let mut p = owner.lock().unwrap();
+            p.set_volume(0.0).unwrap();
+            p.set_properties(&[("ao".into(), "null".into())]).unwrap();
+        }
+        host.set_ready();
+        guest.set_ready();
+        check(
+            "v7 history actual independent current paused frames and authenticated quorum",
+            || {
+                let h = host.snapshot();
+                let g = guest.snapshot();
+                h.ready_vote == "accepted"
+                    && g.ready_vote == "accepted"
+                    && h.participants.len() == 2
+                    && h.participants.iter().all(|p| p.connected && p.media_ready)
+                    && w2_owned_paused_frame(&host).is_some()
+                    && w2_owned_paused_frame(&guest).is_some()
+            },
+        )
+        .await;
+        // An actual committed Play and advancing native video clocks, not a
+        // synthetic history record or a merely commanded paused seek.
+        host.host_play();
+        check(
+            "v7 history both actually playing beyond save eligibility",
+            || {
+                [&host, &guest].iter().all(|app| {
+                    let s = app.snapshot();
+                    let Some(owner) = app.lock().player.clone() else {
+                        return false;
+                    };
+                    let Ok(p) = owner.try_lock() else {
+                        return false;
+                    };
+                    let actual = p.snapshot();
+                    s.sync.room_state == "PLAYING"
+                        && actual.state == crate::media::player::PlayerState::Playing
+                        && p.native_frame_proven()
+                        && (2_100..15_000).contains(&actual.position_ms)
+                })
+            },
+        )
+        .await;
+        host.host_pause();
+        check(
+            "v7 history current actual paused frames after committed playback",
+            || {
+                [&host, &guest].iter().all(|app| {
+                    app.snapshot().sync.room_state == "PAUSED"
+                        && w2_owned_paused_frame(app).is_some_and(|p| (2_100..16_000).contains(&p))
+                })
+            },
+        )
+        .await;
+        let observed = w2_owned_paused_frame(&host).unwrap();
+        {
+            let mut state = host.lock();
+            host.capture_interrupted_session(&mut state);
+        }
+        let resume_id = format!("media:{expected}");
+        let history = host.refresh_continue_watching().unwrap();
+        let saved = history
+            .iter()
+            .find(|r| r.candidate.session_id == resume_id)
+            .expect("actual v7 saved after real playback");
+        assert!(saved.can_resume);
+        assert_eq!(saved.candidate.source_kind, "directVideo");
+        assert_eq!(saved.candidate.media_id.as_deref(), Some(expected.as_str()));
+        assert!(saved.candidate.source_label.is_none());
+        let serialized = serde_json::to_string(saved).unwrap();
+        assert!(
+            !serialized.contains("master-owned.m3u8")
+                && !serialized.contains("127.0.0.1")
+                && !serialized.contains("http://")
+                && !serialized.contains("https://")
+        );
+        let resume = host.direct_resume_candidate(&resume_id).unwrap();
+        assert_eq!(resume.0, expected);
+        assert_eq!(resume.1, 18_000);
+        assert!(resume.2 >= 1_800 && resume.2 <= observed.saturating_add(150));
+        // This is only a no-I/O local re-supply offer, not a Ready decision.
+        assert!(host
+            .resolve_link_capability(
+                "https://owned.example/video.m3u8",
+                LinkIntent::DirectResume,
+                None,
+                Some(&resume_id)
+            )
+            .permits(LinkAction::CheckDirect));
+        assert_eq!(
+            host.resolve_link_capability(
+                "https://owned.example/video.m3u8",
+                LinkIntent::DirectResume,
+                None,
+                Some("retired")
+            )
+            .reason,
+            LinkReason::ContextChanged
+        );
+        guest.leave_party();
+        host.leave_party();
+        assert!(
+            !guest.debug_session_owned().player_owned && !host.debug_session_owned().player_owned
+        );
+        // Prove the independently owned wrong master really decodes the
+        // same duration and has a different sampled edition before using it
+        // as the negative resupply. Nothing is published in this preparation.
+        let alternate = W2OwnedOrigin::alternate(3);
+        let wrong = prepare(
+            alternate.multivariant_master_url(true),
+            alternate.route(),
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Box::new(|_| {}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(wrong.identity.duration_ms, resume.1);
+        assert_ne!(wrong.identity.media_id(), expected);
+        assert!(wrong.player.lock().unwrap().native_frame_proven());
+        drop(wrong);
+        let wrong_origin = W2OwnedOrigin::alternate(3);
+        let wrong_id = "acbcabcdabcdabcdabcdabcdabcdabcd";
+        let wrong_attempt = host.begin_owned_creation(wrong_id).unwrap();
+        assert_eq!(
+            host.create_direct_with_destination(
+                &wrong_attempt,
+                wrong_origin.multivariant_master_url(true),
+                wrong_origin.route(),
+                Some(resume.clone())
+            )
+            .await
+            .unwrap_err(),
+            DirectError::Mismatch.to_string()
+        );
+        assert!(!host.debug_session_owned().player_owned);
+        host.cancel_owned_creation(wrong_id);
+        let correct = W2OwnedOrigin::new(3, false, 0, None, None);
+        let right = host
+            .begin_owned_creation("adbcabcdabcdabcdabcdabcdabcdabcd")
+            .unwrap();
+        let resumed = host
+            .create_direct_with_destination(
+                &right,
+                correct.multivariant_master_url(true),
+                correct.route(),
+                Some(resume.clone()),
+            )
+            .await
+            .unwrap();
+        let view = resumed.direct_video.unwrap();
+        assert!(view.ready && view.media_id == expected && view.duration_ms == resume.1);
+        check(
+            "v7 history independently re-supplied actual saved native frame",
+            || w2_owned_paused_frame(&host).is_some_and(|p| p.abs_diff(resume.2) <= 150),
+        )
+        .await;
+        let restored = w2_owned_paused_frame(&host).unwrap();
+        for counts in [
+            a.multivariant_counts(),
+            b.multivariant_counts(),
+            alternate.multivariant_counts(),
+            wrong_origin.multivariant_counts(),
+            correct.multivariant_counts(),
+        ] {
+            assert_eq!(counts.0, 2);
+            assert_eq!(counts.2, 0);
+        }
+        host.leave_party();
+        assert!(!host.debug_session_owned().player_owned);
+        eprintln!("W2 actual URL-free v7 durable history: committed observed={observed}ms saved={}ms restored={restored}ms same-duration alternate denied, independent reversed-order exact master current frame, no unchosen requests", resume.2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn w2_master_actual_audio_proof_late_cancel_cannot_publish() {
+        use crate::media::direct::W2OwnedOrigin;
+        let _serial = crate::app_runtime::tests::loopback_env_lock().lock().await;
+        let fixture = FixtureDirectory::new();
+        let host = fixture.runtime("master-audio-late-host");
+        let guest = fixture.runtime("master-audio-late-guest");
+        let corrupt = W2OwnedOrigin::new(1, false, 0, None, None);
+        corrupt.set_multivariant_fault(22);
+        let rejected = host
+            .begin_owned_creation("bdcdabcdabcdabcdabcdabcdabcdabcd")
+            .unwrap();
+        assert_eq!(
+            host.create_direct_with_destination(
+                &rejected,
+                corrupt.multivariant_master_url(false),
+                corrupt.route(),
+                None
+            )
+            .await
+            .unwrap_err(),
+            DirectError::Unsupported.to_string()
+        );
+        assert!(host.player_handle_for_test().is_none());
+        assert_eq!(corrupt.multivariant_counts().2, 0);
+        host.cancel_owned_creation("bdcdabcdabcdabcdabcdabcdabcdabcd");
+        let origin = W2OwnedOrigin::new(1, false, 0, None, None);
+        let attempt = host
+            .begin_owned_creation("cdcdabcdabcdabcdabcdabcdabcdabcd")
+            .unwrap();
+        let created = host
+            .create_direct_with_destination(
+                &attempt,
+                origin.multivariant_master_url(false),
+                origin.route(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(created.direct_video.as_ref().unwrap().ready);
+        guest
+            .join_party(created.room.invite_code.unwrap())
+            .await
+            .unwrap();
+        let old = W2OwnedOrigin::new(1, false, 0, None, None);
+        let old_url = old.multivariant_master_url(true);
+        let old_route = old.route();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let g = guest.clone();
+        let pending = tokio::spawn(async move {
+            g.supply_direct_prepared(
+                old_url,
+                old_route,
+                move |url, destination, resume, cancel, report| async move {
+                    // The actual production preparation has already obtained the
+                    // real current paused video AND exact cached native AAC proof.
+                    // Hold only delivery, not decoder or authority checks.
+                    let prepared =
+                        prepare(url, destination, resume, cancel.clone(), report).await?;
+                    assert!(prepared.player.lock().unwrap().native_frame_proven());
+                    assert_eq!(
+                        prepared.identity.version,
+                        crate::media::direct::DIRECT_HLS_MASTER_VERSION
+                    );
+                    started.send(()).unwrap();
+                    wait.await.unwrap();
+                    assert!(cancel.load(Ordering::Relaxed));
+                    Ok(prepared)
+                },
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(12), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        let old_id = guest
+            .snapshot()
+            .direct_video
+            .as_ref()
+            .unwrap()
+            .check_id
+            .clone()
+            .unwrap();
+        guest.cancel_direct_check(&old_id).unwrap();
+        assert!(guest.player_handle_for_test().is_none());
+        let fresh = W2OwnedOrigin::new(1, false, 0, None, None);
+        let accepted = guest
+            .supply_direct_with_destination(fresh.multivariant_master_url(false), fresh.route())
+            .await
+            .unwrap();
+        assert!(accepted.direct_video.unwrap().ready);
+        let current = guest.player_handle_for_test().unwrap();
+        release.send(()).unwrap();
+        assert_eq!(
+            pending.await.unwrap().unwrap_err(),
+            DirectError::Superseded.to_string()
+        );
+        assert_eq!(guest.player_handle_for_test(), Some(current));
+        assert!(guest.snapshot().direct_video.unwrap().ready);
+        assert!(guest.cancel_direct_check(&old_id).is_err());
+        for count in [
+            old.multivariant_counts(),
+            fresh.multivariant_counts(),
+            origin.multivariant_counts(),
+        ] {
+            assert_eq!(count.0, 2);
+            assert_eq!(count.2, 0);
+        }
+        assert_eq!(DIRECT_PROBES.available_permits(), 2);
+        guest.leave_party();
+        host.leave_party();
+        assert!(
+            !guest.debug_session_owned().player_owned && !host.debug_session_owned().player_owned
+        );
+        eprintln!("W2 actual v7 corrupt selected source denied and late completed native video/AAC proof retired; fresh exact owner preserved");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn w2_owned_product_direct_caption_formats_and_guard() {
+        use crate::media::direct::W2OwnedOrigin;
+        use crate::media::player::tracks::validate_external_subtitle;
+        use crate::media::player::{PlayerError, TrackKind};
+        let _serial = crate::app_runtime::tests::loopback_env_lock().lock().await;
+        let fixture = FixtureDirectory::new();
+        // Actual harmless generated local subtitle, direct synthetic clear
+        // AVC/AAC HLS and local loopback MP4/WebM only. The earlier causal
+        // test's forced-MOV red and isolated restore receipt are archived.
+        let srt = b"1\n00:00:00,000 --> 00:00:02,900\nOwned diagnostic caption\n";
+        let ass = b"[Script Info]\nScriptType: v4.00+\nPlayResX: 320\nPlayResY: 240\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:02.90,Default,,0,0,0,,Owned diagnostic caption\n";
+        let vtt = b"WEBVTT\n\n00:00:00.000 --> 00:00:02.900\nOwned diagnostic caption\n";
+        let files: Vec<_> = [
+            ("srt", srt.as_slice()),
+            ("ass", ass.as_slice()),
+            ("ssa", ass.as_slice()),
+            ("vtt", vtt.as_slice()),
+        ]
+        .into_iter()
+        .map(|(extension, data)| {
+            let p = fixture.0.join(format!("owned-check.{extension}"));
+            std::fs::write(&p, data).unwrap();
+            let p = p.canonicalize().unwrap();
+            validate_external_subtitle(&p).unwrap();
+            p
+        })
+        .collect();
+        let local_clip = fixture.0.join("owned-check.mp4");
+        std::fs::write(&local_clip, Origin::CLIP).unwrap();
+        let observe = |p: &mut MpvPlayer, selected: i64| {
+            let began = Instant::now();
+            while began.elapsed() < std::time::Duration::from_secs(3) {
+                p.render_next_frame();
+                if p.snapshot().position_ms.abs_diff(1000) <= 150
+                    && p.tracks().unwrap().selected_subtitle == Some(selected)
+                    && p.property_text("sub-text")
+                        .is_some_and(|v| v.contains("Owned diagnostic caption"))
+                {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            panic!(
+                "actual selected native caption at 1000ms not observed: track={selected} text={:?}",
+                p.property_text("sub-text")
+            );
+        };
+        {
+            let mut p = MpvPlayer::new();
+            p.open(&local_clip).unwrap();
+            p.prepare_native_decoder(&AtomicBool::new(false)).unwrap();
+            p.set_volume(0.0).unwrap();
+            p.set_properties(&[("ao".into(), "null".into())]).unwrap();
+            p.add_subtitle_file(&files[0], true).unwrap();
+            let sid = p
+                .tracks()
+                .unwrap()
+                .selected_subtitle
+                .expect("ordinary native SRT selected");
+            p.seek(1000).unwrap();
+            observe(&mut p, sid);
+            p.close();
+            eprintln!("W2 actual ordinary local SRT unchanged");
+        }
+        let hls = W2OwnedOrigin::new(6, false, 0, None, None);
+        let mp4 = Origin::start(Origin::CLIP.to_vec(), "\"w2-caption-mp4\"", false);
+        let webm = Origin::start(Origin::WEBM.to_vec(), "\"w2-caption-webm\"", false);
+        for (label, source, format, guard) in [
+            (
+                "HLS",
+                DirectMedia::probe(&hls.url(), hls.route()).unwrap(),
+                "mov",
+                "enable_drefs=0,use_absolute_path=0,protocol_whitelist=moviepartydirect",
+            ),
+            (
+                "MP4",
+                DirectMedia::probe(&mp4.url("/clip.mp4"), mp4.route()).unwrap(),
+                "mov",
+                "enable_drefs=0,use_absolute_path=0,protocol_whitelist=moviepartydirect",
+            ),
+            (
+                "WebM",
+                DirectMedia::probe(&webm.url("/clip.webm"), webm.route()).unwrap(),
+                "matroska",
+                "protocol_whitelist=moviepartydirect",
+            ),
+        ] {
+            let owner = std::sync::Mutex::new(MpvPlayer::prepare_direct(source.clone()).unwrap());
+            let mut p = owner.lock().unwrap();
+            p.set_volume(0.0).unwrap();
+            p.set_properties(&[("ao".into(), "null".into())]).unwrap();
+            p.verify_direct_seek(1000).unwrap();
+            let entry = p.w2_playlist_entry_for_test().expect("real entry");
+            let callbacks = p.w2_callback_counts_for_test().unwrap();
+            let exact = |p: &MpvPlayer| {
+                assert_eq!(
+                    p.property_text("options/demuxer-lavf-format").as_deref(),
+                    Some(format)
+                );
+                assert_eq!(
+                    p.property_text("options/demuxer-lavf-o").as_deref(),
+                    Some(guard)
+                );
+                assert_eq!(
+                    p.property_text("options/autoload-files").as_deref(),
+                    Some("no")
+                );
+                assert_eq!(
+                    p.property_text("options/load-unsafe-playlists").as_deref(),
+                    Some("no")
+                );
+                assert_eq!(
+                    p.property_text("options/ordered-chapters").as_deref(),
+                    Some("no")
+                );
+                assert_eq!(
+                    p.property_text("path").as_deref(),
+                    Some("moviepartydirect://movie")
+                );
+                assert_eq!(p.w2_playlist_entry_for_test(), Some(entry));
+                assert_eq!(callbacks.snapshot(), (1, 0, 1, 1));
+                assert_eq!(p.native_presentation_epoch(), 0);
+            };
+            exact(&p);
+            for (n, path) in files.iter().enumerate() {
+                let previous = p.tracks().unwrap();
+                p.add_subtitle_file(path, n == 0).unwrap();
+                exact(&p);
+                let tracks = p.tracks().unwrap();
+                assert_eq!(tracks.subtitles.len(), previous.subtitles.len() + 1);
+                let id = crate::app_runtime::local_presentation::external_id(&*p, path).unwrap();
+                if n > 0 {
+                    assert_eq!(tracks.selected_subtitle, previous.selected_subtitle);
+                }
+                p.set_properties(&crate::media::player::tracks::selection_properties(
+                    TrackKind::Subtitle,
+                    Some(id),
+                ))
+                .unwrap();
+                p.verify_direct_seek(1000).unwrap();
+                observe(&mut p, id);
+                exact(&p);
+                eprintln!("W2 PRODUCT {label} selected .{} actual local subtitle text, precise clock, exact restored native format/guard/source/one callback",path.extension().unwrap().to_str().unwrap());
+            }
+            let before = p.tracks().unwrap();
+            // Valid explicit regular local path, but actual OS read denial
+            // inside the isolated fixture. Native sub-add must refuse and
+            // restore the original guard/format before any new command.
+            use std::os::unix::fs::PermissionsExt;
+            let denied = fixture.0.join("read-denied.srt");
+            std::fs::write(&denied, srt).unwrap();
+            std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let denied_before = std::fs::read(&denied).unwrap_err().kind();
+            assert_eq!(denied_before, std::io::ErrorKind::PermissionDenied);
+            validate_external_subtitle(&denied).unwrap();
+            let denied_result = p.add_subtitle_file(&denied, true);
+            std::fs::set_permissions(&denied, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(matches!(
+                denied_result,
+                Err(PlayerError::ExternalSubtitle { .. })
+            ));
+            exact(&p);
+            assert_eq!(p.tracks().unwrap(), before);
+            eprintln!("W2 PRODUCT {label} genuine local file permission denial restored exact original main demux, unchanged selected tracks");
+            let ambiguous = fixture.0.join("ambiguous.sub");
+            std::fs::write(&ambiguous, b"{0}{100}unverified caption").unwrap();
+            for refused in [
+                ambiguous,
+                fixture.0.join("missing.srt"),
+                PathBuf::from("http://127.0.0.1:9/never-open.srt"),
+            ] {
+                assert!(matches!(
+                    p.add_subtitle_file(&refused, true),
+                    Err(PlayerError::ExternalSubtitle { .. })
+                ));
+                exact(&p);
+                assert_eq!(p.tracks().unwrap(), before);
+            }
+            assert!(source.timeline_matches(p.duration().unwrap()));
+            p.close();
+            assert_eq!(callbacks.snapshot(), (1, 1, 0, 1));
+            assert!(
+                p.add_subtitle_file(&files[0], true).is_err(),
+                "retired core cannot load any caption"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn w2_long_hls_two_real_owned_runtimes_quorum_seek_and_rejoin() {
+        // Original selected external-caption proof remains a distinct gate.
+        w2_two_real_runtime_presentation(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn w2_long_hls_two_real_owned_runtimes_local_properties_without_external_caption() {
+        // Independent actual presentation/ownership/rejoin evidence, NOT
+        // external-caption acceptance. Original caption test is retained.
+        w2_two_real_runtime_presentation(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn w2_v6_retirement_current_frame_with_quiesced_projection_poll() {
+        use crate::media::direct::W2OwnedOrigin;
+        use crate::media::player::PlayerState;
+        let _serial = crate::app_runtime::tests::loopback_env_lock().lock().await;
+        let fixture = FixtureDirectory::new();
+        let host = fixture.runtime("w2-retirement-history-host");
+        let guest = fixture.runtime("w2-retirement-history-guest");
+        host.require_native_preflight_for_test();
+        guest.require_native_preflight_for_test();
+        let a = W2OwnedOrigin::new(1200, false, 0, None, None);
+        let b = W2OwnedOrigin::new(1200, false, 0, None, None);
+        let attempt = host
+            .begin_owned_creation("cbbcabcdbcddabcdabcdabcdabcdabcd")
+            .unwrap();
+        let opened = host
+            .create_direct_with_destination(&attempt, a.url(), a.route(), None)
+            .await
+            .unwrap();
+        let direct = opened.direct_video.as_ref().unwrap();
+        assert!(direct.ready && direct.media_id.starts_with("direct-v6:"));
+        assert_eq!(direct.duration_ms, 7_200_000);
+        let expected = direct.media_id.clone();
+        let resume_id = format!("media:{expected}");
+        guest
+            .join_party(opened.room.invite_code.unwrap())
+            .await
+            .unwrap();
+        assert!(!guest.snapshot().direct_video.unwrap().ready);
+        let joined = guest
+            .supply_direct_with_destination(b.url(), b.route())
+            .await
+            .unwrap();
+        assert_eq!(joined.direct_video.unwrap().media_id, expected);
+        for app in [&host, &guest] {
+            let owner = app.lock().player.clone().unwrap();
+            let mut p = owner.lock().unwrap();
+            p.set_volume(0.0).unwrap();
+            p.set_properties(&[("ao".into(), "null".into()), ("aid".into(), "1".into())])
+                .unwrap();
+        }
+        let host_owner = host.lock().player.clone().unwrap();
+        let guest_owner = guest.lock().player.clone().unwrap();
+        let generation = host.snapshot().session_generation;
+        let guest_generation = guest.snapshot().session_generation;
+        let ready = || {
+            let h = host.snapshot();
+            let g = guest.snapshot();
+            [&h, &g].iter().all(|s| {
+                s.direct_video
+                    .as_ref()
+                    .is_some_and(|d| d.ready && d.media_id == expected)
+                    && s.ready_vote == "accepted"
+                    && s.sync.clock_calibrated
+                    && s.sync.pending_operation.is_none()
+            }) && h.participants.len() == 2
+                && h.participants.iter().all(|p| p.connected && p.media_ready)
+                && w2_owned_paused_frame(&host).is_some()
+                && w2_owned_paused_frame(&guest).is_some()
+        };
+        host.set_ready();
+        guest.set_ready();
+        check("retirement actual initial native readiness", ready).await;
+        let actual_playing_beyond = |lower: u64| {
+            [&host, &guest].iter().all(|app| {
+                let s = app.snapshot();
+                let Some(owner) = app.lock().player.clone() else {
+                    return false;
+                };
+                let Ok(p) = owner.try_lock() else {
+                    return false;
+                };
+                let actual = p.snapshot();
+                s.sync.room_state == "PLAYING"
+                    && actual.state == PlayerState::Playing
+                    && p.native_frame_proven()
+                    && actual.error_message.is_none()
+                    && actual.position_ms > lower
+            })
+        };
+        host.host_play();
+        check(
+            "retirement prior actual committed watch observation",
+            || {
+                actual_playing_beyond(250)
+                    && host
+                        .interrupted_session_record(&host.lock())
+                        .is_some_and(|(_, row)| row.position_ms > 0)
+            },
+        )
+        .await;
+        host.host_pause();
+        check("retirement initial actual paused frames", || {
+            [&host, &guest].iter().all(|app| {
+                app.snapshot().sync.room_state == "PAUSED" && w2_owned_paused_frame(app).is_some()
+            })
+        })
+        .await;
+        let target = 3_598_000u64;
+        host.host_seek(target, false);
+        check(
+            "retirement actual committed mid-title seek and prior observation",
+            || {
+                [&host, &guest].iter().all(|app| {
+                    app.snapshot().sync.room_state == "PAUSED"
+                        && w2_owned_paused_frame(app).is_some_and(|ms| ms.abs_diff(target) <= 150)
+                }) && host
+                    .interrupted_session_record(&host.lock())
+                    .is_some_and(|(_, row)| row.position_ms.abs_diff(target) <= 150)
+            },
+        )
+        .await;
+        guest.lock().client.clone().unwrap().close_room_transport();
+        check("retirement host observes transport loss", || {
+            !host.snapshot().network.connected
+        })
+        .await;
+        check("retirement actual independently rejoined transport", || {
+            guest.snapshot().network.connected && host.snapshot().network.connected
+        })
+        .await;
+        assert_eq!(guest.snapshot().session_generation, guest_generation);
+        assert_eq!(host.snapshot().session_generation, generation);
+        assert!(Arc::ptr_eq(
+            &host_owner,
+            host.lock().player.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &guest_owner,
+            guest.lock().player.as_ref().unwrap()
+        ));
+        host.set_ready();
+        guest.set_ready();
+        check("retirement fresh exact readiness after rejoin", ready).await;
+        // Deterministically model a delayed projection worker on ONLY this
+        // synthetic host. The native decoder/render worker, transport, guest
+        // projection, and all actual Play/Pause command/oracle paths remain
+        // live. Retire this task before another Play can refresh its history.
+        let poll = host.lock().player_event_task.take().unwrap();
+        assert!(!poll.is_finished());
+        poll.abort();
+        assert!(poll.await.unwrap_err().is_cancelled());
+        let (observed_before, db) = {
+            let s = host.lock();
+            assert_eq!(s.session_generation, generation);
+            assert!(Arc::ptr_eq(&host_owner, s.player.as_ref().unwrap()));
+            assert!(s.player_event_task.is_none());
+            let (db, row) = host.interrupted_session_record(&s).unwrap();
+            assert_eq!(row.media_id.as_deref(), Some(expected.as_str()));
+            assert!(row.position_ms.abs_diff(target) <= 150);
+            (row.position_ms, db)
+        };
+        // No new native/room commands except ONE normal committed Play and
+        // matching Pause. This is still a real two-device native HLS run.
+        host.host_play();
+        check("retirement actual both advancing after rejoin", || {
+            actual_playing_beyond(target.max(observed_before) + 500)
+        })
+        .await;
+        host.host_pause();
+        check(
+            "retirement actual both paused after committed rejoin playback",
+            || {
+                [&host, &guest].iter().all(|app| {
+                    app.snapshot().sync.room_state == "PAUSED"
+                        && w2_owned_paused_frame(app)
+                            .is_some_and(|ms| ms > target.max(observed_before) + 500)
+                })
+            },
+        )
+        .await;
+        let result = std::cell::Cell::new(None);
+        check(
+            "retirement coherent current owner/native history preleave sample",
+            || {
+                let s = host.lock();
+                let Some(current) = s.player.as_ref() else {
+                    return false;
+                };
+                let Ok(p) = current.try_lock() else {
+                    return false;
+                };
+                let actual = p.snapshot();
+                if !Arc::ptr_eq(current, &host_owner)
+                    || s.session_generation != generation
+                    || s.player_event_task.is_some()
+                    || s.room_state != RoomState::Paused
+                    || s.pending_operation_id.is_some()
+                    || s.committed_playback.is_none()
+                    || actual.state != PlayerState::Paused
+                    || actual.error_message.is_some()
+                    || actual.duration_ms != Some(7_200_000)
+                    || actual.position_ms <= target.max(observed_before) + 500
+                    || !p.native_frame_proven()
+                    || p.property_text("seeking").as_deref() != Some("no")
+                    || p.property_text("pause").as_deref() != Some("yes")
+                {
+                    return false;
+                }
+                let Some((_, row)) = host.interrupted_session_record(&s) else {
+                    return false;
+                };
+                assert_eq!(row.media_id.as_deref(), Some(expected.as_str()));
+                let before_db = db
+                    .list_continue_watching()
+                    .unwrap()
+                    .into_iter()
+                    .find(|row| row.session_id == resume_id)
+                    .map(|row| row.position_ms);
+                result.set(Some((actual.position_ms, row.position_ms, before_db)));
+                true
+            },
+        )
+        .await;
+        let (actual_paused, stale_candidate, before_db) = result.get().unwrap();
+        // Use the actual public leave path and its production history gate,
+        // not the test helper and not a manual upsert.
+        host.leave_party();
+        let saved = host.direct_resume_candidate(&resume_id).unwrap();
+        assert_eq!(saved.0, expected);
+        assert_eq!(saved.1, 7_200_000);
+        guest.leave_party();
+        assert!(!host.debug_session_owned().player_owned);
+        assert!(!guest.debug_session_owned().player_owned);
+        eprintln!("W2 retirement actual causal history: target={target} previous_observed={observed_before} actual_paused={actual_paused} before_candidate={stale_candidate} before_db={before_db:?} after_leave={} same_owner=true committed=true current_frame=true pending=false projection_quiesced=true ordinary_leave=true",saved.2);
+        assert!(saved.2 > target && saved.2 <= actual_paused.saturating_add(150),
+            "saved clock {} must be an actually committed observation near paused clock {actual_paused}",saved.2);
+        assert!(
+            saved.2 > observed_before + 250 && saved.2.abs_diff(actual_paused) <= 150,
+            "retirement must retain the newer actual paused observation within 150ms"
+        );
+    }
+
+    // Controlled actual readiness tests. The synthetic runtimes own their
+    // independent loopback origins, files, decoder locks and worker tasks.
+    // Never alter the real production gate or pretend a replay was the cause
+    // of an earlier intermittent observation.
+    fn w2_owned_paused_frame(app: &AppRuntime) -> Option<u64> {
+        let owner = app.lock().player.clone()?;
+        let p = owner.try_lock().ok()?;
+        let actual = p.snapshot();
+        (p.native_frame_proven()
+            && p.property_text("pause").as_deref() == Some("yes")
+            && p.property_text("seeking").as_deref() == Some("no")
+            && actual.state == crate::media::player::PlayerState::Paused
+            && actual.error_message.is_none())
+        .then_some(actual.position_ms)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn w2_real_initial_play_busy_owned_decoder_returns_no_commit() {
+        use crate::media::direct::W2OwnedOrigin;
+        let _serial = crate::app_runtime::tests::loopback_env_lock().lock().await;
+        let fixture = FixtureDirectory::new();
+        let host = fixture.runtime("w2-controlled-busy-host");
+        let guest = fixture.runtime("w2-controlled-busy-guest");
+        host.require_native_preflight_for_test();
+        guest.require_native_preflight_for_test();
+        let a = W2OwnedOrigin::new(1200, false, 0, None, None);
+        let b = W2OwnedOrigin::new(1200, false, 0, None, None);
+        let attempt = host
+            .begin_owned_creation("bcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbc")
+            .unwrap();
+        let created = host
+            .create_direct_with_destination(&attempt, a.url(), a.route(), None)
+            .await
+            .unwrap();
+        let id = created.direct_video.as_ref().unwrap().media_id.clone();
+        assert!(id.starts_with("direct-v6:"));
+        guest
+            .join_party(created.room.invite_code.unwrap())
+            .await
+            .unwrap();
+        let supplied = guest
+            .supply_direct_with_destination(b.url(), b.route())
+            .await
+            .unwrap();
+        assert_eq!(supplied.direct_video.as_ref().unwrap().media_id, id);
+        for app in [&host, &guest] {
+            let owner = app.lock().player.clone().unwrap();
+            let mut p = owner.lock().unwrap();
+            p.set_volume(0.0).unwrap();
+            p.set_properties(&[("ao".into(), "null".into())]).unwrap();
+        }
+        host.set_ready();
+        guest.set_ready();
+        check(
+            "W2 actual current native paused frames, authenticated clock and complete host quorum",
+            || {
+                let h = host.snapshot();
+                let g = guest.snapshot();
+                let ready = h.ready_vote == "accepted"
+                    && g.ready_vote == "accepted"
+                    && h.sync.clock_calibrated
+                    && g.sync.clock_calibrated
+                    && h.participants.len() == 2
+                    && h.participants.iter().all(|p| p.connected && p.media_ready);
+                let current = {
+                    let s = host.lock();
+                    AppRuntime::roster_evidence(&s).0.is_empty()
+                        && s.recovery_clock_seats.len() == 1
+                        && s.pending_operation_id.is_none()
+                };
+                ready
+                    && current
+                    && w2_owned_paused_frame(&host).is_some()
+                    && w2_owned_paused_frame(&guest).is_some()
+            },
+        )
+        .await;
+        let scope = |app: &AppRuntime| {
+            let s = app.lock();
+            (
+                s.session_generation,
+                AppRuntime::ballot_source(&s),
+                s.room_state,
+                s.playback_commit_seq,
+                s.last_committed_operation_id.clone(),
+                s.pending_operation_id.clone(),
+            )
+        };
+        let before_h = scope(&host);
+        let before_g = scope(&guest);
+        let host_owner = host.lock().player.clone().unwrap();
+        let guest_owner = guest.lock().player.clone().unwrap();
+        let guest_before = {
+            let p = guest_owner.lock().unwrap();
+            assert!(p.native_frame_proven());
+            p.snapshot().position_ms
+        };
+        let held = host_owner.clone();
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let holder = tokio::task::spawn_blocking(move || {
+            let p = held.lock().unwrap();
+            let before = p.snapshot();
+            assert!(p.native_frame_proven());
+            assert_eq!(p.property_text("seeking").as_deref(), Some("no"));
+            assert_eq!(p.property_text("pause").as_deref(), Some("yes"));
+            assert_eq!(before.state, crate::media::player::PlayerState::Paused);
+            locked_tx.send(before.position_ms).unwrap();
+            let _ = release_rx.blocking_recv(); // released on every outcome
+            let after = p.snapshot();
+            assert!(p.native_frame_proven());
+            assert_eq!(p.property_text("pause").as_deref(), Some("yes"));
+            assert_eq!(after.state, crate::media::player::PlayerState::Paused);
+            (before.position_ms, after.position_ms)
+        });
+        let locked_position = tokio::time::timeout(Duration::from_secs(8), locked_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let called = host.clone();
+        let started = std::time::Instant::now();
+        let mut call = tokio::task::spawn_blocking(move || called.host_play());
+        // The original room-test 8s bound; no retry or second Play. Release
+        // before propagating any failure, including a would-be blocking gate.
+        let outcome = tokio::time::timeout(Duration::from_secs(8), &mut call).await;
+        let _ = release_tx.send(());
+        let held_positions = holder.await.unwrap();
+        let result = match outcome {
+            Ok(receipt) => receipt.unwrap(),
+            Err(_) => {
+                let _ = call.await;
+                panic!("actual busy owner single Play blocked past the existing 8s bound");
+            }
+        };
+        eprintln!("W2 controlled exact busy-owner one Play returned in {}ms: room={} pending={:?} error={:?}; actual held native positions={held_positions:?} guestBefore={guest_before}",started.elapsed().as_millis(),result.sync.room_state,result.sync.pending_operation.as_ref().map(|p|(&p.kind,p.committed)),result.error);
+        assert_eq!(
+            result.error.as_deref(),
+            Some("MP-SYNC-004 The movie is preparing. Try Play again.")
+        );
+        assert!(result.sync.pending_operation.is_none());
+        assert_eq!(held_positions, (locked_position, locked_position));
+        assert_eq!(scope(&host), before_h);
+        assert_eq!(scope(&guest), before_g);
+        assert!(Arc::ptr_eq(
+            &host_owner,
+            host.lock().player.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &guest_owner,
+            guest.lock().player.as_ref().unwrap()
+        ));
+        check(
+            "W2 same real released owners paused, no pending/peer effects",
+            || {
+                w2_owned_paused_frame(&host) == Some(locked_position)
+                    && w2_owned_paused_frame(&guest) == Some(guest_before)
+                    && host.snapshot().sync.pending_operation.is_none()
+                    && guest.snapshot().sync.pending_operation.is_none()
+            },
+        )
+        .await;
+        guest.leave_party();
+        host.leave_party();
+        eprintln!("W2 controlled exact busy refusal left both canonical operation scopes and observed clocks unchanged; zero second Play or retry");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn w2_real_host_target_gate_refuses_disjoint_unrendered_owned_frame() {
+        use crate::media::direct::W2OwnedOrigin;
+        let _serial = crate::app_runtime::tests::loopback_env_lock().lock().await;
+        let fixture = FixtureDirectory::new();
+        let host = fixture.runtime("w2-controlled-frame-host");
+        host.require_native_preflight_for_test();
+        let a = W2OwnedOrigin::new(1200, false, 0, None, None);
+        let attempt = host
+            .begin_owned_creation("cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd")
+            .unwrap();
+        let created = host
+            .create_direct_with_destination(&attempt, a.url(), a.route(), None)
+            .await
+            .unwrap();
+        assert!(created
+            .direct_video
+            .as_ref()
+            .unwrap()
+            .media_id
+            .starts_with("direct-v6:"));
+        // Stop only this fixture's own two already-running observation tasks;
+        // the real initialized native decoder stays open and unchanged.
+        let (owner, render, events) = {
+            let mut s = host.lock();
+            (
+                s.player.clone().unwrap(),
+                s.player_render_task.take(),
+                s.player_event_task.take(),
+            )
+        };
+        for job in [render, events].into_iter().flatten() {
+            job.abort();
+            let _ = job.await;
+        }
+        // Snapshot the exact canonical baseline after the already-running
+        // owner observers reached their terminal boundary.
+        let scope = {
+            let s = host.lock();
+            assert!(Arc::ptr_eq(&owner, s.player.as_ref().unwrap()));
+            (
+                s.session_generation,
+                AppRuntime::ballot_source(&s),
+                s.room_state,
+                s.playback_commit_seq,
+                s.last_committed_operation_id.clone(),
+                s.sync.position_ms,
+            )
+        };
+        let initial_proof = super::super::readiness::HlsFrameProof::capture_current(&host.lock())
+            .expect("exact initial owned frame proof");
+        let target = 3_598_000;
+        let started = std::time::Instant::now();
+        let (epoch, frame_epoch, guard, prior_position) = {
+            let mut p = owner.lock().unwrap();
+            p.set_volume(0.0).unwrap();
+            p.set_properties(&[("ao".into(), "null".into())]).unwrap();
+            assert!(p.native_frame_proven());
+            assert_eq!(p.property_text("pause").as_deref(), Some("yes"));
+            let epoch = p.native_presentation_epoch();
+            let old_frame_epoch = p.native_frame_epoch();
+            let guard = p.property_text("options/demuxer-lavf-o");
+            let prior_position = p.snapshot().position_ms;
+            p.seek(target).unwrap();
+            assert!(
+                !p.native_frame_proven(),
+                "actual disjoint native seek must retire old frame proof"
+            );
+            assert_ne!(p.native_frame_epoch(), old_frame_epoch);
+            (epoch, p.native_frame_epoch(), guard, prior_position)
+        };
+        // At the same previously insufficient predicate (actual native clock
+        // at target, no new rendered frame), inspect the shipping gate; do
+        // not submit any Play. Use the original precise native 5s bound
+        // total, including the measured interval with rendering held.
+        let before = loop {
+            let observed = {
+                let p = owner.lock().unwrap();
+                assert!(!p.native_frame_proven());
+                let a = p.snapshot();
+                (
+                    a.state,
+                    p.property_text("time-pos")
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .map(|v| (v * 1000.0) as u64),
+                    p.property_text("seeking"),
+                    p.property_text("pause"),
+                    a.position_ms,
+                )
+            };
+            if observed.1.is_some_and(|raw| raw.abs_diff(target) <= 150)
+                && observed.2.as_deref() == Some("no")
+                && observed.3.as_deref() == Some("yes")
+            {
+                break observed;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "actual native raw paused/nonseeking target was not observed without render"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        };
+        assert_eq!(
+            before.0,
+            crate::media::player::PlayerState::Seeking,
+            "unrendered raw paused/nonseeking target must project pending Seeking"
+        );
+        assert_eq!(
+            before.4, prior_position,
+            "pending snapshot must retain the prior actually observed position"
+        );
+        assert!(!initial_proof.matches(&host.lock(), target));
+        let admission = AppRuntime::native_play_target(&mut host.lock());
+        let after = {
+            let p = owner.lock().unwrap();
+            let a = p.snapshot();
+            assert!(!p.native_frame_proven());
+            assert_eq!(p.native_presentation_epoch(), epoch);
+            assert_eq!(p.native_frame_epoch(), frame_epoch);
+            assert_eq!(p.property_text("options/demuxer-lavf-o"), guard);
+            (
+                a.state,
+                p.property_text("time-pos")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .map(|v| (v * 1000.0) as u64),
+                p.property_text("seeking"),
+                p.property_text("pause"),
+                a.position_ms,
+            )
+        };
+        assert_eq!(
+            after.4, prior_position,
+            "refusal must not advance observed snapshot to raw commanded target"
+        );
+        eprintln!("W2 controlled real unrendered frame gate: elapsed={}ms before={before:?} after={after:?} admission={admission:?}",started.elapsed().as_millis());
+        assert!(
+            admission.is_err(),
+            "production Play target gate admitted an actual current unrendered seek frame"
+        );
+        {
+            let s = host.lock();
+            assert_eq!(
+                (
+                    s.session_generation,
+                    AppRuntime::ballot_source(&s),
+                    s.room_state,
+                    s.playback_commit_seq,
+                    s.last_committed_operation_id.clone(),
+                    s.sync.position_ms
+                ),
+                scope
+            );
+            assert!(s.pending_operation_id.is_none());
+        }
+        // The same actual owner resumes its original render/event observers;
+        // neither a decoder reopen nor a Play is requested by this test.
+        host.spawn_player_render_loop();
+        host.spawn_player_event_loop();
+        loop {
+            if w2_owned_paused_frame(&host).is_some_and(|p| p.abs_diff(target) <= 150) {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "actual same-owner frame did not settle within original5s"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let actual = {
+            let p = owner.lock().unwrap();
+            assert!(p.native_frame_proven());
+            assert_eq!(p.native_presentation_epoch(), epoch);
+            assert_eq!(p.property_text("options/demuxer-lavf-o"), guard);
+            assert_eq!(p.property_text("seeking").as_deref(), Some("no"));
+            let actual = p.snapshot();
+            assert!(actual.position_ms.abs_diff(target) <= 150);
+            actual
+        };
+        assert!(Arc::ptr_eq(&owner, host.lock().player.as_ref().unwrap()));
+        // Stop the same synthetic owner observers once more after actual
+        // fresh frame settlement, for a deterministic positive gate probe.
+        let jobs = {
+            let mut s = host.lock();
+            [s.player_render_task.take(), s.player_event_task.take()]
+        };
+        for job in jobs.into_iter().flatten() {
+            job.abort();
+            let _ = job.await;
+        }
+        let fresh = super::super::readiness::HlsFrameProof::capture_current(&host.lock())
+            .expect("actual new frame proof");
+        assert!(fresh.matches(&host.lock(), target));
+        assert!(!initial_proof.matches(&host.lock(), actual.position_ms));
+        assert!(
+            AppRuntime::native_play_target(&mut host.lock())
+                .unwrap()
+                .abs_diff(target)
+                <= 150
+        );
+        let exact_position = {
+            let mut p = owner.lock().unwrap();
+            let current = p.snapshot().position_ms;
+            assert_eq!(p.native_frame_epoch(), frame_epoch);
+            p.seek(current).unwrap();
+            assert_eq!(
+                p.native_frame_epoch(),
+                frame_epoch,
+                "exact already-current proved paused no-op must not claim a new frame"
+            );
+            assert!(p.native_frame_proven());
+            current
+        };
+        assert!(fresh.matches(&host.lock(), exact_position));
+        let near = exact_position + 1;
+        {
+            let mut p = owner.lock().unwrap();
+            p.seek(near).unwrap();
+            assert_ne!(p.native_frame_epoch(), frame_epoch);
+            assert!(!p.native_frame_proven());
+        }
+        assert!(
+            !fresh.matches(&host.lock(), near),
+            "nearby real seek invalidates even the former same-frame witness"
+        );
+        let near_started = std::time::Instant::now();
+        host.spawn_player_render_loop();
+        host.spawn_player_event_loop();
+        loop {
+            if w2_owned_paused_frame(&host).is_some_and(|p| p.abs_diff(near) <= 150) {
+                break;
+            }
+            assert!(
+                near_started.elapsed() < Duration::from_secs(5),
+                "nearby actual fresh frame did not settle within original5s"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        {
+            let p = owner.lock().unwrap();
+            assert!(p.native_frame_proven());
+            assert_ne!(p.native_frame_epoch(), frame_epoch);
+        }
+        let s = host.lock();
+        assert!(
+            !fresh.matches(&s, near),
+            "former frame epoch cannot qualify after genuine near-target settlement"
+        );
+        assert!(s.pending_operation_id.is_none());
+        assert_eq!(s.playback_commit_seq, scope.3);
+        assert_eq!(s.last_committed_operation_id, scope.4);
+        drop(s);
+        eprintln!("W2 controlled same-owner fresh actual frame settled={}ms; exact current no-op {exact_position} retained epoch; nearby {near} required and observed new frame in {}ms; no Play or canonical committed operation",actual.position_ms,near_started.elapsed().as_millis());
+        host.leave_party();
+        assert!(
+            !fresh.matches(&host.lock(), near),
+            "retired room/owner cannot grant a frame witness"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn w2_actual_explicit_seek_resume_waits_for_both_current_native_frames() {
+        w2_held_requested_resume(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn w2_actual_explicit_seek_resume_waits_for_both_current_native_frames_delayed_guest_ballot(
+    ) {
+        w2_held_requested_resume(true).await;
+    }
+
+    async fn w2_held_requested_resume(delay_guest_poll: bool) {
+        use crate::media::direct::W2OwnedOrigin;
+        let _serial = crate::app_runtime::tests::loopback_env_lock().lock().await;
+        let fixture = FixtureDirectory::new();
+        let host = fixture.runtime("w2-resume-frame-host");
+        let guest = fixture.runtime("w2-resume-frame-guest");
+        host.set_display_name("Synthetic Host");
+        guest.set_display_name("Synthetic Guest");
+        host.require_native_preflight_for_test();
+        guest.require_native_preflight_for_test();
+        let a = W2OwnedOrigin::new(1200, false, 0, None, None);
+        let b = W2OwnedOrigin::new(1200, false, 0, None, None);
+        let attempt = host
+            .begin_owned_creation("efefefefefefefefefefefefefefefef")
+            .unwrap();
+        let created = host
+            .create_direct_with_destination(&attempt, a.url(), a.route(), None)
+            .await
+            .unwrap();
+        let exact = created.direct_video.as_ref().unwrap().media_id.clone();
+        guest
+            .join_party(created.room.invite_code.unwrap())
+            .await
+            .unwrap();
+        let supplied = guest
+            .supply_direct_with_destination(b.url(), b.route())
+            .await
+            .unwrap();
+        assert_eq!(supplied.direct_video.as_ref().unwrap().media_id, exact);
+        for (app, label) in [(&host, "synthetic-host"), (&guest, "synthetic-guest")] {
+            let owner = app.lock().player.clone().unwrap();
+            let mut p = owner.lock().unwrap();
+            p.w2_set_synthetic_frame_trace_label(label);
+            p.set_volume(0.0).unwrap();
+            p.set_properties(&[("ao".into(), "null".into())]).unwrap();
+        }
+        host.set_ready();
+        guest.set_ready();
+        check(
+            "W2 explicit resume both exact current frames and authenticated native Ready",
+            || {
+                let h = host.snapshot();
+                let g = guest.snapshot();
+                h.ready_vote == "accepted"
+                    && g.ready_vote == "accepted"
+                    && h.sync.clock_calibrated
+                    && g.sync.clock_calibrated
+                    && h.participants.len() == 2
+                    && h.participants.iter().all(|p| p.connected && p.media_ready)
+                    && AppRuntime::roster_evidence(&host.lock()).0.is_empty()
+                    && w2_owned_paused_frame(&host).is_some()
+                    && w2_owned_paused_frame(&guest).is_some()
+            },
+        )
+        .await;
+        let initial = host.host_play();
+        assert!(
+            initial.error.is_none()
+                && initial
+                    .sync
+                    .pending_operation
+                    .as_ref()
+                    .is_some_and(|p| p.kind == "PLAY"),
+            "initial single Play was not admitted: {:?}",
+            initial.error
+        );
+        let playing_at = |app: &AppRuntime, target: u64| {
+            let owner = app.lock().player.clone();
+            owner
+                .as_ref()
+                .and_then(|p| p.try_lock().ok())
+                .is_some_and(|p| {
+                    let actual = p.snapshot();
+                    p.native_frame_proven()
+                        && actual.state == crate::media::player::PlayerState::Playing
+                        && actual.position_ms > target
+                        && p.property_text("pause").as_deref() == Some("no")
+                })
+        };
+        check(
+            "W2 actual initial playback both independent decoders",
+            || {
+                playing_at(&host, 250)
+                    && playing_at(&guest, 250)
+                    && host.snapshot().sync.room_state == "PLAYING"
+                    && guest.snapshot().sync.room_state == "PLAYING"
+            },
+        )
+        .await;
+        let host_owner = host.lock().player.clone().unwrap();
+        let guest_owner = guest.lock().player.clone().unwrap();
+        let guest_id = guest.lock().local_participant.id.clone();
+        // Both sources and the prior real authenticated Ready are known
+        // before suspending only this fixture's own native renderers.
+        let (prior_seat, prior_ballot) = {
+            let s = host.lock();
+            let (seat, b) = s
+                .ballots
+                .get(&guest_id)
+                .expect("actual authenticated prior guest Ready");
+            assert!(s
+                .member_control
+                .as_ref()
+                .is_some_and(|m| m.owns_seat(&guest_id, *seat)));
+            assert_eq!(
+                AppRuntime::ballot_source(&s).as_deref(),
+                Some(b.source.as_str())
+            );
+            assert_eq!(
+                s.credentials.as_ref().map(|c| c.room_id.as_str()),
+                Some(b.room.as_str())
+            );
+            assert!(
+                b.ready
+                    && b.adapter_ready
+                    && b.buffer_ms.is_some_and(|ms| ms >= READY_MINIMUM_BUFFER_MS)
+            );
+            assert!(s
+                .peers
+                .get(&guest_id)
+                .is_some_and(|m| m.connected && m.media_ready));
+            (*seat, b.clone())
+        };
+        let ballot_now = |s: &AppRuntimeState| {
+            let (seat, b) = s.ballots.get(&guest_id)?;
+            let peer = s.peers.get(&guest_id)?;
+            let scope_ok = *seat == prior_seat
+                && s.member_control
+                    .as_ref()
+                    .is_some_and(|m| m.owns_seat(&guest_id, *seat))
+                && b.source == prior_ballot.source
+                && b.room == prior_ballot.room
+                && b.round == prior_ballot.round
+                && AppRuntime::ballot_source(s).as_deref() == Some(b.source.as_str());
+            Some((
+                scope_ok,
+                b.revision,
+                b.ready,
+                b.adapter_ready,
+                b.buffer_ms,
+                peer.connected,
+                peer.media_ready,
+                peer.buffer_ahead_ms,
+            ))
+        };
+        eprintln!("W2 real prior readiness seat={prior_seat} revision={} buffer={:?} delayedGuestPoll={delay_guest_poll}",prior_ballot.revision,prior_ballot.buffer_ms);
+        let hseq = host.lock().playback_commit_seq;
+        let gseq = guest.lock().playback_commit_seq;
+        let hwait = host.lock().hls_frame_wait_test.1;
+        let gwait = guest.lock().hls_frame_wait_test.0;
+        let hrender = host.lock().player_render_task.take();
+        let (grender, guest_poll) = {
+            let mut s = guest.lock();
+            let render = s.player_render_task.take();
+            // B only: real previously admitted ballot, with the next
+            // synthetic observation packet delayed. Network receive/seek
+            // handling remains active, no fake readiness or injected vote.
+            let poll = if delay_guest_poll {
+                s.player_event_task.take()
+            } else {
+                None
+            };
+            (render, poll)
+        };
+        for job in [hrender, grender, guest_poll].into_iter().flatten() {
+            job.abort();
+            let _ = job.await;
+        }
+        let target = 3_598_000;
+        let seek = host.host_seek(target, true);
+        assert!(
+            seek.error.is_none()
+                && seek
+                    .sync
+                    .pending_operation
+                    .as_ref()
+                    .is_some_and(|p| p.kind == "SEEK")
+        );
+        let raw_unrendered = |owner: &Arc<Mutex<dyn LocalPlayer + Send + Sync>>| {
+            owner.try_lock().ok().is_some_and(|p| {
+                let a = p.snapshot();
+                !p.native_frame_proven()
+                    && p.property_text("seeking").as_deref() == Some("no")
+                    && p.property_text("pause").as_deref() == Some("yes")
+                    && p.property_text("time-pos")
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                        .map(|v| (v * 1000.0) as u64)
+                        .is_some_and(|v| v.abs_diff(target) <= 150)
+                    && a.position_ms.abs_diff(target) > 150
+                    && a.state == crate::media::player::PlayerState::Seeking
+            })
+        };
+        check(
+            "W2 explicit resume actual host worker observed unrendered target and withheld Play",
+            || {
+                let s = host.lock();
+                let h = s.hls_frame_wait_test.1 > hwait
+                    && s.playback_commit_seq == hseq + 1
+                    && s.pending_operation_id.is_none()
+                    && s.room_state == RoomState::ReadyCheck;
+                drop(s);
+                h && guest.lock().playback_commit_seq == gseq + 1
+                    && raw_unrendered(&host_owner)
+                    && raw_unrendered(&guest_owner)
+            },
+        )
+        .await;
+        eprintln!("W2 explicit resume observed actual raw paused/nonseeking unrendered target on both; host worker negative witness, no PlayPrepare/extra commit");
+        host.spawn_player_render_loop();
+        let diagnostic = std::env::var_os("MP_W2_CURRENT_FRAME_TRACE").is_some();
+        let restore_started = std::time::Instant::now();
+        let observe = |label: &str,
+                       app: &AppRuntime,
+                       owner: &Arc<Mutex<dyn LocalPlayer + Send + Sync>>| {
+            let s = app.lock();
+            let scope=format!("room={:?} generation={} currentOwner={} canonical={} commitSeq={} pending={:?} scheduled={} hWait={} gWait={} statePos={} statePlayer={:?} readyPhase={} localBuffer={} exactGuestBallot={:?} error={:?}",s.room_state,s.session_generation,s.player.as_ref().is_some_and(|p|Arc::ptr_eq(p,owner)),s.sync.position_ms,s.playback_commit_seq,s.pending_operation_kind,s.commit_scheduled_for.is_some(),s.hls_frame_wait_test.1,s.hls_frame_wait_test.0,s.player_snapshot.position_ms,s.player_snapshot.state,s.ready_phase,s.local_participant.buffer_ahead_ms,ballot_now(&s),s.error);
+            drop(s);
+            let actual = owner.try_lock().ok().map(|p| {
+                let snap = p.snapshot();
+                let proven = p.native_frame_proven();
+                format!(
+                    "phase={:?} observed={:?}/{} frameProven={proven}",
+                    p.w2_frame_phase_for_test(),
+                    snap.state,
+                    snap.position_ms
+                )
+            });
+            eprintln!(
+                "W2 held restore observation {label} elapsed={}ms {scope} native={actual:?}",
+                restore_started.elapsed().as_millis()
+            );
+        };
+        let resumed = tokio::time::timeout(Duration::from_secs(8), async {
+            let mut next = 0;
+            loop {
+                if diagnostic && restore_started.elapsed().as_millis() >= next {
+                    observe("host", &host, &host_owner);
+                    observe("guest", &guest, &guest_owner);
+                    next = restore_started.elapsed().as_millis() + 250;
+                }
+                let hp = {
+                    let hs = host.lock();
+                    hs.hls_frame_wait_test.1 > hwait
+                        && hs.commit_scheduled_for.is_none()
+                        && hs.playback_commit_seq == hseq + 1
+                        && if delay_guest_poll {
+                            hs.pending_operation_kind.as_deref() == Some("PLAY")
+                                && ballot_now(&hs).is_some_and(
+                                    |(scope, rev, intent, adapter, buffer, connected, ready, _)| {
+                                        scope
+                                            && rev == prior_ballot.revision
+                                            && intent
+                                            && adapter
+                                            && connected
+                                            && ready
+                                            && buffer
+                                                .is_some_and(|ms| ms >= READY_MINIMUM_BUFFER_MS)
+                                    },
+                                )
+                        } else {
+                            hs.pending_operation_id.is_none()
+                                && hs.room_state == RoomState::ReadyCheck
+                                && ballot_now(&hs).is_some_and(
+                                    |(
+                                        scope,
+                                        rev,
+                                        intent,
+                                        adapter,
+                                        buffer,
+                                        connected,
+                                        ready,
+                                        headroom,
+                                    )| {
+                                        scope
+                                            && rev > prior_ballot.revision
+                                            && intent
+                                            && adapter
+                                            && connected
+                                            && !ready
+                                            && buffer == Some(0)
+                                            && headroom == 0
+                                    },
+                                )
+                        }
+                };
+                let gp = {
+                    let gs = guest.lock();
+                    gs.playback_commit_seq == gseq + 1
+                        && if delay_guest_poll {
+                            gs.hls_frame_wait_test.0 > gwait
+                                && gs.pending_operation_kind.as_deref() == Some("PLAY")
+                        } else {
+                            gs.hls_frame_wait_test.0 == gwait && gs.pending_operation_id.is_none()
+                        }
+                };
+                if hp
+                    && gp
+                    && w2_owned_paused_frame(&host).is_some_and(|p| p.abs_diff(target) <= 150)
+                    && raw_unrendered(&guest_owner)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        if resumed.is_err() {
+            if diagnostic {
+                // The original 8-second oracle already failed. Stop only
+                // the test's restored renderer; do not take any extra
+                // playback action or change the result during inspection.
+                let job = host.lock().player_render_task.take();
+                if let Some(job) = job {
+                    job.abort();
+                    let _ = job.await;
+                }
+                observe("host-terminal", &host, &host_owner);
+                observe("guest-terminal", &guest, &guest_owner);
+                for (label, owner) in [("host", &host_owner), ("guest", &guest_owner)] {
+                    let probe = owner
+                        .lock()
+                        .ok()
+                        .and_then(|p| p.w2_terminal_frame_probe_for_test());
+                    eprintln!("W2 held restore terminal {label} probe={probe:?}");
+                }
+            }
+            panic!("did not observe W2 genuine current host frame and expected authenticated guest readiness/prepare gate, delayed={delay_guest_poll}");
+        }
+        let negative_ballot = ballot_now(&host.lock()).expect("actual captured guest ballot");
+        if delay_guest_poll {
+            eprintln!("W2 B delayed observation actual previously accepted authenticated ballot {negative_ballot:?}; current Play pending, guest current native frame unproven, no positive vote/scheduled commit");
+        } else {
+            eprintln!("W2 A current authenticated same-seat/source ballot {negative_ballot:?}: ready intent retained, actual current headroom0/media_ready=false; host genuinely paused, no PlayPrepare nor commit while guest renderer held");
+        }
+        guest.spawn_player_render_loop();
+        if delay_guest_poll {
+            guest.spawn_player_event_loop();
+        }
+        let final_start = std::time::Instant::now();
+        let final_result = tokio::time::timeout(Duration::from_secs(8), async {
+            let mut next = 0;
+            loop {
+                if diagnostic && final_start.elapsed().as_millis() >= next {
+                    observe("host-both-restored", &host, &host_owner);
+                    observe("guest-both-restored", &guest, &guest_owner);
+                    next = final_start.elapsed().as_millis() + 250;
+                }
+                if playing_at(&host, target + 250)
+                    && playing_at(&guest, target + 250)
+                    && host.snapshot().sync.room_state == "PLAYING"
+                    && guest.snapshot().sync.room_state == "PLAYING"
+                    && host.lock().playback_commit_seq == hseq + 2
+                    && guest.lock().playback_commit_seq == gseq + 2
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        if final_result.is_err() {
+            if diagnostic {
+                for app in [&host, &guest] {
+                    let job = app.lock().player_render_task.take();
+                    if let Some(job) = job {
+                        job.abort();
+                        let _ = job.await;
+                    }
+                }
+                observe("host-final-terminal", &host, &host_owner);
+                observe("guest-final-terminal", &guest, &guest_owner);
+                for (label, owner) in [("host", &host_owner), ("guest", &guest_owner)] {
+                    let probe = owner
+                        .lock()
+                        .ok()
+                        .and_then(|p| p.w2_terminal_frame_probe_for_test());
+                    eprintln!("W2 both-restored terminal {label} probe={probe:?}");
+                }
+            }
+            panic!("did not observe W2 only existing expressly requested resume after both real current frames; delayed={delay_guest_poll}");
+        }
+        if !delay_guest_poll {
+            let now =
+                ballot_now(&host.lock()).expect("actual refreshed guest current-source ballot");
+            assert!(
+                now.0
+                    && now.1 > negative_ballot.1
+                    && now.2
+                    && now.3
+                    && now.4.is_some_and(|ms| ms >= READY_MINIMUM_BUFFER_MS)
+                    && now.5
+                    && now.6
+            );
+            eprintln!(
+                "W2 A fresh actual same-seat/source guest ballot after frame restored {now:?}"
+            );
+        }
+        assert!(Arc::ptr_eq(
+            &host_owner,
+            host.lock().player.as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            &guest_owner,
+            guest.lock().player.as_ref().unwrap()
+        ));
+        eprintln!("W2 actual requested resume advanced both same owners after fresh frame proof; exactly one explicit seek commit and one subsequent requested Play commit; no extra host Play or replay");
+        guest.leave_party();
+        host.leave_party();
+    }
+
+    async fn w2_two_real_runtime_presentation(test_external_caption: bool) {
+        use crate::media::direct::W2OwnedOrigin;
+        let _serial = crate::app_runtime::tests::loopback_env_lock().lock().await;
+        let fixture = FixtureDirectory::new();
+        let host = fixture.runtime("w2-hls-host");
+        let guest = fixture.runtime("w2-hls-guest");
+        // Real direct decoders use the same production Play target gate as
+        // the shipping app; fake protocol-only gates are not evidence here.
+        host.require_native_preflight_for_test();
+        guest.require_native_preflight_for_test();
+        let a = W2OwnedOrigin::new(1200, false, 0, None, None);
+        let b = W2OwnedOrigin::new(1200, false, 0, None, None);
+        let wrong = W2OwnedOrigin::new(1200, true, 0, None, None);
+        let wrong_same = W2OwnedOrigin::alternate(1200);
+        let attempt = host
+            .begin_owned_creation("abcdabcdabcdabcdabcdabcdabcdabcd")
+            .unwrap();
+        let h = host
+            .create_direct_with_destination(&attempt, a.url(), a.route(), None)
+            .await
+            .unwrap();
+        let view = h.direct_video.as_ref().unwrap();
+        assert!(view.ready && view.media_id.starts_with("direct-v6:"));
+        assert!(view.duration_ms.abs_diff(7_200_000) <= 150);
+        let expected = view.media_id.clone();
+        // A second repository-owned generated pattern, exact same six-second
+        // clock and two-hour decoded duration, different sampled identity.
+        // Prove the native stream is actually playable, not merely a
+        // malformed negative whose parser happened to refuse.
+        let other = DirectMedia::probe(&wrong_same.url(), wrong_same.route()).unwrap();
+        let mut other_player = MpvPlayer::prepare_direct(other.clone()).unwrap();
+        let other_duration = other_player.duration().unwrap();
+        assert!(other.timeline_matches(other_duration));
+        assert_eq!(other_duration, view.duration_ms);
+        assert_eq!(other_player.video_height(), Some(240));
+        assert_eq!(other_player.tracks().unwrap().audio.len(), 1);
+        let other_id = other.identity(other_duration);
+        assert_eq!(
+            other_id.version,
+            crate::media::direct::DIRECT_HLS_LONG_VERSION
+        );
+        assert_ne!(other_id.media_id(), expected);
+        eprintln!("W2 equal real native timeline {other_duration}ms with independently valid alternate sampled identity {} != {}",other_id.media_id(),expected);
+        other_player.close();
+        drop(other_player);
+        drop(other);
+        assert!(!serde_json::to_string(&h).unwrap().contains("clip.m3u8"));
+        let joined = guest.join_party(h.room.invite_code.unwrap()).await.unwrap();
+        assert!(!joined.direct_video.unwrap().ready);
+        assert_eq!(
+            guest
+                .supply_direct_with_destination(wrong.url(), wrong.route())
+                .await
+                .unwrap_err(),
+            DirectError::Mismatch.to_string()
+        );
+        assert!(guest.lock().player.is_none());
+        assert_eq!(
+            guest
+                .supply_direct_with_destination(wrong_same.url(), wrong_same.route())
+                .await
+                .unwrap_err(),
+            DirectError::Mismatch.to_string()
+        );
+        assert!(
+            guest.lock().player.is_none(),
+            "same-duration different sampled identity cannot publish a player"
+        );
+        let g = guest
+            .supply_direct_with_destination(b.url(), b.route())
+            .await
+            .unwrap();
+        assert!(g.direct_video.as_ref().unwrap().ready);
+        assert_eq!(g.direct_video.unwrap().media_id, expected);
+        for app in [&host, &guest] {
+            let player = app.lock().player.clone().unwrap();
+            let mut player = player.lock().unwrap();
+            player.set_volume(0.0).unwrap();
+            player
+                .set_properties(&[("ao".into(), "null".into()), ("aid".into(), "1".into())])
+                .unwrap();
+        }
+        let guest_decoder = guest.player_handle_for_test();
+        let guest_generation = guest.snapshot().session_generation;
+        host.set_ready();
+        guest.set_ready();
+        check(
+            "W2 long HLS independently verified current source, actual paused native frames, clock and Ready quorum",
+            || {
+                let h = host.snapshot();
+                let g = guest.snapshot();
+                let source_ready = [&h, &g].iter().all(|p| {
+                    p.direct_video.as_ref().is_some_and(|d| d.ready && d.media_id == expected)
+                        && p.ready_vote == "accepted"
+                        && p.sync.clock_calibrated
+                        && p.sync.pending_operation.is_none()
+                });
+                let current_host = {
+                    let s = host.lock();
+                    AppRuntime::roster_evidence(&s).0.is_empty()
+                        && s.recovery_clock_seats.len() == 1
+                };
+                source_ready && current_host
+                    && h.participants.len() == 2
+                    && h.participants.iter().all(|p| p.connected && p.media_ready)
+                    && w2_owned_paused_frame(&host).is_some()
+                    && w2_owned_paused_frame(&guest).is_some()
+            },
+        )
+        .await;
+        // Diagnostic only: retain the original single Play and exact 8s
+        // advance predicate/deadline. A returned refusal, uncommitted vote,
+        // or an actual decoder state must not be hidden by a projected clock.
+        let trace_start = std::time::Instant::now();
+        let initial_trace = |stage: &str, label: &str, app: &AppRuntime| {
+            let (view, owner, detail) = {
+                let s = app.lock();
+                let (blocked, evidence) = AppRuntime::roster_evidence(&s);
+                let detail = format!(
+                    "nativeGate={} localSourceReady={} rawReady={} roomState={:?} clock={} recoveryClockRequired={} confirmedSeats={} rosterBlocked={} rosterReady={} rosterHeadroom={} votes={} commitScheduled={} committed={} pendingKind={:?}",
+                    s.native_preflight_required,
+                    AppRuntime::local_media_genuinely_ready(&s),
+                    s.ready_phase,
+                    s.room_state,
+                    s.clock_calibrated,
+                    s.recovery_clock_required,
+                    s.recovery_clock_seats.len(),
+                    blocked.len(),
+                    evidence.player_ready,
+                    evidence.buffer_ahead_ms,
+                    s.operation_votes.1.len(),
+                    s.commit_scheduled_for.is_some(),
+                    s.last_committed_operation_id.is_some(),
+                    s.pending_operation_kind,
+                );
+                (snapshot_from_state(&s), s.player.clone(), detail)
+            };
+            // Never wait for a busy decoder or read it under the room lock.
+            let actual = owner.as_ref().and_then(|p| p.try_lock().ok()).map(|p| {
+                let a = p.snapshot();
+                format!("state={:?} pos={} frame={} seeking={:?} pause={:?} duration={:?} headroom={:?} error={:?}", a.state,a.position_ms,p.native_frame_proven(),p.property_text("seeking"),p.property_text("pause"),a.duration_ms,a.buffered_ahead_ms,a.error_message)
+            });
+            let same_owner = owner.as_ref().is_some_and(|owner| {
+                app.lock()
+                    .player
+                    .as_ref()
+                    .is_some_and(|now| Arc::ptr_eq(now, owner))
+            });
+            eprintln!("W2 initial play TRACE elapsed={}ms {stage} {label}: {} sameOwner={} actual={:?} viewRoom={} viewPlayer={}/{} adapter={:?} ready={} members={:?} pending={:?} error={:?}",trace_start.elapsed().as_millis(),detail,same_owner,actual,view.sync.room_state,view.player.state,view.player.position_ms,view.playback.lifecycle,view.ready_vote,view.participants.iter().map(|m|(m.connected,m.media_ready)).collect::<Vec<_>>(),view.sync.pending_operation.as_ref().map(|p|(&p.kind,p.committed)),view.error);
+        };
+        initial_trace("before-one-play", "host", &host);
+        initial_trace("before-one-play", "guest", &guest);
+        let receipt = host.host_play();
+        eprintln!("W2 initial play exact returned receipt: room={} projectedPlayer={}/{} ready={} pending={:?} error={:?}",receipt.sync.room_state,receipt.player.state,receipt.player.position_ms,receipt.ready_vote,receipt.sync.pending_operation.as_ref().map(|p|(&p.kind,p.committed)),receipt.error);
+        // An honest busy-owner refusal is separately verified by the
+        // controlled test; it is NOT a successful start here. No retries.
+        assert!(
+            receipt.error.is_none()
+                && receipt
+                    .sync
+                    .pending_operation
+                    .as_ref()
+                    .is_some_and(|p| p.kind == "PLAY"),
+            "single initial Play was not admitted: {:?}",
+            receipt.error
+        );
+        let last_trace = std::cell::Cell::new(std::time::Instant::now());
+        check("W2 two actual long-HLS players advanced", || {
+            if last_trace.get().elapsed() >= Duration::from_millis(250) {
+                last_trace.set(std::time::Instant::now());
+                initial_trace("observation", "host", &host);
+                initial_trace("observation", "guest", &guest);
+            }
+            [&host, &guest].iter().all(|app| {
+                let view = app.snapshot();
+                let owner = app.lock().player.clone();
+                let actual = owner
+                    .as_ref()
+                    .and_then(|p| p.try_lock().ok())
+                    .is_some_and(|p| {
+                        let snap = p.snapshot();
+                        p.native_frame_proven()
+                            && p.property_text("seeking").as_deref() == Some("no")
+                            && p.property_text("pause").as_deref() == Some("no")
+                            && snap.state == crate::media::player::PlayerState::Playing
+                            && snap.position_ms > 250
+                    });
+                let current = owner.as_ref().is_some_and(|p| {
+                    app.lock()
+                        .player
+                        .as_ref()
+                        .is_some_and(|now| Arc::ptr_eq(now, p))
+                });
+                actual
+                    && current
+                    && view.player.position_ms > 250
+                    && view.sync.room_state == "PLAYING"
+            })
+        })
+        .await;
+        initial_trace("actual-advancing-predicate-passed", "host", &host);
+        initial_trace("actual-advancing-predicate-passed", "guest", &guest);
+        host.host_pause();
+        check("W2 both paused", || {
+            [&host, &guest]
+                .iter()
+                .all(|app| app.snapshot().sync.room_state == "PAUSED")
+        })
+        .await;
+        let target = 3_598_000;
+        let seek = std::time::Instant::now();
+        host.host_seek(target, false);
+        check(
+            "W2 canonical paused seek commit and projected target (not frame proof)",
+            || {
+                [&host, &guest].iter().all(|app| {
+                    let state = app.snapshot();
+                    state.sync.room_state == "PAUSED"
+                        && state.player.position_ms.abs_diff(target) <= 150
+                })
+            },
+        )
+        .await;
+        let caption = fixture.0.join("owned-guest-caption.srt");
+        if test_external_caption {
+            std::fs::write(
+                &caption,
+                "1\n01:59:55,000 --> 01:59:59,900\nOwned guest caption\n",
+            )
+            .unwrap();
+        }
+        // Canonical PAUSED/target is a command commitment, not an observed
+        // fresh frame. Capture the exact formerly insufficient predicate.
+        // A previous actual broad red is preserved; no invented delay.
+        let trace = |label: &str, app: &AppRuntime, guest_caption: bool| {
+            let state = app.snapshot();
+            let owner = app.lock().player.clone().expect("current owned decoder");
+            let mut p = owner.lock().unwrap();
+            let native = p.snapshot();
+            let frame = p.native_frame_proven();
+            let seeking = p.property_text("seeking");
+            eprintln!("W2 prior-predicate TRACE {label}: canonical={} projected={} playerState={} adapter={:?} sourceBallot={} mediaReady={:?} pending={:?}; ACTUAL state={:?} pos={} frame={} seeking={:?}",state.sync.room_state,state.player.position_ms,state.player.state,state.playback.lifecycle,state.ready_vote,state.participants.iter().map(|v|v.media_ready).collect::<Vec<_>>(),state.sync.pending_operation.as_ref().map(|v|v.kind.as_str()),native.state,native.position_ms,frame,seeking);
+            assert_eq!(state.sync.room_state, "PAUSED");
+            assert_ne!(
+                state
+                    .sync
+                    .pending_operation
+                    .as_ref()
+                    .map(|p| p.kind.as_str()),
+                Some("PLAY")
+            );
+            assert_eq!(p.property_text("pause").as_deref(), Some("yes"));
+            assert_ne!(native.state, crate::media::player::PlayerState::Playing);
+            if !frame {
+                // No fresh frame can appear while this same owner lock is
+                // held. An actual local-caption attempt must be refused
+                // without mutating format, guard or local presentation.
+                assert_ne!(
+                    state.playback.lifecycle,
+                    crate::playback::contract::PlaybackLifecycle::Ready,
+                    "premature real adapter Ready before new native frame"
+                );
+                if guest_caption {
+                    let before = (
+                        p.property_text("options/demuxer-lavf-format"),
+                        p.property_text("options/demuxer-lavf-o"),
+                    );
+                    assert!(matches!(
+                        p.add_subtitle_file(&caption, true),
+                        Err(crate::media::player::PlayerError::NotReady)
+                    ));
+                    assert_eq!(
+                        (
+                            p.property_text("options/demuxer-lavf-format"),
+                            p.property_text("options/demuxer-lavf-o")
+                        ),
+                        before
+                    );
+                    eprintln!("W2 prior-predicate actual guest unproven fresh frame refused local caption before any guard mutation");
+                }
+            }
+            frame
+        };
+        let before_host_frame = trace("host", &host, false);
+        trace("guest", &guest, test_external_caption);
+        if !before_host_frame {
+            // Probe the actual production local Play target gate while this
+            // observed frame is still unavailable. No Play request/event,
+            // no new authority. A fresh frame may arrive while we acquire
+            // the state lock; only a still-unproven success is a defect.
+            let admission = AppRuntime::native_play_target(&mut host.lock());
+            let owner = host.lock().player.clone().unwrap();
+            let p = owner.lock().unwrap();
+            let after = p.native_frame_proven();
+            eprintln!(
+                "W2 prior-predicate real native host target gate accepted={} afterFrame={after}",
+                admission.is_ok()
+            );
+            assert!(
+                admission.is_err() || after,
+                "production Play target gate accepted before verified current native frame"
+            );
+        }
+        let actual_at = |app: &AppRuntime, position: u64, epoch: u64| {
+            let Some(player) = app.lock().player.clone() else {
+                return false;
+            };
+            let Ok(p) = player.try_lock() else {
+                return false;
+            };
+            let snap = p.snapshot();
+            p.native_frame_proven()
+                && p.property_text("seeking").as_deref() == Some("no")
+                && p.native_presentation_epoch() >= epoch
+                && snap.state == crate::media::player::PlayerState::Paused
+                && snap.position_ms.abs_diff(position) <= 150
+        };
+        check(
+            "W2 both actual native same-owner fresh seek frame settled",
+            || actual_at(&host, target, 0) && actual_at(&guest, target, 0),
+        )
+        .await;
+        eprintln!("W2 two actual native 2h players seek={target}ms verified fresh frame/nonseeking elapsed={}ms",seek.elapsed().as_millis());
+        // Device-local caption restored only after the exact frame proof,
+        // not merely the commanded canonical pause/target.
+        if test_external_caption {
+            guest.add_external_subtitle(&caption, true).unwrap();
+        }
+        let guest_audio = guest
+            .playback_tracks()
+            .unwrap()
+            .selected_audio
+            .expect("actual guest audio selected");
+        guest
+            .select_playback_track(crate::media::player::TrackKind::Audio, Some(guest_audio))
+            .unwrap();
+        guest
+            .set_device_playback_options(crate::app_runtime::DevicePlaybackOptions {
+                volume: 0,
+                muted: true,
+                subtitle_delay_ms: 200,
+                aspect: crate::app_runtime::PictureAspect::Wide,
+            })
+            .unwrap();
+        guest.remember_native_subtitle_style(crate::playback::subtitles::SubtitleStyle {
+            font_scale: 1.35,
+            position_percent: 92.0,
+            ..Default::default()
+        });
+        let caption_observed = |require_text: bool| {
+            let Some(player) = guest.lock().player.clone() else {
+                return false;
+            };
+            let Ok(mut p) = player.try_lock() else {
+                return false;
+            };
+            let Ok(tracks) = p.tracks() else {
+                return false;
+            };
+            let caption_matches = if test_external_caption {
+                let Some(id) = crate::app_runtime::local_presentation::external_id(&*p, &caption)
+                else {
+                    return false;
+                };
+                tracks.selected_subtitle == Some(id)
+                    && (!require_text
+                        || p.property_text("sub-text")
+                            .is_some_and(|v| v.contains("Owned guest caption")))
+            } else {
+                tracks.subtitles.is_empty()
+                    && tracks.selected_subtitle.is_none()
+                    && crate::app_runtime::local_presentation::external_id(&*p, &caption).is_none()
+            };
+            let aspect_matches = p.property_text("video-aspect-override").is_some_and(|v| {
+                v == "16:9"
+                    || v.parse::<f64>()
+                        .is_ok_and(|n| (n - 16.0 / 9.0).abs() < 0.01)
+            });
+            caption_matches
+                && aspect_matches
+                && tracks.selected_audio == Some(guest_audio)
+                && p.property_text("volume")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .is_some_and(|v| v.abs() < 0.01)
+                && p.property_text("mute").as_deref() == Some("yes")
+                && p.property_text("sub-scale")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .is_some_and(|v| (v - 1.35).abs() < 0.01)
+                && p.property_text("sub-delay")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .is_some_and(|v| (v - 0.2).abs() < 0.01)
+        };
+        check(
+            if test_external_caption {"W2 guest local caption and actual selected style before tail revisit"} else {"W2 actual local guest audio/mute/volume/aspect/scale/delay before tail revisit, no external caption"},
+            || caption_observed(false),
+        )
+        .await;
+        let host_decoder = host.player_handle_for_test();
+        let tail = 7_196_000;
+        for (position, minimum_epoch) in [(tail, 0), (1_000, 0), (tail, 2)] {
+            host.host_seek(position, false);
+            check("W2 actual host and guest same-owned tail seek", || {
+                actual_at(&host, position, minimum_epoch)
+                    && actual_at(&guest, position, minimum_epoch)
+            })
+            .await;
+        }
+        check(
+            if test_external_caption {"W2 same-owned native reopen restores guest local caption/style on actual frame"} else {"W2 actual same-owned reopen restores local guest audio/mute/volume/aspect/scale/delay, separate caption gate"},
+            || caption_observed(true),
+        )
+        .await;
+        assert_eq!(host.player_handle_for_test(), host_decoder);
+        assert_eq!(guest.player_handle_for_test(), guest_decoder);
+        assert_eq!(guest.snapshot().session_generation, guest_generation);
+        assert_eq!(guest.snapshot().direct_video.unwrap().media_id, expected);
+        assert_eq!(host.snapshot().sync.room_state, "PAUSED");
+        assert_eq!(guest.snapshot().sync.room_state, "PAUSED");
+        assert!(host.playback_tracks().unwrap().subtitles.is_empty());
+        assert!(!serde_json::to_string(&host.snapshot())
+            .unwrap()
+            .contains("owned-guest-caption"));
+        if test_external_caption {
+            eprintln!("W2 PRODUCT real two-runtimes same player IDs/source and paused canonical tail revisit; guest selected local actual caption/style/mute restored, no host caption");
+        } else {
+            eprintln!("W2 PRODUCT independent actual two-runtimes same player IDs/source and paused tail revisit, guest actual local audio/mute/volume/aspect/style/delay retained/restored; no external-caption acceptance claim");
+        }
+        host.host_seek(target, false);
+        check(
+            "W2 both resumed original paused mid-title target before reconnect",
+            || actual_at(&host, target, 2) && actual_at(&guest, target, 2),
+        )
+        .await;
+
+        let client = guest.lock().client.clone().unwrap();
+        client.close_room_transport();
+        check("W2 host observes owned transport loss", || {
+            !host.snapshot().network.connected
+        })
+        .await;
+        check("W2 isolated two-device logical reconnect", || {
+            guest.snapshot().network.connected && host.snapshot().network.connected
+        })
+        .await;
+        assert_eq!(guest.snapshot().session_generation, guest_generation);
+        assert_eq!(guest.snapshot().direct_video.unwrap().media_id, expected);
+        assert_eq!(guest.player_handle_for_test(), guest_decoder);
+        assert_ne!(host.snapshot().sync.room_state, "PLAYING");
+        host.set_ready();
+        guest.set_ready();
+        check("W2 rejoin fresh scoped readiness", || {
+            guest.snapshot().ready_vote == "accepted"
+                && host.snapshot().participants.iter().all(|p| p.media_ready)
+        })
+        .await;
+        // Durable history must come from actual committed playback, not
+        // simply a commanded paused seek after the first few played frames.
+        host.host_play();
+        check(
+            "W2 actual committed playback at mid-title before durable history",
+            || {
+                [&host, &guest].iter().all(|app| {
+                    let s = app.snapshot();
+                    let Some(owner) = app.lock().player.clone() else {
+                        return false;
+                    };
+                    let Ok(p) = owner.try_lock() else {
+                        return false;
+                    };
+                    let native = p.snapshot();
+                    s.sync.room_state == "PLAYING"
+                        && native.state == crate::media::player::PlayerState::Playing
+                        && p.native_frame_proven()
+                        && native.position_ms > target + 250
+                })
+            },
+        )
+        .await;
+        host.host_pause();
+        check(
+            "W2 actual both paused after committed mid-title play",
+            || {
+                [&host, &guest].iter().all(|app| {
+                    let s = app.snapshot();
+                    let Some(owner) = app.lock().player.clone() else {
+                        return false;
+                    };
+                    let Ok(p) = owner.try_lock() else {
+                        return false;
+                    };
+                    s.sync.room_state == "PAUSED"
+                        && s.player.state == "PAUSED"
+                        && p.snapshot().state == crate::media::player::PlayerState::Paused
+                        && p.native_frame_proven()
+                        && p.property_text("seeking").as_deref() == Some("no")
+                        && p.snapshot().position_ms > target + 250
+                })
+            },
+        )
+        .await;
+        let actual_paused = host.snapshot().player.position_ms;
+        // Durable validated v6 resumes from actual observed source/clock,
+        // never the raw origin or a title. Use ordinary leave-time hook.
+        let resume_id = format!("media:{expected}");
+        {
+            let mut state = host.lock();
+            host.capture_interrupted_session(&mut state);
+        }
+        let history = host.refresh_continue_watching().unwrap();
+        let saved = history
+            .iter()
+            .find(|r| r.candidate.session_id == resume_id)
+            .expect("actual v6 saved");
+        assert!(saved.can_resume);
+        assert_eq!(saved.candidate.media_id.as_deref(), Some(expected.as_str()));
+        assert!(saved.candidate.source_label.is_none());
+        let serialized = serde_json::to_string(saved).unwrap();
+        assert!(
+            !serialized.contains("clip.m3u8")
+                && !serialized.contains("127.0.0.1")
+                && !serialized.contains("http://")
+        );
+        let resume = host.direct_resume_candidate(&resume_id).unwrap();
+        assert_eq!(resume.0, expected);
+        assert_eq!(resume.1, 7_200_000);
+        assert!(resume.2 > target && resume.2 <= actual_paused.saturating_add(150),"saved clock {} must be an actually committed observation near paused clock {actual_paused}",resume.2);
+        use crate::providers::link_capability::{LinkAction, LinkIntent, LinkReason};
+        assert!(host
+            .resolve_link_capability(
+                "https://owned.example/video.m3u8",
+                LinkIntent::DirectResume,
+                None,
+                Some(&resume_id)
+            )
+            .permits(LinkAction::CheckDirect));
+        assert_eq!(
+            host.resolve_link_capability(
+                "https://owned.example/video.m3u8",
+                LinkIntent::DirectResume,
+                None,
+                Some("retired")
+            )
+            .reason,
+            LinkReason::ContextChanged
+        );
+        guest.leave_party();
+        host.leave_party();
+        assert!(
+            !guest.debug_session_owned().player_owned && !host.debug_session_owned().player_owned
+        );
+        let wrong_resume = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let wrong_attempt = host.begin_owned_creation(wrong_resume).unwrap();
+        assert_eq!(
+            host.create_direct_with_destination(
+                &wrong_attempt,
+                wrong_same.url(),
+                wrong_same.route(),
+                Some(resume.clone())
+            )
+            .await
+            .unwrap_err(),
+            DirectError::Mismatch.to_string()
+        );
+        assert!(!host.debug_session_owned().player_owned);
+        host.cancel_owned_creation(wrong_resume);
+        let right_attempt = host
+            .begin_owned_creation("cccccccccccccccccccccccccccccccc")
+            .unwrap();
+        let result = host
+            .create_direct_with_destination(
+                &right_attempt,
+                b.url(),
+                b.route(),
+                Some(resume.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.direct_video.unwrap().media_id, expected);
+        check("W2 actual URL-free v6 resume revalidates independent same source and native saved frame",||actual_at(&host,resume.2,0)).await;
+        eprintln!("W2 actual URL-free v6 durable history, same-duration alternate re-supply refused, independently confirmed resumed native frame={}",resume.2);
+        host.leave_party();
+        // A new authorized independently owned source must not resurrect the
+        // retired film's local caption from a late old presentation worker.
+        let next = W2OwnedOrigin::new(6, false, 0, None, None);
+        let next_attempt = guest
+            .begin_owned_creation("efefefefefefefefefefefefefefefef")
+            .unwrap();
+        let new_room = guest
+            .create_direct_with_destination(&next_attempt, next.url(), next.route(), None)
+            .await
+            .unwrap();
+        assert_ne!(new_room.direct_video.as_ref().unwrap().media_id, expected);
+        assert_ne!(guest.snapshot().session_generation, guest_generation);
+        let new_player = guest.lock().player.clone().unwrap();
+        {
+            let mut p = new_player.lock().unwrap();
+            assert!(p.native_frame_proven());
+            assert!(crate::app_runtime::local_presentation::external_id(&*p, &caption).is_none());
+            assert!(p.tracks().unwrap().subtitles.is_empty());
+        }
+        guest.leave_party();
+        assert!(!guest.debug_session_owned().player_owned);
+        eprintln!(
+            "W2 PRODUCT retired owner cannot restore caption onto new actual distinct local source"
+        );
     }
 
     async fn verify_direct_room(input: Vec<u8>) {
