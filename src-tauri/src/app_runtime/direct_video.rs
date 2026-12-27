@@ -3314,6 +3314,8 @@ mod tests {
         })
         .await;
         if resumed.is_err() {
+            observe("host-failed-resumed", &host, &host_owner);
+            observe("guest-failed-resumed", &guest, &guest_owner);
             if diagnostic {
                 // The original 8-second oracle already failed. Stop only
                 // the test's restored renderer; do not take any extra
@@ -3368,6 +3370,8 @@ mod tests {
         })
         .await;
         if final_result.is_err() {
+            observe("host-failed-final_result", &host, &host_owner);
+            observe("guest-failed-final_result", &guest, &guest_owner);
             if diagnostic {
                 for app in [&host, &guest] {
                     let job = app.lock().player_render_task.take();

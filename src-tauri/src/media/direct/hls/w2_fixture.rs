@@ -1589,14 +1589,16 @@ fn w2_multivariant_owned_cancel_while_selected_child_pending() {
     origin.set_multivariant_fault(19);
     let cancel = AtomicBool::new(false);
     let started = Instant::now();
-    let failed = thread::scope(|scope| {
+    let (failed, (before_cancel, issued)) = thread::scope(|scope| {
         let retire = scope.spawn(|| {
             let deadline = Instant::now() + Duration::from_secs(3);
             while origin.multivariant_counts().1 == 0 && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(5));
             }
-            assert_eq!(origin.multivariant_counts(), (1, 1, 0));
+            let counts = origin.multivariant_counts();
+            let issued = Instant::now();
             cancel.store(true, Ordering::Relaxed);
+            (counts, issued)
         });
         let result = DirectMedia::probe_cancellable(
             &origin.multivariant_master_url(false),
@@ -1604,9 +1606,10 @@ fn w2_multivariant_owned_cancel_while_selected_child_pending() {
             None,
             &cancel,
         );
-        retire.join().unwrap();
-        result
+        (result, retire.join().unwrap())
     });
+    eprintln!("W2 cancel fixture requests at retirement={before_cancel:?}; startup={:?} cancel_to_result={:?} result={:?}", issued.duration_since(started), issued.elapsed(), failed.as_ref().err());
+    assert_eq!(before_cancel, (1, 1, 0));
     assert_eq!(failed.err(), Some(DirectError::Superseded));
     assert!(started.elapsed() < Duration::from_secs(3));
     thread::sleep(Duration::from_millis(150));

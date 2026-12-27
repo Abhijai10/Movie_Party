@@ -1171,8 +1171,10 @@ mod tests {
         let plan =
             build_launch_plan(executable, root.path(), "youtube", "about:blank").expect("plan");
 
+        let started = Instant::now();
         let error = launch_managed_chrome_with_timeout(plan, Duration::from_secs(3))
             .expect_err("a browser that never opens CDP must fail the launch");
+        eprintln!("Movie Party owned dummy: case=launch_timeout_kills_and_reaps_the_whole_tree startup_budget_ms=3000 returned_after={:?} error={error:?} pid_markers={:?}", started.elapsed(), std::fs::read_to_string(&pid_file).ok().map(|s| s.lines().count()));
         assert_eq!(error, ManagedChromeError::CdpTimeout);
 
         let pids = recorded_pids(&pid_file, 2);
@@ -1211,8 +1213,10 @@ mod tests {
         let plan =
             build_launch_plan(executable, root.path(), "youtube", "about:blank").expect("plan");
 
+        let started = Instant::now();
         let error = launch_managed_chrome_with_timeout(plan, Duration::from_secs(5))
             .expect_err("a browser that exits immediately must fail the launch");
+        eprintln!("Movie Party owned dummy: case=launch_child_exit_is_reaped_not_leaked startup_budget_ms=5000 returned_after={:?} error={error:?} pid_markers={:?}", started.elapsed(), std::fs::read_to_string(&pid_file).ok().map(|s| s.lines().count()));
         assert!(
             matches!(error, ManagedChromeError::Process(_)),
             "the child-exit path must report the exit, not a timeout; got {error:?}"
