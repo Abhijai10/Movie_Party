@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 export type LinkIntent = "hostPaste" | "directResume" | "directRoom" | "manualRoom" | "officialYoutube" | "officialExternal";
 export type LinkAction = "checkDirect" | "prepareYoutube" | "createManual" | "openExternal";
@@ -25,14 +25,15 @@ export function useResolvedLink(raw: string, intent: LinkIntent, enabled: boolea
   const url = raw.trim();
   const generation = scope?.sessionGeneration, mediaId = scope?.mediaId;
   const key = JSON.stringify([url, intent, context, nativeContext, generation, mediaId]);
-  const [resolved, setResolved] = useState<{ key: string; value: LinkDecision | null }>();
+  const linkDecisionCycle = useMemo(() => ({ enabled, key }), [enabled, key]);
+  const [resolved, setResolved] = useState<{ linkDecisionCycle: typeof linkDecisionCycle; value: LinkDecision | null }>();
   useEffect(() => {
-    if (!enabled) return;
+    if (!linkDecisionCycle.enabled) return;
     let retired = false;
     void invoke<LinkDecision | null>("resolve_link_capability", { url, intent, context: nativeContext ?? null, scope: generation === undefined ? null : { sessionGeneration: generation, mediaId } })
-      .then(value => { if (!retired) setResolved({ key, value: Array.isArray(value?.actions) && typeof value.hint === "string" ? value : null }); }, () => { if (!retired) setResolved({ key, value: null }); });
+      .then(value => { if (!retired) setResolved({ linkDecisionCycle, value: Array.isArray(value?.actions) && typeof value.hint === "string" ? value : null }); }, () => { if (!retired) setResolved({ linkDecisionCycle, value: null }); });
     return () => { retired = true; };
-  }, [enabled, key, url, intent, nativeContext, generation, mediaId]);
-  const value = enabled && resolved?.key === key ? resolved.value : undefined;
+  }, [linkDecisionCycle, url, intent, nativeContext, generation, mediaId]);
+  const value = linkDecisionCycle.enabled && resolved?.linkDecisionCycle === linkDecisionCycle ? resolved.value : undefined;
   return { decision: value, hint: value?.hint ?? (value === null ? "Link check unavailable. Edit the link to retry." : "Checking link…") };
 }

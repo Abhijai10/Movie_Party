@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { createServer } from "vite";
+import { verifyLinkCurrentCycle } from "./verify-b1-link-current-cycle.mjs";
 const { chromium } = await import(pathToFileURL(process.env.MP_PLAYWRIGHT_MODULE).href);
 const server = await createServer({
   root: process.cwd(), configFile: false, envFile: false,
@@ -102,6 +103,7 @@ try {
     await context.close();
   }
   console.log("M37A_LINK_UI", checks, "rendered explicit route/disabled/no-side-effect journeys passed at compact and desktop sizes");
+  await verifyLinkCurrentCycle(browser, origin);
 } finally {
   await browser?.close();
   await server.close();
