@@ -79,23 +79,24 @@ export function acceptsMessage(
     Boolean(value.player)
   );
 }
-export function youtubeError(code: number | null | undefined): string | null {
+export function youtubeError(code: number | null | undefined, canOpen = false): string | null {
+  const next = canOpen ? " Open YouTube separately or choose another video." : " Choose another video.";
   switch (code) {
     case 101:
     case 150:
-      return "The owner does not allow embedded playback. Open YouTube separately or choose another video.";
+      return "The owner does not allow embedded playback." + next;
     case 153:
-      return "YouTube could not identify this desktop player. Open YouTube separately or choose another video.";
+      return "YouTube could not identify this desktop player." + next;
     case 100:
-      return "This video is unavailable: it may be private, removed, age-restricted or not available in this region. Open YouTube separately or choose another video.";
+      return "This video may be private, removed, age-restricted or unavailable in your region." + next;
     case 2:
       return "YouTube rejected this video ID. Choose a supported video URL.";
     case 5:
-      return "This WebView could not play the video. Open YouTube separately or choose another video.";
+      return "The in-app player could not play this video." + next;
     case 1000:
-      return "YouTube needs a click. Press play in the YouTube player once, then pause and retry Ready.";
+      return "Click Play in YouTube, then pause and retry Ready.";
     case 1001:
-      return "The YouTube player did not load. Check your connection, retry, or open YouTube separately.";
+      return "The player did not load. Check your connection and retry." + next;
     default:
       return null;
   }

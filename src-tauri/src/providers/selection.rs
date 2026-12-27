@@ -253,6 +253,8 @@ pub struct ProviderRoomAuthority {
     pub playback_sequence: u64,
     pub descriptor: ProviderRoomDescriptor,
     pub guest_ack: Option<SelectionAck>,
+    /// Local presentation provenance only; never serialized or used for authorization.
+    pub(crate) ack_seat: Option<(String, u64)>,
     pub acknowledged_at: Option<std::time::Instant>,
     pub peer_version: Option<u16>,
     pub peer_connected: bool,
@@ -274,6 +276,7 @@ impl Default for ProviderRoomAuthority {
                 manual_sync: false,
             },
             guest_ack: None,
+            ack_seat: None,
             acknowledged_at: None,
             peer_version: None,
             peer_connected: false,
@@ -326,6 +329,7 @@ impl ProviderRoomAuthority {
         self.descriptor.playback = None;
         self.playback_started = None;
         self.guest_ack = None;
+        self.ack_seat = None;
         self.acknowledged_at = None;
         Ok(selection)
     }
@@ -362,6 +366,7 @@ impl ProviderRoomAuthority {
             }
         }
         self.guest_ack = Some(ack);
+        self.ack_seat = None;
         self.acknowledged_at = Some(std::time::Instant::now());
         Ok(())
     }

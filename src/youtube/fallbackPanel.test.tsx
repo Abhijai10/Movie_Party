@@ -40,7 +40,7 @@ function render(patch: Partial<NonNullable<AppSnapshot["youtube"]>>, privacyMode
 it("labels the regular in-app route separately from unsynchronized official browsing", () => {
   const page = render({canOpenOfficialWindow: true});
   expect(page).toContain("Open YouTube separately");
-  expect(page).toContain("won’t sync its controls");
+  expect(page).toContain("Separate playback is not synced");
   expect(page).not.toContain("Switch to managed Chromium");
 });
 
@@ -63,7 +63,7 @@ it("only offers the distinct managed choice when the verified runtime permits it
 it("labels the outside player and provides a way back without claiming launch is Ready", () => {
   const page = render({ enabled: false, managedFallback: true, error: 5 });
   expect(page).toContain("Video is outside Movie Party");
-  expect(page).toContain("wait for Movie Party to confirm Ready");
+  expect(page).toContain("Wait for Ready here.");
   expect(page).toContain("Use in-app YouTube player");
   expect(page).not.toContain("This WebView could not play");
 });
@@ -85,4 +85,11 @@ it("does not trust prior readiness during the private managed-player return", ()
   expect(pending).toContain("Confirming paused return");
   expect(pending).toMatch(/<button[^>]*disabled=""[^>]*data-testid="youtube-open-cinema"/);
   expect(pending).not.toContain('data-testid="youtube-ready-check"');
+});
+
+it("does not recommend separate playback when the native capability is off", () => {
+  const message = (allow: boolean) => render({ error: 150, canOpenOfficialWindow: allow },false,true).match(/<p role="alert"[^>]*>([^<]*)<\/p>/)?.[1];
+  expect(message(false)).toContain("Choose another video");
+  expect(message(false)).not.toContain("Open YouTube separately");
+  expect(message(true)).toContain("Open YouTube separately");
 });

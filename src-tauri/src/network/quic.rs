@@ -3168,12 +3168,23 @@ async fn handle_request(
             acknowledgement,
         } => match validate_provider_sequence(&session, &sender, seq) {
             Ok(()) => {
-                let accepted = authorization
-                    .provider_room
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .acknowledge(acknowledgement)
-                    .is_ok();
+                // This non-wire presentation stamp comes from the admitted connection,
+                // never the packet. Consumers recheck its current member generation.
+                let owner = lock_session(&session)
+                    .authenticated_peer
+                    .as_ref()
+                    .map(|g| (g.device_id.clone(), g.generation));
+                let accepted = {
+                    let mut room = authorization
+                        .provider_room
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let ok = room.acknowledge(acknowledgement).is_ok();
+                    if ok {
+                        room.ack_seat = owner;
+                    }
+                    ok
+                };
                 if accepted
                     && !authorization
                         .provider_room

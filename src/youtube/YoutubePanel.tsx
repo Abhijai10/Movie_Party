@@ -8,7 +8,7 @@ import { youtubeError } from "./types";
 export function YoutubeSlot() {
   return (
     <div className="youtube-player-slot" data-youtube-slot aria-label="YouTube player area">
-      <p>The YouTube player appears here when fully visible. Keep call and chat beside it.</p>
+      <p>Keep this area visible for YouTube. Call and chat stay alongside.</p>
     </div>
   );
 }
@@ -24,18 +24,19 @@ export function YoutubePanel({
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const youtube = snapshot.youtube;
-  const selection = snapshot.providerContent?.selection;
+  const content = snapshot.providerContent;
+  const selection = content?.selection;
   if (
     snapshot.privacyMode ||
     !youtube ||
     (!youtube.previewVideoId && selection?.provider !== "youtube")
   )
     return null;
-  const message = youtube.managedFallback ? null : youtubeError(youtube.error);
+  const message = youtube.managedFallback ? null : youtubeError(youtube.error, youtube.canOpenOfficialWindow);
   const scope = youtubeScope(snapshot);
   const room = snapshot.room.roomId;
   const preview = Boolean(youtube.previewVideoId);
-  const canContinue = !preview && youtube.enabled && !youtube.returningFromManaged && !message && snapshot.providerContent?.localState === "PLAYBACK_READY";
+  const canContinue = !preview && youtube.enabled && !youtube.returningFromManaged && !message && content?.localState === "PLAYBACK_READY";
   const run = (action: () => Promise<unknown>, failure: string) => {
     setError("");
     setBusy(true);
@@ -67,7 +68,7 @@ export function YoutubePanel({
           </div>
         </>
       )}
-      {youtube.managedFallback && <p>Video is outside Movie Party. Play and pause there, then wait for Movie Party to confirm Ready.</p>}
+      {youtube.managedFallback && <p>Video is outside Movie Party. Play, then pause there. Wait for Ready here.</p>}
       {!youtube.enabled && !youtube.previewVideoId && (
         <CinemaButton
           disabled={busy}
@@ -86,7 +87,7 @@ export function YoutubePanel({
           onClick={() => {
             run(
               () => openManagedYoutubeFallback(scope).then(onSnapshot),
-              "Managed Chromium could not open this video. Retry in Cinema or open YouTube separately.",
+              "Managed Chromium couldn’t open this video. Retry in Cinema.",
             );
           }}
         >
@@ -97,7 +98,7 @@ export function YoutubePanel({
         variant="ghost"
         size="compact"
         aria-label="Open YouTube separately"
-        title={youtube.canOpenOfficialWindow ? "Opening YouTube separately won’t sync its controls." : "Check title and handoff settings."}
+        title={youtube.canOpenOfficialWindow ? "Separate playback is not synced." : "Check title and handoff settings."}
         disabled={busy || !scope || !youtube.canOpenOfficialWindow}
         onClick={() => {
           if (scope) run(() => openRoomOfficial(scope), "Check browser settings and try the current title.");
@@ -105,6 +106,10 @@ export function YoutubePanel({
       >
         Open YouTube separately
       </CinemaButton>
+      {!preview && content?.evidence && <details>
+        <summary>Playback details</summary>
+        <dl>{content.evidence.map(([label,you,peer])=><div key={label}><dt>{label}</dt><dd>You: {you} · Other viewer: {peer}</dd></div>)}</dl>
+      </details>}
       {error && <p role="alert">{error}</p>}
     </section>
   );

@@ -450,6 +450,21 @@ impl AppRuntime {
                 .map(|identity| identity.content_id.clone()),
         })
     }
+    /// Presentation only: existing scoped public-player proof plus a recent live
+    /// observation, never an account, entitlement, mirror or new action grant.
+    pub(super) fn recently_observed_embed(
+        state: &AppRuntimeState,
+        selected: &crate::providers::selection::ProviderSelection,
+    ) -> bool {
+        state.youtube.enabled
+            && state.youtube.lease.is_some()
+            && state.youtube.verified_embed.as_ref() == Some(&selected.context())
+            && state
+                .youtube
+                .last_seen
+                .is_some_and(|t| t.elapsed() <= Duration::from_secs(4))
+            && state.youtube.error.is_none()
+    }
     fn local_window_allowed(state: &AppRuntimeState) -> bool {
         // Snapshotting must not stall the room while settings are written to disk.
         // This gate only advertises; the actual dispatch revalidates under lock.
@@ -568,7 +583,10 @@ impl AppRuntime {
                 return Err("The YouTube player cannot switch right now.".into());
             }
             if managed && !Self::can_open_managed_youtube_fallback(&state) {
-                return Err("Managed Chromium is unavailable for this selection. Use the in-app player or open YouTube separately without sync.".into());
+                return Err(
+                    "Managed Chromium is unavailable for this selection. Use the in-app player."
+                        .into(),
+                );
             }
             if let Some(approval) = &approval {
                 approval.check(self, &state, || ())?;
@@ -1125,7 +1143,7 @@ impl AppRuntime {
         state.youtube.managed_fallback = false;
         state.youtube.handoff = false;
         state.provider.readiness = crate::providers::sync::ProviderReadiness::Error;
-        state.error=Some("Could not prepare the YouTube player. Retry the in-app player or open YouTube separately.".into());
+        state.error = Some("Could not prepare the YouTube player. Retry the in-app player.".into());
         drop(state);
         self.inner.emit(self.snapshot());
     }
@@ -1463,10 +1481,9 @@ impl AppRuntime {
                 state.playback.cancel_pending();
                 state.youtube.command = None;
                 Self::set_provider_selection_error(
-                &mut state,
-                "The in-app player stopped responding. Retry the player or open YouTube separately."
-                    .into(),
-            );
+                    &mut state,
+                    "The in-app player stopped responding. Retry the player.".into(),
+                );
             }
             snapshot_from_state(&state)
         };
@@ -1539,7 +1556,7 @@ impl AppRuntime {
                     state.youtube.verified_embed = None;
                 }
                 state.provider_gesture_required = error == 1000;
-                state.error=Some(if error==1000 {"Click the YouTube play button to enable playback, then retry Ready."}else if error==100 {"This video is unavailable: it may be private, removed, age-restricted or not available in this region. Open YouTube separately or choose another video."}else{"YouTube could not play this embed. Open YouTube separately or choose another video."}.into());
+                state.error=Some(if error==1000 {"Click the YouTube play button to enable playback, then retry Ready."}else if error==100 {"This video is unavailable: it may be private, removed, age-restricted or not available in this region. Choose another video."}else{"YouTube could not play this embed. Choose another video."}.into());
                 state.provider.readiness = crate::providers::sync::ProviderReadiness::Error;
                 Self::invalidate_youtube_content(&mut state);
                 state.room_state = RoomState::Buffering;
@@ -1753,6 +1770,7 @@ mod tests {
             "B1_WINDOW_VIEW {label} {}",
             serde_json::json!({
                 "role": snapshot.room.role,
+                "evidence": snapshot.provider_content.as_ref().and_then(|c|c.evidence),
                 "preview": y.preview_video_id.is_some(),
                 "canOpenOfficialWindow": y.can_open_official_window,
                 "canOpenManagedFallback": y.can_open_managed_fallback,
@@ -1976,6 +1994,7 @@ mod tests {
             .unwrap();
         assert_eq!(settled.screen, "LOBBY");
         assert!(settled.youtube.unwrap().preview_video_id.is_none());
+        record_window_fixture("connected-host-selected", &host);
         let chosen = settled.provider_content.unwrap().selection.unwrap();
         let selected_scope = YoutubeScope::read(&host.lock()).unwrap();
         assert_eq!(selected_scope.video_id, preview_scope.video_id);
@@ -2015,6 +2034,7 @@ mod tests {
         })
         .await
         .unwrap();
+        record_window_fixture("connected-guest-selected", &guest);
         let guest_scope = YoutubeScope::read(&guest.lock()).unwrap();
         assert_eq!(guest_scope.selection, Some(chosen.context()));
         guest.leave_party();

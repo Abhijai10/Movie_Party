@@ -334,6 +334,8 @@ export type AppSnapshot = {
     createdHostTimeUs: number;
   }>;
   providerContent?: {
+    /** Fixed read-only native labels; not an action or grant. */
+    evidence?: ReadonlyArray<readonly [string, string, string]>;
     gestureRequired?: boolean;
     browserOpenAvailable?: boolean;
     playbackPhase?: "VERIFYING" | "APPLIED" | "FAILED" | null;

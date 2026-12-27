@@ -26,6 +26,7 @@ mod m33a_regressions;
 pub mod mobile;
 pub mod onboarding;
 mod provider_chooser;
+mod provider_evidence;
 mod provider_playback;
 mod provider_room;
 mod rendition_switch;

@@ -25,6 +25,9 @@ pub struct ProviderContentSnapshot {
     #[serde(default)]
     pub browser_open_available: bool,
     pub playback_phase: Option<crate::providers::playback::Phase>,
+    /// Display-only evidence for the current room. No grants, URLs, credentials or commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<super::provider_evidence::EvidenceRows>,
     pub local_state: ContentLoadingState,
     pub peer_state: ContentLoadingState,
 }
@@ -140,7 +143,7 @@ impl AppRuntime {
             "MANUAL SYNC · limited — your provider player is not controlled; match the host's position"
                 .into()
         } else {
-            "PROVIDER SYNC · Movie Party controls play, pause and seek".into()
+            "PROVIDER SYNC · Play, pause and seek require player confirmation".into()
         };
         Ok(snapshot_from_state(&state))
     }
@@ -462,6 +465,11 @@ impl AppRuntime {
                 .unwrap_or_else(|e| e.into_inner());
             authority.descriptor.selection.as_ref()?;
             Some(ProviderContentSnapshot {
+                evidence: super::provider_evidence::room_evidence(
+                    state,
+                    &authority.descriptor,
+                    Some(&authority),
+                ),
                 selection: authority.descriptor.selection.clone(),
                 gesture_required: state.provider_gesture_required,
                 browser_open_available: false,
@@ -488,6 +496,11 @@ impl AppRuntime {
         } else {
             state.guest_provider.selection()?;
             Some(ProviderContentSnapshot {
+                evidence: state
+                    .guest_provider
+                    .descriptor
+                    .as_ref()
+                    .and_then(|d| super::provider_evidence::room_evidence(state, d, None)),
                 selection: state.guest_provider.selection().cloned(),
                 gesture_required: state.provider_gesture_required,
                 browser_open_available: !state.youtube.enabled
@@ -1581,6 +1594,126 @@ mod tests {
             );
         }
     }
+    // Use the actual one-host guest roster, provider descriptor application and
+    // room event handler. No renderer guesses, real site, dialog or network.
+    #[test]
+    fn b1_guest_host_ready_does_not_follow_an_old_provider_title_across_replacement() {
+        use crate::network::quic::{EventEnvelope, ReadinessRound, ServerEvent};
+        let runtime = guest();
+        let (room, mut authority) = {
+            let mut s = runtime.lock();
+            s.network.connected = true;
+            s.invite = Some(crate::room::MoviePartyInvite {
+                v: 1,
+                protocol_major: crate::protocol::ENVELOPE_V_MAJOR,
+                protocol_minor: crate::protocol::ENVELOPE_V_MINOR,
+                room_id: s.credentials.as_ref().unwrap().room_id.clone(),
+                join_secret: "synthetic".into(),
+                host_device_id: "host-owned-fixture".into(),
+                host_ip: "127.0.0.1".into(),
+                host_port: 1,
+                server_certificate_fingerprint: "fixture".into(),
+                expires_at_ms: i64::MAX,
+            });
+            s.peers.upsert(ParticipantSnapshot {
+                id: "host-owned-fixture".into(),
+                display_name: "Host".into(),
+                role: "Host".into(),
+                connected: true,
+                media_ready: false,
+                camera_enabled: false,
+                microphone_enabled: false,
+                buffer_ahead_ms: 8000,
+            });
+            let a = ProviderRoomAuthority {
+                descriptor: s.guest_provider.descriptor.clone().unwrap(),
+                ..Default::default()
+            };
+            (s.credentials.as_ref().unwrap().room_id.clone(), a)
+        };
+        let update = |seq: u64,
+                      n: u64,
+                      context: Option<crate::providers::selection::SelectionContext>,
+                      source: Option<String>,
+                      host_ready: bool| {
+            let event = ServerEvent::CoordinatorStateUpdate {
+                host_ready,
+                guest_ready: false,
+                coordinator_play_state: "READYCHECK".into(),
+                buffer_ahead_ms: 8000,
+                readiness_round: Some(ReadinessRound { number: n, source }),
+            };
+            let event = match context {
+                Some(context) => ServerEvent::ProviderPlayback {
+                    context,
+                    event: Box::new(event),
+                },
+                None => event,
+            };
+            let envelope = EventEnvelope {
+                v_major: crate::protocol::ENVELOPE_V_MAJOR,
+                v_minor: crate::protocol::ENVELOPE_V_MINOR,
+                room_id: room.clone(),
+                seq,
+                sender: "host-owned-fixture".into(),
+                sent_mono_us: n + 1,
+                event,
+            };
+            AppRuntime::apply_peer_event(&runtime.inner, &envelope, envelope.event.clone());
+        };
+        let shown = || {
+            AppRuntime::provider_content_snapshot(&runtime.lock())
+                .unwrap()
+                .peer_state
+        };
+        let old = AppRuntime::ballot_source(&runtime.lock()).unwrap();
+        let old_context = runtime.lock().guest_provider.selection().unwrap().context();
+        update(100, 3, None, Some(old.clone()), true);
+        assert_ne!(
+            shown(),
+            ContentLoadingState::PlaybackReady,
+            "an unwrapped coordinator event cannot mark an authorized title ready"
+        );
+        update(101, 3, Some(old_context.clone()), Some(old.clone()), true);
+        assert_eq!(shown(), ContentLoadingState::PlaybackReady);
+        let next = tab("zyxwvutsrqp");
+        authority
+            .publish(
+                &room,
+                next.identity.as_ref().unwrap(),
+                next.evidence.unwrap(),
+            )
+            .unwrap();
+        assert!(runtime
+            .receive_provider_descriptor(authority.descriptor)
+            .unwrap());
+        let current = AppRuntime::ballot_source(&runtime.lock()).unwrap();
+        assert_ne!(old, current);
+        assert_ne!(shown(), ContentLoadingState::PlaybackReady);
+        update(102, 3, Some(old_context.clone()), Some(old.clone()), true);
+        assert_ne!(
+            shown(),
+            ContentLoadingState::PlaybackReady,
+            "a queued heartbeat for the first title must not mark the second title ready"
+        );
+        let current_context = runtime.lock().guest_provider.selection().unwrap().context();
+        update(
+            103,
+            4,
+            Some(current_context.clone()),
+            Some(current.clone()),
+            true,
+        );
+        assert_eq!(shown(), ContentLoadingState::PlaybackReady);
+        update(104, 5, Some(old_context), Some(old), false);
+        assert_eq!(
+            shown(),
+            ContentLoadingState::PlaybackReady,
+            "a delayed old context cannot clear current readiness"
+        );
+        update(105, 4, Some(current_context), Some(current), false);
+        assert_ne!(shown(), ContentLoadingState::PlaybackReady);
+    }
     #[test]
     fn stale_selection_preserves_newer_verified_runtime_state() {
         let runtime = guest();
@@ -1903,6 +2036,22 @@ mod tests {
         };
         assert!(client.acknowledge_provider(ack).await.unwrap());
         assert!(host.lock().provider_room.lock().unwrap().guest_ready());
+        use super::super::provider_evidence::{Axis, Fact};
+        let facts = || host.snapshot().provider_content.unwrap().evidence.unwrap();
+        assert!(facts().contains(&(Axis::Title, Fact::Selected, Fact::Matched)));
+        assert_eq!(
+            facts().iter().find(|r| r.0 == Axis::Player).unwrap().2,
+            Fact::Ready
+        );
+        // Same title, same device id, retired seat generation: no attribution.
+        let authority = host.lock().provider_room.clone();
+        let (id, seat) = authority.lock().unwrap().ack_seat.clone().unwrap();
+        authority.lock().unwrap().ack_seat = Some((id, seat.wrapping_add(1)));
+        assert!(facts().contains(&(Axis::Title, Fact::Selected, Fact::Unknown)));
+        assert_eq!(
+            facts().iter().find(|r| r.0 == Axis::Player).unwrap().2,
+            Fact::Unknown
+        );
         assert_eq!(guest.snapshot().provider.mode, "PROVIDER_SYNC");
         guest.leave_party();
         host.leave_party();
