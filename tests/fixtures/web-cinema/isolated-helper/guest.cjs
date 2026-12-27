@@ -1,7 +1,7 @@
 // Runs only inside the disposable no-NIC guest. No untrusted URL, browser
 // profile, network broker, host mount, display server or CDP network listener.
-const fs=require("node:fs"), {spawn}=require("node:child_process"), {once}=require("node:events");
 async function main(){
+ const fs=await import("node:fs"), {spawn}=await import("node:child_process");
  const input=JSON.parse(process.argv[1]);
  if(!input||input.name!=="Movie Party reference"||input.color!=="#452e73"||input.durationMs!==1200)throw Error("unexpected input");
  const status=fs.readFileSync("/proc/self/status","utf8"), mounts=fs.readFileSync("/proc/self/mountinfo","utf8");
@@ -16,7 +16,7 @@ async function main(){
  b.on("exit",()=>fail(Error("browser exited before receipt")));b.on("error",fail);
  b.stdio[4].setEncoding("utf8");b.stdio[4].on("data",data=>{bytes+=Buffer.byteLength(data);if(bytes>2**20){b.kill();return}
    carry+=data;let n;while((n=carry.indexOf("\0"))>=0){let m=JSON.parse(carry.slice(0,n));carry=carry.slice(n+1);
-   if(pending.has(m.id)){const {resolve,reject}=pending.get(m.id);pending.delete(m.id);m.error?reject(Error("browser command refused")):resolve(m.result)}}});
+   if(pending.has(m.id)){const {resolve,reject}=pending.get(m.id);pending.delete(m.id);if(m.error)reject(Error("browser command refused"));else resolve(m.result)}}});
  const send=(method,params={},sessionId)=>new Promise((resolve,reject)=>{const id=++serial;pending.set(id,{resolve,reject});b.stdio[3].write(JSON.stringify({id,method,params,sessionId})+"\0")});
  const timer=setTimeout(()=>{fail(Error("browser deadline"));b.kill()},20000);
  try{const {targetId}=await send("Target.createTarget",{url:"about:blank"});

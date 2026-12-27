@@ -1,4 +1,5 @@
 import { fileURLToPath } from "node:url";
+import nodeSuites from "./scripts/verification/node-suites.json";
 import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
 import { preserveReleaseArtifacts } from "./src/release/preserveReleaseArtifacts";
@@ -40,6 +41,7 @@ export default defineConfig({
     sourcemap: Boolean(process.env.TAURI_ENV_DEBUG),
   },
   test: {
-    exclude: ["**/node_modules/**", "**/dist/**", "**/._*", "**/target/**", "**/src-tauri/**"],
+    // Each listed native Node test suite is executed by node-suites.test.ts.
+    exclude: [...nodeSuites, "**/node_modules/**", "**/dist/**", "**/._*", "**/target/**", "**/src-tauri/**"],
   },
 });

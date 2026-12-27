@@ -1,0 +1,7 @@
+[
+  "scripts/verification/session-drift.test.mjs",
+  "tests/fixtures/web-cinema/shipping-declaration.test.mjs",
+  "tests/fixtures/web-cinema/reference/native-observation.test.mjs",
+  "tests/fixtures/web-cinema/reference/owned-surface.test.mjs",
+  "tests/fixtures/web-cinema/isolated-helper/helper.test.mjs"
+]

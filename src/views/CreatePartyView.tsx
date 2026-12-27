@@ -12,7 +12,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { onMainFileDrop } from "./mainFileDrop";
 import { useCallback, useEffect, useState } from "react";
 import {
   pickMediaFile,
@@ -141,20 +141,7 @@ export function CreatePartyView({
   useEffect(() => {
     let unlisten: (() => void) | null = null;
     let disposed = false;
-    void getCurrentWebview()
-      .onDragDropEvent((event) => {
-        const payload = event.payload;
-        if (payload.type === "enter" || payload.type === "over") {
-          setDragOver(true);
-          return;
-        }
-        if (payload.type === "leave") {
-          setDragOver(false);
-          return;
-        }
-        setDragOver(false);
-        applyDroppedPaths(payload.paths);
-      })
+    void onMainFileDrop(setDragOver, applyDroppedPaths)
       .then((next) => {
         if (disposed) {
           next();

@@ -1,6 +1,8 @@
 //! Local presentation/route preferences. This file contains no browser data,
 //! login information, pairing material or live playback readiness.
 
+pub mod requested_sites;
+
 use super::*;
 use std::collections::BTreeMap;
 

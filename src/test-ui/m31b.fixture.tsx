@@ -82,6 +82,16 @@ mockIPC((name, args) => {
     ];
     case "get_provider_capabilities": return [provider];
     case "list_provider_diagnostics": return [];
+    case "requested_sites": {
+      // Local frontend fixture, never used for native validation or evidence.
+      const edit=(args as {edit:{op:string;homepage?:string}}).edit;
+      const parsed:unknown=JSON.parse(localStorage.getItem("m41-owned-requested-sites")??"[]");
+      const list=Array.isArray(parsed)?parsed.filter((s):s is string=>typeof s==="string"):[];
+      if(edit.op==="list")return list;
+      if(edit.homepage!=="https://classroom.example.org")throw new Error("Use a public HTTPS homepage only.");
+      const next=edit.op==="add"?[...new Set([...list,edit.homepage])]:list.filter(s=>s!==edit.homepage);
+      localStorage.setItem("m41-owned-requested-sites",JSON.stringify(next));return next;
+    }
     case "browser_preferences": return { preferred: "managed", overrides: {}, connectionLabels: {}, confirmedSetup: {} };
     case "browser_availability": return [];
     case "mobile_status": return { enabled: false, address: null, port: 0, url: null,

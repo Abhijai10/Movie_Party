@@ -323,6 +323,7 @@ pub fn run() {
             youtube_preflight_event,
             browser_preferences,
             save_browser_preferences,
+            requested_sites,
             browser_availability,
             companion_status,
             companion_start,
@@ -2116,6 +2117,18 @@ fn save_browser_preferences(
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
 ) -> Result<app_runtime::browser_preferences::BrowserPreferences, String> {
     runtime.save_browser_preferences(settings)
+}
+
+#[tauri::command]
+fn requested_sites(
+    window: tauri::WebviewWindow,
+    edit: app_runtime::browser_preferences::requested_sites::RequestedSiteEdit,
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> Result<Vec<String>, String> {
+    if window.label() != "main" {
+        return Err("Only the main window can edit requested sites.".into());
+    }
+    runtime.requested_sites(edit)
 }
 
 #[tauri::command]

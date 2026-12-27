@@ -88,7 +88,7 @@ describe("complete candidate release gate (synthetic signed records only; no pla
     await expect(verifyCompleteCandidate(f)).rejects.toThrow(/native closure evidence/);
   });
   it.each([
-    ["status only",p=>({status:"passed"})],
+    ["status only",()=>({status:"passed"})],
     ["stale source",p=>({...p,source_sha:"0".repeat(40)})],
     ["different version",p=>({...p,version:"0.9.12"})],
     ["unknown protocol",p=>({...p,protocol:"9.0"})],

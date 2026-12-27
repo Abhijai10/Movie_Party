@@ -10,6 +10,7 @@ import { DEFAULT_BROWSER, listBrowserAvailability,
 import { m } from "framer-motion";
 import { Download } from "lucide-react";
 import { CinemaButton } from "../components/mp/CinemaButton";
+import { RequestedSites } from "./RequestedSites";
 import { CompanionSettings } from "./CompanionSettings";
 import { MobileCompanionSettings } from "./MobileCompanionSettings";
 import { PlaybackPersonalizationPanel } from "../components/mp/PlaybackPersonalizationPanel";
@@ -629,6 +630,7 @@ export function SettingsView({ snapshot, onBack, onSnapshot, showPhone,listening
               <CompanionSettings preferences={preferences} availability={browserAvailability} saving={browserSaving}
                 onPreferences={(next) => { void savePreferences(next); }} />
               {browserNotice && <p role="status">{browserNotice}</p>}
+              <RequestedSites />
             </div>
           ) : null}
           {section === "phone" ? <div data-testid="settings-phone"><MobileCompanionSettings /></div> : null}
