@@ -410,7 +410,7 @@ impl AppRuntime {
             direct.progress = None;
             snapshot_from_state(&state)
         };
-        self.inner.emit(snap.clone());
+        self.inner.emit_ref(&snap);
         Ok(snap)
     }
 
@@ -615,7 +615,7 @@ impl AppRuntime {
         }
         self.spawn_player_event_loop();
         self.spawn_player_render_loop();
-        self.inner.emit(snap.clone());
+        self.inner.emit_ref(&snap);
         if recovered {
             return Ok(self.report_player_buffer_status(
                 Some((room_gen, &replacement)),

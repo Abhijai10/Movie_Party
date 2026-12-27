@@ -810,7 +810,7 @@ impl AppRuntime {
             self.spawn_chrome_crash_watcher();
         }
         let snapshot = self.snapshot();
-        self.inner.emit(snapshot.clone());
+        self.inner.emit_ref(&snapshot);
         Ok(snapshot)
     }
     /// Only a confirmed healthy old managed player receives this transactional
@@ -956,7 +956,7 @@ impl AppRuntime {
         state.error = None;
         let snapshot = snapshot_from_state(&state);
         drop(state);
-        self.inner.emit(snapshot.clone());
+        self.inner.emit_ref(&snapshot);
         Some(Ok(snapshot))
     }
 
@@ -977,7 +977,7 @@ impl AppRuntime {
         if restored {
             self.spawn_chrome_crash_watcher();
         }
-        self.inner.emit(snapshot.clone());
+        self.inner.emit_ref(&snapshot);
         Ok(snapshot)
     }
 
@@ -1115,7 +1115,7 @@ impl AppRuntime {
                 state.youtube.last_seen = Some(Instant::now());
                 let snapshot = snapshot_from_state(&state);
                 drop(state);
-                self.inner.emit(snapshot.clone());
+                self.inner.emit_ref(&snapshot);
                 return Some(Ok(snapshot));
             }
             let matched = returning.seek.as_ref().and_then(|(serial, command_id)| {
@@ -1179,7 +1179,7 @@ impl AppRuntime {
                 }
                 let snapshot = snapshot_from_state(&state);
                 drop(state);
-                self.inner.emit(snapshot.clone());
+                self.inner.emit_ref(&snapshot);
                 return Some(Ok(snapshot));
             }
         };
@@ -1221,7 +1221,7 @@ impl AppRuntime {
         }
         let snapshot = snapshot_from_state(&state);
         drop(state);
-        self.inner.emit(snapshot.clone());
+        self.inner.emit_ref(&snapshot);
         Some(Ok(snapshot))
     }
 
@@ -1785,7 +1785,7 @@ impl AppRuntime {
             }
         }
         let snapshot = self.snapshot();
-        self.inner.emit(snapshot.clone());
+        self.inner.emit_ref(&snapshot);
         Ok(snapshot)
     }
 }

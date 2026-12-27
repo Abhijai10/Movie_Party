@@ -115,3 +115,128 @@ fn m39_advanced_context_profile() {
     println!("M39 full-snapshot component of old context vs new coherent context, median µs/{N}: {} vs {}",clone_cost[2],context_cost[2]);
     assert_eq!(runtime.snapshot().call_signals.len(), CALL_SIGNAL_UI_LIMIT);
 }
+
+#[test]
+fn m41k_emitted_and_returned_event_are_one_observation() {
+    // No real store, provider, OS UI or external transport.
+    #[derive(Default)]
+    struct Evidence(Mutex<Vec<(usize, usize, Vec<u8>)>>);
+    impl SnapshotSink for Evidence {
+        fn emit(&self, s: &AppSnapshot) {
+            self.0.lock().unwrap().push((
+                s.chat.as_ptr() as usize,
+                s.call_signals.as_ptr() as usize,
+                serde_json::to_vec(s).unwrap(),
+            ));
+        }
+    }
+    let sink = Arc::new(Evidence::default());
+    let r = make_probe(480);
+    {
+        let mut st = r.lock();
+        while st.chat.len() < MAX_CHAT_HISTORY {
+            let n = st.chat.len() as u64;
+            st.chat.push(ChatSnapshot {
+                id: format!("extra-{n}"),
+                sender: "fixture".into(),
+                body: "synthetic".into(),
+                created_host_time_us: n,
+            });
+        }
+    }
+    *r.inner.emitter.write().unwrap() = Some(sink.clone());
+    let first = r.set_party_uplink_bps(Some(2_000_000));
+    r.lock().chat.last_mut().unwrap().body.push_str(" next");
+    let second = r.set_party_uplink_bps(Some(3_000_000));
+    let seen = sink.0.lock().unwrap();
+    assert_eq!(seen.len(), 2, "no dropped, added or reordered dispatch");
+    for (v, s) in seen.iter().zip([&first, &second]) {
+        assert_eq!(s.chat.len(), MAX_CHAT_HISTORY);
+        assert_eq!(s.call_signals.len(), CALL_SIGNAL_UI_LIMIT);
+        assert!(
+            v.2 == serde_json::to_vec(s).unwrap(),
+            "the complete serialized snapshot must match"
+        );
+        assert!(
+            v.0 == s.chat.as_ptr() as usize && v.1 == s.call_signals.as_ptr() as usize,
+            "emitter deep-copied the history before returning the same observation"
+        );
+    }
+    assert!(
+        seen[0].2 != seen[1].2,
+        "second action is a distinct observable event"
+    );
+}
+
+/// Compare the former explicit clone-before-emit with borrowed delivery in the
+/// same executable; durations are observations, not correctness thresholds.
+#[test]
+#[ignore = "local matched full-history timing exercise; not a CI time threshold"]
+fn m41k_compare_full_history_event_cost() {
+    struct SerializeProbe(std::sync::atomic::AtomicUsize);
+    impl SnapshotSink for SerializeProbe {
+        fn emit(&self, s: &AppSnapshot) {
+            std::hint::black_box(serde_json::to_vec(s).unwrap());
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let r = make_probe(480);
+    {
+        let mut st = r.lock();
+        while st.chat.len() < MAX_CHAT_HISTORY {
+            let n = st.chat.len() as u64;
+            st.chat.push(ChatSnapshot {
+                id: format!("chat-{n}"),
+                sender: "fixture-seat".into(),
+                body: "Matching synthetic full chat history.".into(),
+                created_host_time_us: n,
+            });
+        }
+    }
+    let snapshot = r.snapshot();
+    assert_eq!(snapshot.chat.len(), MAX_CHAT_HISTORY);
+    assert_eq!(snapshot.call_signals.len(), CALL_SIGNAL_UI_LIMIT);
+    const BATCH: usize = 64;
+    for serialize in [false, true] {
+        let counter = Arc::new(SerializeProbe(std::sync::atomic::AtomicUsize::new(0)));
+        let emitter: Arc<dyn SnapshotSink> = if serialize {
+            counter.clone()
+        } else {
+            Arc::new(NullSink)
+        };
+        *r.inner.emitter.write().unwrap() = Some(emitter);
+        let timed = |borrow: bool| {
+            let started = Instant::now();
+            for _ in 0..BATCH {
+                if borrow {
+                    r.inner.emit_ref(std::hint::black_box(&snapshot));
+                } else {
+                    r.inner.emit(std::hint::black_box(&snapshot).clone());
+                }
+            }
+            started.elapsed().as_nanos()
+        };
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        for n in 0..8 {
+            if n % 2 == 0 {
+                old.push(timed(false));
+                new.push(timed(true));
+            } else {
+                new.push(timed(true));
+                old.push(timed(false));
+            }
+        }
+        if serialize {
+            assert_eq!(
+                counter.0.load(std::sync::atomic::Ordering::Relaxed),
+                BATCH * 16
+            );
+        }
+        old.sort_unstable();
+        new.sort_unstable();
+        println!("M41K snapshot profile: serialize={serialize}, batches=8x{BATCH}, chat={}, call={}, bytes={}, median old ns/op={}, borrowed ns/op={}",
+            snapshot.chat.len(),snapshot.call_signals.len(),serde_json::to_vec(&snapshot).unwrap().len(),
+            (old[3]+old[4])/(2*BATCH as u128),(new[3]+new[4])/(2*BATCH as u128));
+    }
+}

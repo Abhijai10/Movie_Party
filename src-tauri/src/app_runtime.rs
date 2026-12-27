@@ -911,9 +911,15 @@ impl RuntimeInner {
             Err(p) => *p.into_inner() = identity,
         }
     }
-    pub fn emit(&self, snapshot: crate::app_runtime::AppSnapshot) {
+    pub fn emit(&self, snapshot: AppSnapshot) {
+        self.emit_ref(&snapshot);
+    }
+
+    // The sink is synchronous. Commands that also return their exact snapshot
+    // need not clone chat, call history and watchlist just to send the event.
+    fn emit_ref(&self, snapshot: &AppSnapshot) {
         if let Some(arc) = self.emitter.read().ok().and_then(|g| g.clone()) {
-            arc.emit(&snapshot);
+            arc.emit(snapshot);
         }
     }
 
@@ -2169,7 +2175,7 @@ impl AppRuntime {
             sync_room_snapshot(&mut state);
             snapshot_from_state(&state)
         };
-        self.inner.emit(snapshot.clone());
+        self.inner.emit_ref(&snapshot);
         snapshot
     }
 
@@ -3449,7 +3455,7 @@ impl AppRuntime {
                 state.pending_guest_schedule = pending;
                 snapshot_from_state(&state)
             };
-            runtime.inner.emit(snapshot.clone());
+            runtime.inner.emit_ref(&snapshot);
             Ok(snapshot)
         })
         .await
@@ -4359,7 +4365,7 @@ impl AppRuntime {
         sync_room_snapshot(&mut state);
         let snapshot = snapshot_from_state(&state);
         drop(state);
-        self.inner.emit(snapshot.clone());
+        self.inner.emit_ref(&snapshot);
         snapshot
     }
 
@@ -4394,7 +4400,7 @@ impl AppRuntime {
         sync_room_snapshot(&mut state);
         let snapshot = snapshot_from_state(&state);
         drop(state);
-        self.inner.emit(snapshot.clone());
+        self.inner.emit_ref(&snapshot);
         Ok(snapshot)
     }
 
@@ -5020,7 +5026,7 @@ impl AppRuntime {
         // Owned requests expose the new snapshot through the command result;
         // cancelled frontend intents do not consume it as an unsolicited event.
         if owned.is_none() {
-            self.emit_ok(snapshot.clone());
+            self.inner.emit_ref(&snapshot);
         }
         Ok(snapshot)
     }
@@ -5189,7 +5195,7 @@ impl AppRuntime {
         }
 
         let snapshot = self.snapshot();
-        self.emit_ok(snapshot.clone());
+        self.inner.emit_ref(&snapshot);
         // M9B: push this guest's watchlist so the host can merge it with the
         // room's list; the host's rebroadcast brings the converged list back.
         self.push_local_watchlist_to_host();
@@ -8054,7 +8060,7 @@ impl AppRuntime {
             sync_room_snapshot(&mut state);
             snapshot_from_state(&state)
         };
-        self.inner.emit(snapshot.clone());
+        self.inner.emit_ref(&snapshot);
         snapshot
     }
 
@@ -8213,7 +8219,7 @@ impl AppRuntime {
             sync_room_snapshot(&mut state);
             snapshot_from_state(&state)
         };
-        self.inner.emit(snapshot.clone());
+        self.inner.emit_ref(&snapshot);
         snapshot
     }
 
@@ -8282,7 +8288,7 @@ impl AppRuntime {
             sync_room_snapshot(&mut state);
             snapshot_from_state(&state)
         };
-        self.inner.emit(snapshot.clone());
+        self.inner.emit_ref(&snapshot);
         snapshot
     }
 
@@ -8392,7 +8398,7 @@ impl AppRuntime {
             sync_room_snapshot(&mut state);
             snapshot_from_state(&state)
         };
-        self.inner.emit(snapshot.clone());
+        self.inner.emit_ref(&snapshot);
         snapshot
     }
 
@@ -8438,7 +8444,7 @@ impl AppRuntime {
             sync_room_snapshot(&mut state);
             snapshot_from_state(&state)
         };
-        self.inner.emit(snapshot.clone());
+        self.inner.emit_ref(&snapshot);
         snapshot
     }
 
@@ -8490,7 +8496,7 @@ impl AppRuntime {
             sync_room_snapshot(&mut state);
             snapshot_from_state(&state)
         };
-        self.inner.emit(snapshot.clone());
+        self.inner.emit_ref(&snapshot);
         snapshot
     }
 
@@ -8522,7 +8528,7 @@ impl AppRuntime {
             Self::commit_local_chat(&mut state, Uuid::now_v7(), body)?
         };
         if changed {
-            self.inner.emit(snapshot.clone());
+            self.inner.emit_ref(&snapshot);
         }
         Ok(snapshot)
     }
@@ -10289,7 +10295,7 @@ impl AppRuntime {
             sync_room_snapshot(&mut state);
             snapshot_from_state(&state)
         };
-        self.inner.emit(snapshot.clone());
+        self.inner.emit_ref(&snapshot);
         snapshot
     }
 
@@ -10396,7 +10402,7 @@ impl AppRuntime {
             sync_room_snapshot(&mut state);
             snapshot_from_state(&state)
         };
-        self.inner.emit(snapshot.clone());
+        self.inner.emit_ref(&snapshot);
         snapshot
     }
 
@@ -10722,7 +10728,7 @@ impl AppRuntime {
                 sync_room_snapshot(&mut state);
                 let snapshot = snapshot_from_state(&state);
                 drop(state);
-                self.inner.emit(snapshot.clone());
+                self.inner.emit_ref(&snapshot);
                 return snapshot;
             }
             state
@@ -11011,7 +11017,7 @@ impl AppRuntime {
                 let (snapshot, changed) = Self::commit_local_chat(&mut state, id, body)?;
                 drop(state);
                 if changed {
-                    self.inner.emit(snapshot.clone());
+                    self.inner.emit_ref(&snapshot);
                 }
                 return Ok(snapshot);
             }
@@ -11067,7 +11073,7 @@ impl AppRuntime {
             (snapshot_from_state(&state), changed)
         };
         if changed {
-            self.inner.emit(snapshot.clone());
+            self.inner.emit_ref(&snapshot);
         }
         Ok(snapshot)
     }
@@ -11082,7 +11088,7 @@ impl AppRuntime {
                 let (snapshot, changed) = Self::commit_local_chat(&mut state, id, body)?;
                 drop(state);
                 if changed {
-                    self.inner.emit(snapshot.clone());
+                    self.inner.emit_ref(&snapshot);
                 }
                 return Ok(snapshot);
             }
@@ -11145,7 +11151,7 @@ impl AppRuntime {
                 // Admission and journal update belong to the same locked room.
                 let snapshot = Self::host_send_reaction_locked(&mut state, id, reaction)?;
                 drop(state);
-                self.inner.emit(snapshot.clone());
+                self.inner.emit_ref(&snapshot);
                 return Ok(snapshot);
             }
             let client = state
@@ -11233,7 +11239,7 @@ impl AppRuntime {
         }
         let next = snapshot_from_state(&state);
         drop(state);
-        self.inner.emit(next.clone());
+        self.inner.emit_ref(&next);
         Ok(next)
     }
 
@@ -11822,10 +11828,6 @@ impl AppRuntime {
 
     fn host_time_us(&self) -> u64 {
         self.inner.started_at.elapsed().as_micros() as u64
-    }
-
-    fn emit_ok(&self, snapshot: AppSnapshot) {
-        self.inner.emit(snapshot);
     }
 
     /// Error for a fetch that was overtaken by a role switch: the runtime it
@@ -12753,7 +12755,7 @@ impl AppRuntime {
             return Err(Self::stale_transfer_session_error());
         }
         let snapshot = snapshot_from_state(&state);
-        self.inner.emit(snapshot.clone());
+        self.inner.emit_ref(&snapshot);
         Ok(snapshot)
     }
 

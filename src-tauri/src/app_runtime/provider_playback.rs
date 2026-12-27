@@ -1033,7 +1033,7 @@ impl AppRuntime {
         drop(state);
         self.settle_provider_playback();
         let snapshot = self.snapshot();
-        self.inner.emit(snapshot.clone());
+        self.inner.emit_ref(&snapshot);
         Ok(snapshot)
     }
 
