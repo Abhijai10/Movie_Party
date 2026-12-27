@@ -1,9 +1,9 @@
 <meta charset="utf-8"><title>Owned Cinema rehearsal</title><style>*{box-sizing:border-box}body{margin:0;background:#18181c;color:white;font:16px system-ui}main{display:grid;grid-template-rows:auto 1fr auto;height:100vh}header,aside{padding:10px}iframe{width:100%;height:100%;border:0;background:#131419}button,input{font:inherit}header,aside{background:#2b2a35}</style><main><header>Movie Party · owned test room <button id="privacy">Privacy</button></header><section id="slot"></section><aside aria-label="Trusted room controls"><label>Room chat <input></label><button id="call">Call controls</button></aside></main><script type=module>
-import {bindOwnedSurface} from "/adapter.mjs";const {origin}=JSON.parse(document.querySelector("#config").textContent);
+import {bindOwnedSurface} from "/adapter.mjs";const {origin,boundRoom,title,edition}=JSON.parse(document.querySelector("#config").textContent);
 let iframe,gate,revision=0,enabled=false; const known=new Set(["play","pause","seek"]);
 function dispose(){gate?.dispose();iframe?.remove();iframe=null;enabled=false;}
 function mount(){dispose();const f=document.createElement("iframe");f.title="Owned silent player";f.setAttribute("sandbox","allow-same-origin allow-scripts");f.src=origin+"/player";
- document.querySelector("#slot").append(f);iframe=f;gate=bindOwnedSurface({frame:f.contentWindow,origin,room:"fixture-pair",title:"owned-bars",edition:"silent-3s",revision:++revision,lease:crypto.randomUUID()});enabled=true;}
+ document.querySelector("#slot").append(f);iframe=f;gate=bindOwnedSurface({frame:f.contentWindow,origin,room:boundRoom,title,edition,revision:++revision,lease:crypto.randomUUID()});enabled=true;}
 addEventListener("message",e=>{if(!enabled||e.origin!==origin||e.source!==iframe?.contentWindow)return;if(e.data?.kind==="owned-loaded"){iframe.contentWindow.postMessage({kind:"owned-prepare",...gate.context()},origin);return;}gate.report(e);});
 document.querySelector("#privacy").onclick=dispose;document.querySelector("#call").onclick=()=>{document.querySelector("#call").textContent="Call controls open";};
 window.rehearsal={mount,dispose,view:()=>({status:gate?.status,obs:gate?.observation,context:gate?.context()}),send:(a,t)=>{if(!enabled||!known.has(a))return false;const m=gate.command(a,t);if(!m)return false;iframe.contentWindow.postMessage(m,origin);return true;}};mount();

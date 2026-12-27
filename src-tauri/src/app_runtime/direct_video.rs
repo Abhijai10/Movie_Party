@@ -4048,6 +4048,8 @@ mod tests {
         );
     }
 
+    include!("../../tests/fixtures/owned-reference-bridge.rs");
+
     async fn verify_direct_room(input: Vec<u8>) {
         let _loopback_guard = crate::app_runtime::tests::loopback_env_lock().lock().await;
         let fixture = FixtureDirectory::new();

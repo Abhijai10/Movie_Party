@@ -1,5 +1,6 @@
-<meta charset="utf-8"><title>Owned player</title><style>body{margin:0;background:#131419}video{display:block;width:100%;max-height:100vh}</style><video muted playsinline preload="auto" src="/silent.mp4"></video><script type=module>
+<meta charset="utf-8"><title>Owned player</title><style>body{margin:0;background:#131419}video{display:block;width:100%;max-height:100vh}</style><video muted playsinline preload="auto"></video><script type=module>
 const vid=document.querySelector("video"); const cfg=JSON.parse(document.querySelector("#config").textContent);
+vid.src=cfg.media.url;
 let context,serial=0,seq=0,frames=0,seeked=false,dead=false;
 function frame(){if(dead)return; frames++;vid.requestVideoFrameCallback(frame);}vid.requestVideoFrameCallback(frame);
 function report(event="sample"){
@@ -10,7 +11,7 @@ function report(event="sample"){
 }
 window.addEventListener("message",async e=>{
  if(e.source!==parent||e.origin!==cfg.top||!e.data)return;
- const m=e.data;if(m.kind==="owned-prepare"&&!context){context=Object.freeze({room:m.room,revision:m.revision,lease:m.lease,title:"owned-bars",edition:"silent-3s"});report();return;}
+ const m=e.data;if(m.kind==="owned-prepare"&&!context){context=Object.freeze({room:m.room,revision:m.revision,lease:m.lease,title:cfg.media.title,edition:cfg.media.edition});report();return;}
  if(!context||m.kind!=="owned-player-command"||Object.entries(context).some(([k,v])=>m[k]!==v)||m.serial!==serial+1)return;
  serial=m.serial;seeked=false;
  try{if(m.action==="play")await vid.play();else if(m.action==="pause")vid.pause();else if(m.action==="seek")vid.currentTime=m.target;}catch{report("blocked");}
