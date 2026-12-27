@@ -39,6 +39,9 @@ function handoffYoutube(key: string, run: () => Promise<AppSnapshot>): Promise<A
     .catch(() => undefined);
   return promise;
 }
+export function openRoomOfficial(scope: YoutubeScope): Promise<void> {
+  return invoke("open_room_official", { scope });
+}
 export function setYoutubeDriver(scope: YoutubeScope): Promise<AppSnapshot> {
   return handoffYoutube("embed:" + JSON.stringify(scope), () => invoke<AppSnapshot>("youtube_driver", { scope }));
 }

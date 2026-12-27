@@ -105,7 +105,7 @@ export function StreamingPartySetup({ capabilities, resume, onCreateParty, onPas
   const openSite = async (action: () => Promise<void>) => {
     setOpening(true); setNotice("");
     try { await action(); }
-    catch { setNotice("Link failed. Try the official home page."); }
+    catch { setNotice("Check browser settings and try the current title."); }
     finally { setOpening(false); }
   };
   const searchEpisode = () => {
@@ -233,7 +233,7 @@ export function StreamingPartySetup({ capabilities, resume, onCreateParty, onPas
           <h3>{service.displayName}{offer ? ` · ${offerLabels[offer.kind]}` : ""}</h3>
           <p className="pc-help">Find {selectedTitle ?? "the exact title"} and watch in your browser, not in Cinema. Each viewer checks access, episode and edition.</p>
           <CinemaButton size="settings" variant="neutral" disabled={creating || opening}
-            onClick={() => { void openSite(() => openOfficialProviderSite(service.id)); }}>Open service home page</CinemaButton>
+            onClick={() => { void openSite(() => openOfficialProviderSite(service.id, undefined, true)); }}>Open service home page</CinemaButton>
           <VideoLinkForm key={offer?.id} intent="officialExternal" action="openExternal" context={service.id} busy={creating || opening} label="Official title link" button="Open title in browser"
             onLink={(url) => { void openSite(() => openOfficialProviderSite(service.id, url)); }} />
           {startManual}

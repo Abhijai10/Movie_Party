@@ -42,9 +42,11 @@ try{
   await button("Open title in browser").click();
   await page.waitForFunction(()=>document.body.dataset.explicitTitle?.endsWith("eid=synthetic"));
   checks++;
+  await check(data("official-discovery").then(v=>v==="false"),"typed title carries its own title identity");
   await button("Open service home page").click();
   await page.waitForFunction(()=>document.body.dataset.explicitProvider==="prime" && document.body.dataset.explicitTitle==="");
   checks++;
+  await check(data("official-discovery").then(v=>v==="true"),"discovery home is playback fallback, not account setup");
   const season=page.getByRole("spinbutton",{name:"Season",exact:true}), episode=page.getByRole("spinbutton",{name:"Episode",exact:true});
   await season.fill("2");await episode.fill("3");await button("Find episode").click();
   await page.getByText(/Selected:.*Fixture Cinema.*The exact fixture episode.*S2 E3/).waitFor();
@@ -96,6 +98,9 @@ try{
    await check(netflix.textContent().then(v=>v.includes("External browser only")&&!v.includes("Linked")),"honest service tile");
    await check(page.getByTestId("provider-card-youtube").textContent().then(v=>v.includes("Public in-app player")&&v.includes("verification pending")),"official candidate not certified");
    if(mode){await check(clear.isDisabled(),"no profile cleanup in party/privacy");continue;}
+   await netflix.getByRole("button",{name:"Open official site"}).click();
+   await page.waitForFunction(()=>document.body.dataset.explicitProvider==="netflix" && document.body.dataset.explicitTitle==="");
+   await check(data("official-discovery").then(v=>v==="false"),"settings home is fixed account setup, never a title or discovery playback request");
    await clear.click();
    await check(data("profile-cleanup").then(v=>v===null),"opening confirmation doesn't clear data");
    await netflix.getByRole("button",{name:"Cancel"}).click();

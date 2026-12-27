@@ -1,8 +1,8 @@
 import { useState } from "react";
 import { ArrowRight } from "lucide-react";
-import { openOfficialProviderSite, type AppSnapshot } from "../backend/appRuntime";
+import { type AppSnapshot } from "../backend/appRuntime";
 import { CinemaButton } from "../components/mp/CinemaButton";
-import { openManagedYoutubeFallback, setYoutubeDriver, youtubeScope } from "./YoutubeRuntime";
+import { openRoomOfficial, openManagedYoutubeFallback, setYoutubeDriver, youtubeScope } from "./YoutubeRuntime";
 import { youtubeError } from "./types";
 
 export function YoutubeSlot() {
@@ -98,19 +98,9 @@ export function YoutubePanel({
         size="compact"
         aria-label="Open YouTube separately"
         title="Opening YouTube separately won’t sync its controls."
-        disabled={busy}
+        disabled={busy || !scope}
         onClick={() => {
-          run(
-            () =>
-              openOfficialProviderSite(
-                "youtube",
-                selection?.canonical_url ??
-                  (youtube.previewVideoId
-                    ? "https://www.youtube.com/watch?v=" + youtube.previewVideoId
-                    : undefined),
-              ),
-            "Could not open YouTube.",
-          );
+          if (scope) run(() => openRoomOfficial(scope), "Check browser settings and try the current title.");
         }}
       >
         Open YouTube separately

@@ -2022,4 +2022,222 @@ mod tests {
         runtime.leave_party();
         assert!(runtime.snapshot().provider_content.is_none());
     }
+
+    fn current_test_scope(state: &AppRuntimeState) -> super::super::youtube::YoutubeScope {
+        let selected = AppRuntime::selected_provider(state).unwrap();
+        super::super::youtube::YoutubeScope {
+            room_id: state.credentials.as_ref().unwrap().room_id.clone(),
+            generation: state.session_generation,
+            video_id: selected.content_id.clone(),
+            selection: Some(selected.context()),
+            expected_lease: state.youtube.lease.clone(),
+        }
+    }
+
+    #[tokio::test]
+    async fn b1_room_official_fixture_requires_actual_live_room() {
+        let runtime = guest();
+        assert!(!AppRuntime::has_live_room(&runtime.lock()));
+        let expected = current_test_scope(&runtime.lock());
+        assert!(runtime
+            .open_confirmed_official(
+                super::super::youtube::OfficialRequest::Room(&expected),
+                |_| async { panic!("credentials alone cannot prompt") },
+                |_| panic!("detached room")
+            )
+            .await
+            .is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn b1_room_official_fixture_current_scope_consent_canonical_only() {
+        use super::super::youtube::{OfficialRequest, YoutubeScope};
+        let _network = super::super::tests::loopback_env_lock().lock().await;
+        struct B1Fixture {
+            path: PathBuf,
+            old_loopback: Option<std::ffi::OsString>,
+        }
+        impl Drop for B1Fixture {
+            fn drop(&mut self) {
+                if let Some(old) = self.old_loopback.take() {
+                    std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", old);
+                } else {
+                    std::env::remove_var("MOVIE_PARTY_DEV_LOOPBACK");
+                }
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
+        }
+        let fixture = B1Fixture {
+            path: std::env::temp_dir().join(format!("mp-b1-room-scope-{}", Uuid::now_v7())),
+            old_loopback: std::env::var_os("MOVIE_PARTY_DEV_LOOPBACK"),
+        };
+        std::fs::create_dir_all(&fixture.path).unwrap();
+        std::env::set_var("MOVIE_PARTY_DEV_LOOPBACK", "1");
+        let runtime = |role: &str| {
+            let r = AppRuntime::new_with_key_store_for_test(Arc::new(
+                crate::secure::FakeKeyStore::new(),
+            ));
+            r.init_db_at_path(&fixture.path.join(format!("{role}.sqlite3")));
+            r.init_cache_root_for_test(fixture.path.join(role));
+            r.set_room_browser_launcher(Arc::new(|_, _| {
+                panic!("B1 candidate fixture must never open a browser")
+            }));
+            r
+        };
+        let host = runtime("host");
+        let guest = runtime("guest");
+        let first = tab("abcdefghijk");
+        {
+            let mut state = host.lock();
+            state.provider.mode = "PROVIDER_SYNC".into();
+            state.provider.provider_id = Some("youtube".into());
+            state.provider.url = first.identity.as_ref().map(|i| i.allowed_url.clone());
+            state.provider.readiness = crate::providers::sync::ProviderReadiness::PlaybackReady;
+            state.provider_chooser.selected = Some(first);
+        }
+        let hosted = host.create_local_party(None, true).await.unwrap();
+        guest
+            .join_party(hosted.room.invite_code.unwrap())
+            .await
+            .unwrap();
+        if let Some(task) = guest.lock().provider_selection_task.take() {
+            task.abort();
+        }
+        let host_scope = current_test_scope(&host.lock());
+        let guest_scope = current_test_scope(&guest.lock());
+        assert!(AppRuntime::is_host_role(&host.lock()));
+        assert!(!AppRuntime::is_host_role(&guest.lock()));
+        assert_eq!(host_scope.room_id, guest_scope.room_id);
+        assert_eq!(host_scope.selection, guest_scope.selection);
+        let expected = AppRuntime::selected_provider(&host.lock())
+            .unwrap()
+            .canonical_url;
+        let no_prompt = |_| async { panic!("stale or disabled request must not prompt") };
+        let no_open =
+            |_: &str| -> Result<(), String> { panic!("stale or unapproved request must not open") };
+        for (runtime, scope, label) in [
+            (&host, &host_scope, "host"),
+            (&guest, &guest_scope, "guest"),
+        ] {
+            runtime.load_browser_preferences(fixture.path.join(format!("{label}-window.json")));
+            let request = OfficialRequest::Room(scope);
+            assert!(runtime
+                .open_confirmed_official(request, no_prompt, no_open)
+                .await
+                .is_err());
+            let mut settings = runtime.browser_preferences();
+            settings.allow_official_window = true;
+            runtime.save_browser_preferences(settings).unwrap();
+            runtime
+                .open_confirmed_official(request, |_| async { false }, no_open)
+                .await
+                .unwrap();
+            let calls = std::cell::Cell::new(0);
+            runtime
+                .open_confirmed_official(
+                    request,
+                    |url| {
+                        assert_eq!(url, expected);
+                        async { true }
+                    },
+                    |url| {
+                        assert_eq!(url, expected);
+                        calls.set(calls.get() + 1);
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(calls.get(), 1);
+        }
+        let context = guest_scope.selection.clone().unwrap();
+        let mut wrong_epoch = context.clone();
+        wrong_epoch.state_epoch = Uuid::now_v7().to_string();
+        let mut wrong_seq = context.clone();
+        wrong_seq.host_sequence += 1;
+        let mut wrong_rev = context;
+        wrong_rev.content_revision += 1;
+        for wrong in [
+            YoutubeScope {
+                room_id: "other-local-room".into(),
+                ..guest_scope.clone()
+            },
+            YoutubeScope {
+                generation: guest_scope.generation.wrapping_add(1),
+                ..guest_scope.clone()
+            },
+            YoutubeScope {
+                video_id: "different-id".into(),
+                ..guest_scope.clone()
+            },
+            YoutubeScope {
+                selection: None,
+                ..guest_scope.clone()
+            },
+            YoutubeScope {
+                expected_lease: Some("retired-lease".into()),
+                ..guest_scope.clone()
+            },
+            YoutubeScope {
+                selection: Some(wrong_epoch),
+                ..guest_scope.clone()
+            },
+            YoutubeScope {
+                selection: Some(wrong_seq),
+                ..guest_scope.clone()
+            },
+            YoutubeScope {
+                selection: Some(wrong_rev),
+                ..guest_scope.clone()
+            },
+        ] {
+            assert!(guest
+                .open_confirmed_official(OfficialRequest::Room(&wrong), no_prompt, no_open)
+                .await
+                .is_err());
+        }
+        // Test-only accepted descriptor update on the actual joined guest.
+        // Same provider and same canonical URL, new authoritative revision.
+        let mut newer = guest.lock().guest_provider.descriptor.clone().unwrap();
+        let selection = newer.selection.as_mut().unwrap();
+        selection.host_sequence += 1;
+        selection.content_revision += 1;
+        assert!(guest.receive_provider_descriptor(newer).unwrap());
+        let new_scope = current_test_scope(&guest.lock());
+        assert_eq!(new_scope.video_id, guest_scope.video_id);
+        assert_ne!(new_scope.selection, guest_scope.selection);
+        assert!(guest
+            .open_confirmed_official(OfficialRequest::Room(&guest_scope), no_prompt, no_open)
+            .await
+            .is_err());
+        guest
+            .open_confirmed_official(
+                OfficialRequest::Room(&new_scope),
+                |_| async { true },
+                |url| {
+                    assert_eq!(url, expected);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+        assert!(guest
+            .open_confirmed_official(
+                OfficialRequest::Room(&new_scope),
+                |_| async {
+                    guest.set_privacy_mode(true);
+                    guest.set_privacy_mode(false);
+                    true
+                },
+                no_open
+            )
+            .await
+            .is_err());
+        guest.leave_party();
+        assert!(guest
+            .open_confirmed_official(OfficialRequest::Room(&new_scope), no_prompt, no_open)
+            .await
+            .is_err());
+        host.leave_party();
+    }
 }

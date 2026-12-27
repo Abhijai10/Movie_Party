@@ -99,6 +99,7 @@ mockIPC((command, payload) => {
   if (command === "resolve_link_capability") return mockLinkResolution(payload);
   if (command === "open_official_provider_site" && payload && "providerId" in payload) {
     document.body.dataset.explicitProvider = String(payload.providerId);
+    document.body.dataset.officialDiscovery = String("discovery" in payload && payload.discovery === true);
     document.body.dataset.explicitTitle = "videoUrl" in payload && typeof payload.videoUrl === "string" ? payload.videoUrl : "";
   }
   if (command === "reset_provider_session" && payload && "providerId" in payload && "confirmed" in payload) {

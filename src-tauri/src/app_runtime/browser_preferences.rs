@@ -48,6 +48,7 @@ impl BrowserChoice {
 #[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct BrowserPreferences {
     pub preferred: BrowserChoice,
+    pub allow_official_window: bool,
     pub overrides: BTreeMap<String, BrowserChoice>,
     pub connection_labels: BTreeMap<String, String>,
     // Explicit user confirmation; not proof of authentication or playback.
@@ -90,6 +91,7 @@ impl BrowserPreferences {
 #[derive(Default)]
 pub(super) struct BrowserPreferenceStore {
     path: Option<PathBuf>,
+    official_generation: u64,
     value: BrowserPreferences,
 }
 
@@ -101,16 +103,34 @@ impl AppRuntime {
             .and_then(|bytes| serde_json::from_slice::<BrowserPreferences>(&bytes).ok())
             .filter(|settings| settings.validate().is_ok())
             .unwrap_or_default();
-        *self
+        let mut store = self
             .inner
             .browser_preferences
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = BrowserPreferenceStore {
-            path: Some(path),
-            value,
-        };
+            .unwrap_or_else(|e| e.into_inner());
+        // Reload also invalidates confirmations that were pending for an older store.
+        store.official_generation = store.official_generation.saturating_add(1);
+        store.path = Some(path);
+        store.value = value;
     }
 
+    pub(super) fn with_official_window<T>(
+        &self,
+        action: impl FnOnce(u64) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let store = self
+            .inner
+            .browser_preferences
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !store.value.allow_official_window || store.official_generation == u64::MAX {
+            return Err(
+                "Separate title windows are off. Use Cinema or enable them in browser settings."
+                    .into(),
+            );
+        }
+        action(store.official_generation)
+    }
     pub fn browser_preferences(&self) -> BrowserPreferences {
         self.inner
             .browser_preferences
@@ -164,6 +184,9 @@ impl AppRuntime {
                 "Could not save your browser preference; the previous choice is still active."
                     .into(),
             );
+        }
+        if store.value.allow_official_window != settings.allow_official_window {
+            store.official_generation = store.official_generation.saturating_add(1);
         }
         store.value = settings.clone();
         Ok(settings)
@@ -290,6 +313,7 @@ mod tests {
         runtime.load_browser_preferences(path.clone());
         let settings = BrowserPreferences {
             preferred: BrowserChoice::Chrome,
+            allow_official_window: true,
             overrides: [("netflix".into(), BrowserChoice::Edge)].into(),
             connection_labels: [("edge".into(), "Movie profile".into())].into(),
             confirmed_setup: [("netflix".into(), BrowserChoice::Chrome)].into(),

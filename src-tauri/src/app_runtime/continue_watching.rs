@@ -921,6 +921,130 @@ mod tests {
         assert_eq!(db.list_continue_watching().expect("rows").len(), 1);
     }
 
+    #[tokio::test]
+    async fn b1_saved_and_discovery_windows_require_exact_current_local_consent() {
+        use crate::app_runtime::youtube::OfficialRequest;
+        let runtime = runtime_with_db();
+        let root = std::env::temp_dir().join(format!("mp-b1-consent-{}", uuid::Uuid::now_v7()));
+        runtime.load_browser_preferences(root.join("settings.json"));
+        let mut item = record(None, "Offline fixture", 5_000);
+        item.source_kind = "provider".into();
+        item.source_url = Some("https://www.netflix.com/title/12345678?v=89012345".into());
+        // A five-second history row is correctly ineligible under the existing
+        // native resume threshold. Do not dilute it to make this fixture pass.
+        let short = runtime.record_continue_watching(item.clone()).unwrap();
+        assert!(!short[0].can_resume);
+        assert!(runtime
+            .provider_resume_candidate(&short[0].candidate.session_id)
+            .is_err());
+        item.position_ms = 70_000;
+        let stored = runtime.record_continue_watching(item).unwrap();
+        assert!(stored[0].can_resume);
+        let saved = OfficialRequest::Saved(&stored[0].candidate.session_id);
+        let title = OfficialRequest::Discovery {
+            provider: "netflix",
+            title: Some("https://www.netflix.com/title/12345678?v=89012345"),
+        };
+        let home = OfficialRequest::Discovery {
+            provider: "netflix",
+            title: None,
+        };
+        let unexpected_prompt = |_| async { panic!("unexpected native confirmation") };
+        let unexpected_open =
+            |_: &str| -> Result<(), String> { panic!("unexpected external effect") };
+        for request in [home, title, saved] {
+            assert!(runtime
+                .open_confirmed_official(request, unexpected_prompt, unexpected_open)
+                .await
+                .is_err());
+        }
+        assert!(runtime.with_official_browsing(false, || Ok(())).is_ok());
+        let mut settings = runtime.browser_preferences();
+        settings.allow_official_window = true;
+        runtime.save_browser_preferences(settings).unwrap();
+        // No browser, account, remote request or operating-system dialog.
+        for (request, expected) in [
+            (home, "https://www.netflix.com/browse"),
+            (title, "https://www.netflix.com/watch/12345678?ep=89012345"),
+            (saved, "https://www.netflix.com/watch/12345678?ep=89012345"),
+        ] {
+            let calls = std::cell::Cell::new(0);
+            runtime
+                .open_confirmed_official(
+                    request,
+                    |url| async move {
+                        assert_eq!(url, expected);
+                        true
+                    },
+                    |url| {
+                        assert_eq!(url, expected);
+                        calls.set(calls.get() + 1);
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(calls.get(), 1);
+        }
+        assert!(runtime
+            .open_confirmed_official(title, |_| async { false }, unexpected_open)
+            .await
+            .is_ok());
+        runtime
+            .open_confirmed_official(
+                home,
+                |_| async {
+                    assert!(runtime
+                        .open_confirmed_official(saved, unexpected_prompt, unexpected_open)
+                        .await
+                        .is_err());
+                    false
+                },
+                unexpected_open,
+            )
+            .await
+            .unwrap();
+        assert!(runtime
+            .open_confirmed_official(
+                title,
+                |_| async {
+                    runtime.set_privacy_mode(true);
+                    runtime.set_privacy_mode(false);
+                    true
+                },
+                unexpected_open
+            )
+            .await
+            .is_err());
+        assert!(runtime
+            .open_confirmed_official(
+                saved,
+                |_| async {
+                    runtime.clear_continue_watching().unwrap();
+                    true
+                },
+                unexpected_open
+            )
+            .await
+            .is_err());
+        assert!(runtime
+            .open_confirmed_official(saved, unexpected_prompt, unexpected_open)
+            .await
+            .is_err());
+        assert!(runtime
+            .open_confirmed_official(
+                OfficialRequest::Discovery {
+                    provider: "netflix",
+                    title: Some("https://example.invalid/not-a-catalogue-title")
+                },
+                unexpected_prompt,
+                unexpected_open
+            )
+            .await
+            .is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn provider_history_keeps_public_episode_identity_and_refuses_unverified_links() {
         let runtime = runtime_with_db();

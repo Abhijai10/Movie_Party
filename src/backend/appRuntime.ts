@@ -886,8 +886,8 @@ export async function openProviderBrowser(providerId: string, destination?: Prov
   return invokeSnapshot("open_provider_browser", { providerId, ...destination });
 }
 
-export function openOfficialProviderSite(providerId: string, videoUrl?: string): Promise<void> {
-  return invoke<null>("open_official_provider_site", { providerId, videoUrl }).then(() => undefined);
+export function openOfficialProviderSite(providerId: string, videoUrl?: string, discovery?: true): Promise<void> {
+  return invoke("open_official_provider_site", { providerId, videoUrl, discovery });
 }
 
 export async function checkProviderStatus(providerId: string): Promise<AppSnapshot> {

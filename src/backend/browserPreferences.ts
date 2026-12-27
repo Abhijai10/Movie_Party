@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 export type BrowserChoice = "managed" | "chrome" | "edge" | "safari";
 export type BrowserPreferences = {
   preferred: BrowserChoice;
+  allowOfficialWindow?: boolean;
   overrides: Record<string, BrowserChoice>;
   connectionLabels: Partial<Record<BrowserChoice, string>>;
   confirmedSetup: Record<string, BrowserChoice>;

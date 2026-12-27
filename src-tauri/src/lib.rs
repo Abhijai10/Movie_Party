@@ -195,6 +195,7 @@ pub fn run() {
             get_provider_capabilities,
             resolve_link_capability,
             open_official_provider_site,
+            open_room_official,
             open_saved_provider_site,
             join_party,
             mark_ready,
@@ -738,39 +739,95 @@ fn cancel_owned_party(request_id: String, runtime: tauri::State<'_, app_runtime:
     runtime.cancel_owned_creation(&request_id);
 }
 
-#[tauri::command]
-fn open_official_provider_site(
-    provider_id: String,
-    video_url: Option<String>,
-    window: tauri::WebviewWindow,
-    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+async fn confirm_official_title(window: &tauri::WebviewWindow, canonical: String) -> bool {
+    // Standard Yes/No maps consistently across NSAlert and both Windows backends.
+    let decision = rfd::AsyncMessageDialog::new()
+        .set_parent(window)
+        .set_title("Open this site outside Cinema?")
+        .set_description(format!(
+            "{canonical}\n\nPlayback in the browser is not synchronized with Cinema."
+        ))
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show()
+        .await;
+    matches!(decision, rfd::MessageDialogResult::Yes)
+}
+
+async fn open_confirmed_official(
+    runtime: &app_runtime::AppRuntime,
+    window: &tauri::WebviewWindow,
+    request: app_runtime::youtube::OfficialRequest<'_>,
 ) -> Result<(), String> {
-    if window.label() != "main" || runtime.snapshot().privacy_mode {
-        return Err("The provider website cannot be opened here.".into());
+    if window.label() != "main" {
+        return Err("Only the main window can request a title.".into());
     }
-    let url =
-        crate::providers::sync::official_provider_destination(&provider_id, video_url.as_deref())?;
-    use crate::providers::link_capability::{decide, LinkAction, LinkIntent};
-    decide(&url, LinkIntent::OfficialExternal, None).require(LinkAction::OpenExternal)?;
-    open_external_url(&url).map_err(|_| "Could not open the provider in your browser.".into())
+    runtime
+        .open_confirmed_official(
+            request,
+            |url| confirm_official_title(window, url),
+            |url| open_external_url(url).map_err(|_| "Could not open the official site.".into()),
+        )
+        .await
 }
 
 #[tauri::command]
-fn open_saved_provider_site(
+async fn open_room_official(
+    scope: app_runtime::youtube::YoutubeScope,
+    window: tauri::WebviewWindow,
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> Result<(), String> {
+    open_confirmed_official(
+        &runtime,
+        &window,
+        app_runtime::youtube::OfficialRequest::Room(&scope),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn open_official_provider_site(
+    provider_id: String,
+    video_url: Option<String>,
+    discovery: Option<bool>,
+    window: tauri::WebviewWindow,
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> Result<(), String> {
+    if video_url.is_some() || discovery == Some(true) {
+        return open_confirmed_official(
+            &runtime,
+            &window,
+            app_runtime::youtube::OfficialRequest::Discovery {
+                provider: &provider_id,
+                title: video_url.as_deref(),
+            },
+        )
+        .await;
+    }
+    // The only action that does not require external-playback opt-in is
+    // account setup on a fixed native-known home page, never a supplied title.
+    if window.label() != "main" {
+        return Err("Only the main window can request provider setup.".into());
+    }
+    let url = crate::providers::sync::official_provider_site(&provider_id)?;
+    use crate::providers::link_capability::{decide, LinkAction, LinkIntent};
+    decide(url, LinkIntent::OfficialExternal, None).require(LinkAction::OpenExternal)?;
+    runtime.with_official_browsing(false, || {
+        open_external_url(url).map_err(|_| "Could not open the provider in your browser.".into())
+    })
+}
+
+#[tauri::command]
+async fn open_saved_provider_site(
     session_id: String,
     window: tauri::WebviewWindow,
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
 ) -> Result<(), String> {
-    if window.label() != "main" || runtime.snapshot().privacy_mode {
-        return Err("The saved provider site cannot be opened here.".into());
-    }
-    // Resolve only the previously validated, exact public title or episode
-    // from this device's history. Never open a renderer-supplied provider URL.
-    let saved = runtime.provider_resume_candidate(&session_id)?;
-    use crate::providers::link_capability::{decide, LinkAction, LinkIntent};
-    decide(&saved.url, LinkIntent::OfficialExternal, None).require(LinkAction::OpenExternal)?;
-    open_external_url(&saved.url)
-        .map_err(|_| "Could not open the saved title in your browser.".into())
+    open_confirmed_official(
+        &runtime,
+        &window,
+        app_runtime::youtube::OfficialRequest::Saved(&session_id),
+    )
+    .await
 }
 
 #[tauri::command]

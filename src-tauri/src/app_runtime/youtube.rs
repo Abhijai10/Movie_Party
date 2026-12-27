@@ -17,6 +17,167 @@ pub struct YoutubeScope {
     pub selection: Option<SelectionContext>,
     pub expected_lease: Option<String>,
 }
+/// Private one-use snapshot for a native confirmation. No renderer or peer can
+/// manufacture the acknowledgement, or obtain reusable authority from it.
+#[derive(PartialEq, Eq)]
+struct OfficialOffer {
+    generation: u64,
+    canonical: String,
+    local_host: bool,
+    privacy_epoch: u64,
+    preference_generation: u64,
+}
+/// Native origin of one explicit local playback request. A saved item is
+/// resolved from this device, not from renderer-supplied history metadata.
+#[derive(Clone, Copy)]
+pub(crate) enum OfficialRequest<'a> {
+    Room(&'a YoutubeScope),
+    Discovery {
+        provider: &'a str,
+        title: Option<&'a str>,
+    },
+    Saved(&'a str),
+}
+
+impl AppRuntime {
+    /// The generic discovery and history controls cannot substitute for room
+    /// playback. Account setup accepts an official home page only.
+    pub(crate) fn with_official_browsing<T>(
+        &self,
+        title: bool,
+        action: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let state = self.lock();
+        if state.privacy_mode || state.shutting_down || (title && Self::has_live_room(&state)) {
+            return Err("Use the current room's title control, or stay in Cinema.".into());
+        }
+        action()
+    }
+
+    fn with_room_official_offer<T>(
+        &self,
+        expected: &YoutubeScope,
+        action: impl FnOnce(OfficialOffer) -> Result<T, String>,
+    ) -> Result<T, String> {
+        use crate::providers::{
+            content::parse_content,
+            link_capability::{decide, LinkAction, LinkIntent},
+            sync::{official_provider_destination, require_authorized_provider_session},
+        };
+        let state = self.lock();
+        if state.shutting_down
+            || !Self::has_live_room(&state)
+            || state.provider.mode != "PROVIDER_SYNC"
+        {
+            return Err("This room has changed.".into());
+        }
+        expected.check(&state)?;
+        let identity = if let Some(proposed) = state.youtube.proposed.as_ref() {
+            if !Self::is_host_role(&state) {
+                return Err("This preview is not on this device.".into());
+            }
+            let parsed = parse_content("youtube", &proposed.allowed_url)?;
+            if parsed != *proposed {
+                return Err("The preview identity has changed.".into());
+            }
+            parsed
+        } else {
+            let selected = Self::selected_provider(&state).ok_or("No selected title.")?;
+            selected.validate(&expected.room_id, &selected.state_epoch)?
+        };
+        if identity.provider_id != "youtube" || identity.content_id != expected.video_id {
+            return Err("The title has changed.".into());
+        }
+        require_authorized_provider_session(&identity.provider_id)?;
+        let canonical =
+            official_provider_destination(&identity.provider_id, Some(&identity.allowed_url))?;
+        decide(&canonical, LinkIntent::OfficialExternal, None).require(LinkAction::OpenExternal)?;
+        self.with_official_window(|preference_generation| {
+            action(OfficialOffer {
+                generation: state.session_generation,
+                canonical,
+                local_host: Self::is_host_role(&state),
+                privacy_epoch: state.manual_website_privacy_epoch,
+                preference_generation,
+            })
+        })
+    }
+
+    fn with_official_offer<T>(
+        &self,
+        request: OfficialRequest<'_>,
+        action: impl FnOnce(OfficialOffer) -> Result<T, String>,
+    ) -> Result<T, String> {
+        use crate::providers::{
+            link_capability::{decide, LinkAction, LinkIntent},
+            sync::official_provider_destination,
+        };
+        if let OfficialRequest::Room(expected) = request {
+            return self.with_room_official_offer(expected, action);
+        }
+        // Match the existing history writer lock order; never hold a lock
+        // across a dialog. Deleted or substituted history cannot be opened.
+        let _history = matches!(request, OfficialRequest::Saved(_)).then(|| {
+            self.inner
+                .history_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        });
+        let canonical = match request {
+            OfficialRequest::Discovery { provider, title } => {
+                official_provider_destination(provider, title)?
+            }
+            OfficialRequest::Saved(id) => self.provider_resume_candidate(id)?.url,
+            OfficialRequest::Room(_) => unreachable!(),
+        };
+        decide(&canonical, LinkIntent::OfficialExternal, None).require(LinkAction::OpenExternal)?;
+        let state = self.lock();
+        if state.privacy_mode || state.shutting_down || Self::has_live_room(&state) {
+            return Err("Use the current room's title control, or stay in Cinema.".into());
+        }
+        self.with_official_window(|preference_generation| {
+            action(OfficialOffer {
+                canonical,
+                generation: state.session_generation,
+                local_host: false,
+                privacy_epoch: state.manual_website_privacy_epoch,
+                preference_generation,
+            })
+        })
+    }
+
+    pub(crate) async fn open_confirmed_official<F, C, O>(
+        &self,
+        request: OfficialRequest<'_>,
+        confirm: C,
+        open: O,
+    ) -> Result<(), String>
+    where
+        F: std::future::Future<Output = bool>,
+        C: FnOnce(String) -> F,
+        O: FnOnce(&str) -> Result<(), String>,
+    {
+        // No source lock is held across the modal; never stack prompts.
+        let _prompt = self
+            .inner
+            .official_dialog
+            .try_acquire()
+            .map_err(|_| "Another title confirmation is open.".to_owned())?;
+        let offered = self.with_official_offer(request, Ok)?;
+        let started = Instant::now();
+        if !confirm(offered.canonical.clone()).await {
+            return Ok(());
+        }
+        self.with_official_offer(request, |current| {
+            if current != offered || started.elapsed() >= Duration::from_secs(60) {
+                return Err("The title or settings changed. Choose the title again.".into());
+            }
+            // Both source and preference locks cover the nonblocking OS spawn only.
+            open(&current.canonical)
+        })
+    }
+}
+
 impl YoutubeScope {
     fn read(state: &AppRuntimeState) -> Option<Self> {
         let room = state.credentials.as_ref()?;
@@ -1524,8 +1685,93 @@ mod tests {
             .await
             .unwrap();
 
+        // B1: assert the shipped scope checks across the real preview lifecycle.
+        let unattached = YoutubeScope::read(&host.lock()).unwrap();
+        assert!(unattached.selection.is_none() && unattached.expected_lease.is_none());
+        assert!(unattached.check(&host.lock()).is_ok());
+        assert!(YoutubeScope::read(&guest.lock()).is_none());
         let old_lease = host.youtube_attach().unwrap();
+        let first_attachment = YoutubeScope::read(&host.lock()).unwrap();
+        assert_eq!(
+            first_attachment.expected_lease.as_deref(),
+            Some(old_lease.lease.as_str())
+        );
+        assert!(unattached.check(&host.lock()).is_err());
         let preview = host.youtube_attach().unwrap();
+        let preview_scope = YoutubeScope::read(&host.lock()).unwrap();
+        assert_eq!(
+            preview_scope.expected_lease.as_deref(),
+            Some(preview.lease.as_str())
+        );
+        assert!(preview_scope.selection.is_none());
+        assert!(first_attachment.check(&host.lock()).is_err());
+        assert!(preview_scope.check(&host.lock()).is_ok());
+        // No real OS dialog, provider or external opener in this test.
+        host.load_browser_preferences(fixture.root.join("official-window.json"));
+        assert!(host
+            .open_confirmed_official(
+                OfficialRequest::Room(&preview_scope),
+                |_| async { panic!("default must not prompt") },
+                |_| panic!("default must not open")
+            )
+            .await
+            .is_err());
+        let pref = |allow| {
+            let mut value = host.browser_preferences();
+            value.allow_official_window = allow;
+            host.save_browser_preferences(value).unwrap();
+        };
+        pref(true);
+        assert!(host
+            .open_confirmed_official(
+                OfficialRequest::Room(&preview_scope),
+                |_| async { false },
+                |_| panic!("cancel never opens")
+            )
+            .await
+            .is_ok());
+        assert!(host
+            .open_confirmed_official(
+                OfficialRequest::Room(&preview_scope),
+                |_| async {
+                    pref(false);
+                    pref(true);
+                    true
+                },
+                |_| panic!("preference changed during dialog")
+            )
+            .await
+            .is_err());
+        assert!(host
+            .open_confirmed_official(
+                OfficialRequest::Room(&first_attachment),
+                |_| async { panic!("stale lease cannot prompt") },
+                |_| panic!("stale lease")
+            )
+            .await
+            .is_err());
+        let success = std::cell::Cell::new(0);
+        host.open_confirmed_official(
+            OfficialRequest::Room(&preview_scope),
+            |url| async move {
+                assert_eq!(url, "https://www.youtube.com/watch?v=abcdefghijk");
+                true
+            },
+            |url| {
+                assert_eq!(url, "https://www.youtube.com/watch?v=abcdefghijk");
+                success.set(success.get() + 1);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(success.get(), 1);
+        assert!(host
+            .with_official_browsing(true, || -> Result<(), String> {
+                panic!("general title route in room")
+            })
+            .is_err());
+        assert!(host.with_official_browsing(false, || Ok(())).is_ok());
         assert!(preview.origin.starts_with("http://127.0.0.1:"));
         assert!(host
             .youtube_preflight_event(event(&old_lease.lease, 1))
@@ -1574,6 +1820,19 @@ mod tests {
         assert_eq!(settled.screen, "LOBBY");
         assert!(settled.youtube.unwrap().preview_video_id.is_none());
         let chosen = settled.provider_content.unwrap().selection.unwrap();
+        let selected_scope = YoutubeScope::read(&host.lock()).unwrap();
+        assert_eq!(selected_scope.video_id, preview_scope.video_id);
+        assert_eq!(selected_scope.selection, Some(chosen.context()));
+        assert!(preview_scope.check(&host.lock()).is_err());
+        assert!(selected_scope.check(&host.lock()).is_ok());
+        assert!(host
+            .open_confirmed_official(
+                OfficialRequest::Room(&preview_scope),
+                |_| async { panic!("retired preview cannot prompt") },
+                |_| panic!("retired preview")
+            )
+            .await
+            .is_err());
         assert_eq!(chosen.content_id, "abcdefghijk");
         assert_eq!(chosen.title, "YouTube video");
         assert!(host.youtube_preflight_event(evidence(6)).is_err());
@@ -1599,8 +1858,12 @@ mod tests {
         })
         .await
         .unwrap();
+        let guest_scope = YoutubeScope::read(&guest.lock()).unwrap();
+        assert_eq!(guest_scope.selection, Some(chosen.context()));
         guest.leave_party();
         host.leave_party();
+        assert!(selected_scope.check(&host.lock()).is_err());
+        assert!(guest_scope.check(&guest.lock()).is_err());
         assert!(host.youtube_preflight_event(evidence(6)).is_err());
     }
 

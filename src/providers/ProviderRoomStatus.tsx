@@ -24,8 +24,8 @@ export function ProviderRoomStatus({
     return <section aria-label="External provider" className="space-y-2">
       <p>This service plays outside Cinema. Ask the host to use a manual website room; confirm your own access and edition.</p>
       {!snapshot.privacyMode && <CinemaButton variant="neutral" onClick={() => {
-        void openOfficialProviderSite(providerId, content.selection?.canonical_url).catch(() => { setError("Could not open the provider site."); });
-      }}>Open official site</CinemaButton>}
+        void openOfficialProviderSite(providerId).catch(() => { setError("Could not open the provider site."); });
+      }}>Open service home for account setup</CinemaButton>}
       {error && <p role="alert">{error}</p>}
     </section>;
   }
