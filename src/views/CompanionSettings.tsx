@@ -101,9 +101,9 @@ export function CompanionSettings({ preferences, availability, saving, onPrefere
       </label>
       <label><input type="checkbox" checked={preferences.allowOfficialWindow === true} disabled={saving || busy}
         onChange={(event) => { onPreferences({ ...preferences, allowOfficialWindow: event.target.checked }); }} /> Allow website handoffs</label>
-      <p>Cinema is preferred. Changing settings never opens a window.</p>
+      <p>Cinema is preferred. Settings never open a window.</p>
       {preferred === "managed" ? (
-        <p>If an already verified public YouTube video cannot play in Cinema, the room may offer a separate managed Chromium window. No extension is needed for that fallback.</p>
+        <p>With handoffs on, verified public YouTube videos can switch to Chromium. No extension needed.</p>
       ) : (
         <>
           <p>A paired extension does not make a site eligible for synchronized playback. Browser-only services remain manual.</p>

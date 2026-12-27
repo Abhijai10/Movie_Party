@@ -99,23 +99,31 @@ pub fn run() {
                 runtime.load_browser_preferences(directory.join("browser-preferences.json"));
             }
             let provider_app = app.handle().clone();
-            runtime.set_room_browser_launcher(std::sync::Arc::new(move |provider, url| {
-                crate::providers::sync::require_authorized_provider_session(provider)?;
-                let operations = provider_app.state::<ChromeOperations>();
-                let _operation = operations.0.lock().unwrap_or_else(|e| e.into_inner());
-                use crate::providers::chrome::{
-                    build_launch_plan, default_chrome_candidates, find_chrome,
-                    launch_managed_chrome,
-                };
-                let root = prepare_managed_profile(&provider_app, provider)?;
-                let executable =
-                    find_chrome(&default_chrome_candidates()).map_err(|e| e.to_string())?;
-                let plan = build_launch_plan(executable, &root, provider, url)
-                    .map_err(|e| e.to_string())?;
-                launch_managed_chrome(plan)
+            runtime.set_scoped_room_browser_launcher(std::sync::Arc::new(
+                move |provider, url, permit| {
+                    let permit = permit
+                        .ok_or("This separate browser requires a fresh local confirmation.")?;
+                    crate::providers::sync::require_authorized_provider_session(provider)?;
+                    let operations = provider_app.state::<ChromeOperations>();
+                    let _operation = operations.0.lock().unwrap_or_else(|e| e.into_inner());
+                    use crate::providers::chrome::{
+                        build_launch_plan, default_chrome_candidates, find_chrome,
+                        launch_confirmed_room, ManagedChromeError,
+                    };
+                    let root = prepare_managed_profile(&provider_app, provider)?;
+                    let executable =
+                        find_chrome(&default_chrome_candidates()).map_err(|e| e.to_string())?;
+                    let plan = build_launch_plan(executable, &root, provider, url)
+                        .map_err(|e| e.to_string())?;
+                    launch_confirmed_room(plan, |spawn| {
+                        permit
+                            .dispatch(spawn)
+                            .map_err(ManagedChromeError::Process)?
+                    })
                     .map(crate::providers::session::managed)
                     .map_err(|e| e.to_string())
-            }));
+                },
+            ));
 
             runtime.check_overdue_schedules();
             runtime.setup_real_preload_executor();
@@ -745,13 +753,24 @@ fn cancel_owned_party(request_id: String, runtime: tauri::State<'_, app_runtime:
 }
 
 async fn confirm_official_title(window: &tauri::WebviewWindow, canonical: String) -> bool {
+    confirm_local_playback_window(
+        window,
+        canonical,
+        "Playback in the browser is not synchronized with Cinema.",
+    )
+    .await
+}
+
+async fn confirm_local_playback_window(
+    window: &tauri::WebviewWindow,
+    canonical: String,
+    explanation: &str,
+) -> bool {
     // Standard Yes/No maps consistently across NSAlert and both Windows backends.
     let decision = rfd::AsyncMessageDialog::new()
         .set_parent(window)
         .set_title("Open this site outside Cinema?")
-        .set_description(format!(
-            "{canonical}\n\nPlayback in the browser is not synchronized with Cinema."
-        ))
+        .set_description(format!("{canonical}\n\n{explanation}"))
         .set_buttons(rfd::MessageButtons::YesNo)
         .show()
         .await;
@@ -1573,11 +1592,9 @@ async fn open_managed_youtube_fallback(
     if window.label() != "main" {
         return Err("Only the main Movie Party window can open the optional browser.".into());
     }
-    let runtime = runtime.inner().clone();
-    // The configured room launcher already serializes process creation.
-    tauri::async_runtime::spawn_blocking(move || runtime.managed_youtube_for(&scope))
-        .await
-        .map_err(|_| "Could not open the optional browser.".to_string())?
+    runtime.confirm_managed_youtube(scope, |url| async {
+        confirm_local_playback_window(&window, url, "Movie Party will open a separate managed Chromium window. Sync resumes only if the current title and player are verified.").await
+    }).await
 }
 #[tauri::command]
 fn youtube_attach(

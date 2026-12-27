@@ -38,10 +38,16 @@ function render(patch: Partial<NonNullable<AppSnapshot["youtube"]>>, privacyMode
 }
 
 it("labels the regular in-app route separately from unsynchronized official browsing", () => {
-  const page = render({});
+  const page = render({canOpenOfficialWindow: true});
   expect(page).toContain("Open YouTube separately");
   expect(page).toContain("won’t sync its controls");
   expect(page).not.toContain("Switch to managed Chromium");
+});
+
+it("keeps the separate-site control visible but not actionable without local room permission", () => {
+  const control = (page: string) => page.match(/<button[^>]*aria-label="Open YouTube separately"[^>]*>/)?.[0];
+  expect(control(render({ canOpenOfficialWindow: false }))).toContain("disabled");
+  expect(control(render({ canOpenOfficialWindow: true }))).not.toContain("disabled");
 });
 
 it("only offers the distinct managed choice when the verified runtime permits it", () => {

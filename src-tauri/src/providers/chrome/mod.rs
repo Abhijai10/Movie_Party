@@ -287,8 +287,24 @@ pub fn launch_managed_chrome(
 /// [`launch_managed_chrome`] with an explicit CDP startup budget, so the
 /// failure paths can be tested without waiting the full production timeout.
 pub fn launch_managed_chrome_with_timeout(
+    plan: ChromeLaunchPlan,
+    cdp_startup_timeout: Duration,
+) -> Result<ManagedChromeSession, ManagedChromeError> {
+    launch_with_gate(plan, cdp_startup_timeout, |spawn| spawn())
+}
+
+type SpawnOnce<'a> = Box<dyn FnOnce() -> Result<ChromeProcessOwner, ManagedChromeError> + 'a>;
+pub(crate) fn launch_confirmed_room(
+    plan: ChromeLaunchPlan,
+    guard: impl FnOnce(SpawnOnce<'_>) -> Result<ChromeProcessOwner, ManagedChromeError>,
+) -> Result<ManagedChromeSession, ManagedChromeError> {
+    launch_with_gate(plan, CDP_STARTUP_TIMEOUT, guard)
+}
+
+fn launch_with_gate(
     mut plan: ChromeLaunchPlan,
     cdp_startup_timeout: Duration,
+    guard: impl FnOnce(SpawnOnce<'_>) -> Result<ChromeProcessOwner, ManagedChromeError>,
 ) -> Result<ManagedChromeSession, ManagedChromeError> {
     validate_cdp_bind(plan.cdp_host)?;
     let mut lease = profile::ProfileLease::acquire(&plan.profile_path)?;
@@ -304,7 +320,7 @@ pub fn launch_managed_chrome_with_timeout(
     // The owner takes responsibility the instant the process exists, so no
     // later `?` can drop a live tree on the floor. It also publishes the tree
     // for the signal/panic shutdown paths.
-    let mut process = match ChromeProcessOwner::spawn(&plan) {
+    let mut process = match guard(Box::new(|| ChromeProcessOwner::spawn(&plan))) {
         Ok(process) => process,
         Err(error) => {
             let _ = lease.update(profile::LaunchState::LaunchFailed, None);

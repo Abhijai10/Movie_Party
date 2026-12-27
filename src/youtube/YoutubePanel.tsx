@@ -97,8 +97,8 @@ export function YoutubePanel({
         variant="ghost"
         size="compact"
         aria-label="Open YouTube separately"
-        title="Opening YouTube separately won’t sync its controls."
-        disabled={busy || !scope}
+        title={youtube.canOpenOfficialWindow ? "Opening YouTube separately won’t sync its controls." : "Check title and handoff settings."}
+        disabled={busy || !scope || !youtube.canOpenOfficialWindow}
         onClick={() => {
           if (scope) run(() => openRoomOfficial(scope), "Check browser settings and try the current title.");
         }}

@@ -4,7 +4,16 @@ use crate::providers::{
     selection::{ContentLoadingState, ProviderRoomDescriptor, ProviderSelection},
 };
 
-pub(crate) type RoomBrowserLauncher = dyn Fn(&str, &str) -> Result<crate::providers::session::OwnedProviderSession, String>
+pub(crate) type RoomBrowserLauncher = dyn Fn(
+        &str,
+        &str,
+        Option<super::youtube::ManagedSpawn>,
+    ) -> Result<crate::providers::session::OwnedProviderSession, String>
+    + Send
+    + Sync;
+
+#[cfg(test)]
+type TestBrowserLauncher = dyn Fn(&str, &str) -> Result<crate::providers::session::OwnedProviderSession, String>
     + Send
     + Sync;
 
@@ -35,7 +44,16 @@ impl AppRuntime {
                 .guest_is_abandoned()
     }
 
-    pub(crate) fn set_room_browser_launcher(&self, launcher: Arc<RoomBrowserLauncher>) {
+    #[cfg(test)]
+    pub(crate) fn set_room_browser_launcher(&self, launcher: Arc<TestBrowserLauncher>) {
+        self.set_scoped_room_browser_launcher(Arc::new(move |provider, url, permit| {
+            if let Some(permit) = permit {
+                permit.dispatch(|| ())?;
+            }
+            launcher(provider, url)
+        }));
+    }
+    pub(crate) fn set_scoped_room_browser_launcher(&self, launcher: Arc<RoomBrowserLauncher>) {
         *self
             .inner
             .room_browser_launcher
@@ -800,7 +818,7 @@ impl AppRuntime {
             drop(previous); // Flush only our previous managed profile before reuse.
             launcher.ok_or_else(|| {
                 "Managed Chrome launcher unavailable. Reopen Movie Party and retry.".to_string()
-            })?(&provider, &url)
+            })?(&provider, &url, None)
         })
         .await;
         let _events = origin.map(|_| self.inner.room_event_guard());

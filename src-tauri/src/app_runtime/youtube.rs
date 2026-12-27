@@ -39,6 +39,57 @@ pub(crate) enum OfficialRequest<'a> {
     Saved(&'a str),
 }
 
+struct ManagedApproval {
+    scope: YoutubeScope,
+    offer: OfficialOffer,
+    started: Instant,
+}
+
+/// Native-only, scoped to one explicit local confirmation and one process spawn.
+/// Never hold a runtime or preference lock while preparing a profile or waiting for startup.
+pub(crate) struct ManagedSpawn {
+    runtime: AppRuntime,
+    approval: ManagedApproval,
+    generation: u64,
+}
+impl ManagedSpawn {
+    pub(crate) fn dispatch<T>(self, spawn: impl FnOnce() -> T) -> Result<T, String> {
+        let state = self.runtime.lock();
+        if !state.youtube.handoff || state.chrome_generation != self.generation {
+            return Err("The requested browser switch was retired.".into());
+        }
+        self.approval.check(&self.runtime, &state, spawn)
+    }
+}
+impl ManagedApproval {
+    fn check<T>(
+        &self,
+        runtime: &AppRuntime,
+        state: &AppRuntimeState,
+        action: impl FnOnce() -> T,
+    ) -> Result<T, String> {
+        self.scope.check(state)?;
+        if self.started.elapsed() >= Duration::from_secs(60)
+            || state.shutting_down
+            || !AppRuntime::has_live_room(state)
+            || self.offer.local_host != AppRuntime::is_host_role(state)
+            || self.offer.privacy_epoch != state.manual_website_privacy_epoch
+            || !AppRuntime::managed_youtube_content_eligible(state)
+            || AppRuntime::selected_provider(state)
+                .as_ref()
+                .is_none_or(|s| s.canonical_url != self.offer.canonical)
+        {
+            return Err("The requested title, room or playback permission changed.".into());
+        }
+        runtime.with_official_window(|epoch| {
+            if self.offer.preference_generation != epoch {
+                return Err("The browser preference changed. Choose again.".into());
+            }
+            Ok(action())
+        })
+    }
+}
+
 impl AppRuntime {
     /// The generic discovery and history controls cannot substitute for room
     /// playback. Account setup accepts an official home page only.
@@ -54,26 +105,24 @@ impl AppRuntime {
         action()
     }
 
-    fn with_room_official_offer<T>(
-        &self,
+    fn room_official_destination(
+        state: &AppRuntimeState,
         expected: &YoutubeScope,
-        action: impl FnOnce(OfficialOffer) -> Result<T, String>,
-    ) -> Result<T, String> {
+    ) -> Result<String, String> {
         use crate::providers::{
             content::parse_content,
             link_capability::{decide, LinkAction, LinkIntent},
             sync::{official_provider_destination, require_authorized_provider_session},
         };
-        let state = self.lock();
         if state.shutting_down
-            || !Self::has_live_room(&state)
+            || !Self::has_live_room(state)
             || state.provider.mode != "PROVIDER_SYNC"
         {
             return Err("This room has changed.".into());
         }
-        expected.check(&state)?;
+        expected.check(state)?;
         let identity = if let Some(proposed) = state.youtube.proposed.as_ref() {
-            if !Self::is_host_role(&state) {
+            if !Self::is_host_role(state) {
                 return Err("This preview is not on this device.".into());
             }
             let parsed = parse_content("youtube", &proposed.allowed_url)?;
@@ -82,7 +131,7 @@ impl AppRuntime {
             }
             parsed
         } else {
-            let selected = Self::selected_provider(&state).ok_or("No selected title.")?;
+            let selected = Self::selected_provider(state).ok_or("No selected title.")?;
             selected.validate(&expected.room_id, &selected.state_epoch)?
         };
         if identity.provider_id != "youtube" || identity.content_id != expected.video_id {
@@ -92,6 +141,16 @@ impl AppRuntime {
         let canonical =
             official_provider_destination(&identity.provider_id, Some(&identity.allowed_url))?;
         decide(&canonical, LinkIntent::OfficialExternal, None).require(LinkAction::OpenExternal)?;
+        Ok(canonical)
+    }
+
+    fn with_room_official_offer<T>(
+        &self,
+        expected: &YoutubeScope,
+        action: impl FnOnce(OfficialOffer) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let state = self.lock();
+        let canonical = Self::room_official_destination(&state, expected)?;
         self.with_official_window(|preference_generation| {
             action(OfficialOffer {
                 generation: state.session_generation,
@@ -301,6 +360,7 @@ pub struct YoutubeSnapshot {
     pub metadata: Option<YoutubeMetadata>,
     pub error: Option<u16>,
     pub can_open_managed_fallback: bool,
+    pub can_open_official_window: bool,
     pub managed_fallback: bool,
     #[serde(default)]
     pub returning_from_managed: bool,
@@ -378,6 +438,9 @@ impl AppRuntime {
             metadata: state.youtube.metadata.clone(),
             error: state.youtube.error,
             can_open_managed_fallback: Self::can_open_managed_youtube_fallback(state),
+            can_open_official_window: Self::local_window_allowed(state)
+                && YoutubeScope::read(state)
+                    .is_some_and(|scope| Self::room_official_destination(state, &scope).is_ok()),
             managed_fallback: state.youtube.managed_fallback,
             returning_from_managed: state.youtube.return_to_embed.is_some(),
             preview_video_id: state
@@ -387,10 +450,25 @@ impl AppRuntime {
                 .map(|identity| identity.content_id.clone()),
         })
     }
+    fn local_window_allowed(state: &AppRuntimeState) -> bool {
+        // Snapshotting must not stall the room while settings are written to disk.
+        // This gate only advertises; the actual dispatch revalidates under lock.
+        state
+            .browser_preferences
+            .try_lock()
+            .ok()
+            .and_then(|p| p.playback_window_epoch())
+            .is_some()
+    }
     fn can_open_managed_youtube_fallback(state: &AppRuntimeState) -> bool {
-        !state.privacy_mode
+        Self::local_window_allowed(state)
+            && !state.shutting_down
             && !state.youtube.handoff
             && !state.youtube.managed_fallback
+            && Self::managed_youtube_content_eligible(state)
+    }
+    fn managed_youtube_content_eligible(state: &AppRuntimeState) -> bool {
+        !state.privacy_mode
             && state.youtube.proposed.is_none()
             && state.provider.mode == "PROVIDER_SYNC"
             && Self::has_live_room(state)
@@ -404,13 +482,51 @@ impl AppRuntime {
     #[cfg(test)]
     pub fn youtube_driver(&self) -> Result<AppSnapshot, String> {
         let scope = YoutubeScope::read(&self.lock()).ok_or("No active video")?;
-        self.switch_youtube_player(&scope, false)
+        self.switch_youtube_player(&scope, None)
     }
     pub fn youtube_driver_for(&self, scope: &YoutubeScope) -> Result<AppSnapshot, String> {
-        self.switch_youtube_player(scope, false)
+        self.switch_youtube_player(scope, None)
     }
+    fn managed_approval(&self, scope: &YoutubeScope) -> Result<ManagedApproval, String> {
+        let offer = self.with_room_official_offer(scope, Ok)?;
+        let state = self.lock();
+        if !Self::can_open_managed_youtube_fallback(&state) {
+            return Err("The optional browser is unavailable for this title.".into());
+        }
+        let approval = ManagedApproval {
+            scope: scope.clone(),
+            offer,
+            started: Instant::now(),
+        };
+        approval.check(self, &state, || ())?;
+        Ok(approval)
+    }
+    pub(crate) async fn confirm_managed_youtube<F, C>(
+        &self,
+        scope: YoutubeScope,
+        confirm: C,
+    ) -> Result<AppSnapshot, String>
+    where
+        F: std::future::Future<Output = bool>,
+        C: FnOnce(String) -> F,
+    {
+        let _prompt = self
+            .inner
+            .official_dialog
+            .try_acquire()
+            .map_err(|_| "Another title confirmation is open.".to_owned())?;
+        let approval = self.managed_approval(&scope)?;
+        if !confirm(approval.offer.canonical.clone()).await {
+            return Ok(self.snapshot());
+        }
+        let runtime = self.clone();
+        tokio::task::spawn_blocking(move || runtime.switch_youtube_player(&scope, Some(approval)))
+            .await
+            .map_err(|_| "Could not open the optional browser.".to_owned())?
+    }
+    #[cfg(test)]
     pub fn managed_youtube_for(&self, scope: &YoutubeScope) -> Result<AppSnapshot, String> {
-        self.switch_youtube_player(scope, true)
+        self.switch_youtube_player(scope, Some(self.managed_approval(scope)?))
     }
 
     #[cfg(test)]
@@ -422,7 +538,7 @@ impl AppRuntime {
         if scope.selection.as_ref() != Some(expected) {
             return Err("The selected video changed.".into());
         }
-        self.switch_youtube_player(&scope, true)
+        self.managed_youtube_for(&scope)
     }
 
     // This is never called as recovery or by a background observer to launch
@@ -430,8 +546,9 @@ impl AppRuntime {
     fn switch_youtube_player(
         &self,
         scope: &YoutubeScope,
-        managed: bool,
+        approval: Option<ManagedApproval>,
     ) -> Result<AppSnapshot, String> {
+        let managed = approval.is_some();
         let enabled = !managed;
         if enabled {
             if let Some(result) = self.begin_managed_return(scope) {
@@ -452,6 +569,9 @@ impl AppRuntime {
             }
             if managed && !Self::can_open_managed_youtube_fallback(&state) {
                 return Err("Managed Chromium is unavailable for this selection. Use the in-app player or open YouTube separately without sync.".into());
+            }
+            if let Some(approval) = &approval {
+                approval.check(self, &state, || ())?;
             }
             Self::invalidate_youtube_content(&mut state);
             if enabled {
@@ -505,7 +625,7 @@ impl AppRuntime {
                     .into(),
             );
         }
-        if !enabled {
+        if let Some(approval) = approval {
             {
                 let state = self.lock();
                 if state.chrome_generation != generation
@@ -517,6 +637,14 @@ impl AppRuntime {
                     return Err("The room selection changed during fallback.".into());
                 }
             }
+            let ended_by = approval.started;
+            let preference_epoch = approval.offer.preference_generation;
+            let privacy_epoch = approval.offer.privacy_epoch;
+            let permit = ManagedSpawn {
+                runtime: self.clone(),
+                approval,
+                generation,
+            };
             let launched = self
                 .inner
                 .room_browser_launcher
@@ -524,7 +652,7 @@ impl AppRuntime {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone()
                 .ok_or_else(|| "Managed Chrome launcher is unavailable".to_string())
-                .and_then(|launcher| launcher("youtube", &selection.canonical_url));
+                .and_then(|launcher| launcher("youtube", &selection.canonical_url, Some(permit)));
             let session = match launched {
                 Ok(session) => session,
                 Err(error) => {
@@ -534,6 +662,10 @@ impl AppRuntime {
             };
             let mut state = self.lock();
             if state.chrome_generation != generation
+                || ended_by.elapsed() >= Duration::from_secs(60)
+                || privacy_epoch != state.manual_website_privacy_epoch
+                || self.with_official_window(|epoch| Ok(epoch == preference_epoch)) != Ok(true)
+                || !Self::managed_youtube_content_eligible(&state)
                 || scope.check(&state).is_err()
                 || Self::selected_provider(&state).as_ref() != Some(&selection)
             {
@@ -1610,6 +1742,27 @@ mod tests {
             result: None,
         }
     }
+    // Only non-sensitive local UI capabilities from the owned fixture. The
+    // rendered-panel check consumes these; no invite, title, lease or key.
+    fn record_window_fixture(label: &str, runtime: &AppRuntime) {
+        let snapshot = runtime.snapshot();
+        let Some(y) = snapshot.youtube else {
+            return;
+        };
+        eprintln!(
+            "B1_WINDOW_VIEW {label} {}",
+            serde_json::json!({
+                "role": snapshot.room.role,
+                "preview": y.preview_video_id.is_some(),
+                "canOpenOfficialWindow": y.can_open_official_window,
+                "canOpenManagedFallback": y.can_open_managed_fallback,
+                "managedFallback": y.managed_fallback,
+                "enabled": y.enabled,
+                "error": y.error,
+            })
+        );
+    }
+
     fn context(r: &AppRuntime) -> SelectionContext {
         AppRuntime::selected_provider(&r.lock()).unwrap().context()
     }
@@ -1716,12 +1869,16 @@ mod tests {
             )
             .await
             .is_err());
+        assert!(!host.snapshot().youtube.unwrap().can_open_official_window);
+        record_window_fixture("host-preview-off", &host);
         let pref = |allow| {
             let mut value = host.browser_preferences();
             value.allow_official_window = allow;
             host.save_browser_preferences(value).unwrap();
         };
         pref(true);
+        assert!(host.snapshot().youtube.unwrap().can_open_official_window);
+        record_window_fixture("host-preview-on", &host);
         assert!(host
             .open_confirmed_official(
                 OfficialRequest::Room(&preview_scope),
@@ -2036,6 +2193,13 @@ mod tests {
     }
 
     fn ready_then_lost(r: &AppRuntime) -> SelectionContext {
+        // Positive fallback fixtures explicitly enable the local setting.
+        let file = std::env::temp_dir().join(format!("mp-fallback-policy-{}.json", Uuid::now_v7()));
+        r.load_browser_preferences(file.clone());
+        let mut settings = r.browser_preferences();
+        settings.allow_official_window = true;
+        r.save_browser_preferences(settings).unwrap();
+        std::fs::remove_file(file).unwrap();
         bind_fixture_invitation(r);
         let selection = context(r);
         let a = r.youtube_attach().unwrap();
@@ -2047,6 +2211,107 @@ mod tests {
         r.youtube_event(selection.clone(), lost).unwrap();
         assert!(r.snapshot().youtube.unwrap().can_open_managed_fallback);
         selection
+    }
+
+    #[test]
+    fn b1_managed_youtube_never_offers_or_dispatches_in_app_only() {
+        let r = host();
+        assert!(!r.browser_preferences().allow_official_window);
+        bind_fixture_invitation(&r);
+        let selection = context(&r);
+        let frame = r.youtube_attach().unwrap();
+        r.youtube_event(selection.clone(), event(&frame.lease, 1))
+            .unwrap();
+        let mut lost = event(&frame.lease, 2);
+        lost.error = Some(5);
+        r.youtube_event(selection.clone(), lost).unwrap();
+        record_window_fixture("host-title-off", &r);
+        let offered = r.snapshot().youtube.unwrap().can_open_managed_fallback;
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let opens = count.clone();
+        r.set_room_browser_launcher(Arc::new(move |_, _| {
+            opens.fetch_add(1, Ordering::Relaxed);
+            Err("fixture never opens a browser".into())
+        }));
+        assert!(r.open_managed_youtube_fallback(&selection).is_err());
+        assert_eq!((offered, count.load(Ordering::Relaxed)), (false, 0));
+    }
+
+    #[tokio::test]
+    async fn b1_managed_confirmation_decline_and_private_epoch_change_never_switch() {
+        let r = host();
+        let selection = ready_then_lost(&r);
+        let scope = YoutubeScope::read(&r.lock()).unwrap();
+        record_window_fixture("host-title-on", &r);
+        let original = r.snapshot().room.room_id;
+        r.set_room_browser_launcher(Arc::new(|_, _| panic!("must not reach launcher")));
+        let result = r
+            .confirm_managed_youtube(scope.clone(), |canonical| async move {
+                assert_eq!(canonical, "https://www.youtube.com/watch?v=abcdefghijk");
+                false
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.room.room_id, original);
+        assert!(result.youtube.unwrap().enabled);
+        assert!(r
+            .confirm_managed_youtube(scope.clone(), |_| async {
+                r.lock().manual_website_privacy_epoch += 1;
+                true
+            })
+            .await
+            .is_err());
+        assert_eq!(context(&r), selection);
+        let mut expired = r.managed_approval(&scope).unwrap();
+        expired.started = Instant::now() - Duration::from_secs(61);
+        assert!(r.switch_youtube_player(&scope, Some(expired)).is_err());
+        assert!(r.lock().youtube.enabled);
+    }
+
+    #[tokio::test]
+    async fn b1_managed_spawn_rechecks_permission_after_queueing_and_commits_only_once() {
+        for revoke in [false, true] {
+            let r = host();
+            ready_then_lost(&r);
+            let scope = YoutubeScope::read(&r.lock()).unwrap();
+            let (opens, retires) = (
+                Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            );
+            let counter = opens.clone();
+            let app = r.clone();
+            let file = std::env::temp_dir().join(format!("mp-toggle-{}.json", Uuid::now_v7()));
+            let path = file.clone();
+            r.set_scoped_room_browser_launcher(Arc::new(move |provider, url, permit| {
+                assert_eq!(
+                    (provider, url),
+                    ("youtube", "https://www.youtube.com/watch?v=abcdefghijk")
+                );
+                if revoke {
+                    // Reload with the setting off, then explicitly re-enable. A boolean-only
+                    // lookup here would incorrectly reuse the old confirmation.
+                    app.load_browser_preferences(path.clone());
+                    let mut settings = app.browser_preferences();
+                    settings.allow_official_window = true;
+                    app.save_browser_preferences(settings).unwrap();
+                }
+                permit.unwrap().dispatch(|| {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    Box::new(OwnedFixturePlayer(retires.clone(), false))
+                        as crate::providers::session::OwnedProviderSession
+                })
+            }));
+            let result = r.confirm_managed_youtube(scope, |_| async { true }).await;
+            assert_eq!(result.is_ok(), !revoke);
+            assert_eq!(opens.load(Ordering::Relaxed), usize::from(!revoke));
+            assert_eq!(r.lock().youtube.enabled, revoke);
+            // Release the fake-only test closure and, on the happy path, owned player.
+            r.set_room_browser_launcher(Arc::new(|_, _| panic!("unexpected launch")));
+            r.leave_party();
+            if revoke {
+                std::fs::remove_file(file).unwrap();
+            }
+        }
     }
 
     #[test]

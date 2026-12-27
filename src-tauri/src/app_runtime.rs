@@ -876,7 +876,7 @@ struct RuntimeInner {
     /// Count of preload executions (tests + diagnostics).
     preload_executions: std::sync::atomic::AtomicU64,
     room_browser_launcher: RwLock<Option<Arc<provider_room::RoomBrowserLauncher>>>,
-    browser_preferences: Mutex<browser_preferences::BrowserPreferenceStore>,
+    browser_preferences: Arc<Mutex<browser_preferences::BrowserPreferenceStore>>,
     /// The link this device last handed out. A screen that mounts again shows the
     /// same invitation instead of minting a replacement the user never asked for;
     /// storage decides whether it is still live.
@@ -958,6 +958,8 @@ enum GuestControlDelivery {
 }
 
 struct AppRuntimeState {
+    // A view of the same local-only authority. Never serialize preferences to the room.
+    browser_preferences: Arc<Mutex<browser_preferences::BrowserPreferenceStore>>,
     room_creation: creation_tx::RoomCreationState,
     direct_video: Option<direct_video::DirectRoom>,
     #[cfg(test)]
@@ -1733,6 +1735,9 @@ impl AppRuntime {
         key_store: Arc<dyn crate::secure::SecureKeyStore>,
     ) -> Self {
         let identity = DeviceIdentity::new_ephemeral();
+        let browser_preferences = Arc::new(Mutex::new(
+            browser_preferences::BrowserPreferenceStore::default(),
+        ));
         let display_name = std::env::var("USER")
             .or_else(|_| std::env::var("USERNAME"))
             .unwrap_or_else(|_| "Host".to_string());
@@ -1741,9 +1746,7 @@ impl AppRuntime {
             mobile_commit_gate: Arc::new(Mutex::new(())),
             inner: Arc::new(RuntimeInner {
                 room_browser_launcher: RwLock::new(None),
-                browser_preferences: Mutex::new(
-                    browser_preferences::BrowserPreferenceStore::default(),
-                ),
+                browser_preferences: browser_preferences.clone(),
                 issued_invite: Mutex::new(None),
                 rendition_commit_gate: tokio::sync::Mutex::new(()),
                 guest_media_gate: tokio::sync::Mutex::new(()),
@@ -1762,6 +1765,7 @@ impl AppRuntime {
                 shutdown_notify: tokio::sync::Notify::new(),
                 private_readiness: tokio::sync::Mutex::new(None),
                 state: Mutex::new(AppRuntimeState {
+                    browser_preferences,
                     room_creation: creation_tx::RoomCreationState::default(),
                     direct_video: None,
                     #[cfg(test)]

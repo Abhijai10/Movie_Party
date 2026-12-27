@@ -18,6 +18,7 @@ export type YoutubeSnapshot = {
   enabled: boolean;
   chosen: boolean;
   canOpenManagedFallback: boolean;
+  canOpenOfficialWindow?: boolean; // Absent on older runtimes: fail closed.
   managedFallback: boolean;
   returningFromManaged?: boolean;
   lease: string | null;

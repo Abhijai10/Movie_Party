@@ -95,6 +95,13 @@ pub(super) struct BrowserPreferenceStore {
     value: BrowserPreferences,
 }
 
+impl BrowserPreferenceStore {
+    pub(super) fn playback_window_epoch(&self) -> Option<u64> {
+        (self.value.allow_official_window && self.official_generation != u64::MAX)
+            .then_some(self.official_generation)
+    }
+}
+
 const HANDOFF_OFF: &str =
     "Separate windows are off. Turn on Allow website handoffs in Settings, or stay in Cinema.";
 
@@ -145,10 +152,7 @@ impl AppRuntime {
             .browser_preferences
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if !store.value.allow_official_window || store.official_generation == u64::MAX {
-            return Err(HANDOFF_OFF.into());
-        }
-        action(store.official_generation)
+        action(store.playback_window_epoch().ok_or(HANDOFF_OFF)?)
     }
     pub fn browser_preferences(&self) -> BrowserPreferences {
         self.inner
@@ -204,10 +208,15 @@ impl AppRuntime {
                     .into(),
             );
         }
-        if store.value.allow_official_window != settings.allow_official_window {
+        let handoff_changed = store.value.allow_official_window != settings.allow_official_window;
+        if handoff_changed {
             store.official_generation = store.official_generation.saturating_add(1);
         }
         store.value = settings.clone();
+        drop(store);
+        if handoff_changed {
+            self.inner.emit(self.snapshot());
+        }
         Ok(settings)
     }
 }
