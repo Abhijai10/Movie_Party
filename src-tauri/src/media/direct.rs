@@ -1613,6 +1613,59 @@ mod m37a_transport_tests {
         (macos_http::Client::new().unwrap(), target)
     }
 
+    /// Start the cancellation clock only after the native request has actually
+    /// reached our owned origin. Never count a fixture-startup stall as a
+    /// fast cancellation, and never send a response that could wake libcurl.
+    #[test]
+    fn w2_idle_mac_transport_retires_after_actual_request_without_network_progress() {
+        use std::io::{BufRead, BufReader};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (mut client, target) = local_client(listener.local_addr().unwrap());
+        let cancel = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let request = scope.spawn(|| client.request(&target, 0, 15, None, &cancel));
+            let until = Instant::now() + Duration::from_secs(5);
+            let socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < until =>
+                    {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    other => panic!("owned origin did not receive a connection: {other:?}"),
+                }
+            };
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("GET /synthetic HTTP/1.1"));
+            loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+            let retired = Instant::now();
+            cancel.store(true, Ordering::Relaxed);
+            let error = request.join().unwrap().err();
+            let elapsed = retired.elapsed();
+            eprintln!("W2 idle origin cancel-to-return: {elapsed:?}, result={error:?}");
+            assert_eq!(error, Some(DirectError::Superseded));
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "idle cancellation: {elapsed:?}"
+            );
+            drop(socket);
+        });
+    }
+
     #[test]
     fn m37a_actual_native_pinned_ipv4_and_ipv6_and_http_limits() {
         let body = b"0123456789abcdef";

@@ -6,6 +6,7 @@
  */
 #include <curl/curl.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <stddef.h>
 #include <string.h>
 #include <arpa/inet.h>
@@ -107,8 +108,49 @@ static int progress_cb(void *userdata, curl_off_t a, curl_off_t b,
 // Rust invokes this once with OnceLock; no per-source global cleanup while
 // another source or platform framework may still be using libcurl.
 int mp_direct_http_global_init(void) { return curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK; }
-void *mp_direct_http_new(void) { return curl_easy_init(); }
-void mp_direct_http_free(void *handle) { curl_easy_cleanup((CURL *)handle); }
+// The multi handle retains the connection cache for this single guarded source.
+// Polling it with a short maximum lets the owner retire a completely idle transfer
+// without waiting for libcurl's normally infrequent idle progress callback.
+typedef struct { CURL *easy; CURLM *multi; } mp_source_client;
+void mp_direct_http_free(void *handle) {
+    mp_source_client *client = handle;
+    if (!client) return;
+    if (client->easy) curl_easy_cleanup(client->easy);
+    if (client->multi) curl_multi_cleanup(client->multi);
+    free(client);
+}
+void *mp_direct_http_new(void) {
+    mp_source_client *client = calloc(1, sizeof(*client));
+    if (!client) return NULL;
+    client->easy = curl_easy_init();
+    client->multi = curl_multi_init();
+    if (!client->easy || !client->multi ||
+        curl_multi_setopt(client->multi, CURLMOPT_MAXCONNECTS, 1L) != CURLM_OK) {
+        mp_direct_http_free(client); return NULL;
+    }
+    return client;
+}
+static CURLcode perform_until_retired(mp_source_client *client, mp_transfer *transfer) {
+    CURLcode result = CURLE_FAILED_INIT;
+    if (curl_multi_add_handle(client->multi, client->easy) != CURLM_OK) return result;
+    int running = 0;
+    for (;;) {
+        if (transfer->is_cancelled(transfer->cancel)) { result = CURLE_ABORTED_BY_CALLBACK; break; }
+        if (curl_multi_perform(client->multi, &running) != CURLM_OK) break;
+        if (!running) {
+            int pending = 0;
+            CURLMsg *message;
+            while ((message = curl_multi_info_read(client->multi, &pending)) != NULL)
+                if (message->msg == CURLMSG_DONE && message->easy_handle == client->easy)
+                    result = message->data.result;
+            break;
+        }
+        int events = 0;
+        if (curl_multi_poll(client->multi, NULL, 0, 80, &events) != CURLM_OK) break;
+    }
+    if (curl_multi_remove_handle(client->multi, client->easy) != CURLM_OK) return CURLE_FAILED_INIT;
+    return result;
+}
 
 // Return 0 for a complete/explicitly truncated classification response;
 // 1 for transport failure, 2 for budget violation, 3 for cancellation.
@@ -119,7 +161,8 @@ int mp_direct_http_range(void *handle, const char *url, const char *resolve,
                          unsigned char *headers, size_t headers_cap, size_t *headers_len,
                          unsigned char *body, size_t body_cap, size_t *body_len,
                          int timeout_ms, const void *cancel, mp_cancelled is_cancelled) {
-    CURL *curl = handle;
+    mp_source_client *client = handle;
+    CURL *curl = client->easy;
     mp_transfer transfer = {
         .headers = headers, .headers_cap = headers_cap,
         .body = body, .body_cap = body_cap, .cancel = cancel,
@@ -186,7 +229,7 @@ int mp_direct_http_range(void *handle, const char *url, const char *resolve,
     SET(CURLOPT_NOPROGRESS, 0L);
     SET(CURLOPT_XFERINFOFUNCTION, progress_cb);
     SET(CURLOPT_XFERINFODATA, &transfer);
-    done = curl_easy_perform(curl);
+    done = perform_until_retired(client, &transfer);
 finish:
     // All request pointers are dead after this function. Disconnects or
     // revalidation retire this easy handle before another origin is used.
