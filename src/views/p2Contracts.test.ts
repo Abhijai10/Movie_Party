@@ -367,8 +367,8 @@ describe("MP-068 — schedule edit, media replacement and deletion are real", ()
 
   it("binds both commands in the frontend backend layer", () => {
     const backend = read("backend/appRuntime.ts");
-    expect(backend).toContain('invoke("update_and_broadcast_schedule"');
-    expect(backend).toContain('invoke("delete_schedule"');
+    expect(backend).toContain('invokeChecked("update_and_broadcast_schedule"');
+    expect(backend).toContain('invokeChecked("delete_schedule"');
     expect(backend).toMatch(/export async function deleteSchedule/);
   });
 

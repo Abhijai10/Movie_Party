@@ -208,7 +208,9 @@ impl AppRuntime {
                     .into(),
             );
         }
-        let handoff_changed = store.value.allow_official_window != settings.allow_official_window;
+        let handoff_changed = store.value.allow_official_window != settings.allow_official_window
+            || store.value.preferred != settings.preferred
+            || store.value.overrides != settings.overrides;
         if handoff_changed {
             store.official_generation = store.official_generation.saturating_add(1);
         }

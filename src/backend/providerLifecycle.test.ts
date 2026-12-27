@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import {
-  BackendCommandError,
+  BackendCommandError, manualProviderHandoff, updateAndBroadcastSchedule, deleteSchedule,
   createLocalParty,
   createOwnedParty,
   completeOwnedParty,
@@ -22,6 +22,30 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 afterEach(() => vi.restoreAllMocks());
 
 describe("provider room command boundary", () => {
+  it("returns the explicit local handoff receipt without inferring provider or room state", async () => {
+    const request = { kind: "saved", session: "local-row" } as const;
+    const back = { kind: "return", ticket: "local-opaque" } as const;
+    vi.mocked(invoke).mockClear().mockResolvedValueOnce("local-opaque").mockResolvedValueOnce(null)
+      .mockRejectedValueOnce(new Error("changed"));
+    expect(await manualProviderHandoff(request)).toBe("local-opaque");
+    expect(await manualProviderHandoff(back)).toBeNull();
+    await expect(manualProviderHandoff(back)).rejects.toThrow("changed");
+    expect(vi.mocked(invoke).mock.calls).toEqual([request, back, back].map(step => ["manual_provider_handoff", { step }]));
+  });
+  it("keeps the exact schedule mutation IPC arguments, success, and error behavior", async () => {
+    const input = { scheduleId: "sched", mediaId: "new-title", scheduledStartUtcMs: 111, plannedPreloadUtcMs: 22 };
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.mocked(invoke).mockClear().mockResolvedValueOnce(null).mockResolvedValueOnce(null)
+      .mockRejectedValueOnce("not authorized").mockRejectedValueOnce("not authorized");
+    expect(await updateAndBroadcastSchedule(input)).toBe(true);
+    expect(await deleteSchedule(input.scheduleId)).toBe(true);
+    expect(await updateAndBroadcastSchedule(input)).toBe(false);
+    expect(await deleteSchedule(input.scheduleId)).toBe(false);
+    expect(vi.mocked(invoke).mock.calls).toEqual([["update_and_broadcast_schedule", input],
+      ["delete_schedule", { scheduleId: "sched" }], ["update_and_broadcast_schedule", input], ["delete_schedule", { scheduleId: "sched" }]]);
+    expect(log).toHaveBeenCalledTimes(2);
+  });
+
   it("keeps discovery search, exact resume and observed preparation on provider-specific IPC", async () => {
     const url = "https://www.netflix.com/watch/80181170?ep=80181172";
     const saved = { sessionId: "fixture-resume", providerId: "netflix", url, title: "Fixture Show",

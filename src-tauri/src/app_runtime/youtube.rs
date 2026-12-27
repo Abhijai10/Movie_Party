@@ -27,6 +27,22 @@ struct OfficialOffer {
     privacy_epoch: u64,
     preference_generation: u64,
 }
+// Navigation only, process-local, one outstanding ticket. This isn't a
+// provider callback, an account token or access to a title. Store only the
+// native canonical public destination or an existing local history ID.
+enum ReturnRoute {
+    Discovery {
+        provider: String,
+        title: Option<String>,
+    },
+    Saved(String),
+}
+pub(super) struct ManualProviderReturn {
+    id: String,
+    opened: Instant,
+    route: ReturnRoute,
+    offer: OfficialOffer,
+}
 /// Native origin of one explicit local playback request. A saved item is
 /// resolved from this device, not from renderer-supplied history metadata.
 #[derive(Clone, Copy)]
@@ -91,6 +107,33 @@ impl ManagedApproval {
 }
 
 impl AppRuntime {
+    pub(crate) fn finish_manual_provider_return(&self, ticket: &str) -> Result<(), String> {
+        const STALE: &str = "This step expired or changed. Choose the current title again.";
+        let task = self
+            .inner
+            .manual_provider_return
+            .lock()
+            .map_err(|_| STALE)?
+            .take_if(|t| t.id == ticket)
+            .ok_or(STALE)?;
+        if task.opened.elapsed() >= Duration::from_secs(600) {
+            return Err(STALE.into());
+        }
+        let request = match &task.route {
+            ReturnRoute::Discovery { provider, title } => OfficialRequest::Discovery {
+                provider,
+                title: title.as_deref(),
+            },
+            ReturnRoute::Saved(id) => OfficialRequest::Saved(id),
+        };
+        self.with_official_offer(request, |now| {
+            if now == task.offer {
+                Ok(())
+            } else {
+                Err(STALE.into())
+            }
+        })
+    }
     /// The generic discovery and history controls cannot substitute for room
     /// playback. Account setup accepts an official home page only.
     pub(crate) fn with_official_browsing<T>(
@@ -216,23 +259,71 @@ impl AppRuntime {
         C: FnOnce(String) -> F,
         O: FnOnce(&str) -> Result<(), String>,
     {
+        self.open_official_with_return(request, false, confirm, open)
+            .await
+            .map(|_| ())
+    }
+    pub(crate) async fn open_official_with_return<F, C, O>(
+        &self,
+        request: OfficialRequest<'_>,
+        request_return: bool,
+        confirm: C,
+        open: O,
+    ) -> Result<Option<String>, String>
+    where
+        F: std::future::Future<Output = bool>,
+        C: FnOnce(String) -> F,
+        O: FnOnce(&str) -> Result<(), String>,
+    {
         // No source lock is held across the modal; never stack prompts.
         let _prompt = self
             .inner
             .official_dialog
             .try_acquire()
             .map_err(|_| "Another title confirmation is open.".to_owned())?;
+        // A second explicit request supersedes any previous return, even if
+        // the new dialog is declined. No callback or focus event consumes it.
+        self.inner
+            .manual_provider_return
+            .lock()
+            .map_err(|_| "Return unavailable.")?
+            .take();
         let offered = self.with_official_offer(request, Ok)?;
         let started = Instant::now();
         if !confirm(offered.canonical.clone()).await {
-            return Ok(());
+            return Ok(None);
         }
         self.with_official_offer(request, |current| {
             if current != offered || started.elapsed() >= Duration::from_secs(60) {
                 return Err("The title or settings changed. Choose the title again.".into());
             }
             // Both source and preference locks cover the nonblocking OS spawn only.
-            open(&current.canonical)
+            open(&current.canonical)?;
+            if !request_return {
+                return Ok(None);
+            }
+            let route = match request {
+                OfficialRequest::Discovery { provider, title } => ReturnRoute::Discovery {
+                    provider: provider.to_owned(),
+                    title: title.map(|_| current.canonical.clone()),
+                },
+                OfficialRequest::Saved(id) => ReturnRoute::Saved(id.to_owned()),
+                // Room-specific controls retain their existing lease and never arm
+                // a setup-screen return or grant another action.
+                OfficialRequest::Room(_) => return Ok(None),
+            };
+            let id = Uuid::now_v7().to_string();
+            *self
+                .inner
+                .manual_provider_return
+                .lock()
+                .map_err(|_| "Return unavailable.")? = Some(ManualProviderReturn {
+                id: id.clone(),
+                route,
+                offer: current,
+                opened: Instant::now(),
+            });
+            Ok(Some(id))
         })
     }
 }
@@ -1702,6 +1793,91 @@ impl AppRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn b2_manual_return_is_local_one_use_and_not_a_provider_callback() {
+        use crate::app_runtime::browser_preferences::BrowserChoice;
+        let r = AppRuntime::new();
+        let dir = std::env::temp_dir().join(format!("mp-b2-return-{}", Uuid::now_v7()));
+        r.load_browser_preferences(dir.join("settings.json"));
+        let route = OfficialRequest::Discovery {
+            provider: "netflix",
+            title: Some("https://www.netflix.com/title/12345678?v=89012345"),
+        };
+        const EXPECTED: &str = "https://www.netflix.com/watch/12345678?ep=89012345";
+        let opens = std::cell::Cell::new(0);
+        let issue = || {
+            r.open_official_with_return(
+                route,
+                true,
+                |url| async move {
+                    assert_eq!(url, EXPECTED);
+                    true
+                },
+                |url| {
+                    assert_eq!(url, EXPECTED);
+                    opens.set(opens.get() + 1);
+                    Ok(())
+                },
+            )
+        };
+        assert!(issue().await.is_err());
+        let mut pref = r.browser_preferences();
+        pref.allow_official_window = true;
+        r.save_browser_preferences(pref).unwrap();
+        let t = issue().await.unwrap().unwrap();
+        assert!(r.finish_manual_provider_return("not-a-ticket").is_err());
+        assert!(r.finish_manual_provider_return(&t).is_ok());
+        assert!(r.finish_manual_provider_return(&t).is_err());
+        assert_eq!(opens.get(), 1, "return must not reopen a provider");
+        let old = issue().await.unwrap().unwrap();
+        let newer = issue().await.unwrap().unwrap();
+        assert_ne!(old, newer);
+        assert!(r.finish_manual_provider_return(&old).is_err());
+        assert_eq!(
+            r.open_official_with_return(route, true, |_| async { false }, |_| panic!("declined"))
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(r.finish_manual_provider_return(&newer).is_err());
+        assert!(r
+            .open_official_with_return(
+                route,
+                true,
+                |_| async { true },
+                |_| Err("offline opener refused".into())
+            )
+            .await
+            .is_err());
+        assert!(r.inner.manual_provider_return.lock().unwrap().is_none());
+        let t = issue().await.unwrap().unwrap();
+        r.set_privacy_mode(true);
+        r.set_privacy_mode(false);
+        assert!(r.finish_manual_provider_return(&t).is_err());
+        let t = issue().await.unwrap().unwrap();
+        let mut p = r.browser_preferences();
+        p.preferred = BrowserChoice::Safari;
+        r.save_browser_preferences(p).unwrap();
+        assert!(r.finish_manual_provider_return(&t).is_err());
+        let t = issue().await.unwrap().unwrap();
+        r.inner
+            .manual_provider_return
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .opened = Instant::now() - Duration::from_secs(601);
+        assert!(r.finish_manual_provider_return(&t).is_err());
+        let t = issue().await.unwrap().unwrap();
+        r.lock().session_generation += 1;
+        assert!(r.finish_manual_provider_return(&t).is_err());
+        assert!(
+            r.snapshot().room.room_id.is_none(),
+            "no room was auto-created"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn host() -> AppRuntime {
         host_with_duration(90_000)
     }

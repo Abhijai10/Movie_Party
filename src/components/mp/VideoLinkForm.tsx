@@ -3,11 +3,12 @@ import { useResolvedLink, type LinkIntent, type LinkAction, type RoomLinkScope }
 import { CinemaButton } from "./CinemaButton";
 
 /** One form and one submit path for locally supplied links. */
-export function VideoLinkForm({ busy, label, button, onLink, intent, action, context, scope }: {
+export function VideoLinkForm({ busy, label, button, onLink, onEdit, intent, action, context, scope }: {
   busy: boolean;
   label: string;
   button: string;
   onLink: (url: string) => void;
+  onEdit?: () => void;
   intent: LinkIntent;
   action: LinkAction;
   context?: string;
@@ -24,7 +25,7 @@ export function VideoLinkForm({ busy, label, button, onLink, intent, action, con
       {label}
       <input className="mp-input w-full mt-1" type="url" maxLength={8192}
         autoComplete="off" spellCheck={false} required value={url}
-        onChange={(event) => { setUrl(event.target.value); }} />
+        onChange={(event) => { setUrl(event.target.value); onEdit?.(); }} />
     </label>
     <CinemaButton type="submit" size="settings" disabled={!allowed}>{button}</CinemaButton>
     {url.trim() && <p role="status" className="mp-text-muted text-xs basis-full">{hint}</p>}

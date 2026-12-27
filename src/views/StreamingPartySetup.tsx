@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { CinemaButton } from "../components/mp/CinemaButton";
-import { openOfficialProviderSite, openSavedProviderSite, type ProviderCapability, type ProviderResume } from "../backend/appRuntime";
+import { manualProviderHandoff, type ProviderCapability, type ProviderResume } from "../backend/appRuntime";
 import { useResolvedLink } from "../providers/pasteLink";
 import { VideoLinkForm } from "../components/mp/VideoLinkForm";
 import {
@@ -98,14 +98,36 @@ export function StreamingPartySetup({ capabilities, resume, onCreateParty, onPas
   const externalOffer = Boolean(service && offer && (
     service.playbackMethod === "EXTERNAL_ONLY" || !["free", "ads"].includes(offer.kind)
   ));
+  // A->B->A is not the original selection. Never let an older async
+  // completion create a new room after navigation, including an unmount.
+  const owner = useMemo(() => [resume?.sessionId, resume?.url, source, selectedOffer, region, retry], [resume?.sessionId, resume?.url, source, selectedOffer, region, retry]);
+  const live = useRef<object | null>(null);
+  useLayoutEffect(() => {
+    live.current = owner;
+    return () => { live.current = null; };
+  }, [owner]);
+  const [receipt, setReceipt] = useState<{ owner: object; ticket: string } | null>(null);
+  const pending = receipt?.owner === owner ? receipt.ticket : null;
+  useEffect(() => {
+    if (pending) {
+      const timer = window.setTimeout(() => { setReceipt(null); }, 600_000);
+      return () => { window.clearTimeout(timer); };
+    }
+  }, [pending]);
   const clearChoice = () => { setSelectedOffer(""); setNotice(""); };
   const clearEpisode = () => {
     setEpisodeRequest(null); setEpisodeLookup(null); clearChoice();
   };
-  const openSite = async (action: () => Promise<void>) => {
-    setOpening(true); setNotice("");
-    try { await action(); }
-    catch { setNotice("Check browser settings and try the current title."); }
+  const openSite = async (step: Parameters<typeof manualProviderHandoff>[0]) => {
+    const at = live.current;
+    setOpening(true); setNotice(""); setReceipt(null);
+    try {
+      const ticket = await manualProviderHandoff(step);
+      if (live.current !== at) return;
+      if (step.kind === "return") await onCreateParty({ source: "manualWebsite" });
+      else if (ticket) setReceipt({ owner, ticket });
+    }
+    catch { if (live.current === at) setNotice("Choose the current title again or check browser settings."); }
     finally { setOpening(false); }
   };
   const searchEpisode = () => {
@@ -119,8 +141,12 @@ export function StreamingPartySetup({ capabilities, resume, onCreateParty, onPas
     setEpisodeRequest({ season, episode: selected });
   };
   const selectedTitle = episode ? `${title?.title ?? ""} · ${episode.title} (S${String(episode.season)} E${String(episode.episode)})` : title?.title;
-  const startManual = <CinemaButton size="settings" disabled={creating || opening}
-    onClick={() => { void onCreateParty({ source: "manualWebsite" }); }}>Start manual website room</CinemaButton>;
+  const busy = creating || opening;
+  const startManual = <>
+    {pending && <p role="status" className="pc-help">Sign in on the service if needed, then return here. Movie Party can’t verify sign-in.</p>}
+    <CinemaButton size="settings" disabled={busy}
+      onClick={() => { void (pending ? openSite({ kind: "return", ticket: pending }) : onCreateParty({ source: "manualWebsite" })); }}>
+      {pending ? "Continue to manual room" : "Start manual website room"}</CinemaButton></>;
 
   return (
     <section className="provider-chooser streaming-setup" aria-label="Streaming party setup">
@@ -150,7 +176,7 @@ export function StreamingPartySetup({ capabilities, resume, onCreateParty, onPas
         <>
           <div className="provider-chooser-actions">
             <strong>{title.title} {title.year ? "(" + title.year + ")" : ""}</strong>
-            <CinemaButton size="settings" variant="ghost" disabled={creating || opening} onClick={() => {
+            <CinemaButton size="settings" variant="ghost" disabled={busy} onClick={() => {
               setTitle(null); setResults(null); clearEpisode();
             }}>Change title</CinemaButton>
           </div>
@@ -164,7 +190,7 @@ export function StreamingPartySetup({ capabilities, resume, onCreateParty, onPas
                 <input className="mp-form-field" type="number" min="1" max="9999" required
                   value={episodeInput} onChange={(event) => { setEpisodeInput(event.target.value); clearEpisode(); }} />
               </label>
-              <CinemaButton type="submit" size="settings" variant="neutral" disabled={creating || opening}>Find episode</CinemaButton>
+              <CinemaButton type="submit" size="settings" variant="neutral" disabled={busy}>Find episode</CinemaButton>
               {episodeRequest && <CinemaButton size="settings" variant="ghost" onClick={clearEpisode}>Show series instead</CinemaButton>}
               {episodeRequest && <p role="status">{episode
                 ? `${episodeLookup?.status === "stale" ? "Saved episode: " : "Selected: "}${selectedTitle ?? episode.title}. Availability covers the season, not this episode.`
@@ -172,7 +198,7 @@ export function StreamingPartySetup({ capabilities, resume, onCreateParty, onPas
             </form>
           )}
           <label className="pc-label" htmlFor="stream-region">Your viewing region</label>
-          <select id="stream-region" className="mp-form-field" value={region} disabled={creating || opening}
+          <select id="stream-region" className="mp-form-field" value={region} disabled={busy}
             onChange={(event) => {
               setRegion(event.target.value); rememberWatchRegion(event.target.value);
               clearChoice();
@@ -196,7 +222,7 @@ export function StreamingPartySetup({ capabilities, resume, onCreateParty, onPas
               const supported = capabilities.find((item) => item.id === entry.adapter);
               return <li key={offerKey(entry)}>
                 {supported ? <button type="button" className="streaming-choice" aria-pressed={selectedOffer === offerKey(entry)}
-                  disabled={creating || opening} onClick={() => {
+                  disabled={busy} onClick={() => {
                     setNotice(""); setSelectedOffer(offerKey(entry));
                   }}>{entry.name}<small>{offerLabels[entry.kind]} · {supported.playbackMethod === "EXTERNAL_ONLY" || !["free", "ads"].includes(entry.kind) ? "Browser only" : "Public embed must be checked separately"}</small></button>
                   : <span className="streaming-choice">{entry.name}<small>{offerLabels[entry.kind]} · No Movie Party integration</small></span>}
@@ -217,12 +243,12 @@ export function StreamingPartySetup({ capabilities, resume, onCreateParty, onPas
             : "Open the exact saved title on its official service. Its playback and saved position remain separate from Movie Party."}</p>
           <p role="status" className="pc-help">{saved.hint}</p>
           {resume.providerId === "youtube" ? (
-            <CinemaButton size="settings" disabled={creating || opening || !saved.decision?.actions.includes("prepareYoutube")}
+            <CinemaButton size="settings" disabled={busy || !saved.decision?.actions.includes("prepareYoutube")}
               onClick={() => { void onCreateParty({ source: "youtube", url: resume.url }); }}>Check saved video in Cinema</CinemaButton>
           ) : (
             <>
-              <CinemaButton size="settings" variant="neutral" disabled={creating || opening || !saved.decision?.actions.includes("openExternal")}
-                onClick={() => { void openSite(() => openSavedProviderSite(resume.sessionId)); }}>Open saved title on its service</CinemaButton>
+              <CinemaButton size="settings" variant="neutral" disabled={busy || !saved.decision?.actions.includes("openExternal")}
+                onClick={() => { void openSite({ kind: "saved", session: resume.sessionId }); }}>Open saved title on its service</CinemaButton>
               {startManual}
             </>
           )}
@@ -232,10 +258,11 @@ export function StreamingPartySetup({ capabilities, resume, onCreateParty, onPas
         <section aria-label="External streaming" className="provider-chooser-find">
           <h3>{service.displayName}{offer ? ` · ${offerLabels[offer.kind]}` : ""}</h3>
           <p className="pc-help">Find {selectedTitle ?? "the exact title"} and watch in your browser, not in Cinema. Each viewer checks access, episode and edition.</p>
-          <CinemaButton size="settings" variant="neutral" disabled={creating || opening}
-            onClick={() => { void openSite(() => openOfficialProviderSite(service.id, undefined, true)); }}>Open service home page</CinemaButton>
-          <VideoLinkForm key={offer?.id} intent="officialExternal" action="openExternal" context={service.id} busy={creating || opening} label="Official title link" button="Open title in browser"
-            onLink={(url) => { void openSite(() => openOfficialProviderSite(service.id, url)); }} />
+          <CinemaButton size="settings" variant="neutral" disabled={busy}
+            onClick={() => { void openSite({ kind: "discovery", provider: service.id }); }}>Open service home page</CinemaButton>
+          <VideoLinkForm key={offer?.id} intent="officialExternal" action="openExternal" context={service.id} busy={busy} label="Official title link" button="Open title in browser"
+            onEdit={() => { live.current = {}; setReceipt(null); }}
+            onLink={(url) => { void openSite({ kind: "discovery", provider: service.id, title: url }); }} />
           {startManual}
         </section>
       )}
@@ -243,7 +270,7 @@ export function StreamingPartySetup({ capabilities, resume, onCreateParty, onPas
         <section aria-label="Public YouTube video" className="provider-chooser-find">
           <h3>Play a public YouTube video in Cinema</h3>
           <p className="pc-help">Paste the exact link, independent of the catalogue. Only eligible public embeds play.</p>
-          <CinemaButton size="settings" disabled={creating || opening} onClick={onPasteLink}>Paste a YouTube link</CinemaButton>
+          <CinemaButton size="settings" disabled={busy} onClick={onPasteLink}>Paste a YouTube link</CinemaButton>
         </section>
       )}
       {noticeText && <p role="alert">{noticeText}</p>}

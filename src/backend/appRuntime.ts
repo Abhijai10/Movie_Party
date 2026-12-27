@@ -680,81 +680,46 @@ export async function verifyFriend(
   });
 }
 
+// Stable order preserves the existing priority when a diagnostic contains multiple codes.
+const friendErrorMessages: ReadonlyArray<readonly [string, ReadonlyArray<readonly [string, string]>]> = [
+  ["MP-NET-TS-", [
+    ["001", "Tailscale isn't installed on this device. Install it, then check again."],
+    ["003", "Tailscale isn't responding right now. Open the Tailscale app, then check again."],
+    ["004", "That device has no usable Tailscale address."],
+    ["007", "No answer through the tunnel. Ask your friend to turn on their device and Tailscale, then verify again."],
+    ["008", "That device isn't in your Tailscale network. Ask them to join your tailnet, then check again."],
+  ]],
+  ["MP-STORE-", [
+    ["001", "Movie Party couldn't save that on this device."],
+  ]],
+  ["MP-FRIEND-", [
+    ["001", "That friend link or name isn't valid — check it and try again."],
+    ["002", "That invitation is from an older Movie Party and carries no signature. Ask them for a new one."],
+    ["003", "That invitation's signature doesn't check out, so it was refused. Ask them for a new link."],
+    ["004", "That invitation has expired. Ask them for a new one."],
+    ["005", "That invitation was already used or has been revoked. Ask them for a new one."],
+    ["006", "That invitation is missing part of what it needs to be checked. Ask them to send it again."],
+    ["008", "You blocked this identity. Unblock them from the list before accepting anything from them."],
+    ["009", "You cannot accept your own invitation or a link addressed to another device."],
+    ["010", "That invitation's display name isn't usable. Ask them to set a different name and resend."],
+    ["011", "The acceptance that arrived wasn't signed by the device it claims to be, so it was refused."],
+    ["012", "The answer wasn't signed by the device that issued the link, so it was refused."],
+    ["013", "That answer was signed for a different invitation, so it was refused. Ask them for a new link."],
+    ["014", "They revoked that link, so it can no longer make a friendship. Ask them for a new one."],
+    ["015", "They couldn't be reached to confirm. Check that their device is on and in your Tailscale network, then retry."],
+    ["016", "That device is already linked to a different friend on their side. One device, one identity — ask them for a new link after they clear the old one."],
+    ["017", "Movie Party couldn't read the exchange with that device. Try again, then ask them for a new link."],
+    ["018", "That invitation expired before it could be confirmed. Ask them for a new one."],
+    ["019", "That acceptance was addressed to another device, so it was refused."],
+  ]],
+];
+
 /** Human copy for a friend-flow error (stable MP codes → honest text). */
 export function friendErrorCopy(error: unknown, fallback: string): string {
   const detail =
     typeof error === "string" ? error : error instanceof Error ? error.message : String(error);
-  if (detail.includes("MP-NET-TS-001")) {
-    return "Tailscale isn't installed on this device. Install it, then check again.";
-  }
-  if (detail.includes("MP-NET-TS-003")) {
-    return "Tailscale isn't responding right now. Open the Tailscale app, then check again.";
-  }
-  if (detail.includes("MP-NET-TS-004")) {
-    return "That device has no usable Tailscale address.";
-  }
-  if (detail.includes("MP-NET-TS-007")) {
-    return "No answer through the tunnel. Ask your friend to turn on their device and Tailscale, then verify again.";
-  }
-  if (detail.includes("MP-NET-TS-008")) {
-    return "That device isn't in your Tailscale network. Ask them to join your tailnet, then check again.";
-  }
-  if (detail.includes("MP-STORE-001")) {
-    return "Movie Party couldn't save that on this device.";
-  }
-  if (detail.includes("MP-FRIEND-001")) {
-    return "That friend link or name isn't valid — check it and try again.";
-  }
-  if (detail.includes("MP-FRIEND-002")) {
-    return "That invitation is from an older Movie Party and carries no signature. Ask them for a new one.";
-  }
-  if (detail.includes("MP-FRIEND-003")) {
-    return "That invitation's signature doesn't check out, so it was refused. Ask them for a new link.";
-  }
-  if (detail.includes("MP-FRIEND-004")) {
-    return "That invitation has expired. Ask them for a new one.";
-  }
-  if (detail.includes("MP-FRIEND-005")) {
-    return "That invitation was already used or has been revoked. Ask them for a new one.";
-  }
-  if (detail.includes("MP-FRIEND-006")) {
-    return "That invitation is missing part of what it needs to be checked. Ask them to send it again.";
-  }
-  if (detail.includes("MP-FRIEND-008")) {
-    return "You blocked this identity. Unblock them from the list before accepting anything from them.";
-  }
-  if (detail.includes("MP-FRIEND-009")) {
-    return "You cannot accept your own invitation or a link addressed to another device.";
-  }
-  if (detail.includes("MP-FRIEND-010")) {
-    return "That invitation's display name isn't usable. Ask them to set a different name and resend.";
-  }
-  if (detail.includes("MP-FRIEND-011")) {
-    return "The acceptance that arrived wasn't signed by the device it claims to be, so it was refused.";
-  }
-  if (detail.includes("MP-FRIEND-012")) {
-    return "The answer wasn't signed by the device that issued the link, so it was refused.";
-  }
-  if (detail.includes("MP-FRIEND-013")) {
-    return "That answer was signed for a different invitation, so it was refused. Ask them for a new link.";
-  }
-  if (detail.includes("MP-FRIEND-014")) {
-    return "They revoked that link, so it can no longer make a friendship. Ask them for a new one.";
-  }
-  if (detail.includes("MP-FRIEND-015")) {
-    return "They couldn't be reached to confirm. Check that their device is on and in your Tailscale network, then retry.";
-  }
-  if (detail.includes("MP-FRIEND-016")) {
-    return "That device is already linked to a different friend on their side. One device, one identity — ask them for a new link after they clear the old one.";
-  }
-  if (detail.includes("MP-FRIEND-017")) {
-    return "Movie Party couldn't read the exchange with that device. Try again, then ask them for a new link.";
-  }
-  if (detail.includes("MP-FRIEND-018")) {
-    return "That invitation expired before it could be confirmed. Ask them for a new one.";
-  }
-  if (detail.includes("MP-FRIEND-019")) {
-    return "That acceptance was addressed to another device, so it was refused.";
+  for (const [prefix, messages] of friendErrorMessages) {
+    for (const [code, message] of messages) if (detail.includes(prefix + code)) return message;
   }
   return fallback;
 }
@@ -853,12 +818,7 @@ export async function pickMediaFile(): Promise<string | null> {
 }
 
 export async function getProviderCapabilities(): Promise<ProviderCapability[]> {
-  try {
-    return await invoke<ProviderCapability[]>("get_provider_capabilities");
-  } catch (error) {
-    console.error("get_provider_capabilities failed", error);
-    return [];
-  }
+  return invokeRawFallback<ProviderCapability[]>("get_provider_capabilities", []);
 }
 
 export async function launchProvider(
@@ -874,6 +834,12 @@ export type ProviderDestination = { title?: string; directUrl?: string };
 export type ProviderResume = { sessionId: string; providerId: string; url: string; title: string; positionMs: number; durationMs: number | null };
 export function openSavedProviderSite(sessionId: string): Promise<void> {
   return invoke("open_saved_provider_site", { sessionId });
+}
+
+type ManualProviderStep = { kind: "discovery"; provider: string; title?: string }
+  | { kind: "saved"; session: string } | { kind: "return"; ticket: string };
+export function manualProviderHandoff(step: ManualProviderStep): Promise<string | null> {
+  return invoke("manual_provider_handoff", { step });
 }
 
 export function getProviderResume(sessionId: string): Promise<ProviderResume> {
@@ -989,12 +955,7 @@ export async function joinParty(inviteCode: string): Promise<AppSnapshot> {
 
 /** §16 invitation: render the invite link as a scannable QR (SVG). */
 export async function inviteQrSvg(inviteUrl: string): Promise<string | null> {
-  try {
-    return await invoke<string>("invite_qr_svg", { inviteUrl });
-  } catch (error) {
-    console.error("invite_qr_svg failed", error);
-    return null;
-  }
+  return invokeRawFallback<string | null>("invite_qr_svg", null, { inviteUrl });
 }
 
 /** §52 retention decision: keep the cached movie on this device. */
@@ -1025,12 +986,7 @@ export async function retentionSaveAs(
   mediaId: string,
   destination: string,
 ): Promise<string | null> {
-  try {
-    return await invoke<string>("retention_save_as", { mediaId, destination });
-  } catch (error) {
-    console.error("retention_save_as failed", error);
-    return null;
-  }
+  return invokeRawFallback<string | null>("retention_save_as", null, { mediaId, destination });
 }
 
 export type NativeInviteQueue = { revision: number; links: { id: number; url: string }[] };
@@ -1284,6 +1240,13 @@ async function invokeChecked<T>(command: string, ...args: [] | [Record<string,un
   }
 }
 
+// Preserve the original nullable/empty result, argument shape and raw
+// diagnostic for legacy commands that already use these exact fallbacks.
+async function invokeRawFallback<T>(command: string, fallback: T, ...args: [] | [Record<string, unknown>]): Promise<T> {
+  try { return await invoke<T>(command, ...args); }
+  catch (error) { console.error(command + " failed", error); return fallback; }
+}
+
 function invokeSnapshot(command: string,args?: Record<string, unknown>): Promise<AppSnapshot> {
   return invokeChecked<AppSnapshot>(command,args);
 }
@@ -1321,23 +1284,11 @@ export type AppMetadataInfo = {
 };
 
 export async function getPrerequisiteStatuses(): Promise<PrerequisiteStatus[]> {
-  try {
-    return await invoke<PrerequisiteStatus[]>("get_prerequisite_statuses");
-  } catch (error) {
-    const commandError = toBackendCommandError("get_prerequisite_statuses", error);
-    console.error(commandError.message, commandError);
-    return [];
-  }
+  return invokeChecked<PrerequisiteStatus[]>("get_prerequisite_statuses").catch(() => []);
 }
 
 export async function getAppMetadataInfo(): Promise<AppMetadataInfo | null> {
-  try {
-    return await invoke<AppMetadataInfo>("app_metadata");
-  } catch (error) {
-    const commandError = toBackendCommandError("app_metadata", error);
-    console.error(commandError.message, commandError);
-    return null;
-  }
+  return invokeChecked<AppMetadataInfo>("app_metadata").catch(() => null);
 }
 
 /** M9B: a proposed movie on the shared watchlist. */
@@ -1470,24 +1421,11 @@ export async function createAndBroadcastSchedule(input: {
   guestDeviceId: string;
   callMode: string;
 }): Promise<string | null> {
-  try {
-    return await invoke<string>("create_and_broadcast_schedule", input);
-  } catch (error) {
-    const commandError = toBackendCommandError("create_and_broadcast_schedule", error);
-    console.error(commandError.message, commandError);
-    return null;
-  }
+  return invokeChecked<string>("create_and_broadcast_schedule", input).catch(() => null);
 }
 
 export async function cancelAndBroadcastSchedule(scheduleId: string): Promise<boolean> {
-  try {
-    await invoke("cancel_and_broadcast_schedule", { scheduleId });
-    return true;
-  } catch (error) {
-    const commandError = toBackendCommandError("cancel_and_broadcast_schedule", error);
-    console.error(commandError.message, commandError);
-    return false;
-  }
+  return invokeChecked("cancel_and_broadcast_schedule", { scheduleId }).then(() => true, () => false);
 }
 
 /** MP-068: host edits the movie, start time and preload point of a live
@@ -1498,27 +1436,13 @@ export async function updateAndBroadcastSchedule(input: {
   plannedPreloadUtcMs: number;
   scheduledStartUtcMs: number;
 }): Promise<boolean> {
-  try {
-    await invoke("update_and_broadcast_schedule", input);
-    return true;
-  } catch (error) {
-    const commandError = toBackendCommandError("update_and_broadcast_schedule", error);
-    console.error(commandError.message, commandError);
-    return false;
-  }
+  return invokeChecked("update_and_broadcast_schedule", input).then(() => true, () => false);
 }
 
 /** MP-068: host deletes a live schedule; the tombstone keeps a stale sync
  * replay from resurrecting it. */
 export async function deleteSchedule(scheduleId: string): Promise<boolean> {
-  try {
-    await invoke("delete_schedule", { scheduleId });
-    return true;
-  } catch (error) {
-    const commandError = toBackendCommandError("delete_schedule", error);
-    console.error(commandError.message, commandError);
-    return false;
-  }
+  return invokeChecked("delete_schedule", { scheduleId }).then(() => true, () => false);
 }
 
 export async function guestAcceptSchedule(

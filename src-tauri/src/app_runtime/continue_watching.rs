@@ -1048,6 +1048,27 @@ mod tests {
             )
             .await
             .is_err());
+        let saved_ticket = runtime
+            .open_official_with_return(saved, true, |_| async { true }, |_| Ok(()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(runtime.finish_manual_provider_return(&saved_ticket).is_ok());
+        let saved_ticket = runtime
+            .open_official_with_return(saved, true, |_| async { true }, |_| Ok(()))
+            .await
+            .unwrap()
+            .unwrap();
+        // Delete after the OS fake opener returns, not just while confirming.
+        runtime.clear_continue_watching().unwrap();
+        assert!(runtime
+            .finish_manual_provider_return(&saved_ticket)
+            .is_err());
+        let mut restored = record(None, "Offline fixture", 70_000);
+        restored.source_kind = "provider".into();
+        restored.source_url = Some("https://www.netflix.com/title/12345678?v=89012345".into());
+        let rows = runtime.record_continue_watching(restored).unwrap();
+        let saved = OfficialRequest::Saved(&rows[0].candidate.session_id);
         assert!(runtime
             .open_confirmed_official(
                 saved,

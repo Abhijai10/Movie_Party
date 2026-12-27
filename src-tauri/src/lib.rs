@@ -205,6 +205,7 @@ pub fn run() {
             open_official_provider_site,
             open_room_official,
             open_saved_provider_site,
+            manual_provider_handoff,
             join_party,
             mark_ready,
             retry_guest_canonical_media,
@@ -789,6 +790,54 @@ async fn open_confirmed_official(
         .open_confirmed_official(
             request,
             |url| confirm_official_title(window, url),
+            |url| open_external_url(url).map_err(|_| "Could not open the official site.".into()),
+        )
+        .await
+}
+
+// All inputs are local navigation hints. An ordinary website supplies no
+// authentication or entitlement callback. Returning does not launch anything.
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+enum ManualProviderStep {
+    Discovery {
+        provider: String,
+        title: Option<String>,
+    },
+    Saved {
+        session: String,
+    },
+    Return {
+        ticket: String,
+    },
+}
+
+#[tauri::command]
+async fn manual_provider_handoff(
+    step: ManualProviderStep,
+    window: tauri::WebviewWindow,
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> Result<Option<String>, String> {
+    use app_runtime::youtube::OfficialRequest;
+    if window.label() != "main" {
+        return Err("Only the main window can continue this step.".into());
+    }
+    let request = match &step {
+        ManualProviderStep::Discovery { provider, title } => OfficialRequest::Discovery {
+            provider,
+            title: title.as_deref(),
+        },
+        ManualProviderStep::Saved { session } => OfficialRequest::Saved(session),
+        ManualProviderStep::Return { ticket } => {
+            runtime.finish_manual_provider_return(ticket)?;
+            return Ok(None);
+        }
+    };
+    runtime
+        .open_official_with_return(
+            request,
+            true,
+            |url| confirm_official_title(&window, url),
             |url| open_external_url(url).map_err(|_| "Could not open the official site.".into()),
         )
         .await
