@@ -1580,6 +1580,20 @@ impl ProviderActionOrigin {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalProfileIssue {
+    Identity,
+    Storage,
+}
+impl LocalProfileIssue {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::Identity => "MP-SECURE-001: Movie Party could not open the original device key. Quit, unlock or restore the original OS key store for this profile, then reopen Movie Party. Do not delete your profile or create a replacement key.",
+            Self::Storage => "MP-STORE-001: Movie Party could not open this profile. Quit and reopen with a compatible app and the original accessible profile. Keep your current data; do not install an older build over it.",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppRuntime {
     inner: Arc<RuntimeInner>,
@@ -2059,23 +2073,23 @@ impl AppRuntime {
     ///   otherwise create exactly one identity, persist it, and use it.
     /// The restored identity replaces the temporary ephemeral one, so the
     /// same device id + signing key is used for the whole process lifetime.
-    pub fn init_db(&self) {
+    pub fn init_db(&self) -> Result<(), LocalProfileIssue> {
         self.init_db_at(None)
     }
 
     /// Open the database at an explicit path (test hook).
     #[doc(hidden)]
     pub fn init_db_at_path(&self, path: &Path) {
-        self.init_db_at(Some(path.to_path_buf()))
+        let _ = self.init_db_at(Some(path.to_path_buf()));
     }
 
-    fn init_db_at(&self, db_path_override: Option<PathBuf>) {
+    fn init_db_at(&self, db_path_override: Option<PathBuf>) -> Result<(), LocalProfileIssue> {
         let db_path = db_path_override.unwrap_or_else(Self::default_db_path);
         let db = match crate::storage::sqlite::MoviePartyDb::open(&db_path) {
             Ok(db) => db,
             Err(e) => {
                 self.lock().error = Some(format!("MP-STORE-001 failed to open database: {e}"));
-                return;
+                return Err(LocalProfileIssue::Storage);
             }
         };
 
@@ -2085,10 +2099,11 @@ impl AppRuntime {
         //   exactly one identity (with its key in protected storage) and
         //   persist metadata. Errors are surfaced, never silently rotated.
         match db.get_identity() {
-            Ok(Some(stored)) => self.restore_identity(&db, &stored),
-            Ok(None) => self.create_identity(&db, &self.current_display_name()),
+            Ok(Some(stored)) => self.restore_identity(&stored)?,
+            Ok(None) => self.create_identity(&db, &self.current_display_name())?,
             Err(e) => {
                 self.lock().error = Some(format!("MP-STORE-001 failed to read identity: {e}"));
+                return Err(LocalProfileIssue::Storage);
             }
         }
         // M9B: load the persisted watchlist so Home and the Watchlist screen
@@ -2101,6 +2116,7 @@ impl AppRuntime {
                 self.lock().watchlist_sync_notice = Some("Watchlist could not be loaded.".into())
             }
         }
+        Ok(())
     }
 
     fn current_display_name(&self) -> String {
@@ -2161,44 +2177,40 @@ impl AppRuntime {
         format!("movie-party-device-signing-key-{device_id}")
     }
 
-    /// Restore an existing identity: private key from the OS-protected
-    /// store must match the persisted metadata. If the key is missing or
-    /// mismatched, perform an explicit coherent rotation (new device id +
-    /// new keypair) — never associate an old device id with new key
-    /// material.
+    /// Metadata without its matching protected entry is a recoverable stop.
+    /// Never replace a prior identity or delete its protected entry at startup.
     fn restore_identity(
         &self,
-        db: &crate::storage::sqlite::MoviePartyDb,
         stored: &crate::storage::sqlite::StoredIdentity,
-    ) {
-        match self.inner.key_store.load_seed(&stored.key_label) {
-            Ok(Some(seed)) => match DeviceIdentity::from_seed(&stored.device_id, &seed) {
-                Some(identity) if identity.public_key_base64() == stored.public_key => {
-                    self.inner.replace_identity(identity);
-                    self.lock().local_participant.id = stored.device_id.clone();
-                    self.lock().local_participant.display_name = stored.display_name.clone();
-                }
-                _ => {
-                    // Key does not match metadata → coherent rotation.
-                    self.rotate_identity(db, &stored.display_name, Some(&stored.key_label));
-                }
-            },
-            Ok(None) => {
-                // Private key missing from protected storage → rotation with
-                // a fresh device id + keypair.
-                self.rotate_identity(db, &stored.display_name, Some(&stored.key_label));
-            }
-            Err(e) => {
-                // Protected-store read failure: surface, do NOT rotate.
-                self.lock().error = Some(format!("MP-SECURE-001 key store read failed: {e}"));
-            }
+    ) -> Result<(), LocalProfileIssue> {
+        let restored = self
+            .inner
+            .key_store
+            .load_seed(&stored.key_label)
+            .ok()
+            .flatten()
+            .and_then(|seed| DeviceIdentity::from_seed(&stored.device_id, &seed))
+            .filter(|identity| identity.public_key_base64() == stored.public_key);
+        if let Some(identity) = restored {
+            self.inner.replace_identity(identity);
+            let mut state = self.lock();
+            state.local_participant.id = stored.device_id.clone();
+            state.local_participant.display_name = stored.display_name.clone();
+            Ok(())
+        } else {
+            self.lock().error = Some(LocalProfileIssue::Identity.message().to_owned());
+            Err(LocalProfileIssue::Identity)
         }
     }
 
     /// Create exactly one identity on first run: new keypair persisted to
     /// protected storage, metadata persisted to SQLite. Propagation of
     /// persistence failures is mandatory.
-    fn create_identity(&self, db: &crate::storage::sqlite::MoviePartyDb, display_name: &str) {
+    fn create_identity(
+        &self,
+        db: &crate::storage::sqlite::MoviePartyDb,
+        display_name: &str,
+    ) -> Result<(), LocalProfileIssue> {
         let identity = DeviceIdentity::new_ephemeral();
         let key_label = Self::key_label_for(&identity.device_id);
         if let Err(e) = self
@@ -2207,57 +2219,9 @@ impl AppRuntime {
             .store_seed(&key_label, &identity.seed())
         {
             self.lock().error = Some(format!("MP-SECURE-001 failed to store key: {e}"));
-            return;
+            return Err(LocalProfileIssue::Identity);
         }
-        self.persist_identity(db, &identity, display_name, &key_label);
-    }
-
-    /// Explicit coherent rotation: a brand-new device id and keypair are
-    /// created, the key is stored, then the metadata is replaced. The old
-    /// protected-store entry is removed best-effort. If either persistence
-    /// step fails, the error is surfaced and no half-state is claimed.
-    fn rotate_identity(
-        &self,
-        db: &crate::storage::sqlite::MoviePartyDb,
-        display_name: &str,
-        old_key_label: Option<&str>,
-    ) {
-        let identity = DeviceIdentity::new_ephemeral();
-        let key_label = Self::key_label_for(&identity.device_id);
-        if let Err(e) = self
-            .inner
-            .key_store
-            .store_seed(&key_label, &identity.seed())
-        {
-            self.lock().error = Some(format!("MP-SECURE-001 rotation key store failed: {e}"));
-            return;
-        }
-        // Genuinely best-effort: the new seed is already stored under a NEW
-        // label, so a leftover entry under the old label is inert — it can
-        // never be selected for the rotated identity. Logged, not silently
-        // discarded.
-        if let Some(old_label) = old_key_label {
-            if let Err(error) = self.inner.key_store.delete_seed(old_label) {
-                eprintln!(
-                    "MovieParty: MP-SECURE-001 rotation could not remove the previous key entry: {error}"
-                );
-            }
-        }
-        // NOT best-effort, despite what the old `let _ =` implied. Clearing the
-        // old metadata row is what makes the rotated identity the single stored
-        // source of truth: `upsert_identity` is `INSERT OR REPLACE` keyed on
-        // `device_id`, so writing a NEW device id while the old row survives
-        // leaves TWO rows — and a stale identity can then win the lookup. Abort
-        // rather than claim a half-state. (The rotated seed stays in the key
-        // store under its own label, unused, which is inert.)
-        if let Err(error) = db.delete_identity() {
-            self.lock().error = Some(storage_failure_message(
-                "rotation could not clear the previous identity",
-                &error,
-            ));
-            return;
-        }
-        self.persist_identity(db, &identity, display_name, &key_label);
+        self.persist_identity(db, &identity, display_name, &key_label)
     }
 
     fn persist_identity(
@@ -2266,7 +2230,7 @@ impl AppRuntime {
         identity: &DeviceIdentity,
         display_name: &str,
         key_label: &str,
-    ) {
+    ) -> Result<(), LocalProfileIssue> {
         let now_ms = wall_now_ms();
         let stored = crate::storage::sqlite::StoredIdentity {
             device_id: identity.device_id.clone(),
@@ -2281,11 +2245,12 @@ impl AppRuntime {
                 "failed to persist identity",
                 &error,
             ));
-            return;
+            return Err(LocalProfileIssue::Storage);
         }
         self.inner.replace_identity(identity.clone());
         self.lock().local_participant.id = identity.device_id.clone();
         self.lock().local_participant.display_name = display_name.to_string();
+        Ok(())
     }
 
     /// run the Provider Shared diagnostic for one
@@ -18620,47 +18585,30 @@ mod scheduling_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// MP-13: a rotation whose "clear the previous identity" step fails must
-    /// abort rather than carry on.
-    ///
-    /// `upsert_identity` is `INSERT OR REPLACE` keyed on `device_id`, so writing
-    /// the NEW device id while the old row survives leaves TWO rows — and a
-    /// stale identity can then win the lookup, silently resurrecting the
-    /// identity the user just rotated away from. The delete error used to be
-    /// discarded with `let _ =`.
+    /// A restore failure must not even attempt the old delete/replace operation.
     #[test]
-    fn identity_rotation_aborts_when_the_previous_row_cannot_be_cleared() {
-        let runtime = AppRuntime::new_with_key_store_for_test(std::sync::Arc::new(
+    fn unavailable_original_key_leaves_the_persisted_identity_untouched() {
+        let db = crate::storage::sqlite::MoviePartyDb::open_in_memory().unwrap();
+        let first = AppRuntime::new_with_key_store_for_test(std::sync::Arc::new(
             crate::secure::FakeKeyStore::new(),
         ));
-        let dir = std::env::temp_dir().join(format!("mp-rotation-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        runtime.init_db_at_path(&dir.join("mp.db"));
-        let db = runtime.lock().db.clone().expect("db");
-
-        // Force `delete_identity` to fail for real: the table is gone.
-        db.execute_sql_for_test("DROP TABLE device_identity")
-            .expect("drop device_identity");
-
-        let before = runtime.lock().local_participant.id.clone();
-        runtime.rotate_identity(&db, "Abhijai", None);
-        let after = runtime.lock().local_participant.id.clone();
-
-        let error = runtime.lock().error.clone().unwrap_or_default();
-        assert!(
-            error.starts_with("MP-STORE-001"),
-            "the rotation failure must use the existing vocabulary; got {error:?}"
-        );
-        assert!(
-            error.contains("clear the previous identity"),
-            "the delete guard specifically must have fired; got {error:?}"
-        );
+        first
+            .create_identity(&db, "Existing fixture owner")
+            .unwrap();
+        let saved = db.get_identity().unwrap().unwrap();
+        db.execute_sql_for_test("CREATE TRIGGER forbid_replacement BEFORE DELETE ON device_identity BEGIN SELECT RAISE(ABORT,'fixture forbids deletion'); END;").unwrap();
+        let recovering = AppRuntime::new_with_key_store_for_test(std::sync::Arc::new(
+            crate::secure::FakeKeyStore::new(),
+        ));
+        assert!(matches!(
+            recovering.restore_identity(&saved),
+            Err(super::LocalProfileIssue::Identity)
+        ));
+        let retained = db.get_identity().unwrap().unwrap();
         assert_eq!(
-            before, after,
-            "a rotation that could not clear the old row must not claim a new identity"
+            (retained.device_id, retained.key_label, retained.public_key),
+            (saved.device_id, saved.key_label, saved.public_key)
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// MP-068: the host can change a live schedule's media, start and preload,

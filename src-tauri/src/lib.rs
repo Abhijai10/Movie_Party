@@ -51,8 +51,44 @@ enum TailscaleSetupAction {
 #[derive(Default)]
 struct ChromeOperations(Mutex<()>);
 
+// Remains closed until the real persisted identity is ready. This is a
+// process-local bootstrap barrier, not a renderer-controlled setting.
+#[derive(Default)]
+struct VerifiedLocalProfile(std::sync::atomic::AtomicBool);
+impl VerifiedLocalProfile {
+    fn ready(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+    fn finish(
+        &self,
+        result: Result<(), app_runtime::LocalProfileIssue>,
+    ) -> Result<(), app_runtime::LocalProfileIssue> {
+        self.0
+            .store(result.is_ok(), std::sync::atomic::Ordering::Release);
+        result
+    }
+}
+fn verified_profile_commands(
+    commands: impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static,
+) -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static {
+    move |request| {
+        if !request
+            .message
+            .webview_ref()
+            .state::<VerifiedLocalProfile>()
+            .ready()
+        {
+            request
+                .resolver
+                .reject("Movie Party has not opened the original local profile.");
+            return true;
+        }
+        commands(request)
+    }
+}
+
 fn queue_opened_invite(app: &tauri::AppHandle, raw: &str) {
-    if !app.state::<PendingDeepLinks>().push(raw) {
+    if !app.state::<PendingDeepLinks>().push(raw) || !app.state::<VerifiedLocalProfile>().ready() {
         return;
     }
     if let Some(window) = app.get_webview_window("main") {
@@ -85,6 +121,7 @@ pub fn run() {
         .plugin(tauri_plugin_deep_link::init())
         .manage(app_runtime::AppRuntime::new_without_emitter())
         .manage(PendingDeepLinks::default())
+        .manage(VerifiedLocalProfile::default())
         .manage(ChromeOperations::default())
         .manage(media::player::native_surface::NativeVideoSurfaceState::default())
         .manage(playback::commands::PlaybackAdvancedState::new())
@@ -94,7 +131,24 @@ pub fn run() {
             // status), install the real preload executor, and start the
             // scheduler worker.
             let runtime = app.state::<app_runtime::AppRuntime>();
-            runtime.init_db();
+            if let Err(issue) = app
+                .state::<VerifiedLocalProfile>()
+                .finish(runtime.init_db())
+            {
+                // Keep the webview hidden and all app IPC closed. We have not
+                // started network listeners, background workers or providers.
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+                rfd::MessageDialog::new()
+                    .set_title("Movie Party: profile needs attention")
+                    .set_description(issue.message())
+                    .set_level(rfd::MessageLevel::Warning)
+                    .set_buttons(rfd::MessageButtons::Ok)
+                    .show();
+                app.handle().exit(0);
+                return Ok(());
+            }
             if let Ok(directory) = app.path().app_local_data_dir() {
                 runtime.load_browser_preferences(directory.join("browser-preferences.json"));
             }
@@ -157,7 +211,7 @@ pub fn run() {
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(verified_profile_commands(tauri::generate_handler![
             playback::commands::playback_advanced_snapshot,
             playback::commands::note_playback_advanced_source,
             playback::commands::sample_playback_quality,
@@ -354,7 +408,7 @@ pub fn run() {
             retention_keep,
             retention_remove,
             retention_save_as,
-        ])
+        ]))
         .build(tauri::generate_context!());
 
     // MP-23: Chrome cleanup used to run only from `RunEvent::Exit`, so a signal
@@ -367,6 +421,9 @@ pub fn run() {
 
     match result {
         Ok(app) => app.run(|app_handle, event| {
+            if !app_handle.state::<VerifiedLocalProfile>().ready() {
+                return;
+            }
             // One native shutdown owner. Window close (including Alt+F4),
             // application Quit (including Cmd+Q) and exit fallback all use
             // the same actual room/decoder/network/history retirement.
@@ -2939,6 +2996,20 @@ struct AppMetadata {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn profile_startup_admits_no_commands_before_recovery() {
+        use super::app_runtime::LocalProfileIssue;
+        let gate = super::VerifiedLocalProfile::default();
+        assert!(!gate.ready());
+        for failure in [LocalProfileIssue::Storage, LocalProfileIssue::Identity] {
+            assert_eq!(gate.finish(Err(failure)), Err(failure));
+            assert!(!gate.ready());
+            assert!(failure.message().contains("Quit"));
+        }
+        assert!(gate.finish(Ok(())).is_ok() && gate.ready());
+        assert!(gate.finish(Err(LocalProfileIssue::Identity)).is_err() && !gate.ready());
+    }
+
     use super::*;
 
     #[test]

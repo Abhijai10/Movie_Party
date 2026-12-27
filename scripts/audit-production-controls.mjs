@@ -21,7 +21,7 @@ const walker = (dir) => readdirSync(dir, { withFileTypes: true })
   .flatMap((item) => item.isDirectory() ? walker(join(dir, item.name)) : [join(dir, item.name)]);
 
 const rustMain = absolute("src-tauri/src/lib.rs");
-const handlers = read(rustMain).match(/\.invoke_handler\(tauri::generate_handler!\[([\s\S]*?)\]\)/)?.[1];
+const handlers = read(rustMain).match(/\.invoke_handler\(verified_profile_commands\(tauri::generate_handler!\[([\s\S]*?)\]\)\)/)?.[1];
 if (!handlers) throw new Error("Missing Tauri registration list.");
 for (const input of handlers.split(",").map((part) => part.trim()).filter(Boolean)) {
   const name = input.split("::").at(-1);

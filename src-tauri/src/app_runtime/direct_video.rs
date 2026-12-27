@@ -645,10 +645,17 @@ mod tests {
         }
 
         fn runtime(&self, name: &str) -> AppRuntime {
-            let app = AppRuntime::new_with_key_store_for_test(Arc::new(
-                crate::secure::FakeKeyStore::new(),
-            ));
-            app.init_db_at_path(&self.0.join(format!("{name}.sqlite")));
+            self.runtime_with_store(name, Arc::new(crate::secure::FakeKeyStore::new()))
+        }
+
+        fn runtime_with_store(
+            &self,
+            name: &str,
+            store: Arc<crate::secure::FakeKeyStore>,
+        ) -> AppRuntime {
+            let app = AppRuntime::new_with_key_store_for_test(store);
+            app.init_db_at(Some(self.0.join(format!("{name}.sqlite"))))
+                .expect("fixture must have a verified local profile");
             app.init_cache_root_for_test(self.0.join(format!("{name}-cache")));
             app
         }
@@ -667,7 +674,9 @@ mod tests {
     fn m41e_registered_retention_never_removes_replacement_or_unregistered_storage() {
         use crate::media::cache::SparseCache;
         let f = FixtureDirectory::new();
-        let runtime = f.runtime("retention");
+        // Relaunch the same simulated OS account; distinct test peers still get distinct stores.
+        let store = Arc::new(crate::secure::FakeKeyStore::new());
+        let runtime = f.runtime_with_store("retention", store.clone());
         let source = f.0.join("owned.bin");
         std::fs::write(&source, b"verified owned bytes").unwrap();
         let manifest = crate::media::manifest::build_manifest(&source).unwrap();
@@ -685,7 +694,7 @@ mod tests {
         drop(cache);
         runtime.retention_keep(&manifest.media_id).unwrap();
         drop(runtime);
-        let runtime = f.runtime("retention");
+        let runtime = f.runtime_with_store("retention", store);
         assert_eq!(runtime.list_cached_media().unwrap().len(), 1);
         let dir = root.join(&manifest.media_id);
         let displaced = root.join("displaced-fixture");

@@ -144,41 +144,64 @@ fn appruntime_identity_is_created_exactly_once() {
 }
 
 #[test]
-fn appruntime_identity_rotates_coherently_when_key_missing() {
+fn appruntime_identity_requires_the_original_store_and_preserves_existing_profile() {
+    use movie_party_lib::secure::{FakeKeyStore, SecureKeyStore};
     let _guard = env_lock().lock();
-    let db_path = temp_db_path("identity_rotate");
-
-    let first_id;
-    let first_key_store: std::sync::Arc<dyn movie_party_lib::secure::SecureKeyStore> =
-        std::sync::Arc::new(movie_party_lib::secure::FakeKeyStore::new());
-    {
-        let runtime = AppRuntime::new_with_key_store_for_test(first_key_store.clone());
-        runtime.init_db_at_path(&db_path);
-        first_id = runtime.device_identity_for_test().device_id.clone();
+    let file = temp_db_path("owner_key_recovery");
+    let original = std::sync::Arc::new(FakeKeyStore::new());
+    let first = AppRuntime::new_with_key_store_for_test(original.clone());
+    first.init_db_at_path(&file);
+    let old = MoviePartyDb::open(&file)
+        .unwrap()
+        .get_identity()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.device_identity_for_test().device_id, old.device_id);
+    drop(first);
+    for mismatch in [false, true] {
+        let other = std::sync::Arc::new(FakeKeyStore::new());
+        if mismatch {
+            other.store_seed(&old.key_label, &[3; 32]).unwrap();
+        }
+        let blocked = AppRuntime::new_with_key_store_for_test(other.clone());
+        blocked.init_db_at_path(&file);
+        let view = blocked.snapshot();
+        assert!(
+            view.error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("MP-SECURE-001") && e.contains("original")),
+            "missing or different protected entry must request owner recovery"
+        );
+        let current = MoviePartyDb::open(&file)
+            .unwrap()
+            .get_identity()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (current.device_id, current.public_key, current.key_label),
+            (
+                old.device_id.clone(),
+                old.public_key.clone(),
+                old.key_label.clone()
+            )
+        );
+        assert_eq!(other.load_seed(&old.key_label).unwrap().is_some(), mismatch);
+        if mismatch {
+            assert!(
+                other.load_seed(&old.key_label).unwrap() == Some([3; 32]),
+                "a different stored entry must not be overwritten"
+            );
+        }
     }
-
-    // Simulate a lost protected-store entry (e.g. Keychain item deleted):
-    // a fresh runtime on the same DB must perform an explicit coherent
-    // rotation — new device id + new keypair — never reuse the old device
-    // id with unrelated key material.
-    let empty_key_store: std::sync::Arc<dyn movie_party_lib::secure::SecureKeyStore> =
-        std::sync::Arc::new(movie_party_lib::secure::FakeKeyStore::new());
-    let rotated_id;
-    {
-        let runtime = AppRuntime::new_with_key_store_for_test(empty_key_store.clone());
-        runtime.init_db_at_path(&db_path);
-        rotated_id = runtime.device_identity_for_test().device_id.clone();
-    }
-
-    assert_ne!(
-        first_id, rotated_id,
-        "lost private key must rotate to a coherent NEW device id"
+    // The user restores the original OS account/store and relaunches. No reset or replacement key.
+    let recovered = AppRuntime::new_with_key_store_for_test(original);
+    recovered.init_db_at_path(&file);
+    assert!(recovered.snapshot().error.is_none());
+    assert_eq!(
+        recovered.device_identity_for_test().device_id,
+        old.device_id
     );
-    let db = MoviePartyDb::open(&db_path).expect("open");
-    let stored = db.get_identity().expect("get").expect("identity");
-    assert_eq!(stored.device_id, rotated_id, "rotation must be persisted");
-
-    let _ = std::fs::remove_dir_all(db_path.parent().expect("parent"));
+    std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
 }
 
 #[test]
