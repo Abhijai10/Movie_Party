@@ -9,7 +9,8 @@ async function main(){
  const interfaces=fs.readdirSync("/sys/class/net").sort();
  if(interfaces.join()!=="lo"||process.getuid()===0)throw Error("guest boundary unavailable");
  const html="<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'\"><body style='background:"+input.color+"'><h1>"+input.name+"</h1><output id='duration'>"+input.durationMs+"</output>";
- const bin="/ms-playwright/chromium_headless_shell-1259/chrome-headless-shell-linux-arm64/chrome-headless-shell";
+ const bin=/*OWNED_BROWSER_EXECUTABLE*/ null;
+ if(!bin)throw Error("use reviewed owned guest profile");
  const b=spawn(bin,["--headless","--disable-gpu","--disable-background-networking","--no-first-run","--no-default-browser-check","--user-data-dir=/tmp/movie-party-guest","--remote-debugging-pipe","about:blank"],{stdio:["ignore","ignore","ignore","pipe","pipe"]});
  const pending=new Map();let serial=0,carry="",bytes=0;
  const fail=err=>{for(const {reject} of pending.values())reject(err);pending.clear()};
@@ -26,7 +27,12 @@ async function main(){
  let got;
  for(let i=0;i<60;i++){got=(await send("Runtime.evaluate",{expression:'({title:document.querySelector("h1")?.textContent, duration:document.querySelector("output")?.textContent,bg:getComputedStyle(document.body).backgroundColor, width:document.querySelector("h1")?.getBoundingClientRect().width})',returnByValue:true},s)).result.value;
  if(got?.title===input.name&&got?.duration==="1200"&&got?.bg==="rgb(69, 46, 115)"&&got.width>0)break;got=null;await new Promise(r=>setTimeout(r,50));}
- if(!got)throw Error("fixture not rendered"); console.log(JSON.stringify({schema:1,browserEngine:"Chromium",rendered:true,interfaces,uid:process.getuid()}));
+ if(!got)throw Error("fixture not rendered");
+ const v=await send("Browser.getVersion"), product=v?.product;
+ if(!/^(?:HeadlessChrome|Chrome)\/\d+(?:\.\d+){3}$/.test(product??""))throw Error("browser version missing");
+ const expected=fs.statSync(bin), running=fs.statSync("/proc/"+b.pid+"/exe");
+ if(!expected.isFile()||running.dev!==expected.dev||running.ino!==expected.ino)throw Error("unexpected guest process executable");
+ console.log(JSON.stringify({schema:2,browserEngine:"Chromium",product,executable:bin,rendered:true,interfaces,uid:process.getuid()}));
  }finally{clearTimeout(timer);b.kill()}
 }
 main().catch(e=>{console.error(e.message);process.exitCode=1});

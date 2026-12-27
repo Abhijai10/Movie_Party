@@ -21,3 +21,29 @@ test("reviewed Debian plan and staged file integrity: strict positive and negati
  await unlink(nameOnDisk);await symlink("unrelated-owned-target",nameOnDisk);await assert.rejects(verifyFiles(tmp,selected),/type or size/);
  }finally{await rm(tmp,{recursive:true,force:true})}
 });
+
+
+test("closed browser profiles compile exact owned guest source without authorizing Debian execution",async()=>{
+ const {admittedGuest,defaultProfile,debianProfile,planGuest,recipeReady}=await import("./guest-profile.mjs");
+ const template=readFileSync(new URL("./guest.cjs",import.meta.url),"utf8");
+ const p=planGuest(defaultProfile,template),d=planGuest(debianProfile,template);
+ assert.equal(p.entrypoint,"/usr/bin/node");assert.equal(d.entrypoint,"/usr/local/bin/node");
+ assert(p.source.includes(JSON.stringify(admittedGuest().chromium)));assert(!p.source.includes("OWNED_BROWSER_EXECUTABLE"));
+ assert(d.source.includes('const bin="/usr/lib/chromium/chromium-headless-shell"'));
+ const check=await import("node:vm");new check.Script(p.source);new check.Script(d.source);
+ assert.equal(admittedGuest().id,id);assert.equal(recipeReady(),true);
+ assert.throws(()=>admittedGuest(debianProfile),/no reviewed immutable identity/);
+ for(const invalid of ["/usr/bin/node","sha256:"+"a".repeat(64),{},null]) {
+  assert.throws(()=>admittedGuest(invalid),/unrecognized/);assert.throws(()=>planGuest(invalid,template),/unrecognized/);
+ }
+ assert.throws(()=>planGuest(defaultProfile,"no placeholder"),/marker/);
+ assert.throws(()=>planGuest(defaultProfile,template+template),/marker/);
+ for(const changed of ["Dockerfile","plan.json","verify-staged.mjs"])assert.throws(()=>recipeReady(name=>name===changed?Buffer.from("changed"):readFileSync(new URL("./debian-arm64/"+name,import.meta.url))),/requires new review/);
+});
+
+test("host admits only the exact executable, real browser version, clean exit and owned origin count",async()=>{
+ const {checkedReceipt}=await import("./helper.mjs");const {admittedGuest}=await import("./guest-profile.mjs");
+ const r={schema:2,rendered:true,browserEngine:"Chromium",product:"HeadlessChrome/156.0.8078.159",executable:admittedGuest().chromium,interfaces:["lo"],uid:1001};
+ assert.equal(checkedReceipt(r,0,1),true);for(const [k,v] of [["schema",1],["executable","/fake"],["uid",0],["product","Chromium"],["interfaces",["lo","eth0"]],["rendered",false]])assert.throws(()=>checkedReceipt({...r,[k]:v},0,1));
+ assert.throws(()=>checkedReceipt(r,1,1));assert.throws(()=>checkedReceipt(r,0,0));assert.throws(()=>checkedReceipt(r,0,2));
+});
