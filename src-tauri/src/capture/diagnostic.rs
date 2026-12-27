@@ -17,9 +17,9 @@
 //! - capture permission not granted → MP-CAPTURE-001, with the user told
 //!   how to grant it;
 //! - black/static frames while the provider reports playing →
-//!   MP-CAPTURE-002 (protected video) with the explicit Sync Mode offer;
+//!   MP-CAPTURE-002 (no usable picture; protection unknown);
 //! - failure policy per §69: ONE diagnostic retry, then offer Provider
-//!   Sync Mode explicitly — no auto-restart, no silent mode switch.
+//!   manual separate-site playback explicitly — no auto-restart or mode switch.
 
 use std::path::PathBuf;
 
@@ -37,9 +37,9 @@ pub enum DiagnosticError {
     FfmpegMissing,
     #[error("MP-CAPTURE-001 screen-recording permission is required — grant it in System Settings › Privacy & Security › Screen Recording, then run the diagnostic again")]
     PermissionDenied,
-    #[error("MP-CAPTURE-002 protected video could not be captured on this device — Shared Mode is unavailable for this provider; Provider Sync Mode is the supported path")]
+    #[error("MP-CAPTURE-002 No usable picture was observed. Content protection is unknown; shared playback is unavailable.")]
     ProtectedVideo,
-    #[error("MP-DIAG-002 the diagnostic sample produced no frames — retry once, then use Provider Sync Mode")]
+    #[error("MP-DIAG-002 No frames were observed. Shared playback is unavailable.")]
     NoFrames,
     #[error("MP-DIAG-003 diagnostic command failed: {0}")]
     Command(String),
@@ -98,41 +98,48 @@ pub fn outcome_for_classification(
     availability: CaptureAvailability,
     attempt: u8,
 ) -> DiagnosticOutcome {
-    let next_action = failure_action(attempt);
-    match availability {
-        CaptureAvailability::Available => DiagnosticOutcome {
-            provider_id: provider_id.to_string(),
-            shared_available: true,
-            reason: "Capture verified on this device (sample classified as real video)"
-                .to_string(),
-            sample_seconds: DIAGNOSTIC_SAMPLE_SECONDS,
-        },
-        CaptureAvailability::ProtectedOrBlackFrame => DiagnosticOutcome {
-            provider_id: provider_id.to_string(),
-            shared_available: false,
-            reason: match next_action {
-                CaptureFailureAction::RetryDiagnosticOnce => "MP-CAPTURE-002 protected video could not be captured (black/static frames) — one diagnostic retry is available, then Provider Sync Mode".to_string(),
-                CaptureFailureAction::OfferProviderSyncMode => "MP-CAPTURE-002 protected video could not be captured — Shared Mode is unavailable for this provider; use Provider Sync Mode".to_string(),
-            },
-            sample_seconds: DIAGNOSTIC_SAMPLE_SECONDS,
-        },
-        CaptureAvailability::NoFrames => DiagnosticOutcome {
-            provider_id: provider_id.to_string(),
-            shared_available: false,
-            reason: match next_action {
-                CaptureFailureAction::RetryDiagnosticOnce => "MP-DIAG-002 no frames captured — one diagnostic retry is available, then Provider Sync Mode".to_string(),
-                CaptureFailureAction::OfferProviderSyncMode => "MP-DIAG-002 no frames captured — Shared Mode is unavailable for this provider; use Provider Sync Mode".to_string(),
-            },
-            sample_seconds: DIAGNOSTIC_SAMPLE_SECONDS,
-        },
-        CaptureAvailability::ExternalVerificationPending => DiagnosticOutcome {
-            provider_id: provider_id.to_string(),
-            shared_available: false,
-            reason: "External verification pending — run the diagnostic on this device"
-                .to_string(),
-            sample_seconds: DIAGNOSTIC_SAMPLE_SECONDS,
-        },
+    use CaptureAvailability::*;
+    let evidence = match availability {
+        Available => "Display sample observed. It does not verify the selected title or enable shared playback.",
+        ProtectedOrBlackFrame => "MP-CAPTURE-002 No usable picture was observed (dark or static sample). Content protection is unknown. Shared playback is unavailable.",
+        NoFrames => "MP-DIAG-002 No frames were observed. Shared playback is unavailable.",
+        ExternalVerificationPending => "No verified result. Shared playback is unavailable.",
+    };
+    let reason = match (availability, failure_action(attempt)) {
+        (ProtectedOrBlackFrame | NoFrames, CaptureFailureAction::RetryDiagnosticOnce) => {
+            format!("{evidence} One diagnostic retry is available.")
+        }
+        (ProtectedOrBlackFrame | NoFrames, CaptureFailureAction::OfferProviderSyncMode) => format!(
+            "{evidence} For a separate-site session, each person controls their own player."
+        ),
+        _ => evidence.to_owned(),
+    };
+    DiagnosticOutcome {
+        provider_id: provider_id.to_owned(),
+        shared_available: false,
+        reason,
+        sample_seconds: DIAGNOSTIC_SAMPLE_SECONDS,
     }
+}
+
+/// Older builds stored a display observation as a provider capability. Keep
+/// its original timestamp and duration, but never expose it as playback proof.
+/// The database need not be rewritten or the diagnostic repeated.
+pub fn present_stored_diagnostic(
+    mut record: crate::storage::sqlite::StoredProviderDiagnostic,
+) -> crate::storage::sqlite::StoredProviderDiagnostic {
+    let legacy = record.shared_available
+        || record
+            .shared_reason
+            .starts_with("MP-CAPTURE-002 protected video could not be captured")
+        || record
+            .shared_reason
+            .starts_with("MP-DIAG-002 no frames captured");
+    if legacy {
+        record.shared_available = false;
+        record.shared_reason = "Earlier display diagnostic. It did not verify the selected title, content protection or shared playback.".to_owned();
+    }
+    record
 }
 
 /// The ffmpeg-CLI capture bridge (macOS V1): capture `seconds` from the
@@ -256,28 +263,107 @@ mod tests {
     }
 
     #[test]
-    fn classification_maps_to_honest_outcomes_with_the_69_failure_policy() {
-        // Verified capture → Shared available for this provider.
-        let ok = outcome_for_classification("youtube", CaptureAvailability::Available, 0);
-        assert!(ok.shared_available);
-        assert!(ok.reason.contains("verified"));
+    fn b4_no_display_classification_grants_shared_playback() {
+        use CaptureAvailability::*;
+        for class in [
+            Available,
+            ProtectedOrBlackFrame,
+            NoFrames,
+            ExternalVerificationPending,
+        ] {
+            for attempt in [0, 1, 2] {
+                let v = outcome_for_classification("owned-fixture", class, attempt);
+                assert!(!v.shared_available);
+                assert!(!v.reason.contains("Provider Sync Mode"));
+                assert_eq!(v.provider_id, "owned-fixture");
+                if matches!(class, ProtectedOrBlackFrame | NoFrames) {
+                    assert_eq!(v.reason.contains("One diagnostic retry"), attempt == 0);
+                    assert_eq!(v.reason.contains("each person controls"), attempt > 0);
+                }
+                match class {
+                    Available => assert!(v.reason.contains("does not verify")),
+                    ProtectedOrBlackFrame => {
+                        assert!(v.reason.contains("Content protection is unknown"))
+                    }
+                    NoFrames => assert!(v.reason.contains("No frames were observed")),
+                    ExternalVerificationPending => assert!(v.reason.contains("No verified result")),
+                }
+            }
+        }
+    }
 
-        // Protected/black frames → unavailable + retry-first at attempt 0.
-        let first =
-            outcome_for_classification("netflix", CaptureAvailability::ProtectedOrBlackFrame, 0);
-        assert!(!first.shared_available);
-        assert!(first.reason.contains("one diagnostic retry"));
+    #[test]
+    fn b4_visual_metrics_are_not_source_or_protection_evidence() {
+        for (luma, variance, change, expected) in [
+            (0.1, 0.1, 0.0, "Content protection is unknown"),
+            (70.0, 5.0, 0.0, "Content protection is unknown"),
+            (70.0, 20.0, 0.8, "does not verify"),
+        ] {
+            let class = classify_sample(
+                MeasuredSample {
+                    frame_count: 5,
+                    mean_luma: luma,
+                    luma_variance: variance,
+                    changed_frame_ratio: change,
+                },
+                true,
+            );
+            let v = outcome_for_classification("owned-fixture", class, 1);
+            assert!(!v.shared_available);
+            assert!(v.reason.contains(expected));
+        }
+    }
 
-        // Same classification on the retry → the explicit Sync Mode offer.
-        let second =
-            outcome_for_classification("netflix", CaptureAvailability::ProtectedOrBlackFrame, 1);
-        assert!(!second.shared_available);
-        assert!(second.reason.contains("Sync Mode"));
-
-        // No frames → honest unavailable + Sync offer on retry.
-        let none = outcome_for_classification("prime", CaptureAvailability::NoFrames, 1);
-        assert!(!none.shared_available);
-        assert!(none.reason.contains("Sync Mode"));
+    #[test]
+    fn b4_old_observations_stay_historical_on_read() {
+        use crate::storage::sqlite::StoredProviderDiagnostic;
+        for (flag, reason, legacy) in [
+            (
+                true,
+                "Capture verified on this device (sample classified as real video)",
+                true,
+            ),
+            (
+                false,
+                "MP-CAPTURE-002 protected video could not be captured (black/static frames)",
+                true,
+            ),
+            (
+                false,
+                "MP-DIAG-002 no frames captured — Shared Mode is unavailable",
+                true,
+            ),
+            (
+                false,
+                "MP-DIAG-002 No frames were observed. Shared playback is unavailable.",
+                false,
+            ),
+        ] {
+            let raw = StoredProviderDiagnostic {
+                provider_id: "owned-fixture".into(),
+                display_name: "Fixture".into(),
+                shared_available: flag,
+                shared_reason: reason.into(),
+                verified_at_ms: Some(123),
+                sample_seconds: 30,
+            };
+            let shown = present_stored_diagnostic(raw.clone());
+            assert!(!shown.shared_available);
+            assert_eq!(shown.verified_at_ms, raw.verified_at_ms);
+            assert_eq!(shown.sample_seconds, raw.sample_seconds);
+            assert_eq!(shown.provider_id, raw.provider_id);
+            assert_eq!(shown.display_name, raw.display_name);
+            assert_eq!(
+                shown
+                    .shared_reason
+                    .starts_with("Earlier display diagnostic"),
+                legacy
+            );
+            if !legacy {
+                assert_eq!(shown, raw);
+            }
+            assert_eq!(present_stored_diagnostic(shown.clone()), shown);
+        }
     }
 
     #[test]
@@ -331,7 +417,7 @@ mod tests {
             ),
             CaptureAvailability::Available
         );
-        // Black frames while the provider reports playing → protected.
+        // Black frames while playing: no usable picture, not proof of protection.
         assert_eq!(
             classify_sample(
                 MeasuredSample {

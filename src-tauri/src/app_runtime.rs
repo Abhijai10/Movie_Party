@@ -2353,6 +2353,9 @@ impl AppRuntime {
             .as_ref()
             .and_then(|db| db.list_provider_diagnostics().ok())
             .unwrap_or_default()
+            .into_iter()
+            .map(crate::capture::diagnostic::present_stored_diagnostic)
+            .collect()
     }
 
     // ── Friends (saved movie partners) ─────────────────────────────────
