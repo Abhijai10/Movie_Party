@@ -12,6 +12,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::StorageError;
 
+#[cfg(test)]
+mod upgrade_rehearsal;
+
 const CURRENT_SCHEMA_VERSION: i32 = 13;
 
 /// A peer key is a tailnet FQDN. Stored with the trailing dot so one device can
@@ -184,6 +187,10 @@ impl MoviePartyDb {
 
         let conn = Connection::open(&path).map_err(|e| StorageError::Sqlite(e.to_string()))?;
 
+        // WAL changes the database header persistently. Reject a newer profile
+        // before changing its journal mode, and check again when migrating.
+        ensure_supported_schema(&conn)?;
+
         // Enable WAL mode for better concurrent access
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
@@ -256,14 +263,7 @@ impl MoviePartyDb {
         // the `SchemaTooNew` guard below and have migrations run against a
         // schema this build does not understand. Failing loudly keeps the guard
         // meaningful.
-        let current = read_schema_version(&conn)?;
-
-        if current > CURRENT_SCHEMA_VERSION {
-            return Err(StorageError::SchemaTooNew {
-                found: current,
-                supported: CURRENT_SCHEMA_VERSION,
-            });
-        }
+        let current = ensure_supported_schema(&conn)?;
 
         for version in (current + 1)..=CURRENT_SCHEMA_VERSION {
             Self::apply_migration(&conn, version)?;
@@ -277,13 +277,22 @@ impl MoviePartyDb {
     /// On failure the transaction is rolled back so the next launch retries
     /// this step from a known-good state, and the original error propagates.
     fn apply_migration(conn: &Connection, version: i32) -> Result<(), StorageError> {
+        #[cfg(test)]
+        upgrade_rehearsal::point(version, "before");
         exec_sql(conn, "BEGIN IMMEDIATE")?;
 
         let outcome = Self::apply_migration_body(conn, version)
             .and_then(|()| exec_sql(conn, &format!("PRAGMA user_version={version};")));
 
         match outcome {
-            Ok(()) => exec_sql(conn, "COMMIT"),
+            Ok(()) => {
+                #[cfg(test)]
+                upgrade_rehearsal::point(version, "in");
+                exec_sql(conn, "COMMIT")?;
+                #[cfg(test)]
+                upgrade_rehearsal::point(version, "after");
+                Ok(())
+            }
             Err(error) => {
                 // Discard the rollback error: the migration error is the
                 // one that explains the failure.
@@ -3759,6 +3768,17 @@ fn mobile_device_from_row(
         created_at_ms: row.get(5)?,
         last_seen_at_ms: row.get(6)?,
     })
+}
+
+fn ensure_supported_schema(conn: &Connection) -> Result<i32, StorageError> {
+    let current = read_schema_version(conn)?;
+    if current > CURRENT_SCHEMA_VERSION {
+        return Err(StorageError::SchemaTooNew {
+            found: current,
+            supported: CURRENT_SCHEMA_VERSION,
+        });
+    }
+    Ok(current)
 }
 
 fn read_schema_version(conn: &Connection) -> Result<i32, StorageError> {

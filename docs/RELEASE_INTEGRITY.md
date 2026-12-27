@@ -2,18 +2,17 @@
 
 Movie Party ships **no automatic updater**. There is no in-app code that
 downloads or replaces an executable, and nothing in the app can start a
-download on its own. An update is a manual download from the GitHub release
+download of an update on its own. An update is a manual download from the GitHub release
 page, and this document describes the metadata that lets a user check what they
 downloaded.
 
 ## Why there is no automatic updater
 
 An updater that replaces an executable is only safe when the replacement is
-verified against a key the app already trusts, and that key has to be mine to
-generate and keep out of the repository. Neither this repository nor its CI
-holds such a key today, so shipping an updater would mean shipping an
-unverifiable executable-replacement path — the exact thing the V1 requirements
-forbid. The manual path below is the honest version of the same guarantee: a
+verified against an authority the app already trusts. The public verifier is
+tracked; the corresponding private release key stays with the owner, outside CI
+and the repository. No automatic download, replacement or rollback workflow is
+implemented or approved. The manual path below is the honest version of the same guarantee: a
 signature over a manifest, verified by the user before they install.
 
 Note the two different things:
@@ -51,16 +50,18 @@ node scripts/release/manifest.mjs verify \
   --assets ./downloads
 ```
 
-Without Node, in the directory holding the installers and `SHA256SUMS`:
+An optional corruption check, not proof of publisher identity: in the directory holding the installers and `SHA256SUMS`:
 
 ```bash
 shasum -a 256 -c SHA256SUMS     # macOS
 sha256sum -c SHA256SUMS         # Linux / Git Bash on Windows
 ```
 
-A mismatch means the file is not the one this project built: do not install it.
+A checksum file downloaded alongside the package is not independent proof of origin. Without a trusted signature verification, do not install. A mismatch means the bytes do not match: do not install.
 A signature that does not verify means the manifest itself was edited or came
 from another key.
+
+For backups, recovery choices and the exact limits of local upgrade testing, see [Manual upgrade and recovery](M41I_MANUAL_UPGRADE.md).
 
 ## Key management
 Use the existing locally held Ed25519 private release key, only on the owner's Mac; do not generate a replacement or put it in GitHub secrets. The committed docs/release-public-key.json is an SPKI public key, pinned by fingerprint; it is not signing material. For a genuinely new signed complete set the owner locally invokes manifest.mjs create with the exact version, both platform artifacts, --source-sha, --protocol 1.0, --evidence release-package-evidence.json and the existing private key supplied locally as a file path. Verify immediately with manifest.mjs verify and the complete-set guard. Do not publish a new unsigned or partially signed manifest. Any future key rotation needs separate owner authorization. Do not use past metadata alone to authenticate a different binary.

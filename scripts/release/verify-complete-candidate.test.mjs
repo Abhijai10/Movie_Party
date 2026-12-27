@@ -56,6 +56,23 @@ describe("complete candidate release gate (synthetic signed records only; no pla
     await expect(verifyCompleteCandidate(f)).rejects.toThrow(/evidence/);
     fs.unlinkSync(path.join(f.directory,"release-manifest.sig"));await expect(verifyCompleteCandidate(f)).rejects.toThrow();
   });
+  it("does not substitute a signed older target, another source or a different protocol",async()=>{
+    const f=await fixture();
+    await expect(verifyCompleteCandidate({...f,source:"1".repeat(40)})).rejects.toThrow(/identity mismatch/);
+    await expect(verifyCompleteCandidate({...f,version:"0.9.14"})).rejects.toThrow(/identity mismatch/);
+    await expect(verifyCompleteCandidate({...f,protocol:"2.0"})).rejects.toThrow(/Invalid exact identity/);
+    await expect(verifyCompleteCandidate({...f,expectedPin:"0".repeat(64)})).rejects.toThrow(/authority/);
+  });
+  it("rejects an interrupted download and a same-size changed artifact before manual replacement",async()=>{
+    const f=await fixture(), artifact=fs.readdirSync(f.directory).find(n=>n.endsWith(".app.zip"));
+    const file=path.join(f.directory,artifact), original=fs.readFileSync(file);
+    fs.writeFileSync(file,original.subarray(0,original.length-1));
+    await expect(verifyCompleteCandidate(f)).rejects.toThrow();
+    const changed=Buffer.from(original);changed[0]^=1;fs.writeFileSync(file,changed);
+    await expect(verifyCompleteCandidate(f)).rejects.toThrow();
+    fs.writeFileSync(file,original);
+    await expect(verifyCompleteCandidate(f)).resolves.toMatchObject({source:f.source,version:f.version});
+  });
   it("awaits nested inventory before concluding a candidate checksum set",async()=>{
     const f=await fixture(),n=path.join(f.directory,"a","b");fs.mkdirSync(n,{recursive:true});
     fs.writeFileSync(path.join(n,"owned.txt"),"nested");
