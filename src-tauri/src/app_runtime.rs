@@ -3,6 +3,7 @@ pub mod companion;
 pub mod continue_watching;
 pub(crate) mod creation_tx;
 mod direct_video;
+pub(crate) mod legacy_window_consent;
 mod local_presentation;
 #[cfg(test)]
 mod m39_review;
@@ -2734,43 +2735,63 @@ impl AppRuntime {
         snapshot_from_state(&state)
     }
 
-    pub fn store_launched_provider(
+    /// Store and publish the two legacy launch modes atomically only after the
+    /// complete native startup still belongs to the same local user intent.
+    /// On stale completion the new unowned session drops (teardown/reap).
+    pub(crate) fn adopt_compat_browser(
         &self,
         provider_id: String,
-        url: String,
+        room_url: Option<String>,
         session: crate::providers::chrome::ManagedChromeSession,
-    ) -> AppSnapshot {
-        let cdp_port = session.plan.cdp_port;
-        // MP-07/MP-08: swap the browser in under the lock, close any replaced
-        // session with the lock released, and move the provider-session
-        // identity so an in-flight CDP round-trip holding the old browser
-        // cannot restore it.
-        let previous = {
+        completion: legacy_window_consent::Completion,
+    ) -> Result<AppSnapshot, String> {
+        self.install_compat_browser(provider_id, room_url, session, Some(completion))
+    }
+
+    fn install_compat_browser(
+        &self,
+        provider_id: String,
+        room_url: Option<String>,
+        session: crate::providers::chrome::ManagedChromeSession,
+        completion: Option<legacy_window_consent::Completion>,
+    ) -> Result<AppSnapshot, String> {
+        let attached = room_url.is_some();
+        let (previous, result) = {
             let mut state = self.lock();
+            if let Some(done) = completion {
+                done.current(&state)?;
+            }
+            let cdp_port = session.plan.cdp_port;
+            let url = room_url.unwrap_or_else(|| session.plan.url.clone());
             bump_chrome_generation(&mut state);
-            let previous = state.chrome_session.take();
-            state.chrome_session = Some(crate::providers::session::managed(session));
-            previous
+            let previous = state
+                .chrome_session
+                .replace(crate::providers::session::managed(session));
+            state.provider.mode = "PROVIDER_SYNC".into();
+            state.provider.provider_id = Some(provider_id);
+            state.provider.url = Some(url);
+            state.provider.readiness = crate::providers::sync::ProviderReadiness::LoginRequired;
+            if attached {
+                state
+                    .playback
+                    .stage_route(crate::playback::runtime::PlaybackRoute::ManagedChromium);
+                state.provider.state =
+                    format!("Login required · Chrome launched on CDP port {cdp_port}");
+                state.screen = "LOBBY".into();
+                state.local_participant.media_ready = false;
+            } else {
+                state.provider_companion_route = None;
+                state.provider.state = "Chrome launched; sign in on the provider's own page".into();
+            }
+            state.error = None;
+            (previous, snapshot_from_state(&state))
         };
         drop(previous);
-        // the provider browser is the room media — start the
-        // position/buffer watch worker (idempotent replace).
-        self.spawn_provider_watch_worker();
+        if attached {
+            self.spawn_provider_watch_worker();
+        }
         self.spawn_chrome_crash_watcher();
-        let mut state = self.lock();
-        state.provider.mode = "PROVIDER_SYNC".to_string();
-        state.provider.provider_id = Some(provider_id);
-        // M3B: bind the room's playback route to the managed browser.
-        state
-            .playback
-            .stage_route(crate::playback::runtime::PlaybackRoute::ManagedChromium);
-        state.provider.url = Some(url.clone());
-        state.provider.readiness = crate::providers::sync::ProviderReadiness::LoginRequired;
-        state.provider.state = format!("Login required · Chrome launched on CDP port {cdp_port}");
-        state.screen = "LOBBY".to_string();
-        state.local_participant.media_ready = false;
-        state.error = None;
-        snapshot_from_state(&state)
+        Ok(result)
     }
 
     pub fn provider_unavailable(
@@ -2827,36 +2848,14 @@ impl AppRuntime {
     /// Opens the provider's home page in the managed browser (or reuses an
     /// existing session for the same provider). Does not create a room or
     /// change the current screen; the caller creates the room separately.
+    #[cfg(test)]
     pub fn open_provider_browser(
         &self,
         provider_id: String,
         session: crate::providers::chrome::ManagedChromeSession,
     ) -> AppSnapshot {
-        let url = session.plan.url.clone();
-        // MP-07/MP-08: swap the browser in under the lock, close any replaced
-        // session with the lock released, and move the provider-session identity
-        // so an in-flight CDP round-trip holding the old browser cannot restore
-        // it. Plain `state.chrome_session = Some(session)` would drop the
-        // previous session — a CDP round-trip plus a whole-tree teardown — while
-        // the global mutex was held.
-        let previous = {
-            let mut state = self.lock();
-            bump_chrome_generation(&mut state);
-            let previous = state.chrome_session.take();
-            state.chrome_session = Some(crate::providers::session::managed(session));
-            previous
-        };
-        drop(previous);
-        self.spawn_chrome_crash_watcher();
-        let mut state = self.lock();
-        state.provider_companion_route = None;
-        state.provider.mode = "PROVIDER_SYNC".to_string();
-        state.provider.provider_id = Some(provider_id);
-        state.provider.url = Some(url);
-        state.provider.readiness = crate::providers::sync::ProviderReadiness::LoginRequired;
-        state.provider.state = "Chrome launched; sign in on the provider's own page".to_string();
-        state.error = None;
-        snapshot_from_state(&state)
+        self.install_compat_browser(provider_id, None, session, None)
+            .unwrap()
     }
 
     /// Updates the provider readiness after a CDP status check. Returns the

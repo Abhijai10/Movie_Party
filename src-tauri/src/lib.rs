@@ -1258,18 +1258,52 @@ fn pick_save_folder() -> Result<String, String> {
     }
 }
 
+fn compatibility_window(
+    window: &tauri::WebviewWindow,
+    offer: app_runtime::legacy_window_consent::PendingWindow,
+) -> Result<Option<app_runtime::legacy_window_consent::ConfirmedWindow>, String> {
+    offer.confirm(|dest| tauri::async_runtime::block_on(confirm_local_playback_window(window,dest.into(),
+        "This compatibility action opens a separate browser. It does not establish sign-in or playback readiness.")))
+}
+
 #[tauri::command]
-fn launch_provider(
+async fn launch_provider(
     app: tauri::AppHandle,
-    operations: tauri::State<'_, ChromeOperations>,
+    window: tauri::WebviewWindow,
     provider_id: String,
     selection_key: Option<String>,
     url: String,
     mode: String,
-    runtime: tauri::State<'_, app_runtime::AppRuntime>,
 ) -> Result<app_runtime::AppSnapshot, String> {
+    if window.label() != "main" {
+        return Err("Only the main Movie Party window can request a browser.".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let operations = app.state::<ChromeOperations>();
+        let runtime = app.state::<app_runtime::AppRuntime>();
+        launch_provider_compat(
+            &app,
+            &window,
+            &operations,
+            &runtime,
+            provider_id,
+            (selection_key, url, mode),
+        )
+    })
+    .await
+    .map_err(|_| "The browser request did not complete.".to_owned())?
+}
+fn launch_provider_compat(
+    app: &tauri::AppHandle,
+    window: &tauri::WebviewWindow,
+    operations: &ChromeOperations,
+    runtime: &app_runtime::AppRuntime,
+    provider_id: String,
+    selection: (Option<String>, String, String),
+) -> Result<app_runtime::AppSnapshot, String> {
+    let (selection_key, url, mode) = selection;
     crate::providers::sync::require_authorized_provider_session(&provider_id)?;
-    let _operation = operations.0.lock().unwrap_or_else(|e| e.into_inner());
+    let operation = operations.0.lock().unwrap_or_else(|e| e.into_inner());
     use crate::providers::sync::{provider_id_from_str, provider_mode_gate, ProviderModeGate};
 
     // F56/F57: the mode gate stays doubly enforced. The diagnostic is only
@@ -1331,28 +1365,53 @@ fn launch_provider(
         &provider_id,
     )
     .ok_or_else(|| "MP-PROVIDER-002 provider URL mismatch".to_string())?;
-    let session = launch_provider_chrome(&app, &runtime, &provider_id, &url)?;
-    Ok(runtime.store_launched_provider(provider_id, url, session))
+    let pending = app_runtime::legacy_window_consent::PendingWindow::prepare(
+        runtime,
+        &provider_id,
+        &url,
+        Some(key),
+    )?;
+    drop(operation);
+    let Some(approval) = compatibility_window(window, pending)? else {
+        return Ok(runtime.snapshot());
+    };
+    let _operation = operations.0.lock().unwrap_or_else(|e| e.into_inner());
+    let (session, owner) = launch_provider_chrome(app, &provider_id, &url, approval)?;
+    runtime.adopt_compat_browser(provider_id, Some(url), session, owner)
 }
 
 /// Finds Chrome, allocates a local CDP port, and launches a fresh managed
 /// browser session for a provider URL. Closes any previous provider session.
 fn launch_provider_chrome(
     app: &tauri::AppHandle,
-    runtime: &app_runtime::AppRuntime,
     provider_id: &str,
     url: &str,
-) -> Result<crate::providers::chrome::ManagedChromeSession, String> {
+    mut approval: app_runtime::legacy_window_consent::ConfirmedWindow,
+) -> Result<
+    (
+        crate::providers::chrome::ManagedChromeSession,
+        app_runtime::legacy_window_consent::Completion,
+    ),
+    String,
+> {
     use crate::providers::chrome::{
-        build_launch_plan, default_chrome_candidates, find_chrome, launch_managed_chrome,
+        build_launch_plan, default_chrome_candidates, find_chrome, launch_confirmed_room,
+        ManagedChromeError,
     };
 
     let chrome_path = find_chrome(&default_chrome_candidates()).map_err(|e| e.to_string())?;
     let profiles_root = prepare_managed_profile(app, provider_id)?;
     let plan = build_launch_plan(chrome_path, &profiles_root, provider_id, url)
         .map_err(|e| e.to_string())?;
-    runtime.close_provider_session();
-    launch_managed_chrome(plan).map_err(|e| e.to_string())
+    approval.retire_previous()?;
+    let owner = approval.completion();
+    launch_confirmed_room(plan, |spawn| {
+        approval
+            .dispatch(spawn)
+            .map_err(ManagedChromeError::Process)?
+    })
+    .map(|s| (s, owner))
+    .map_err(|e| e.to_string())
 }
 
 /// Stable across app updates; Chrome owns all credential encryption in this
@@ -1451,16 +1510,43 @@ fn provider_resume_candidate(
 /// can authenticate on the provider's own page. Reuses an existing session
 /// for the same provider instead of spawning a duplicate browser process.
 #[tauri::command]
-fn open_provider_browser(
+async fn open_provider_browser(
     app: tauri::AppHandle,
-    operations: tauri::State<'_, ChromeOperations>,
+    window: tauri::WebviewWindow,
     provider_id: String,
     title: Option<String>,
     direct_url: Option<String>,
-    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> Result<app_runtime::AppSnapshot, String> {
+    if window.label() != "main" {
+        return Err("Only the main Movie Party window can request a browser.".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let operations = app.state::<ChromeOperations>();
+        let runtime = app.state::<app_runtime::AppRuntime>();
+        open_provider_browser_compat(
+            &app,
+            &window,
+            &operations,
+            &runtime,
+            provider_id,
+            title,
+            direct_url,
+        )
+    })
+    .await
+    .map_err(|_| "The browser request did not complete.".to_owned())?
+}
+fn open_provider_browser_compat(
+    app: &tauri::AppHandle,
+    window: &tauri::WebviewWindow,
+    operations: &ChromeOperations,
+    runtime: &app_runtime::AppRuntime,
+    provider_id: String,
+    title: Option<String>,
+    direct_url: Option<String>,
 ) -> Result<app_runtime::AppSnapshot, String> {
     crate::providers::sync::require_authorized_provider_session(&provider_id)?;
-    let _operation = operations.0.lock().unwrap_or_else(|e| e.into_inner());
+    let operation = operations.0.lock().unwrap_or_else(|e| e.into_inner());
     use crate::providers::sync::{provider_home_url, provider_id_from_str};
 
     let provider = provider_id_from_str(&provider_id)
@@ -1488,7 +1574,18 @@ fn open_provider_browser(
         runtime.browser_preferences().choice(&provider_id)
     };
     if choice.existing() {
-        return runtime.begin_existing_provider(provider_id, choice, &url);
+        let pending = app_runtime::legacy_window_consent::PendingWindow::prepare(
+            runtime,
+            &provider_id,
+            &url,
+            None,
+        )?;
+        drop(operation);
+        let Some(approval) = compatibility_window(window, pending)? else {
+            return Ok(runtime.snapshot());
+        };
+        let _operation = operations.0.lock().unwrap_or_else(|e| e.into_inner());
+        return runtime.begin_existing_provider(provider_id, choice, &url, approval);
     }
 
     // Reuse the existing session when the browser is already running for this
@@ -1509,8 +1606,19 @@ fn open_provider_browser(
         return Ok(runtime.update_provider_readiness(readiness));
     }
 
-    let session = launch_provider_chrome(&app, &runtime, &provider_id, &url)?;
-    Ok(runtime.open_provider_browser(provider_id, session))
+    let pending = app_runtime::legacy_window_consent::PendingWindow::prepare(
+        runtime,
+        &provider_id,
+        &url,
+        None,
+    )?;
+    drop(operation);
+    let Some(approval) = compatibility_window(window, pending)? else {
+        return Ok(runtime.snapshot());
+    };
+    let _operation = operations.0.lock().unwrap_or_else(|e| e.into_inner());
+    let (session, owner) = launch_provider_chrome(app, &provider_id, &url, approval)?;
+    runtime.adopt_compat_browser(provider_id, None, session, owner)
 }
 
 /// Checks the current provider session's login and media state over CDP and

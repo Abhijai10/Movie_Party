@@ -10,11 +10,12 @@ impl AppRuntime {
             .flatten()
     }
 
-    pub fn begin_existing_provider(
+    pub(crate) fn begin_existing_provider(
         &self,
         provider: String,
         choice: BrowserChoice,
         url: &str,
+        approval: legacy_window_consent::ConfirmedWindow,
     ) -> Result<AppSnapshot, String> {
         if let Some((active, exact)) = self.active_provider_browser(&provider)? {
             if active != choice || exact != url {
@@ -22,12 +23,12 @@ impl AppRuntime {
                     "The party can only reopen its selected title in the same browser.".into(),
                 );
             }
-            open_provider_destination(choice, &provider, url)?;
+            approval.dispatch(|| open_provider_destination(choice, &provider, url))??;
             let mut state = self.lock();
             state.error = None;
             return Ok(snapshot_from_state(&state));
         }
-        open_provider_destination(choice, &provider, url)?;
+        approval.dispatch(|| open_provider_destination(choice, &provider, url))??;
         self.close_provider_session();
         Ok(self.stage_existing_provider(provider, choice))
     }
