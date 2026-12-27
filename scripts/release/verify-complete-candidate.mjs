@@ -34,12 +34,21 @@ export async function verifyCompleteCandidate({directory,source,version,protocol
   for(const n of hashed)requireCheck(regular(at(n))&&(await hashFile(at(n))).sha256===sums.get(n),"Checksum mismatch: "+n);
   const evidence=JSON.parse(fs.readFileSync(at(metadata[2]),"utf8"));
   requireCheck(evidence.source_sha===source&&evidence.version===version&&evidence.protocol===protocol&&evidence.artifacts?.length===2,"Package evidence identity mismatch");
+  // Compare evidence from each platform's package inspection to this trusted
+  // source checkout. Never resolve a file path supplied by package evidence.
+  const expectedPhone = await Promise.all(["index.html","app.js","styles.css"].map(async name=>({
+    name,...await hashFile(new URL("../../src-tauri/mobile-web/"+name,import.meta.url))
+  })));
   for(const platform of requiredPlatforms){
     const item=evidence.artifacts.find(a=>a.platform===platform), art=manifest.artifacts.find(a=>a.platform===platform);
     requireCheck(item&&art&&art.name===exactName(platform,version,source)&&item.artifact?.name===art.name&&item.artifact.sha256===art.sha256&&item.artifact.size===art.size,"Package/artifact mismatch: "+platform);
+    const phone=item.phone_remote;
+    requireCheck(Array.isArray(phone)&&phone.length===expectedPhone.length&&expectedPhone.every(expected=>
+      phone.some(found=>found?.name===expected.name&&found.sha256===expected.sha256&&found.size===expected.size)
+    ),"Missing or mismatched phone resource evidence: "+platform);
     requireCheck(item.verification==="native-inspected"&&item.embedded_identity==="MP_BUILD_IDENTITY_V1|"+source+"|"+version+"|"+protocol+"|"&&
       item.architecture===(platform==="macos-aarch64"?"arm64":"x64")&&item.deep_link===true&&
-      item.phone_remote?.length===3&&item.native_closure&&item.licensing_verified===true,"Missing native/resource/license evidence: "+platform);
+      item.native_closure&&item.licensing_verified===true,"Missing native/resource/license evidence: "+platform);
     if(publicRelease)requireCheck(platform==="macos-aarch64"?
       item.signature_status==="developer-id"&&item.notarization==="verified":item.signature_status==="authenticode-valid",
       "Platform trust gate not passed: "+platform);

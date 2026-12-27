@@ -9,7 +9,7 @@ import {verifyX64PE} from "./verify-windows-package.mjs";
 import {inventoryDirectory} from "./artifacts.mjs";
 const roots=[];
 const source="0123456789abcdef0123456789abcdef01234567",version="0.9.13",protocol="1.0";
-async function fixture({unsigned=false,missing=false,stale=false}={}){
+async function fixture({unsigned=false,missing=false,stale=false,phoneEdit}={}){
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),"mp-guard-fixture-")); roots.push(dir);
   const directory=path.join(dir,"candidate");fs.mkdirSync(directory);
   const keys=crypto.generateKeyPairSync("ed25519");
@@ -24,9 +24,12 @@ async function fixture({unsigned=false,missing=false,stale=false}={}){
     const name="Movie-Party-v"+version+"-"+source.slice(0,12)+"-"+platform+(mac?".app.zip":"-setup.exe");
     const file=path.join(directory,name); fs.writeFileSync(file,"synthetic mock "+platform);
     artifact.push(platform+":"+file);
+    const phone = await Promise.all(["index.html","app.js","styles.css"].map(async name=>({
+      name,...await hashFile(new URL("../../src-tauri/mobile-web/"+name,import.meta.url))
+    })));
     evidence.artifacts.push({platform,artifact:{name,...await hashFile(file)},verification:"native-inspected",
       architecture:mac?"arm64":"x64",embedded_identity:"MP_BUILD_IDENTITY_V1|"+source+"|"+version+"|"+protocol+"|",
-      phone_remote:[{name:"index.html"},{name:"app.js"},{name:"styles.css"}],deep_link:true,native_closure:{synthetic:true},licensing_verified:true,
+      phone_remote:phoneEdit?phoneEdit(platform,phone):phone,deep_link:true,native_closure:{synthetic:true},licensing_verified:true,
       signature_status:unsigned?"ad-hoc":mac?"developer-id":"authenticode-valid",notarization:"verified"});
   }
   const e=path.join(directory,"release-package-evidence.json"); fs.writeFileSync(e,JSON.stringify(evidence));
@@ -73,6 +76,23 @@ describe("complete candidate release gate (synthetic signed records only; no pla
     fs.writeFileSync(file,original);
     await expect(verifyCompleteCandidate(f)).resolves.toMatchObject({source:f.source,version:f.version});
   });
+  it("accepts the exact packaged phone resource set in either order",async()=>{
+    await expect(verifyCompleteCandidate(await fixture({phoneEdit:(_,rows)=>rows.reverse()}))).resolves.toMatchObject({source});
+  });
+  for(const platform of ["macos-aarch64","windows-x64"]){
+    for(const [description,change] of [
+      ["missing resource",rows=>rows.slice(1)],
+      ["repeated resource",rows=>[rows[0],rows[1],rows[0]]],
+      ["unexpected name",rows=>[rows[0],rows[1],{...rows[2],name:"other.css"}]],
+      ["stale hash",rows=>[rows[0],{...rows[1],sha256:"a".repeat(64)},rows[2]]],
+      ["incorrect byte count",rows=>[{...rows[0],size:rows[0].size+1},...rows.slice(1)]],
+    ]){
+      it("refuses "+description+" for "+platform,async()=>{
+        const f=await fixture({phoneEdit:(p,rows)=>p===platform?change(rows):rows});
+        await expect(verifyCompleteCandidate(f)).rejects.toThrow(/phone resource/);
+      });
+    }
+  }
   it("awaits nested inventory before concluding a candidate checksum set",async()=>{
     const f=await fixture(),n=path.join(f.directory,"a","b");fs.mkdirSync(n,{recursive:true});
     fs.writeFileSync(path.join(n,"owned.txt"),"nested");
