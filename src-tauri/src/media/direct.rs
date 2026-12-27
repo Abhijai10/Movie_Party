@@ -2360,3 +2360,6 @@ pub(crate) mod performance;
 
 #[cfg(all(test, feature = "mpv", target_os = "windows"))]
 mod windows_w2;
+
+#[cfg(all(test, feature = "mpv", any(target_os = "windows", target_os = "macos")))]
+mod persistent_range_contract;
