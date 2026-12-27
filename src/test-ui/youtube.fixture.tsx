@@ -176,7 +176,7 @@ const capabilities: ProviderCapability[] = [
     syncAvailable: true,
     sharedAvailable: false,
     sharedReason:
-      "Provider Shared is experimental and unavailable until capture is verified on this device.",
+      "This build does not share provider video. Each viewer needs their own playback.",
     verification: "LIVE_VERIFIED_MACOS_PARTIAL",
     actions: [
       {

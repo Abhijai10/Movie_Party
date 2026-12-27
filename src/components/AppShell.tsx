@@ -1473,13 +1473,9 @@ function createRoomErrorMessage(error: unknown): string {
     // Provider-flow failures. These were previously shown as the raw backend
     // string (or the generic fallback), which told the user nothing actionable.
     if (error.code === "MP-PROVIDER-002")
-      return "That page does not belong to the selected provider. Open the provider again, sign in, then create the party.";
-    if (error.code === "MP-PROVIDER-003")
-      return "Open the provider browser first, then create the party.";
-    if (error.code === "MP-PROVIDER-004")
-      return "Finish signing in and open the movie in the provider window before creating the party.";
+      return "This title or playback mode is not supported. Check the selected service.";
     if (error.code === "MP-CAPTURE-001")
-      return "Provider Shared is experimental and unavailable. Use Provider Sync mode.";
+      return "This build cannot share provider video. Each viewer needs their own playback.";
   }
   if (!developmentPreviewEnabled) {
     return fallback;

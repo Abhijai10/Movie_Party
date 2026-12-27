@@ -21,7 +21,7 @@ const netflix: ProviderCapability = {
   syncAvailable: true,
   sharedAvailable: false,
   sharedReason:
-    "Provider Shared is experimental and unavailable until capture is verified on this device.",
+    "This build does not share provider video. Each viewer needs their own playback.",
   verification: "NOT_LIVE_VERIFIED",
   actions: [],
 };
@@ -35,7 +35,7 @@ const youtube: ProviderCapability = {
   syncAvailable: true,
   sharedAvailable: false,
   sharedReason:
-    "Provider Shared is experimental and unavailable until capture is verified on this device.",
+    "This build does not share provider video. Each viewer needs their own playback.",
   verification: "NOT_LIVE_VERIFIED",
   actions: [],
 };

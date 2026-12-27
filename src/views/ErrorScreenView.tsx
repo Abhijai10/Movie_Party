@@ -49,7 +49,7 @@ export function humanMessageForCode(code: string): string {
     return "The current connection is too slow or unreachable for this session.";
   }
   if (code.startsWith("MP-PROVIDER-004")) {
-    return "The provider needs you to sign in inside the Movie Party browser before playback.";
+    return "Check the title and player; sign in only if asked. Browser-only services need a manual website room.";
   }
   if (code.startsWith("MP-PROVIDER-")) {
     return "The provider page is not ready for playback yet. Open a title, then try again.";

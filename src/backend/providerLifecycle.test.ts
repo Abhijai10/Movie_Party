@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import {
   BackendCommandError, manualProviderHandoff, updateAndBroadcastSchedule, deleteSchedule,
+  getProviderCapabilities, inviteQrSvg, retentionSaveAs,
   createLocalParty,
   createOwnedParty,
   completeOwnedParty,
@@ -22,6 +23,27 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 afterEach(() => vi.restoreAllMocks());
 
 describe("provider room command boundary", () => {
+  it("preserves nullable/empty legacy IPC outcomes, including omitted argument bags", async () => {
+    const failed = new Error("local fixture failure");
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.mocked(invoke).mockClear().mockRejectedValueOnce(failed).mockRejectedValueOnce(failed).mockRejectedValueOnce(failed);
+    expect(await getProviderCapabilities()).toEqual([]);
+    expect(await inviteQrSvg("synthetic-link")).toBeNull();
+    expect(await retentionSaveAs("fixture-title", "fixture-folder")).toBeNull();
+    expect(vi.mocked(invoke).mock.calls).toEqual([["get_provider_capabilities"],
+      ["invite_qr_svg", { inviteUrl: "synthetic-link" }], ["retention_save_as", { mediaId: "fixture-title", destination: "fixture-folder" }]]);
+    expect(log.mock.calls).toEqual(["get_provider_capabilities", "invite_qr_svg", "retention_save_as"].map(c => [c + " failed", failed]));
+  });
+  it("does not present subscription-service refusal as a missing sign-in", () => {
+    for (const detail of ["MP-PROVIDER-004 BROWSER_ONLY", "MP-PROVIDER-004 This provider plays in your browser only."]) {
+      const message = providerSessionErrorMessage(new BackendCommandError("launch_provider", detail));
+      expect(message).toContain("manual website room");
+      expect(message).not.toMatch(/sign.in|sync mode|diagnostic/i);
+    }
+    const unready = providerSessionErrorMessage(new BackendCommandError("launch_provider", "MP-PROVIDER-004 player not ready"));
+    expect(unready).toContain("only if asked");
+    expect(unready).not.toContain("Finish signing in");
+  });
   it("returns the explicit local handoff receipt without inferring provider or room state", async () => {
     const request = { kind: "saved", session: "local-row" } as const;
     const back = { kind: "return", ticket: "local-opaque" } as const;

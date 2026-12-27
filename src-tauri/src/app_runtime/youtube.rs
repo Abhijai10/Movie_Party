@@ -1878,6 +1878,57 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[tokio::test]
+    async fn b2_local_return_cannot_cross_instances_or_survive_app_restart() {
+        let directory = std::env::temp_dir().join(format!("mp-b2-restart-{}", Uuid::now_v7()));
+        let prefs = directory.join("browser.json");
+        let other_prefs = directory.join("second-device.json");
+        let make = |file: &std::path::Path| {
+            let r = AppRuntime::new();
+            r.load_browser_preferences(file.to_owned());
+            let mut p = r.browser_preferences();
+            p.allow_official_window = true;
+            r.save_browser_preferences(p).unwrap();
+            r
+        };
+        let original = make(&prefs);
+        let other = make(&other_prefs);
+        let request = OfficialRequest::Discovery {
+            provider: "netflix",
+            title: Some("https://www.netflix.com/title/12345678"),
+        };
+        let ticket = original
+            .open_official_with_return(request, true, |_| async { true }, |_| Ok(()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(other.finish_manual_provider_return(&ticket).is_err());
+        for contents in [
+            std::fs::read_to_string(&prefs).unwrap(),
+            serde_json::to_string(&original.snapshot()).unwrap(),
+            std::fs::read_to_string(&other_prefs).unwrap(),
+            serde_json::to_string(&other.snapshot()).unwrap(),
+        ] {
+            assert!(
+                !contents.contains(&ticket),
+                "a local continuation must not be in saved prefs or a renderer snapshot"
+            );
+        }
+        drop(original);
+        let restarted = make(&prefs);
+        assert!(restarted.finish_manual_provider_return(&ticket).is_err());
+        assert!(restarted.snapshot().room.room_id.is_none());
+        let fresh = restarted
+            .open_official_with_return(request, true, |_| async { true }, |_| Ok(()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(ticket, fresh);
+        assert!(restarted.finish_manual_provider_return(&ticket).is_err());
+        assert!(restarted.finish_manual_provider_return(&fresh).is_ok());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     fn host() -> AppRuntime {
         host_with_duration(90_000)
     }

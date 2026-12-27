@@ -409,14 +409,19 @@ fn current_embed_actions() -> Vec<ProviderAction> {
 
 pub fn provider_capabilities() -> Vec<ProviderCapability> {
     [
+        (ProviderId::YouTube, "youtube", "YouTube", "DIRECT_URL"),
         (
-            ProviderId::YouTube,
-            "youtube",
-            "YouTube",
-            "DIRECT_URL",
+            ProviderId::Netflix,
+            "netflix",
+            "Netflix",
+            "EXTERNAL_TITLE_OR_HOME",
         ),
-        (ProviderId::Netflix, "netflix", "Netflix", "EXTERNAL_TITLE_OR_HOME"),
-        (ProviderId::Prime, "prime", "Prime Video", "EXTERNAL_TITLE_OR_HOME"),
+        (
+            ProviderId::Prime,
+            "prime",
+            "Prime Video",
+            "EXTERNAL_TITLE_OR_HOME",
+        ),
         (
             ProviderId::JioHotstar,
             "jiohotstar",
@@ -425,22 +430,38 @@ pub fn provider_capabilities() -> Vec<ProviderCapability> {
         ),
     ]
     .into_iter()
-    .map(|(provider, id, display_name, title_resolution)| ProviderCapability {
-        id: id.to_string(),
-        display_name: display_name.to_string(),
-        support_level: if provider == ProviderId::YouTube { "PARTIAL" } else { "UNAVAILABLE" }.into(),
-        title_resolution: title_resolution.to_string(),
-        // Browser pairing or ordinary public YouTube does not link any
-        // streaming account. Do not promote either to a known connection.
-        connection_state: "UNLINKED",
-        playback_method: if provider == ProviderId::YouTube { "YOUTUBE_EMBED" } else { "EXTERNAL_ONLY" },
-        sync_available: provider == ProviderId::YouTube,
-        shared_available: false,
-        shared_reason: "Provider Shared is experimental and unavailable until capture is verified on this device."
-            .to_string(),
-        verification: "NOT_LIVE_VERIFIED".into(),
-        actions: if provider == ProviderId::YouTube { current_embed_actions() } else { Vec::new() },
-    })
+    .map(
+        |(provider, id, display_name, title_resolution)| ProviderCapability {
+            id: id.to_string(),
+            display_name: display_name.to_string(),
+            support_level: if provider == ProviderId::YouTube {
+                "PARTIAL"
+            } else {
+                "UNAVAILABLE"
+            }
+            .into(),
+            title_resolution: title_resolution.to_string(),
+            // Browser pairing or ordinary public YouTube does not link any
+            // streaming account. Do not promote either to a known connection.
+            connection_state: "UNLINKED",
+            playback_method: if provider == ProviderId::YouTube {
+                "YOUTUBE_EMBED"
+            } else {
+                "EXTERNAL_ONLY"
+            },
+            sync_available: provider == ProviderId::YouTube,
+            shared_available: false,
+            shared_reason:
+                "This build does not share provider video. Each viewer needs their own playback."
+                    .to_string(),
+            verification: "NOT_LIVE_VERIFIED".into(),
+            actions: if provider == ProviderId::YouTube {
+                current_embed_actions()
+            } else {
+                Vec::new()
+            },
+        },
+    )
     .collect()
 }
 
@@ -660,7 +681,7 @@ pub fn require_authorized_provider_session(id: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(
-            "MP-PROVIDER-004 This provider plays in your browser only. Use a manual website room."
+            "MP-PROVIDER-004 BROWSER_ONLY This provider plays in your browser only. Use a manual website room."
                 .into(),
         )
     }
@@ -1180,6 +1201,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn browser_only_services_refuse_control_regardless_of_signin_and_never_offer_capture_as_unlock()
+    {
+        for name in ["netflix", "prime", "jiohotstar"] {
+            assert!(require_authorized_provider_session(name)
+                .unwrap_err()
+                .starts_with("MP-PROVIDER-004 BROWSER_ONLY"));
+        }
+        for capability in provider_capabilities() {
+            assert!(!capability.shared_available);
+            assert_eq!(capability.connection_state, "UNLINKED");
+            assert!(capability
+                .shared_reason
+                .contains("does not share provider video"));
+        }
+        assert!(matches!(
+            provider_mode_gate("PROVIDER_SHARED", false),
+            ProviderModeGate::SharedUnverified
+        ));
+        assert!(matches!(
+            provider_mode_gate("PROVIDER_SHARED", true),
+            ProviderModeGate::Unsupported
+        ));
+    }
     #[test]
     fn p3_capabilities_only_expose_official_embed_as_sync_candidate() {
         let capabilities = provider_capabilities();

@@ -1368,7 +1368,7 @@ fn launch_provider_compat(
         ProviderModeGate::Stable => {}
         ProviderModeGate::SharedUnverified => {
             return Err(
-                "MP-CAPTURE-001 Provider Shared is experimental and unavailable until the capture diagnostic is verified on this device. Run the Shared diagnostic in Settings › Providers, or use Provider Sync Mode."
+                "MP-CAPTURE-001 This build does not share provider video. Start a manual room for separate website playback."
                     .to_string(),
             );
         }

@@ -872,6 +872,11 @@ export async function resetProviderSession(
 export function providerSessionErrorMessage(error: unknown): string | null {
   if (!(error instanceof BackendCommandError)) return null;
   switch (error.code) {
+    case "MP-PROVIDER-004":
+      // Older native builds emit the same public reason without the marker.
+      return error.message.includes("BROWSER_ONLY") || error.message.includes("browser only")
+        ? "This service plays in your browser. Start a manual website room."
+        : "Check the title and player. Sign in on the service only if asked.";
     case "MP-PROVIDER-001":
       return "Install Google Chrome, then open the provider again. Saved provider sessions are kept.";
     case "MP-PROVIDER-003":
