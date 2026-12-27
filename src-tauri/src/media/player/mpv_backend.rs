@@ -1016,7 +1016,9 @@ impl MpvPlayer {
             return Err(DirectError::Superseded);
         }
         player.register_direct().map_err(direct_player_error)?;
-        player.load_current_media().map_err(direct_player_error)?;
+        // This consumer must own the first paused frame, including a silent MP4.
+        // Do not drain initial native events in a different observer first.
+        player.queue_current_media().map_err(direct_player_error)?;
         // Unlike local placeholder readiness, a direct URL must have opened,
         // discovered its actual timeline, and decoded a picture while paused.
         let began = Instant::now();
@@ -1856,7 +1858,7 @@ impl MpvPlayer {
         }
     }
 
-    fn load_current_media(&mut self) -> Result<(), PlayerError> {
+    fn queue_current_media(&mut self) -> Result<(), PlayerError> {
         self.frame_decoded = false;
         let hls = self.direct.as_ref().is_some_and(|d| d.source.is_hls());
         if hls {
@@ -1920,11 +1922,17 @@ impl MpvPlayer {
             };
             return Err(PlayerError::LoadFailed { reason });
         }
-        if hls {
+        Ok(())
+    }
+
+    fn load_current_media(&mut self) -> Result<(), PlayerError> {
+        self.queue_current_media()?;
+        if self.direct.as_ref().is_some_and(|d| d.source.is_hls()) {
             // The HLS preroll/render worker handles native load events and
             // actual output without waiting on the core while VO is queued.
             return Ok(());
         }
+        let (handle, fns) = self.ensure_ready()?;
         for _ in 0..10 {
             unsafe { (fns.mpv_wait_event)(handle, 0.1) };
         }
@@ -3485,6 +3493,9 @@ impl LocalPlayer for MpvPlayer {
         Ok(())
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod initial_direct_tests;
 
 #[cfg(test)]
 mod tests {
