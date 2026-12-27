@@ -90,6 +90,7 @@ pub(crate) enum LinkReason {
     IncompatibleGuest,
     PrivateExternalAddress,
     ProviderTitleRequired,
+    SeparateWindowOff,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

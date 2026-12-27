@@ -250,7 +250,13 @@ impl AppRuntime {
             decide, decide_official_title, unavailable_context, LinkIntent,
         };
         if intent == LinkIntent::OfficialExternal {
-            return decide_official_title(url, context);
+            let decision = decide_official_title(url, context);
+            if !decision.permits(crate::providers::link_capability::LinkAction::OpenExternal) {
+                return decision;
+            }
+            return self
+                .with_official_browsing(true, || Ok(self.visible_handoff(decision)))
+                .unwrap_or_else(|_| unavailable_context());
         }
         let expected = {
             let state = self.lock();
@@ -301,7 +307,12 @@ impl AppRuntime {
                 _ => None,
             }
         };
-        decide(url, intent, expected)
+        let decision = decide(url, intent, expected);
+        if intent == LinkIntent::ManualRoom {
+            self.visible_handoff(decision)
+        } else {
+            decision
+        }
     }
 
     pub(crate) async fn create_owned_direct(

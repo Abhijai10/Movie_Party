@@ -95,7 +95,29 @@ pub(super) struct BrowserPreferenceStore {
     value: BrowserPreferences,
 }
 
+const HANDOFF_OFF: &str =
+    "Separate windows are off. Turn on Allow website handoffs in Settings, or stay in Cinema.";
+
 impl AppRuntime {
+    pub(super) fn visible_handoff(
+        &self,
+        mut decision: crate::providers::link_capability::LinkDecision,
+    ) -> crate::providers::link_capability::LinkDecision {
+        use crate::providers::link_capability::{LinkAction, LinkReason};
+        // Only the local opt-in can make this existing form actionable. Do not
+        // mask an invalid title or change or grant any other player action.
+        if decision.permits(LinkAction::OpenExternal)
+            && self.with_official_window(|_| Ok(())).is_err()
+        {
+            decision
+                .actions
+                .retain(|action| *action != LinkAction::OpenExternal);
+            decision.reason = LinkReason::SeparateWindowOff;
+            decision.hint = HANDOFF_OFF;
+        }
+        decision
+    }
+
     pub fn load_browser_preferences(&self, path: PathBuf) {
         let value = std::fs::read(&path)
             .ok()
@@ -124,10 +146,7 @@ impl AppRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if !store.value.allow_official_window || store.official_generation == u64::MAX {
-            return Err(
-                "Separate title windows are off. Use Cinema or enable them in browser settings."
-                    .into(),
-            );
+            return Err(HANDOFF_OFF.into());
         }
         action(store.official_generation)
     }

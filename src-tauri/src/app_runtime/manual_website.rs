@@ -315,6 +315,23 @@ mod tests {
         assert!(host.snapshot().sync.pending_operation.is_none());
 
         let url = "https://cinema.example.com/trailer";
+        let live = crate::providers::link_capability::RoomLinkScope {
+            session_generation: guest_side.session_generation,
+            media_id: None,
+        };
+        let offered = |r: &AppRuntime| {
+            r.resolve_link_capability(
+                url,
+                crate::providers::link_capability::LinkIntent::ManualRoom,
+                Some(&live),
+                None,
+            )
+        };
+        assert!(
+            !offered(&guest).permits(crate::providers::link_capability::LinkAction::OpenExternal),
+            "A current manual room cannot advertise a handoff disabled on this device"
+        );
+
         assert!(guest
             .open_manual_website_confirmed(
                 url.into(),
@@ -329,6 +346,10 @@ mod tests {
         let mut pref = guest.browser_preferences();
         pref.allow_official_window = true;
         guest.save_browser_preferences(pref).unwrap();
+        assert!(
+            offered(&guest).permits(crate::providers::link_capability::LinkAction::OpenExternal)
+        );
+        assert!(!host.browser_preferences().allow_official_window);
         assert!(guest
             .open_manual_website_confirmed(
                 url.into(),

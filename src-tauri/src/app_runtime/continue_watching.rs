@@ -921,6 +921,38 @@ mod tests {
         assert_eq!(db.list_continue_watching().expect("rows").len(), 1);
     }
 
+    #[test]
+    fn b1_discovery_title_form_does_not_offer_a_locally_disabled_action() {
+        use crate::providers::link_capability::{LinkAction, LinkIntent, LinkReason};
+        let runtime = runtime_with_db();
+        let root = std::env::temp_dir().join(format!("mp-b1-local-form-{}", uuid::Uuid::now_v7()));
+        runtime.load_browser_preferences(root.join("settings.json"));
+        let classify = |url| {
+            runtime.resolve_link_capability(
+                url,
+                LinkIntent::OfficialExternal,
+                None,
+                Some("netflix"),
+            )
+        };
+        let url = "https://www.netflix.com/title/12345678";
+        let off = classify(url);
+        assert!(
+            !off.permits(LinkAction::OpenExternal),
+            "default-off form must not invite a refused action"
+        );
+        assert_eq!(
+            classify("https://www.primevideo.com/detail/fixture").reason,
+            LinkReason::ProviderTitleRequired
+        );
+        let mut pref = runtime.browser_preferences();
+        pref.allow_official_window = true;
+        runtime.save_browser_preferences(pref).unwrap();
+        assert!(classify(url).permits(LinkAction::OpenExternal));
+        runtime.set_privacy_mode(true);
+        assert!(!classify(url).permits(LinkAction::OpenExternal));
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[tokio::test]
     async fn b1_saved_and_discovery_windows_require_exact_current_local_consent() {
         use crate::app_runtime::youtube::OfficialRequest;
