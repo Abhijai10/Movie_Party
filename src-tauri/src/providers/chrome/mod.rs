@@ -87,6 +87,8 @@ pub enum ManagedChromeError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChromeLaunchPlan {
     pub executable: PathBuf,
+    #[cfg(all(test, unix))]
+    fixture_script: Option<PathBuf>,
     pub profile_path: PathBuf,
     pub cdp_host: IpAddr,
     pub cdp_port: u16,
@@ -227,6 +229,8 @@ pub fn build_launch_plan(
 
     Ok(ChromeLaunchPlan {
         executable,
+        #[cfg(all(test, unix))]
+        fixture_script: None,
         profile_path,
         cdp_host: IpAddr::V4(Ipv4Addr::LOCALHOST),
         cdp_port: 0, // Filled from this launch's DevToolsActivePort after validation.
@@ -413,6 +417,12 @@ const GRACEFUL_CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn chrome_command(plan: &ChromeLaunchPlan) -> Command {
     let mut command = Command::new(&plan.executable);
+    // Tests of timeout/tree cleanup execute their owned script as data through
+    // the system interpreter. Nothing in a production plan can change argv.
+    #[cfg(all(test, unix))]
+    if let Some(script) = &plan.fixture_script {
+        command.arg(script);
+    }
     command.args(plan.args());
     configure_process_isolation(&mut command);
     command
@@ -1086,17 +1096,37 @@ mod tests {
         !process_exists(pid)
     }
 
-    /// Writes an executable stand-in for Chrome. The Chrome flags arrive as
-    /// `$@` and are ignored; only the scripted `body` matters.
+    /// Use the installed shell, not a freshly executable file on an external
+    /// volume. The startup/exit deadlines apply to the real tree owner and
+    /// CDP polling, not the OS assessment of an unknown test executable.
+    /// The marker file remains an independent witness that both processes ran.
     #[cfg(unix)]
-    fn fake_chrome(dir: &Path, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
+    fn fake_chrome_plan(dir: &Path, body: &str) -> ChromeLaunchPlan {
+        let script = dir.join("owned-test-child.sh");
+        std::fs::write(&script, body).expect("write fake chrome");
+        let mut plan =
+            build_launch_plan("/bin/sh".into(), dir, "youtube", "about:blank").expect("plan");
+        plan.fixture_script = Some(script);
+        plan
+    }
 
-        let path = dir.join("fake-chrome");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake chrome");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod fake chrome");
-        path
+    #[cfg(unix)]
+    #[test]
+    fn installed_executable_exit_is_reported_without_a_script_or_endpoint() {
+        let _global = process::lock_chrome_global_state();
+        let dir = TempProfile::new("movie-party-installed-exit");
+        let plan = build_launch_plan(
+            "/usr/bin/false".into(),
+            dir.path(),
+            "youtube",
+            "about:blank",
+        )
+        .expect("plan");
+        let result = launch_managed_chrome_with_timeout(plan, Duration::from_secs(3));
+        assert!(
+            matches!(result, Err(ManagedChromeError::Process(ref cause)) if cause.contains("exited during launch")),
+            "{result:?}"
+        );
     }
 
     /// A dead child (Chrome exited/crashed) must be reaped, not kill'd — and the
@@ -1161,15 +1191,13 @@ mod tests {
 
         // Records its own pid and its child's, then stays alive without ever
         // opening a CDP endpoint.
-        let executable = fake_chrome(
+        let plan = fake_chrome_plan(
             root.path(),
             &format!(
                 "echo $$ > \"{pids}\"\nsleep 300 &\necho $! >> \"{pids}\"\nwait",
                 pids = pid_file.display()
             ),
         );
-        let plan =
-            build_launch_plan(executable, root.path(), "youtube", "about:blank").expect("plan");
 
         let started = Instant::now();
         let error = launch_managed_chrome_with_timeout(plan, Duration::from_secs(3))
@@ -1203,15 +1231,13 @@ mod tests {
 
         // Records itself and a child, then exits on its own. The child outlives
         // it — exactly the orphan a single-PID teardown leaves behind.
-        let executable = fake_chrome(
+        let plan = fake_chrome_plan(
             root.path(),
             &format!(
                 "echo $$ > \"{pids}\"\nsleep 300 &\necho $! >> \"{pids}\"\nexit 3",
                 pids = pid_file.display()
             ),
         );
-        let plan =
-            build_launch_plan(executable, root.path(), "youtube", "about:blank").expect("plan");
 
         let started = Instant::now();
         let error = launch_managed_chrome_with_timeout(plan, Duration::from_secs(5))
