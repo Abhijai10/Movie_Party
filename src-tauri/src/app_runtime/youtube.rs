@@ -1820,6 +1820,67 @@ mod tests {
         };
         let host = runtime("host");
         let guest = runtime("guest");
+        // Same owned synthetic title through paste, discovery and a real
+        // SQLite-saved row before entering the actual two-peer room.
+        use crate::providers::link_capability::{LinkAction, LinkIntent};
+        const CANONICAL: &str = "https://www.youtube.com/watch?v=abcdefghijk";
+        const LOCAL_MARKER: &str = "synthetic-only-private-marker";
+        let locally_entered = format!("https://youtu.be/abcdefghijk?token={LOCAL_MARKER}");
+        let pasted =
+            host.resolve_link_capability(&locally_entered, LinkIntent::HostPaste, None, None);
+        assert!(pasted.permits(LinkAction::PrepareYoutube));
+        assert!(!pasted.permits(LinkAction::OpenExternal));
+        assert!(!serde_json::to_string(&pasted)
+            .unwrap()
+            .contains(LOCAL_MARKER));
+        let stored = host
+            .record_continue_watching(crate::continue_watching::RecordInput {
+                media_id: None,
+                media_title: "Owned synthetic public title".into(),
+                source_kind: "youtube".into(),
+                source_url: Some(CANONICAL.into()),
+                position_ms: 70_000,
+                duration_ms: Some(240_000),
+                participants: vec![],
+                room_id: None,
+            })
+            .unwrap();
+        let history_id = &stored[0].candidate.session_id;
+        assert!(stored[0].can_resume);
+        assert_eq!(
+            host.provider_resume_candidate(history_id).unwrap().url,
+            CANONICAL
+        );
+        host.load_browser_preferences(fixture.root.join("official-window.json"));
+        let mut p = host.browser_preferences();
+        p.allow_official_window = true;
+        host.save_browser_preferences(p.clone()).unwrap();
+        for request in [
+            OfficialRequest::Discovery {
+                provider: "youtube",
+                title: Some(CANONICAL),
+            },
+            OfficialRequest::Saved(history_id),
+        ] {
+            let called = std::cell::Cell::new(0);
+            host.open_confirmed_official(
+                request,
+                |url| async move {
+                    assert_eq!(url, CANONICAL);
+                    true
+                },
+                |url| {
+                    assert_eq!(url, CANONICAL);
+                    called.set(called.get() + 1);
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(called.get(), 1);
+        }
+        p.allow_official_window = false;
+        host.save_browser_preferences(p).unwrap();
         let attempt = host
             .begin_owned_creation("123451234512345123451234512345ab")
             .unwrap();
@@ -1828,7 +1889,7 @@ mod tests {
             .await
             .is_err());
         let draft = host
-            .create_owned_youtube(&attempt, "https://youtu.be/abcdefghijk")
+            .create_owned_youtube(&attempt, &locally_entered)
             .await
             .unwrap();
         assert!(draft.room.invite_code.is_some());
@@ -2037,6 +2098,85 @@ mod tests {
         record_window_fixture("connected-guest-selected", &guest);
         let guest_scope = YoutubeScope::read(&guest.lock()).unwrap();
         assert_eq!(guest_scope.selection, Some(chosen.context()));
+        // Explicit same-member QUIC reconnect; the transferred title identity
+        // is not permission, a player load, or an instruction to open a site.
+        let old_transport = guest.lock().client.clone().unwrap();
+        old_transport.close_room_transport();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let changed = {
+                    let state = guest.lock();
+                    state.network.connected
+                        && state
+                            .client
+                            .as_ref()
+                            .is_some_and(|new| !new.is_same_connection(&old_transport))
+                };
+                if changed {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a real dropped local connection recovers via the guest worker");
+        let rejoined = guest.snapshot();
+        let after = rejoined
+            .provider_content
+            .as_ref()
+            .and_then(|p| p.selection.as_ref())
+            .unwrap();
+        assert_eq!(after.context(), chosen.context());
+        assert_eq!(after.canonical_url, CANONICAL);
+        // Compare the actual host descriptor, the deserialized received
+        // selection and its local evidence. None needs the entered query.
+        let host_wire = host.lock().provider_room.lock().unwrap().descriptor.clone();
+        for serialized in [
+            serde_json::to_string(&host_wire).unwrap(),
+            serde_json::to_string(&rejoined.provider_content).unwrap(),
+        ] {
+            assert!(!serialized.contains(LOCAL_MARKER));
+            assert!(!serialized.contains("token="));
+        }
+        assert!(!rejoined.participants.first().unwrap().media_ready);
+        let original_tab = host.lock().provider_chooser.selected.clone().unwrap();
+        let mut previous_revision = chosen.content_revision;
+        for id in ["abcdefghijl", "abcdefghijk"] {
+            // Simulation ends at the native player observation. The title
+            // authority, dispatch, client transport and inspection are real.
+            let mut tab = original_tab.clone();
+            let url = format!("https://www.youtube.com/watch?v={id}");
+            tab.identity = Some(crate::providers::content::parse_content("youtube", &url).unwrap());
+            tab.evidence.as_mut().unwrap().player_content_id = Some(id.to_string());
+            tab.document_id = format!("synthetic-current-{id}");
+            tab.selection_key = tab.selection_key();
+            host.publish_provider_tab(tab).unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let current = guest.snapshot();
+                    if current
+                        .provider_content
+                        .as_ref()
+                        .and_then(|p| p.selection.as_ref())
+                        .is_some_and(|sel| {
+                            sel.content_id == id
+                                && sel.canonical_url == url
+                                && sel.content_revision > previous_revision
+                        })
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .expect("new current title delivered to the reconnected guest");
+            previous_revision = AppRuntime::selected_provider(&guest.lock())
+                .unwrap()
+                .content_revision;
+            assert!(guest_scope.check(&guest.lock()).is_err());
+        }
+        eprintln!("B1 same offline title: paste, discovery, SQLite history, real peer join, replacement away and back, real dropped-connection recovery; no unrequested opener");
         guest.leave_party();
         host.leave_party();
         assert!(selected_scope.check(&host.lock()).is_err());
