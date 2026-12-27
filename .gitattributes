@@ -1,0 +1,5 @@
+# These exact bytes are embedded or inspected in Mac and Windows candidate artifacts.
+src-tauri/mobile-web/index.html -text
+src-tauri/mobile-web/app.js -text
+src-tauri/mobile-web/styles.css -text
+src-tauri/third-party/THIRD_PARTY_NOTICES.md -text

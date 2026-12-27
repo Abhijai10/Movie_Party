@@ -47,6 +47,26 @@ export function nativeInspection(file){
   run("codesign",["--verify","--strict",file]);
   return {arch:run("lipo",["-archs",file]).trim(),deps,rpaths};
 }
+function checkNativeLinks(name, arch, deps, rpaths) {
+  if (arch!=="arm64") fail("Wrong dylib architecture for "+name+": "+arch);
+  if (!Array.isArray(deps)||deps[0]!=="@loader_path/"+name) fail("Wrong install name for "+name);
+  for(const dep of deps){
+    if(typeof dep!=="string") fail("Invalid dependency record for "+name);
+    if(dep.startsWith("@loader_path/")){
+      if(!RUNTIME_LIBRARIES.includes(dep.slice("@loader_path/".length)))fail("Unbundled loader dependency "+name+" -> "+dep);
+    } else if(!allowedSystem(dep))fail("Nonportable dependency "+name+" -> "+dep);
+  }
+  if(!Array.isArray(rpaths))fail("Missing runpath list for "+name);
+  for(const runpath of rpaths) if(!allowedRunpath(runpath))fail("Nonportable runpath "+name+" -> "+runpath);
+}
+// Validate the offline inspector's signed inventory without opening any path from evidence.
+export function checkMacInspectionRecord(record) {
+  const validDigest=x=>typeof x?.sha256==="string"&&/^[0-9a-f]{64}$/.test(x.sha256)&&Number.isSafeInteger(x.size)&&x.size>0;
+  const exact=(records,names)=>Array.isArray(records)&&records.length===names.length&&names.every(n=>records.some(r=>r?.name===n&&validDigest(r)));
+  if(record?.architecture!=="arm64"||!exact(record.native,RUNTIME_LIBRARIES)||!exact(record.licenses,LICENSE_FILES))
+    fail("Incomplete native/notice inventory");
+  for(const x of record.native) checkNativeLinks(x.name,x.arch,x.dependencies,x.runpaths);
+}
 export async function verifyNativeRuntime(runtime,{inspect=nativeInspection}={}){
   const files=fs.readdirSync(runtime).filter(n=>n.endsWith(".dylib")).sort();
   const expected=[...RUNTIME_LIBRARIES].sort();
@@ -56,15 +76,7 @@ export async function verifyNativeRuntime(runtime,{inspect=nativeInspection}={})
     const file=path.join(runtime,name);
     regular(file);
     const {arch,deps,rpaths}=inspect(file);
-    if(arch!=="arm64")fail("Wrong dylib architecture for "+name+": "+arch);
-    if(deps[0]!=="@loader_path/"+name)fail("Wrong install name for "+name+": "+deps[0]);
-    for(const dep of deps){
-      if(dep.startsWith("@loader_path/")){
-        const sibling=dep.slice("@loader_path/".length);
-        if(!expected.includes(sibling))fail("Unbundled loader dependency "+name+" -> "+dep);
-      } else if(!allowedSystem(dep))fail("Nonportable dependency "+name+" -> "+dep);
-    }
-    for(const runpath of rpaths) if(!allowedRunpath(runpath))fail("Nonportable runpath "+name+" -> "+runpath);
+    checkNativeLinks(name,arch,deps,rpaths);
     entries.push({name,arch,dependencies:deps,runpaths:rpaths,...await hashFile(file)});
   }
   const licenses=[];

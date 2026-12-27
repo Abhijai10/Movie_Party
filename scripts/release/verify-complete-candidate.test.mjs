@@ -7,9 +7,21 @@ import {create, hashFile, readPublicKey} from "./manifest.mjs";
 import {verifyCompleteCandidate} from "./verify-complete-candidate.mjs";
 import {verifyX64PE} from "./verify-windows-package.mjs";
 import {inventoryDirectory} from "./artifacts.mjs";
+import {RUNTIME_LIBRARIES,LICENSE_FILES,verifyNativeRuntime} from "./verify-macos-native.mjs";
+async function fixtureNativeClosure(dir,platform) {
+  if(platform==="windows-x64"){
+    const pin=JSON.parse(fs.readFileSync(new URL("./windows-lgpl-pin.json",import.meta.url),"utf8"));
+    return {dll:{sha256:pin.payload_sha256["libmpv-2.dll"],size:300},notice:await hashFile(new URL("../../src-tauri/third-party/THIRD_PARTY_NOTICES.md",import.meta.url))};
+  }
+  const runtime=path.join(dir,"synthetic-closure");
+  fs.mkdirSync(path.join(runtime,"licenses"),{recursive:true});
+  for(const name of RUNTIME_LIBRARIES) fs.writeFileSync(path.join(runtime,name),"fixture-only native "+name);
+  for(const name of LICENSE_FILES) fs.writeFileSync(path.join(runtime,"licenses",name),"fixture-only notice "+name);
+  return verifyNativeRuntime(runtime,{inspect:file=>({arch:"arm64",deps:["@loader_path/"+path.basename(file),"/usr/lib/libSystem.B.dylib"],rpaths:[]})});
+}
 const roots=[];
 const source="0123456789abcdef0123456789abcdef01234567",version="0.9.13",protocol="1.0";
-async function fixture({unsigned=false,missing=false,stale=false,phoneEdit}={}){
+async function fixture({unsigned=false,missing=false,stale=false,phoneEdit,closureEdit,physicalEdit}={}){
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),"mp-guard-fixture-")); roots.push(dir);
   const directory=path.join(dir,"candidate");fs.mkdirSync(directory);
   const keys=crypto.generateKeyPairSync("ed25519");
@@ -27,11 +39,14 @@ async function fixture({unsigned=false,missing=false,stale=false,phoneEdit}={}){
     const phone = await Promise.all(["index.html","app.js","styles.css"].map(async name=>({
       name,...await hashFile(new URL("../../src-tauri/mobile-web/"+name,import.meta.url))
     })));
+    const closure=await fixtureNativeClosure(dir,platform);
     evidence.artifacts.push({platform,artifact:{name,...await hashFile(file)},verification:"native-inspected",
       architecture:mac?"arm64":"x64",embedded_identity:"MP_BUILD_IDENTITY_V1|"+source+"|"+version+"|"+protocol+"|",
-      phone_remote:phoneEdit?phoneEdit(platform,phone):phone,deep_link:true,native_closure:{synthetic:true},licensing_verified:true,
+      phone_remote:phoneEdit?phoneEdit(platform,phone):phone,deep_link:true,native_closure:closureEdit?closureEdit(platform,closure):closure,licensing_verified:true,
       signature_status:unsigned?"ad-hoc":mac?"developer-id":"authenticode-valid",notarization:"verified"});
   }
+  const physical={status:"passed",source_sha:source,version,protocol,artifacts:evidence.artifacts.map(({platform,artifact})=>({platform,name:artifact.name,sha256:artifact.sha256}))};
+  evidence.physical_acceptance=physicalEdit?physicalEdit(physical):physical;
   const e=path.join(directory,"release-package-evidence.json"); fs.writeFileSync(e,JSON.stringify(evidence));
   await create({version,artifact,out:directory,key,"source-sha":source,protocol,evidence:e});
   const sums=[];
@@ -51,6 +66,46 @@ describe("complete candidate release gate (synthetic signed records only; no pla
     await expect(verifyCompleteCandidate(await fixture({missing:true}))).rejects.toThrow(/Both platform/);
     await expect(verifyCompleteCandidate(await fixture({unsigned:true}))).rejects.toThrow(/Platform trust/);
     await expect(verifyCompleteCandidate(await fixture({stale:true}))).rejects.toThrow(/hosted/);
+  });
+  it.each([
+    ["macos-aarch64","truthy placeholder",()=>true],
+    ["macos-aarch64","missing notice",c=>({...c,licenses:c.licenses.slice(1)})],
+    ["macos-aarch64","repeated native",c=>({...c,native:[c.native[0],...c.native.slice(0,-1)]})],
+    ["macos-aarch64","wrong architecture",c=>({...c,native:c.native.map((x,i)=>i?x:{...x,arch:"x64"})})],
+    ["macos-aarch64","uninspected dependency graph",c=>({...c,native:c.native.map((x,i)=>i?x:{...x,dependencies:[]})})],
+    ["macos-aarch64","unshipped sibling",c=>({...c,native:c.native.map((x,i)=>i?x:{...x,dependencies:[...x.dependencies,"@loader_path/other.dylib"]})})],
+    ["macos-aarch64","unrecognized runpath",c=>({...c,native:c.native.map((x,i)=>i?x:{...x,runpaths:["/some/local/path"]})})],
+    ["macos-aarch64","malformed license digest",c=>({...c,licenses:c.licenses.map((x,i)=>i?x:{...x,sha256:"missing"})})],
+    ["windows-x64","empty object",()=>({})],
+    ["windows-x64","different DLL",c=>({...c,dll:{...c.dll,sha256:"0".repeat(64)}})],
+    ["windows-x64","invalid byte count",c=>({...c,dll:{...c.dll,size:0}})],
+    ["windows-x64","different project notice",c=>({...c,notice:{...c.notice,sha256:"1".repeat(64)}})],
+    ["windows-x64","truncated notice length",c=>({...c,notice:{...c.notice,size:c.notice.size-1}})]
+  ])("refuses incomplete %s closure: %s",async(platform,_label,change)=>{
+    const f=await fixture({closureEdit:(p,c)=>p===platform?change(c):c});
+    await expect(verifyCompleteCandidate(f)).rejects.toThrow(/native closure evidence/);
+  });
+  it.each([
+    ["status only",p=>({status:"passed"})],
+    ["stale source",p=>({...p,source_sha:"0".repeat(40)})],
+    ["different version",p=>({...p,version:"0.9.12"})],
+    ["unknown protocol",p=>({...p,protocol:"9.0"})],
+    ["one desktop",p=>({...p,artifacts:p.artifacts.slice(0,1)})],
+    ["duplicate desktop",p=>({...p,artifacts:[p.artifacts[0],p.artifacts[0]]})],
+    ["other package digest",p=>({...p,artifacts:p.artifacts.map((a,i)=>i?a:{...a,sha256:"f".repeat(64)})})],
+    ["earlier package name",p=>({...p,artifacts:p.artifacts.map((a,i)=>i?a:{...a,name:"earlier.zip"})})]
+  ])("refuses physical sign-off not bound to both current packages: %s",async(_label,edit)=>{
+    const f=await fixture({physicalEdit:edit});
+    await expect(verifyCompleteCandidate(f)).rejects.toThrow(/physical/);
+  });
+  it("permits a private local inspection without pretending there was a physical sign-off",async()=>{
+    const f=await fixture({physicalEdit:()=>({status:"not-tested"})});
+    await expect(verifyCompleteCandidate({...f,publicRelease:false})).resolves.toMatchObject({publicRelease:false});
+    await expect(verifyCompleteCandidate(f)).rejects.toThrow(/physical/);
+  });
+  it("accepts a physical sign-off for both exact packages in either order",async()=>{
+    const f=await fixture({physicalEdit:p=>({...p,artifacts:p.artifacts.toReversed()})});
+    await expect(verifyCompleteCandidate(f)).resolves.toMatchObject({publicRelease:true});
   });
   it("refuses extra files, tampered bound evidence and missing signature",async()=>{
     const f=await fixture(),extra=path.join(f.directory,"old.exe");

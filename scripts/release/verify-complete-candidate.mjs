@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { hashFile, readPublicKey, verifyRelease } from "./manifest.mjs";
+import {checkMacInspectionRecord} from "./verify-macos-native.mjs";
 const PIN="f4ef9d489b172f3a2a60a79eaaa74784eb6b0cba5efe4189e5f78490f412f2e9";
 const requiredPlatforms=["macos-aarch64","windows-x64"];
 const regular=(file)=>fs.lstatSync(file).isFile();
@@ -48,14 +49,29 @@ export async function verifyCompleteCandidate({directory,source,version,protocol
     ),"Missing or mismatched phone resource evidence: "+platform);
     requireCheck(item.verification==="native-inspected"&&item.embedded_identity==="MP_BUILD_IDENTITY_V1|"+source+"|"+version+"|"+protocol+"|"&&
       item.architecture===(platform==="macos-aarch64"?"arm64":"x64")&&item.deep_link===true&&
-      item.native_closure&&item.licensing_verified===true,"Missing native/resource/license evidence: "+platform);
+      item.licensing_verified===true,"Missing native/resource/license evidence: "+platform);
+    try {
+      if(platform==="macos-aarch64") checkMacInspectionRecord(item.native_closure);
+      else {
+        const c=item.native_closure, pin=JSON.parse(fs.readFileSync(new URL("./windows-lgpl-pin.json",import.meta.url),"utf8"));
+        const notice=await hashFile(new URL("../../src-tauri/third-party/THIRD_PARTY_NOTICES.md",import.meta.url));
+        requireCheck(c?.dll?.sha256===pin.payload_sha256["libmpv-2.dll"]&&Number.isSafeInteger(c.dll.size)&&c.dll.size>0&&
+          c?.notice?.sha256===notice.sha256&&c.notice.size===notice.size,"Windows DLL or notices mismatch");
+      }
+    } catch(err) { throw Error("Invalid native closure evidence: "+platform+": "+err.message); }
     if(publicRelease)requireCheck(platform==="macos-aarch64"?
       item.signature_status==="developer-id"&&item.notarization==="verified":item.signature_status==="authenticode-valid",
       "Platform trust gate not passed: "+platform);
   }
   if(publicRelease){
-    requireCheck(evidence.hosted?.source_sha===source&&evidence.hosted?.status==="passed"&&evidence.physical_acceptance?.status==="passed",
-      "Exact hosted and physical acceptance required for public release");
+    requireCheck(evidence.hosted?.source_sha===source&&evidence.hosted?.status==="passed","Exact hosted source acceptance required for public release");
+    // The signed evidence is an owner's attestation, not a claim that this offline
+    // process saw a device. Re-signing/rebuilding either artifact requires new sign-off.
+    const physical=evidence.physical_acceptance, receipts=physical?.artifacts;
+    requireCheck(physical?.status==="passed"&&physical.source_sha===source&&physical.version===version&&physical.protocol===protocol&&
+      Array.isArray(receipts)&&receipts.length===requiredPlatforms.length&&manifest.artifacts.every(a=>
+        receipts.some(r=>r?.platform===a.platform&&r.name===a.name&&r.sha256===a.sha256)
+      ),"Exact physical acceptance for both current package digests required for public release");
   }
   return {source,version,protocol,digests:Object.fromEntries(sums),publicRelease};
 }
