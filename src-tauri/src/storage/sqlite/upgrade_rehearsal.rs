@@ -353,3 +353,104 @@ fn m41i_legacy_schema_twelve_profile_data_survives_current_upgrade_and_reopen() 
         assert_eq!(fs::read(&media).unwrap(), b"test-only-media-sentinel");
     }
 }
+
+#[test]
+fn m41i_failed_startup_recovers_using_a_distinct_compatible_backup_without_losing_new_writes() {
+    use crate::{
+        app_runtime::AppRuntime,
+        identity::DeviceIdentity,
+        secure::{FakeKeyStore, SecureKeyStore},
+    };
+    use std::sync::Arc;
+    let root =
+        std::env::temp_dir().join(format!("movie-party-m41i-recover-{}", uuid::Uuid::now_v7()));
+    fs::create_dir(&root).unwrap();
+    let _cleanup = Cleanup(root.clone());
+    let live = root.join("newer.sqlite");
+    let baseline = root.join("backup-v12.sqlite");
+    let restore = root.join("restored-copy.sqlite");
+    let owner = Arc::new(FakeKeyStore::new());
+    let id = DeviceIdentity::new_ephemeral();
+    let label = "synthetic-rehearsal-only";
+    owner.store_seed(label, &id.seed()).unwrap();
+    {
+        let c = raw(&live);
+        for version in 1..=12 {
+            MoviePartyDb::apply_migration(&c, version).unwrap();
+        }
+        c.execute("INSERT INTO device_identity(device_id,display_name,public_key,platform,created_at_ms,key_label) VALUES(?1,'Fixture owner',?2,'test',1,?3)",
+          rusqlite::params![id.device_id,id.public_key_base64(),label]).unwrap();
+        c.execute_batch(
+            "INSERT INTO chat_messages VALUES ('old','fixture-room','test owner','prior work',1);",
+        )
+        .unwrap();
+        // Use a coherent SQLite snapshot, including committed WAL data.
+        c.execute("VACUUM INTO ?1", [baseline.to_str().unwrap()])
+            .unwrap();
+    }
+    let original = fs::read(&baseline).unwrap();
+    let app = AppRuntime::new_with_key_store_for_test(owner.clone());
+    app.init_db_at_path(&live);
+    assert!(app.snapshot().error.is_none());
+    assert_eq!(app.device_identity_for_test().device_id, id.device_id);
+    drop(app);
+    {
+        let c = raw(&live);
+        assert_eq!(read_schema_version(&c).unwrap(), CURRENT_SCHEMA_VERSION);
+        c.execute_batch("INSERT INTO chat_messages VALUES ('new','fixture-room','test owner','post-upgrade work',2);").unwrap();
+    }
+    // A subsequent startup really fails before activation (missing fake store).
+    // Do not swap older media or database bytes into this newer profile.
+    let failed = AppRuntime::new_with_key_store_for_test(Arc::new(FakeKeyStore::new()));
+    failed.init_db_at_path(&live);
+    assert!(failed
+        .snapshot()
+        .error
+        .as_deref()
+        .is_some_and(|e| e.starts_with("MP-SECURE-001")));
+    drop(failed);
+    fs::copy(&baseline, &restore).unwrap();
+    {
+        let old = Connection::open_with_flags(&restore, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+        assert_eq!(read_schema_version(&old).unwrap(), 12);
+        assert_eq!(
+            old.query_row("SELECT body FROM chat_messages", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            "prior work"
+        );
+    }
+    let restored = AppRuntime::new_with_key_store_for_test(owner.clone());
+    restored.init_db_at_path(&restore);
+    assert!(restored.snapshot().error.is_none());
+    assert_eq!(restored.device_identity_for_test().device_id, id.device_id);
+    drop(restored);
+    let reopened = AppRuntime::new_with_key_store_for_test(owner);
+    reopened.init_db_at_path(&live);
+    assert!(reopened.snapshot().error.is_none());
+    assert_eq!(reopened.device_identity_for_test().device_id, id.device_id);
+    drop(reopened);
+    let current = raw(&live);
+    assert_eq!(
+        current
+            .query_row("SELECT count(*) FROM chat_messages", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        current
+            .query_row(
+                "SELECT body FROM chat_messages WHERE message_id='new'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+        "post-upgrade work"
+    );
+    assert!(
+        fs::read(&baseline).unwrap() == original,
+        "the recovery must not consume or rewrite the original backup"
+    );
+}
