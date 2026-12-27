@@ -695,7 +695,7 @@ impl RangeSession {
             needs_refresh: false,
             deadline: None,
             #[cfg(target_os = "macos")]
-            client: macos_http::Client::new()?,
+            client: macos_http::Client::new_cancellable(cancelled)?,
         })
     }
 

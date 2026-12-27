@@ -6,7 +6,7 @@ use std::{
     ffi::{c_char, c_int, c_void, CString},
     io::Cursor,
     ptr::{self, NonNull},
-    sync::OnceLock,
+    sync::{Condvar, OnceLock},
 };
 
 extern "C" {
@@ -57,6 +57,89 @@ fn private_trust_environment() -> Result<(), DirectError> {
     Ok(())
 }
 
+// Initialization is process-wide and does not receive a URL, a handle, a
+// room, or any owner's cancellation flag. Never make the first owner block
+// inside system startup or start one initializer per rejected/cancelled room.
+#[derive(Clone, Copy, PartialEq)]
+enum InitState {
+    Cold,
+    Running,
+    Done(bool),
+}
+struct InitGate {
+    state: Mutex<InitState>,
+    done: Condvar,
+}
+impl InitGate {
+    fn cold() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(InitState::Cold),
+            done: Condvar::new(),
+        })
+    }
+    fn wait(
+        self: &Arc<Self>,
+        cancel: &AtomicBool,
+        budget: Duration,
+        initialize: impl FnOnce() -> bool + Send + 'static,
+    ) -> Result<(), DirectError> {
+        let until = Instant::now() + budget;
+        let mut state = self.state.lock().map_err(|_| DirectError::Connection)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(DirectError::Superseded);
+        }
+        if *state == InitState::Cold {
+            *state = InitState::Running;
+            let gate = Arc::clone(self);
+            if std::thread::Builder::new()
+                .name("mp-http-init".into())
+                .spawn(move || {
+                    let ok = initialize();
+                    if let Ok(mut s) = gate.state.lock() {
+                        *s = InitState::Done(ok);
+                        gate.done.notify_all();
+                    }
+                })
+                .is_err()
+            {
+                *state = InitState::Done(false);
+                self.done.notify_all();
+            }
+        }
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(DirectError::Superseded);
+            }
+            if let InitState::Done(ok) = *state {
+                return if ok {
+                    Ok(())
+                } else {
+                    Err(DirectError::Connection)
+                };
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(DirectError::VerificationTimeout);
+            }
+            // The existing cancellation API is an AtomicBool, not a notifier.
+            // Waiters sleep; only the small retirement poll is periodic.
+            state = self
+                .done
+                .wait_timeout(state, left.min(Duration::from_millis(25)))
+                .map_err(|_| DirectError::Connection)?
+                .0;
+        }
+    }
+}
+fn global_init_gate() -> &'static Arc<InitGate> {
+    static GATE: OnceLock<Arc<InitGate>> = OnceLock::new();
+    GATE.get_or_init(InitGate::cold)
+}
+#[cfg(all(test, feature = "mpv"))]
+pub(super) fn initializing_for_test() -> bool {
+    *global_init_gate().state.lock().unwrap() == InitState::Running
+}
+
 pub(super) struct Client(NonNull<c_void>);
 
 // The CURL easy handle moves but is never shared across requests or used
@@ -65,14 +148,24 @@ unsafe impl Send for Client {}
 
 impl Client {
     pub(super) fn new() -> Result<Self, DirectError> {
+        Self::new_cancellable(&AtomicBool::new(false))
+    }
+    pub(super) fn new_cancellable(cancel: &AtomicBool) -> Result<Self, DirectError> {
         private_trust_environment()?;
-        static INIT: OnceLock<bool> = OnceLock::new();
-        if !*INIT.get_or_init(|| unsafe { mp_direct_http_global_init() != 0 }) {
-            return Err(DirectError::Connection);
+        global_init_gate().wait(cancel, EXACT_VERIFY_BUDGET, || unsafe {
+            mp_direct_http_global_init() != 0
+        })?;
+        private_trust_environment()?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(DirectError::Superseded);
         }
-        NonNull::new(unsafe { mp_direct_http_new() })
+        let handle = NonNull::new(unsafe { mp_direct_http_new() })
             .map(Self)
-            .ok_or(DirectError::Connection)
+            .ok_or(DirectError::Connection)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(DirectError::Superseded);
+        }
+        Ok(handle)
     }
 
     #[cfg(test)]
@@ -183,5 +276,72 @@ impl Drop for Client {
         unsafe {
             mp_direct_http_free(self.0.as_ptr());
         }
+    }
+}
+
+#[cfg(test)]
+mod init_gate_tests {
+    use super::*;
+    use std::sync::mpsc;
+    #[test]
+    fn w2_mac_http_init_waiters_retire_without_restarting_or_releasing_pending_work() {
+        let gate = InitGate::cold();
+        let cancel = AtomicBool::new(false);
+        let (began, running) = mpsc::channel();
+        let (release, proceed) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                gate.wait(&cancel, Duration::from_secs(3), move || {
+                    began.send(()).unwrap();
+                    proceed.recv_timeout(Duration::from_secs(3)).unwrap();
+                    true
+                })
+            });
+            running.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(
+                gate.wait(
+                    &AtomicBool::new(false),
+                    Duration::from_millis(20),
+                    || panic!("duplicate init")
+                ),
+                Err(DirectError::VerificationTimeout)
+            );
+            let t = Instant::now();
+            cancel.store(true, Ordering::Relaxed);
+            assert_eq!(first.join().unwrap(), Err(DirectError::Superseded));
+            assert!(t.elapsed() < Duration::from_millis(250));
+            assert!(*gate.state.lock().unwrap() == InitState::Running);
+            release.send(()).unwrap();
+            assert!(gate
+                .wait(&AtomicBool::new(false), Duration::from_secs(2), || panic!(
+                    "duplicate init"
+                ))
+                .is_ok());
+            assert_eq!(
+                gate.wait(&cancel, Duration::from_secs(2), || panic!("duplicate init")),
+                Err(DirectError::Superseded)
+            );
+        });
+    }
+    #[test]
+    fn w2_mac_http_init_failure_is_sticky_and_precancel_starts_no_worker() {
+        let gate = InitGate::cold();
+        assert_eq!(
+            gate.wait(&AtomicBool::new(true), Duration::from_secs(1), || panic!(
+                "must not start"
+            )),
+            Err(DirectError::Superseded)
+        );
+        assert!(*gate.state.lock().unwrap() == InitState::Cold);
+        assert_eq!(
+            gate.wait(&AtomicBool::new(false), Duration::from_secs(1), || false),
+            Err(DirectError::Connection)
+        );
+        assert_eq!(
+            gate.wait(&AtomicBool::new(false), Duration::from_secs(1), || panic!(
+                "must not retry"
+            )),
+            Err(DirectError::Connection)
+        );
     }
 }

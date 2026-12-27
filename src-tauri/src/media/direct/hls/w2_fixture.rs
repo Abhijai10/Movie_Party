@@ -1583,8 +1583,59 @@ fn w2_multivariant_owned_proof_required_and_no_fallback() {
     }
 }
 
+// Independent cold-start scenario. Run this test alone in a fresh process
+// to exercise the real system initializer. In a shared/previously warm
+// process, cancellation targets the owned pending child instead.
+#[test]
+fn w2_mac_http_init_real_probe_retirement_and_reuse() {
+    let origin = Origin::new(1, false, 0, None, None);
+    origin.set_multivariant_fault(19);
+    let cancelled = AtomicBool::new(false);
+    let start = Instant::now();
+    let (failed, (observed_init, issued)) = thread::scope(|scope| {
+        let retire = scope.spawn(|| {
+            while !macos_http::initializing_for_test()
+                && origin.multivariant_counts().1 == 0
+                && start.elapsed() < Duration::from_secs(3)
+            {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let observed_init = macos_http::initializing_for_test();
+            let t = Instant::now();
+            cancelled.store(true, Ordering::Relaxed);
+            (observed_init, t)
+        });
+        let result = DirectMedia::probe_cancellable(
+            &origin.multivariant_master_url(false),
+            origin.route(),
+            None,
+            &cancelled,
+        );
+        (result, retire.join().unwrap())
+    });
+    let latency = issued.elapsed();
+    assert_eq!(failed.err(), Some(DirectError::Superseded));
+    assert!(
+        latency < Duration::from_millis(500),
+        "retirement: {latency:?}"
+    );
+    let counts = origin.multivariant_counts();
+    // A retired owner must not send its first range just because an
+    // independent initializer later becomes ready.
+    drop(macos_http::Client::new().unwrap());
+    assert_eq!(origin.multivariant_counts(), counts);
+    if observed_init {
+        assert_eq!(counts, (0, 0, 0));
+    }
+    eprintln!("W2 real native init observed at cancellation={observed_init}; cancel_to_result={latency:?}; ready_after={:?}; origin={counts:?}", start.elapsed());
+}
+
 #[test]
 fn w2_multivariant_owned_cancel_while_selected_child_pending() {
+    // This gate times cancellation while a selected child is pending, not
+    // one-time OS library startup. The cold owner, with no first request
+    // possible, is exercised separately by w2_mac_http_init_real_probe_retirement_and_reuse.
+    drop(macos_http::Client::new().unwrap());
     let origin = Origin::new(1, false, 0, None, None);
     origin.set_multivariant_fault(19);
     let cancel = AtomicBool::new(false);
