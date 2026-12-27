@@ -1,0 +1,21 @@
+<meta charset="utf-8"><title>Owned player</title><style>body{margin:0;background:#131419}video{display:block;width:100%;max-height:100vh}</style><video muted playsinline preload="auto" src="/silent.mp4"></video><script type=module>
+const vid=document.querySelector("video"); const cfg=JSON.parse(document.querySelector("#config").textContent);
+let context,serial=0,seq=0,frames=0,seeked=false,dead=false;
+function frame(){if(dead)return; frames++;vid.requestVideoFrameCallback(frame);}vid.requestVideoFrameCallback(frame);
+function report(event="sample"){
+ if(dead||!context||!Number.isFinite(vid.duration)||vid.readyState<2)return;
+ const ranges=Array.from({length:vid.seekable.length},(_,i)=>[vid.seekable.start(i),vid.seekable.end(i)]);
+ parent.postMessage({...context,kind:"owned-player-observation",event,serial,seq:++seq,frames,paused:vid.paused,
+ position:vid.currentTime,duration:vid.duration,ranges,seeked},cfg.top);
+}
+window.addEventListener("message",async e=>{
+ if(e.source!==parent||e.origin!==cfg.top||!e.data)return;
+ const m=e.data;if(m.kind==="owned-prepare"&&!context){context=Object.freeze({room:m.room,revision:m.revision,lease:m.lease,title:"owned-bars",edition:"silent-3s"});report();return;}
+ if(!context||m.kind!=="owned-player-command"||Object.entries(context).some(([k,v])=>m[k]!==v)||m.serial!==serial+1)return;
+ serial=m.serial;seeked=false;
+ try{if(m.action==="play")await vid.play();else if(m.action==="pause")vid.pause();else if(m.action==="seek")vid.currentTime=m.target;}catch{report("blocked");}
+});
+vid.addEventListener("seeked",()=>{seeked=true;report();});vid.addEventListener("ended",()=>report("ended"));vid.addEventListener("waiting",()=>report("buffering"));
+const timer=setInterval(()=>report(),40);window.addEventListener("pagehide",()=>{dead=true;clearInterval(timer);vid.pause();},{once:true});
+parent.postMessage({kind:"owned-loaded"},cfg.top);
+</script>
