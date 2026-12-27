@@ -100,7 +100,7 @@ export function CompanionSettings({ preferences, availability, saving, onPrefere
         </select>
       </label>
       <label><input type="checkbox" checked={preferences.allowOfficialWindow === true} disabled={saving || busy}
-        onChange={(event) => { onPreferences({ ...preferences, allowOfficialWindow: event.target.checked }); }} /> Allow separate official title windows</label>
+        onChange={(event) => { onPreferences({ ...preferences, allowOfficialWindow: event.target.checked }); }} /> Allow website handoffs</label>
       <p>Cinema is preferred. Changing settings never opens a window.</p>
       {preferred === "managed" ? (
         <p>If an already verified public YouTube video cannot play in Cinema, the room may offer a separate managed Chromium window. No extension is needed for that fallback.</p>

@@ -719,7 +719,12 @@ async fn open_manual_website(
         return Err("Only the main Movie Party window can open this page.".into());
     }
     runtime
-        .open_manual_website(url, &scope, |page| open_external_url(page.as_str()))
+        .open_manual_website(
+            url,
+            &scope,
+            |shown| confirm_official_title(&window, shown),
+            |page| open_external_url(page.as_str()),
+        )
         .await
 }
 

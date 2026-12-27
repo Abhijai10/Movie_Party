@@ -31,7 +31,7 @@ impl SupplementalRoomSource {
     }
 }
 
-fn external_url(raw: &str, resolve: &dyn Fn(&str, u16) -> Vec<IpAddr>) -> Result<url::Url, String> {
+fn candidate_page(raw: &str) -> Result<url::Url, String> {
     let input = raw.trim();
     if input.is_empty() || input.len() > 8_192 || input.bytes().any(|byte| byte.is_ascii_control())
     {
@@ -42,7 +42,15 @@ fn external_url(raw: &str, resolve: &dyn Fn(&str, u16) -> Vec<IpAddr>) -> Result
     let destination = SafeDestination::parse(input).map_err(|_| BAD_ADDRESS)?;
     let safe_page = destination.shareable_address().ok_or(BAD_ADDRESS)?;
     let parsed = url::Url::parse(safe_page).map_err(|_| BAD_ADDRESS)?;
-    if parsed.scheme() != "https" || !remote_destination_is_public(&parsed, resolve) {
+    if parsed.scheme() != "https" {
+        return Err(BAD_ADDRESS.into());
+    }
+    Ok(parsed)
+}
+
+fn external_url(raw: &str, resolve: &dyn Fn(&str, u16) -> Vec<IpAddr>) -> Result<url::Url, String> {
+    let parsed = candidate_page(raw)?;
+    if !remote_destination_is_public(&parsed, resolve) {
         return Err(BAD_ADDRESS.into());
     }
     Ok(parsed)
@@ -65,14 +73,21 @@ impl AppRuntime {
         .await
     }
 
-    pub(crate) async fn open_manual_website(
+    pub(crate) async fn open_manual_website<F: std::future::Future<Output = bool>>(
         &self,
         url: String,
         scope: &crate::providers::link_capability::RoomLinkScope,
+        confirm: impl FnOnce(String) -> F,
         open: impl FnOnce(&url::Url) -> Result<(), String> + Send + 'static,
     ) -> Result<AppSnapshot, String> {
-        self.open_manual_website_scoped(url, Some(scope), resolve_destination_addresses, open)
-            .await
+        self.open_manual_website_confirmed(
+            url,
+            Some(scope),
+            resolve_destination_addresses,
+            confirm,
+            open,
+        )
+        .await
     }
 
     #[cfg(test)]
@@ -85,6 +100,7 @@ impl AppRuntime {
         self.open_manual_website_scoped(url, None, resolve, open)
             .await
     }
+    #[cfg(test)]
     async fn open_manual_website_scoped(
         &self,
         url: String,
@@ -92,10 +108,22 @@ impl AppRuntime {
         resolve: impl Fn(&str, u16) -> Vec<IpAddr> + Send + Sync + 'static,
         open: impl FnOnce(&url::Url) -> Result<(), String> + Send + 'static,
     ) -> Result<AppSnapshot, String> {
-        let owner = {
+        self.open_manual_website_confirmed(url, scope, resolve, |_| std::future::ready(true), open)
+            .await
+    }
+    async fn open_manual_website_confirmed<F: std::future::Future<Output = bool>>(
+        &self,
+        url: String,
+        scope: Option<&crate::providers::link_capability::RoomLinkScope>,
+        resolve: impl Fn(&str, u16) -> Vec<IpAddr> + Send + Sync + 'static,
+        confirm: impl FnOnce(String) -> F,
+        open: impl FnOnce(&url::Url) -> Result<(), String> + Send + 'static,
+    ) -> Result<AppSnapshot, String> {
+        let current_owner = || {
             let state = self.lock();
             if !Self::has_live_room(&state)
                 || state.provider.mode != MODE
+                || state.shutting_down
                 || state.privacy_mode
                 || scope.is_some_and(|s| {
                     s.session_generation != state.session_generation || s.media_id.is_some()
@@ -103,8 +131,28 @@ impl AppRuntime {
             {
                 return Err(NOT_CURRENT.into());
             }
-            (state.session_generation, state.manual_website_privacy_epoch)
+            self.with_official_window(|pref| {
+                Ok((
+                    state.session_generation,
+                    state.manual_website_privacy_epoch,
+                    pref,
+                ))
+            })
         };
+        let owner = current_owner()?;
+        let _dialog = self
+            .inner
+            .official_dialog
+            .try_acquire()
+            .map_err(|_| "Another title confirmation is open.".to_owned())?;
+        let page = candidate_page(&url)?;
+        let offered = Instant::now();
+        if !confirm(page.to_string()).await {
+            return Ok(self.snapshot());
+        }
+        if current_owner()? != owner || offered.elapsed() >= Duration::from_secs(60) {
+            return Err(NOT_CURRENT.into());
+        }
         static HANDOFF: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
         let permit = HANDOFF
             .try_acquire()
@@ -123,7 +171,8 @@ impl AppRuntime {
         if (
             current.session_generation,
             current.manual_website_privacy_epoch,
-        ) != owner
+        ) != (owner.0, owner.1)
+            || current.shutting_down
             || current.provider.mode != MODE
             || current.privacy_mode
             || !Self::has_live_room(&current)
@@ -131,7 +180,12 @@ impl AppRuntime {
             return Err(NOT_CURRENT.into());
         }
         // The OS handoff only spawns. No network, wait, or polling under lock.
-        open(&page).map_err(|_| "MP-WEB-004 Could not open your default browser.".to_owned())?;
+        self.with_official_window(|pref| {
+            if pref != owner.2 || offered.elapsed() >= Duration::from_secs(60) {
+                return Err(NOT_CURRENT.into());
+            }
+            open(&page).map_err(|_| "MP-WEB-004 Could not open your default browser.".to_owned())
+        })?;
         Ok(snapshot_from_state(&current))
     }
 }
@@ -192,6 +246,7 @@ mod tests {
             ));
             r.init_db_at_path(&self.path.join(format!("{role}.sqlite")));
             r.init_cache_root_for_test(self.path.join(format!("{role}-cache")));
+            r.load_browser_preferences(self.path.join(format!("{role}-settings.json")));
             r
         }
     }
@@ -259,6 +314,50 @@ mod tests {
         assert_eq!(guest.enter_cinema().screen, "LOBBY");
         assert!(host.snapshot().sync.pending_operation.is_none());
 
+        let url = "https://cinema.example.com/trailer";
+        assert!(guest
+            .open_manual_website_confirmed(
+                url.into(),
+                None,
+                |_, _| panic!("off: DNS"),
+                |_| -> std::future::Ready<bool> { panic!("off: dialog") },
+                |_| panic!("off: effect")
+            )
+            .await
+            .unwrap_err()
+            .contains("windows are off"));
+        let mut pref = guest.browser_preferences();
+        pref.allow_official_window = true;
+        guest.save_browser_preferences(pref).unwrap();
+        assert!(guest
+            .open_manual_website_confirmed(
+                url.into(),
+                None,
+                |_, _| panic!("cancel: DNS"),
+                |shown| std::future::ready({
+                    assert_eq!(shown, url);
+                    false
+                }),
+                |_| panic!("declined: effect")
+            )
+            .await
+            .is_ok());
+        assert!(guest
+            .open_manual_website_confirmed(
+                url.into(),
+                None,
+                |_, _| panic!("retired: DNS"),
+                |shown| std::future::ready({
+                    assert_eq!(shown, url);
+                    guest.set_privacy_mode(true);
+                    guest.set_privacy_mode(false);
+                    true
+                }),
+                |_| panic!("retired: effect")
+            )
+            .await
+            .is_err());
+        assert!(!host.browser_preferences().allow_official_window);
         let stale = crate::providers::link_capability::RoomLinkScope {
             session_generation: guest_side.session_generation.wrapping_add(1),
             media_id: None,

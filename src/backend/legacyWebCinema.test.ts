@@ -29,7 +29,7 @@ describe("legacy generic web IPC product boundary", () => {
       expect(route).toContain('window.label() != "main"');
     }
     expect(direct).toContain("runtime.supply_direct_video(url, &scope)");
-    expect(manual).toMatch(/window\.label\(\)[\s\S]*?\.open_manual_website\(url, &scope,/);
+    expect(manual).toMatch(/window\.label\(\)[\s\S]*?\.open_manual_website\(\s*url,\s*&scope,\s*\|shown\| confirm_official_title\(&window, shown\),\s*\|page\| open_external_url\(page\.as_str\(\)\)/);
     expect(handler("create_owned_party")).toContain("runtime.create_owned_youtube");
   });
 });
