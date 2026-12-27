@@ -18,3 +18,9 @@ A production adapter must have publisher permission for the specific embedded ro
 No production broker or remote grant has been implemented. The current fixture deliberately has no live catalogue entries. A local Settings wishlist is not an authorization record.
 
 Primary references: [Docker none networking](https://docs.docker.com/engine/network/drivers/none/), [Microsoft Playwright Docker test images](https://playwright.dev/docs/docker), [Apple local network privacy](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy).
+
+### Owned HTTPS integration proof (still no web playback)
+
+`node tests/fixtures/web-cinema/isolated-helper/verify-owned-https.mjs` performs a separate host-broker integration test. It needs Node and an OpenSSL CLI. It creates a one-day, test-only TLS identity in its own temporary directory and removes that directory; no trust-store installation, external DNS, packages or real publisher request occurs.
+
+Inside that test the only resource identifier is `owned-scene-v1`. The only destination is the one loopback HTTPS listener the fixture itself bound, with fixed host/SNI, exact path and sealed response size/type/hash. The trusted lookup callback supplies only its approved address. TLS hostname and certificate verification remain on. A second independent listener counts TCP connections before HTTP, so a rejected redirect cannot be mistaken for a page that was visited but ignored later. The eight cases check the single admitted request, unknown resource, unlisted address set, unsupported redirect, changed bytes, wrong certificate hostname, and grant retirement before and during a read. Registry entries cannot enter this fixture. No guest browser was launched by this test; it does not claim production DNS enforcement, media support or eligibility for remote sites.
