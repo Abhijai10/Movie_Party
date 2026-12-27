@@ -21,7 +21,7 @@ async function fixtureNativeClosure(dir,platform) {
 }
 const roots=[];
 const source="0123456789abcdef0123456789abcdef01234567",version="0.9.13",protocol="1.0";
-async function fixture({unsigned=false,missing=false,stale=false,phoneEdit,closureEdit,physicalEdit}={}){
+async function fixture({unsigned=false,missing=false,stale=false,phoneEdit,closureEdit,physicalEdit,hostedEdit}={}){
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),"mp-guard-fixture-")); roots.push(dir);
   const directory=path.join(dir,"candidate");fs.mkdirSync(directory);
   const keys=crypto.generateKeyPairSync("ed25519");
@@ -45,6 +45,8 @@ async function fixture({unsigned=false,missing=false,stale=false,phoneEdit,closu
       phone_remote:phoneEdit?phoneEdit(platform,phone):phone,deep_link:true,native_closure:closureEdit?closureEdit(platform,closure):closure,licensing_verified:true,
       signature_status:unsigned?"ad-hoc":mac?"developer-id":"authenticode-valid",notarization:"verified"});
   }
+  const hosted={...evidence.hosted,repository:"Abhijai10/Movie_Party",run_id:"1001",run_attempt:1};
+  evidence.hosted=hostedEdit?hostedEdit(hosted):hosted;
   const physical={status:"passed",source_sha:source,version,protocol,artifacts:evidence.artifacts.map(({platform,artifact})=>({platform,name:artifact.name,sha256:artifact.sha256}))};
   evidence.physical_acceptance=physicalEdit?physicalEdit(physical):physical;
   const e=path.join(directory,"release-package-evidence.json"); fs.writeFileSync(e,JSON.stringify(evidence));
@@ -107,6 +109,26 @@ describe("complete candidate release gate (synthetic signed records only; no pla
     const f=await fixture({physicalEdit:p=>({...p,artifacts:p.artifacts.toReversed()})});
     await expect(verifyCompleteCandidate(f)).resolves.toMatchObject({publicRelease:true});
   });
+  it.each([
+    ["missing run",h=>({...h,run_id:null})],
+    ["empty run",h=>({...h,run_id:""})],
+    ["zero run",h=>({...h,run_id:"0"})],
+    ["ambiguous padded run",h=>({...h,run_id:"0012"})],
+    ["unsafe numeric run",h=>({...h,run_id:Number.MAX_SAFE_INTEGER+1})],
+    ["missing attempt",h=>({...h,run_attempt:null})],
+    ["zero attempt",h=>({...h,run_attempt:0})],
+    ["fractional attempt",h=>({...h,run_attempt:1.5})],
+    ["other repository",h=>({...h,repository:"other/Movie_Party"})],
+    ["non-successful run",h=>({...h,status:"pending"})]
+  ])("refuses a non-identifying hosted receipt: %s",async(_label,change)=>{
+    const f=await fixture({hostedEdit:change});
+    await expect(verifyCompleteCandidate(f)).rejects.toThrow(/hosted/);
+  });
+  it("returns the exact attested public run/attempt without contacting GitHub",async()=>{
+    const f=await fixture({hostedEdit:h=>({...h,run_id:1002,run_attempt:"2"})});
+    await expect(verifyCompleteCandidate(f)).resolves.toMatchObject({hostedRun:{repository:"Abhijai10/Movie_Party",run_id:"1002",run_attempt:"2"}});
+  });
+
   it("refuses extra files, tampered bound evidence and missing signature",async()=>{
     const f=await fixture(),extra=path.join(f.directory,"old.exe");
     fs.writeFileSync(extra,"stale"); await expect(verifyCompleteCandidate(f)).rejects.toThrow(/Unexpected/); fs.unlinkSync(extra);

@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { hashFile, readPublicKey, verifyRelease } from "./manifest.mjs";
 import {checkMacInspectionRecord} from "./verify-macos-native.mjs";
+const RELEASE_REPOSITORY="Abhijai10/Movie_Party";
 const PIN="f4ef9d489b172f3a2a60a79eaaa74784eb6b0cba5efe4189e5f78490f412f2e9";
 const requiredPlatforms=["macos-aarch64","windows-x64"];
 const regular=(file)=>fs.lstatSync(file).isFile();
@@ -63,8 +64,15 @@ export async function verifyCompleteCandidate({directory,source,version,protocol
       item.signature_status==="developer-id"&&item.notarization==="verified":item.signature_status==="authenticode-valid",
       "Platform trust gate not passed: "+platform);
   }
+  let hostedRun;
   if(publicRelease){
-    requireCheck(evidence.hosted?.source_sha===source&&evidence.hosted?.status==="passed","Exact hosted source acceptance required for public release");
+    const h=evidence.hosted;
+    const positiveId=x=>typeof x==="number"?Number.isSafeInteger(x)&&x>0:typeof x==="string"&&/^[1-9][0-9]{0,19}$/.test(x);
+    requireCheck(h?.source_sha===source&&h.status==="passed"&&typeof h.repository==="string"&&
+      h.repository.toLowerCase()===RELEASE_REPOSITORY.toLowerCase()&&positiveId(h.run_id)&&positiveId(h.run_attempt),
+      "Exact hosted repository, source, run ID and attempt required for public release");
+    hostedRun={repository:RELEASE_REPOSITORY,run_id:String(h.run_id),run_attempt:String(h.run_attempt)};
+
     // The signed evidence is an owner's attestation, not a claim that this offline
     // process saw a device. Re-signing/rebuilding either artifact requires new sign-off.
     const physical=evidence.physical_acceptance, receipts=physical?.artifacts;
@@ -73,7 +81,7 @@ export async function verifyCompleteCandidate({directory,source,version,protocol
         receipts.some(r=>r?.platform===a.platform&&r.name===a.name&&r.sha256===a.sha256)
       ),"Exact physical acceptance for both current package digests required for public release");
   }
-  return {source,version,protocol,digests:Object.fromEntries(sums),publicRelease};
+  return {source,version,protocol,digests:Object.fromEntries(sums),publicRelease,...(hostedRun?{hostedRun}:{})};
 }
 if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.url)){
   try{

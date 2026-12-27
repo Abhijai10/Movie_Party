@@ -19,6 +19,8 @@ The owner retrieves the exact two verified packages, their provenance, exact CI 
 
 The signed package report for each platform must match what its own inspector emits, not a label or truthy placeholder. The Mac record names all 13 ARM64 libraries, load paths and nine notices with valid nonempty file digests. The Windows record must identify the DLL pinned in the source tree and the exact bundled third-party notice. These checks validate inspector records, not a substitute for running the actual platform inspectors. Git preserves the exact embedded phone-resource and notice bytes across differing checkout line-ending preferences.
 
+For public review the owner also checks the **specific GitHub attempt**, not merely the latest run seen for the commit. In the signed evidence, `hosted` records `repository: "Abhijai10/Movie_Party"`, exact `source_sha`, `status: "passed"`, `run_id` and `run_attempt`. The offline guard returns the attested run and attempt for independent comparison. It neither queries GitHub nor proves the stated jobs ran. A private source check is not equivalent to hosted acceptance.
+
 For **public** review, the manifest-bound evidence must contain an owner-attested `physical_acceptance` with `status: "passed"`, `source_sha`, `version`, `protocol` and an `artifacts` list. Each of the two distinct records supplies `platform`, exact package `name` and `sha256` from the files actually tested. A generic pass or an earlier binary is not transferable to a rebuilt/resigned package. Private inspection without a public sign-off remains available and is not physical acceptance. The offline verifier cannot independently observe the devices.
 
 Run the **read-only** complete-set guard:
