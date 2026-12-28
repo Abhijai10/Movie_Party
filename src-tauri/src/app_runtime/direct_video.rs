@@ -748,6 +748,82 @@ mod tests {
         assert!(runtime.list_cached_media().unwrap().is_empty());
         assert_eq!(std::fs::read(&source).unwrap(), b"verified owned bytes");
     }
+    #[test]
+    fn f09_owned_retention_save_remove_leaves_other_registrations_during_reads() {
+        use crate::media::cache::SparseCache;
+        let f = FixtureDirectory::new();
+        let runtime = f.runtime("f09-retention");
+        let bytes = b"owned, independently verified Movie Party cache";
+        let source = f.0.join("f09-owned.bin");
+        let saved = f.0.join("f09-exported.bin");
+        std::fs::write(&source, bytes).unwrap();
+        let manifest = crate::media::manifest::build_manifest(&source).unwrap();
+        let root = runtime.cache_root().unwrap();
+        let dir = root.join(&manifest.media_id);
+        let mut cache = SparseCache::open(&root, manifest.clone()).unwrap();
+        cache.write_chunk(0, bytes).unwrap();
+        drop(cache);
+        runtime
+            .register_cached_media(
+                &manifest.media_id,
+                &manifest.filename,
+                manifest.file_size,
+                &manifest.full_hash,
+            )
+            .unwrap();
+        let db = runtime.lock().db.clone().unwrap();
+        for n in 0..256 {
+            db.upsert_cache_entry(&crate::storage::sqlite::StoredCacheEntry {
+                media_id: format!("f09-known-unrelated-{n:03}"),
+                filename: format!("unrelated-{n:03}.mp4"),
+                file_size: n,
+                full_hash: "owned-unrelated".into(),
+                cache_root: root.to_string_lossy().into_owned(),
+                bytes_available: n,
+                created_at_ms: 0,
+            })
+            .unwrap();
+        }
+        let before = db.cache_entry("f09-known-unrelated-253").unwrap().unwrap();
+        let rendezvous = std::sync::Barrier::new(2);
+        let finished = std::sync::atomic::AtomicBool::new(false);
+        let overlaps = std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                rendezvous.wait();
+                let mut checks = 0;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while !finished.load(std::sync::atomic::Ordering::Acquire)
+                    && std::time::Instant::now() < deadline
+                {
+                    let row = db.cache_entry("f09-known-unrelated-253").unwrap().unwrap();
+                    assert_eq!(row.filename, before.filename);
+                    assert_eq!(row.full_hash, before.full_hash);
+                    assert_eq!(row.file_size, before.file_size);
+                    checks += 1;
+                    std::thread::yield_now();
+                }
+                checks
+            });
+            rendezvous.wait();
+            let result = runtime.retention_save_as(&manifest.media_id, &saved);
+            let removal = runtime.retention_remove(&manifest.media_id);
+            finished.store(true, std::sync::atomic::Ordering::Release);
+            assert_eq!(result.unwrap(), saved);
+            removal.unwrap();
+            reader.join().unwrap()
+        });
+        assert!(overlaps > 0, "owned reads must overlap cache actions");
+        println!("F09_OWNED_RETENTION concurrent_reads={overlaps}");
+        assert_eq!(std::fs::read(&saved).unwrap(), bytes);
+        assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        assert!(!dir.exists());
+        assert!(db.cache_entry(&manifest.media_id).unwrap().is_none());
+        assert_eq!(db.list_cache_entries().unwrap().len(), 256);
+        let untouched = db.cache_entry(&before.media_id).unwrap().unwrap();
+        assert_eq!(untouched.filename, before.filename);
+        assert_eq!(untouched.full_hash, before.full_hash);
+    }
+
     async fn check(label: &str, predicate: impl Fn() -> bool) {
         tokio::time::timeout(Duration::from_secs(8), async {
             while !predicate() {

@@ -3103,6 +3103,36 @@ impl MoviePartyDb {
         Ok(())
     }
 
+    fn decode_cache_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredCacheEntry> {
+        let file_size: i64 = row.get(2)?;
+        let bytes_available: i64 = row.get(5)?;
+        Ok(StoredCacheEntry {
+            media_id: row.get(0)?,
+            filename: row.get(1)?,
+            file_size: u64::try_from(file_size).unwrap_or(0),
+            full_hash: row.get(3)?,
+            cache_root: row.get(4)?,
+            bytes_available: u64::try_from(bytes_available).unwrap_or(0),
+            created_at_ms: row.get(6)?,
+        })
+    }
+
+    /// A retention decision concerns one registered ID, not the full cache.
+    pub(crate) fn cache_entry(
+        &self,
+        media_id: &str,
+    ) -> Result<Option<StoredCacheEntry>, StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        conn.query_row(
+            "SELECT media_id, filename, file_size, full_hash, cache_root, bytes_available, created_at_ms
+             FROM cache_entries WHERE media_id=?1",
+            params![media_id],
+            Self::decode_cache_entry,
+        )
+        .optional()
+        .map_err(|e| StorageError::Sqlite(e.to_string()))
+    }
+
     /// Get all cache entries.
     pub fn list_cache_entries(&self) -> Result<Vec<StoredCacheEntry>, StorageError> {
         let conn = lock_mutex(&self.conn)?;
@@ -3113,19 +3143,7 @@ impl MoviePartyDb {
             )
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         let rows = stmt
-            .query_map([], |row| {
-                let file_size: i64 = row.get(2)?;
-                let bytes_available: i64 = row.get(5)?;
-                Ok(StoredCacheEntry {
-                    media_id: row.get(0)?,
-                    filename: row.get(1)?,
-                    file_size: u64::try_from(file_size).unwrap_or(0),
-                    full_hash: row.get(3)?,
-                    cache_root: row.get(4)?,
-                    bytes_available: u64::try_from(bytes_available).unwrap_or(0),
-                    created_at_ms: row.get(6)?,
-                })
-            })
+            .query_map([], Self::decode_cache_entry)
             .map_err(|e| StorageError::Sqlite(e.to_string()))?;
         let mut entries = Vec::new();
         for row in rows {
@@ -5757,6 +5775,87 @@ mod tests {
         db.delete_cache_entry("local-abc").expect("delete");
         let empty = db.list_cache_entries().expect("list2");
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn f09_owned_keyed_cache_read_matches_registry_and_records_indexed_cost() {
+        use std::time::Instant;
+        let db = MoviePartyDb::open_in_memory().unwrap();
+        const COUNT: u32 = 8192;
+        let target = format!("owned-{:05}", COUNT - 1);
+        for index in 0..COUNT {
+            db.upsert_cache_entry(&StoredCacheEntry {
+                media_id: format!("owned-{index:05}"),
+                filename: format!("fixture-{index}.mp4"),
+                file_size: u64::from(index) * 1024,
+                full_hash: "owned-fixture-digest".into(),
+                cache_root: "/owned-fixture-only".into(),
+                bytes_available: u64::from(index),
+                created_at_ms: i64::from(index),
+            })
+            .unwrap();
+        }
+        let exact = |entry: StoredCacheEntry| {
+            assert_eq!(entry.media_id, target);
+            assert_eq!(entry.filename, format!("fixture-{}.mp4", COUNT - 1));
+            assert_eq!(entry.file_size, u64::from(COUNT - 1) * 1024);
+            assert_eq!(entry.full_hash, "owned-fixture-digest");
+            assert_eq!(entry.cache_root, "/owned-fixture-only");
+            assert_eq!(entry.bytes_available, u64::from(COUNT - 1));
+            assert_eq!(entry.created_at_ms, i64::from(COUNT - 1));
+        };
+        let scan = || {
+            db.list_cache_entries()
+                .unwrap()
+                .into_iter()
+                .find(|entry| entry.media_id == target)
+                .unwrap()
+        };
+        let read = || db.cache_entry(&target).unwrap().unwrap();
+        exact(scan());
+        exact(read());
+        assert!(db.cache_entry("absent';--").unwrap().is_none());
+        assert_eq!(db.list_cache_entries().unwrap().len(), COUNT as usize);
+        let plan = lock_mutex(&db.conn)
+            .unwrap()
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT media_id FROM cache_entries WHERE media_id=?1",
+                params![target],
+                |row| row.get::<_, String>(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains("SEARCH cache_entries") && plan.contains("media_id=?"),
+            "{plan}"
+        );
+        let mut before = Vec::with_capacity(32);
+        let mut after = Vec::with_capacity(32);
+        for round in 0..32 {
+            let (old, new) = if round % 2 == 0 {
+                let clock = Instant::now();
+                let x = std::hint::black_box(scan());
+                let old = clock.elapsed();
+                let clock = Instant::now();
+                let y = std::hint::black_box(read());
+                let new = clock.elapsed();
+                exact(x);
+                exact(y);
+                (old, new)
+            } else {
+                let clock = Instant::now();
+                let y = std::hint::black_box(read());
+                let new = clock.elapsed();
+                let clock = Instant::now();
+                let x = std::hint::black_box(scan());
+                let old = clock.elapsed();
+                exact(x);
+                exact(y);
+                (old, new)
+            };
+            before.push(old.as_nanos());
+            after.push(new.as_nanos());
+        }
+        println!("F09_OWNED_CACHE_TIMINGS rows={COUNT} index={plan:?} before_ns={before:?} after_ns={after:?}");
     }
 
     #[test]

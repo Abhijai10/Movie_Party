@@ -4183,16 +4183,16 @@ impl AppRuntime {
 
     fn registered_retention_path(
         &self,
+        db: &crate::storage::sqlite::MoviePartyDb,
         media_id: &str,
     ) -> Result<(PathBuf, crate::storage::sqlite::StoredCacheEntry), String> {
         let dir = self.cache_dir_for(media_id)?;
         let root = dir
             .parent()
             .ok_or_else(|| "MP-MEDIA-002 Missing cache root".to_string())?;
-        let entry = self
-            .list_cached_media()?
-            .into_iter()
-            .find(|e| e.media_id == media_id)
+        let entry = db
+            .cache_entry(media_id)
+            .map_err(|e| format!("MP-STORE-001 {e}"))?
             .ok_or_else(|| {
                 "MP-MEDIA-002 Cached movie is not registered. Reopen it before retrying."
                     .to_string()
@@ -4214,7 +4214,7 @@ impl AppRuntime {
             .db
             .clone()
             .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
-        let (dir, entry) = self.registered_retention_path(media_id)?;
+        let (dir, entry) = self.registered_retention_path(&db, media_id)?;
         crate::media::cache::remove_registered_cache(&dir, &entry)
             .map_err(|e| format!("MP-MEDIA-002 {e}"))?;
         db.delete_cache_entry(media_id)
@@ -4226,7 +4226,12 @@ impl AppRuntime {
     /// Retention "Save As": export the completed cached media to a chosen
     /// destination safely. Never deletes or overwrites the host source.
     pub fn retention_save_as(&self, media_id: &str, destination: &Path) -> Result<PathBuf, String> {
-        let (dir, entry) = self.registered_retention_path(media_id)?;
+        let db = self
+            .lock()
+            .db
+            .clone()
+            .ok_or_else(|| "MP-STORE-001 no database".to_string())?;
+        let (dir, entry) = self.registered_retention_path(&db, media_id)?;
         let saved = crate::media::cache::export_registered_cache(&dir, destination, &entry)
             .map_err(|e| format!("MP-MEDIA-002 {e}"))?;
         self.clear_retention_prompt(media_id);
