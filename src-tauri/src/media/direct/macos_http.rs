@@ -147,6 +147,7 @@ pub(super) struct Client(NonNull<c_void>);
 unsafe impl Send for Client {}
 
 impl Client {
+    #[cfg(test)]
     pub(super) fn new() -> Result<Self, DirectError> {
         Self::new_cancellable(&AtomicBool::new(false))
     }

@@ -247,12 +247,7 @@ fn index_error(error: DirectError) -> DirectError {
 }
 
 fn activate(session: &mut RangeSession, url: Url, c: &AtomicBool) -> Result<(), DirectError> {
-    let pin = session
-        .destination
-        .pin_cancellable(url, c, session.deadline)?;
-    session.adopt_pin(pin, false)?;
-    session.needs_refresh = false;
-    Ok(())
+    session.activate(url, false, c)
 }
 fn first(
     session: &mut RangeSession,

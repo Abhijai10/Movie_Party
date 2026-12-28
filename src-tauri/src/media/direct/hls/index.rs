@@ -279,7 +279,7 @@ fn parallel_index(
 ) -> Result<RangeSession, DirectError> {
     let mut sessions = vec![base];
     for _ in 1..INDEX_WORKERS.min(specs.len() - 1) {
-        sessions.push(sessions[0].fork()?);
+        sessions.push(sessions[0].fork(cancel)?);
     }
     let stop = AtomicBool::new(false);
     let next = AtomicUsize::new(1);

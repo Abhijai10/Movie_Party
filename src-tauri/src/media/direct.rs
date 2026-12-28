@@ -20,6 +20,7 @@ use std::{
     process::{Child, Stdio},
 };
 mod hls;
+mod range_transport;
 #[cfg(all(test, feature = "mpv", target_os = "macos"))]
 pub(crate) use hls::w2_fixture::Origin as W2OwnedOrigin;
 #[cfg(target_os = "macos")]
@@ -679,8 +680,7 @@ struct RangeSession {
     target: PinnedTarget,
     needs_refresh: bool,
     deadline: Option<Instant>,
-    #[cfg(target_os = "macos")]
-    client: macos_http::Client,
+    transport: range_transport::Transport,
 }
 
 impl RangeSession {
@@ -694,44 +694,79 @@ impl RangeSession {
             target: destination.pin_cancellable(url, cancelled, None)?,
             needs_refresh: false,
             deadline: None,
-            #[cfg(target_os = "macos")]
-            client: macos_http::Client::new_cancellable(cancelled)?,
+            transport: range_transport::Transport::open(cancelled)?,
         })
     }
 
-    fn fork(&self) -> Result<Self, DirectError> {
+    fn fork(&self, cancelled: &AtomicBool) -> Result<Self, DirectError> {
         // No shared handle, no request until an independent pinned-destination
         // decision. Every worker owns one connection cache and deadline.
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(DirectError::Superseded);
+        }
+        remaining_budget(self.deadline)?;
         Ok(Self {
             destination: self.destination,
             target: self.target.clone(),
             needs_refresh: true,
             deadline: self.deadline,
-            #[cfg(target_os = "macos")]
-            client: macos_http::Client::new()?,
+            transport: range_transport::Transport::open(cancelled)?,
         })
     }
 
-    fn refresh(&mut self, force: bool, cancelled: &AtomicBool) -> Result<(), DirectError> {
-        // Even before a library reconnects a stale socket automatically, every
-        // requested range gets a fresh all-address policy decision. A changed
-        // set or a retry retires the pool before using the new validated pin.
-        let target =
-            self.destination
-                .pin_cancellable(self.target.url.clone(), cancelled, self.deadline)?;
-        self.adopt_pin(target, force)?;
+    fn retire_pool(&mut self) {
+        self.transport.retire();
+        self.needs_refresh = true;
+    }
+
+    fn activate(
+        &mut self,
+        url: Url,
+        force: bool,
+        cancelled: &AtomicBool,
+    ) -> Result<(), DirectError> {
+        // Both direct refreshes and HLS resource transitions must revalidate
+        // the complete address set. Failed revalidation retires the pool.
+        let target = match self
+            .destination
+            .pin_cancellable(url, cancelled, self.deadline)
+        {
+            Ok(target) => target,
+            Err(error) => {
+                self.retire_pool();
+                return Err(error);
+            }
+        };
+        self.adopt_pin(target, force, cancelled)?;
         self.needs_refresh = false;
         Ok(())
     }
 
-    fn adopt_pin(&mut self, target: PinnedTarget, force: bool) -> Result<(), DirectError> {
+    fn refresh(&mut self, force: bool, cancelled: &AtomicBool) -> Result<(), DirectError> {
+        self.activate(self.target.url.clone(), force, cancelled)
+    }
+
+    fn adopt_pin(
+        &mut self,
+        target: PinnedTarget,
+        force: bool,
+        cancelled: &AtomicBool,
+    ) -> Result<(), DirectError> {
+        if cancelled.load(Ordering::Relaxed) {
+            self.retire_pool();
+            return Err(DirectError::Superseded);
+        }
+        if let Err(error) = remaining_budget(self.deadline) {
+            self.retire_pool();
+            return Err(error);
+        }
         if force
             || target.url.origin() != self.target.url.origin()
             || target.addresses != self.target.addresses
         {
-            #[cfg(target_os = "macos")]
-            {
-                self.client = macos_http::Client::new()?;
+            if let Err(error) = self.transport.renew(cancelled) {
+                self.retire_pool();
+                return Err(error);
             }
         }
         self.target = target;
@@ -746,27 +781,23 @@ impl RangeSession {
         cancelled: &AtomicBool,
     ) -> Result<RangeResponse, DirectError> {
         if cancelled.load(Ordering::Relaxed) {
+            self.retire_pool();
             return Err(DirectError::Superseded);
         }
         if self.needs_refresh {
             self.refresh(false, cancelled)?;
         }
+        // The next request must always revalidate, even if this request fails
+        // or the backend drops a retired/failed socket.
         self.needs_refresh = true;
-        if cancelled.load(Ordering::Relaxed) {
-            return Err(DirectError::Superseded);
-        }
-        let remaining = remaining_budget(self.deadline)?;
-        #[cfg(target_os = "macos")]
-        let result =
-            self.client
-                .request_bounded(&self.target, start, end, validator, cancelled, remaining);
-        #[cfg(not(target_os = "macos"))]
-        let result = range_request_bounded(&self.target, start, end, validator, remaining);
-        if cancelled.load(Ordering::Relaxed) {
-            return Err(DirectError::Superseded);
-        }
-        remaining_budget(self.deadline)?;
-        result
+        self.transport.request(
+            &self.target,
+            start,
+            end,
+            validator,
+            cancelled,
+            self.deadline,
+        )
     }
 }
 
@@ -1538,13 +1569,17 @@ mod m37a_transport_tests {
             target: initial,
             needs_refresh: true,
             deadline: None,
-            client: macos_http::Client::new().unwrap(),
+            transport: range_transport::Transport::open(&AtomicBool::new(false)).unwrap(),
         };
-        let first = session.client.marker();
-        session.adopt_pin(same, false).unwrap();
-        assert_eq!(session.client.marker(), first);
-        session.adopt_pin(replace, false).unwrap();
-        let second = session.client.marker();
+        let first = session.transport.marker();
+        session
+            .adopt_pin(same, false, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(session.transport.marker(), first);
+        session
+            .adopt_pin(replace, false, &AtomicBool::new(false))
+            .unwrap();
+        let second = session.transport.marker();
         assert_ne!(
             second, first,
             "new validated IP set must retire socket and DNS cache"
@@ -1553,9 +1588,11 @@ mod m37a_transport_tests {
             url: session.target.url.clone(),
             addresses: session.target.addresses.clone(),
         };
-        session.adopt_pin(target, true).unwrap();
+        session
+            .adopt_pin(target, true, &AtomicBool::new(false))
+            .unwrap();
         assert_ne!(
-            session.client.marker(),
+            session.transport.marker(),
             second,
             "bounded retry must begin with a fresh handle"
         );
