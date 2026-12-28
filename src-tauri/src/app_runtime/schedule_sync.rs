@@ -2,7 +2,9 @@
 //! current invitation versions may apply, and no SQLite wait holds room state.
 use super::guest_media_tx::RoomSource;
 use super::*;
+use crate::notifications::{NotificationFailure, Notifier};
 use crate::storage::sqlite::{MoviePartyDb, StoredSchedule};
+use crate::storage::StorageError;
 use std::collections::VecDeque;
 
 #[derive(Default)]
@@ -45,6 +47,85 @@ fn valid_reference(value: &str) -> bool {
         && value.len() <= 1024
         && !value.contains(['/', '\\', '?', '#', ':'])
         && !value.chars().any(char::is_control)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReminderDisposition {
+    NotAttempted,
+    Submitted,
+    NotStarted,
+    OutcomeUnknown,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ReminderNotice<'a> {
+    pub(super) kind: &'a str,
+    pub(super) title: &'a str,
+    pub(super) body: &'a str,
+}
+
+fn retry_phase_is_current(schedule: &StoredSchedule, kind: &str, timestamp: i64) -> bool {
+    let start = schedule.scheduled_start_utc_ms;
+    let preload = schedule.planned_preload_utc_ms;
+    match kind {
+        "invitation" | "preload-wait" => timestamp < start,
+        "preload-start" => (preload..start).contains(&timestamp),
+        "party-imminent" => (start.saturating_sub(120_000)..start).contains(&timestamp),
+        "party-soon" => {
+            (start.saturating_sub(900_000)..start.saturating_sub(120_000)).contains(&timestamp)
+        }
+        "preload-soon" => (preload.saturating_sub(1_800_000)
+            ..preload.min(start.saturating_sub(900_000)))
+            .contains(&timestamp),
+        "missed" => timestamp >= start && schedule.status == "Missed",
+        _ => false,
+    }
+}
+
+fn submit_schedule_reminder(
+    db: &MoviePartyDb,
+    notifier: &dyn Notifier,
+    schedule: &StoredSchedule,
+    notice: ReminderNotice<'_>,
+    owns: impl Fn() -> bool,
+    now: impl Fn() -> i64,
+) -> Result<ReminderDisposition, StorageError> {
+    let kind = notice.kind;
+    if !owns() {
+        return Ok(ReminderDisposition::NotAttempted);
+    }
+    let Some(revision) = db.claim_schedule_reminder_revision(schedule, kind)? else {
+        return Ok(ReminderDisposition::NotAttempted);
+    };
+    if !owns() {
+        return Ok(ReminderDisposition::NotAttempted);
+    }
+    let mut result = notifier.notify_with_outcome(notice.title, notice.body);
+    if matches!(result, Err(NotificationFailure::NotStarted(_)))
+        && owns()
+        && retry_phase_is_current(schedule, kind, now())
+        && matches!(
+            db.claim_schedule_reminder_not_started_retry(schedule, kind, revision),
+            Ok(true)
+        )
+        && owns()
+        && retry_phase_is_current(schedule, kind, now())
+    {
+        result = notifier.notify_with_outcome(notice.title, notice.body);
+    }
+    match result {
+        Ok(()) => Ok(ReminderDisposition::Submitted),
+        Err(NotificationFailure::NotStarted(_)) => Ok(ReminderDisposition::NotStarted),
+        Err(NotificationFailure::OutcomeUnknown(_)) => {
+            // An ambiguous exit or already-claimed revision must never become
+            // a second OS send on reconnect/restart. No display is claimed.
+            if let Err(error) = db.mark_schedule_reminder_outcome_unknown(schedule, kind, revision)
+            {
+                eprintln!("MovieParty: local reminder receipt unavailable: {error}");
+            }
+            Ok(ReminderDisposition::OutcomeUnknown)
+        }
+    }
 }
 
 impl AppRuntime {
@@ -394,13 +475,17 @@ impl AppRuntime {
                     {
                         if record.scheduled_start_utc_ms > wall_now_ms()
                             && (changed || db.schedule_answer(&schedule_id)?.is_none())
-                            && db.claim_schedule_reminder(&record, "invitation")?
-                            && owns()
                         {
-                            let _ = self
-                                .inner
-                                .notifier
-                                .notify("Movie Party", "A friend scheduled a movie.");
+                            self.dispatch_schedule_reminder(
+                                &db,
+                                &record,
+                                ReminderNotice {
+                                    kind: "invitation",
+                                    title: "Movie Party",
+                                    body: "A friend scheduled a movie.",
+                                },
+                                &owns,
+                            )?;
                         }
                     } else if revision.is_none()
                         && !create
@@ -506,8 +591,288 @@ impl AppRuntime {
             .schedule_gate
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if matches!(db.claim_schedule_reminder(schedule, kind), Ok(true)) {
-            let _ = self.inner.notifier.notify("Movie Party — Schedule", body);
+        if let Err(error) = self.dispatch_schedule_reminder(
+            db,
+            schedule,
+            ReminderNotice {
+                kind,
+                title: "Movie Party — Schedule",
+                body,
+            },
+            || true,
+        ) {
+            eprintln!("MovieParty: local reminder claim unavailable: {error}");
         }
+    }
+
+    pub(super) fn dispatch_schedule_reminder(
+        &self,
+        db: &MoviePartyDb,
+        schedule: &StoredSchedule,
+        notice: ReminderNotice<'_>,
+        owns: impl Fn() -> bool,
+    ) -> Result<(), StorageError> {
+        let result = submit_schedule_reminder(
+            db,
+            self.inner.notifier.as_ref(),
+            schedule,
+            notice,
+            owns,
+            wall_now_ms,
+        )?;
+        match result {
+            ReminderDisposition::OutcomeUnknown => {
+                eprintln!("MovieParty: schedule reminder display unknown; not repeating");
+            }
+            ReminderDisposition::NotStarted => {
+                eprintln!("MovieParty: schedule reminder did not start");
+            }
+            ReminderDisposition::NotAttempted | ReminderDisposition::Submitted => {}
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod reminder_dispatch_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    const NOTICE: ReminderNotice<'static> = ReminderNotice {
+        kind: "invitation",
+        title: "Synthetic schedule",
+        body: "Synthetic, not a native notification.",
+    };
+
+    #[derive(Debug)]
+    struct ScriptedNotifier {
+        results: Mutex<VecDeque<Result<(), NotificationFailure>>>,
+        attempts: AtomicUsize,
+    }
+
+    impl ScriptedNotifier {
+        fn new(results: impl IntoIterator<Item = Result<(), NotificationFailure>>) -> Self {
+            Self {
+                results: Mutex::new(results.into_iter().collect()),
+                attempts: AtomicUsize::new(0),
+            }
+        }
+        fn attempts(&self) -> usize {
+            self.attempts.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Notifier for ScriptedNotifier {
+        fn notify(&self, _title: &str, _body: &str) -> Result<(), String> {
+            panic!("legacy notifier called during owned test")
+        }
+
+        fn notify_with_outcome(
+            &self,
+            _title: &str,
+            _body: &str,
+        ) -> Result<(), NotificationFailure> {
+            self.attempts.fetch_add(1, Ordering::Relaxed);
+            self.results
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("no extra attempt")
+        }
+    }
+
+    struct OwnedScratch(std::path::PathBuf);
+
+    impl OwnedScratch {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(1);
+            let path = std::env::temp_dir().join(format!(
+                "mp-owned-reminder-dispatch-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).expect("fresh owned reminder scratch");
+            Self(path)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for OwnedScratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sample() -> StoredSchedule {
+        StoredSchedule {
+            schedule_id: "owned-reminder".into(),
+            room_id: "owned-room".into(),
+            media_id: "owned-media".into(),
+            scheduled_start_utc_ms: 200_000,
+            planned_preload_utc_ms: 80_000,
+            guest_device_id: "owned-guest".into(),
+            status: "Planned".into(),
+            created_at_ms: 1,
+        }
+    }
+
+    #[test]
+    fn reminder_dispatch_retries_only_not_started_once_even_after_reopen() {
+        let root = OwnedScratch::new();
+        let path = root.path().join("owned-reminder.db");
+        let db = MoviePartyDb::open(&path).unwrap();
+        let schedule = sample();
+        db.insert_schedule(&schedule).unwrap();
+        let n = ScriptedNotifier::new([
+            Err(NotificationFailure::NotStarted("no launch".into())),
+            Ok(()),
+        ]);
+        assert_eq!(
+            submit_schedule_reminder(&db, &n, &schedule, NOTICE, || true, || 10_000).unwrap(),
+            ReminderDisposition::Submitted
+        );
+        assert_eq!(n.attempts(), 2);
+        drop(db);
+        let db = MoviePartyDb::open(path).unwrap();
+        assert_eq!(
+            submit_schedule_reminder(&db, &n, &schedule, NOTICE, || true, || 10_000).unwrap(),
+            ReminderDisposition::NotAttempted
+        );
+        assert!(!db
+            .claim_schedule_reminder_not_started_retry(&schedule, NOTICE.kind, 0)
+            .unwrap());
+        assert_eq!(n.attempts(), 2);
+    }
+
+    #[test]
+    fn reminder_dispatch_outcome_unknown_is_locally_durable_and_never_retried() {
+        let root = OwnedScratch::new();
+        let path = root.path().join("owned-reminder.db");
+        let db = MoviePartyDb::open(&path).unwrap();
+        let schedule = sample();
+        db.insert_schedule(&schedule).unwrap();
+        let n = ScriptedNotifier::new([Err(NotificationFailure::OutcomeUnknown(
+            "possibly displayed".into(),
+        ))]);
+        assert_eq!(
+            submit_schedule_reminder(&db, &n, &schedule, NOTICE, || true, || 10_000).unwrap(),
+            ReminderDisposition::OutcomeUnknown
+        );
+        drop(db);
+        let db = MoviePartyDb::open(path).unwrap();
+        assert!(!db
+            .mark_schedule_reminder_outcome_unknown(&schedule, NOTICE.kind, 0)
+            .unwrap());
+        assert!(!db
+            .claim_schedule_reminder_not_started_retry(&schedule, NOTICE.kind, 0)
+            .unwrap());
+        assert_eq!(
+            submit_schedule_reminder(&db, &n, &schedule, NOTICE, || true, || 10_000).unwrap(),
+            ReminderDisposition::NotAttempted
+        );
+        assert_eq!(n.attempts(), 1);
+    }
+
+    #[test]
+    fn reminder_dispatch_refuses_expired_or_no_longer_owned_second_attempt() {
+        for expired in [false, true] {
+            let db = MoviePartyDb::open_in_memory().unwrap();
+            let schedule = sample();
+            db.insert_schedule(&schedule).unwrap();
+            let n =
+                ScriptedNotifier::new([Err(NotificationFailure::NotStarted("no launch".into()))]);
+            let owns = || expired || n.attempts() == 0;
+            let clock = || {
+                if expired {
+                    schedule.scheduled_start_utc_ms
+                } else {
+                    10_000
+                }
+            };
+            assert_eq!(
+                submit_schedule_reminder(&db, &n, &schedule, NOTICE, owns, clock).unwrap(),
+                ReminderDisposition::NotStarted
+            );
+            assert_eq!(n.attempts(), 1);
+            assert_eq!(
+                submit_schedule_reminder(&db, &n, &schedule, NOTICE, || true, || 10_000).unwrap(),
+                ReminderDisposition::NotAttempted
+            );
+        }
+    }
+
+    #[test]
+    fn reminder_dispatch_retime_and_delete_refuse_old_retry_and_keep_new_initial() {
+        let db = MoviePartyDb::open_in_memory().unwrap();
+        let mut schedule = sample();
+        db.insert_schedule(&schedule).unwrap();
+        assert_eq!(
+            db.claim_schedule_reminder_revision(&schedule, NOTICE.kind)
+                .unwrap(),
+            Some(0)
+        );
+        db.edit_schedule(
+            &schedule.schedule_id,
+            "owned-new",
+            schedule.planned_preload_utc_ms,
+            schedule.scheduled_start_utc_ms,
+        )
+        .unwrap();
+        assert!(!db
+            .claim_schedule_reminder_not_started_retry(&schedule, NOTICE.kind, 0)
+            .unwrap());
+        assert!(!db
+            .mark_schedule_reminder_outcome_unknown(&schedule, NOTICE.kind, 0)
+            .unwrap());
+        assert_eq!(
+            db.claim_schedule_reminder_revision(&schedule, NOTICE.kind)
+                .unwrap(),
+            None
+        );
+        schedule.media_id = "owned-new".into();
+        assert_eq!(
+            db.claim_schedule_reminder_revision(&schedule, NOTICE.kind)
+                .unwrap(),
+            Some(1)
+        );
+        db.delete_schedule(&schedule.schedule_id).unwrap();
+        assert!(!db
+            .claim_schedule_reminder_not_started_retry(&schedule, NOTICE.kind, 1)
+            .unwrap());
+    }
+
+    #[test]
+    fn reminder_dispatch_second_not_started_is_not_retried_a_third_time() {
+        let db = MoviePartyDb::open_in_memory().unwrap();
+        let schedule = sample();
+        db.insert_schedule(&schedule).unwrap();
+        let n = ScriptedNotifier::new([
+            Err(NotificationFailure::NotStarted("no launch".into())),
+            Err(NotificationFailure::NotStarted("still no launch".into())),
+        ]);
+        assert_eq!(
+            submit_schedule_reminder(&db, &n, &schedule, NOTICE, || true, || 10_000).unwrap(),
+            ReminderDisposition::NotStarted
+        );
+        assert_eq!(
+            submit_schedule_reminder(&db, &n, &schedule, NOTICE, || true, || 10_000).unwrap(),
+            ReminderDisposition::NotAttempted
+        );
+        assert_eq!(n.attempts(), 2);
+    }
+
+    #[test]
+    fn reminder_dispatch_new_still_current_kind_checks_phase() {
+        let s = sample();
+        assert!(retry_phase_is_current(&s, "preload-start", 80_000));
+        assert!(!retry_phase_is_current(&s, "preload-start", 79_999));
+        assert!(!retry_phase_is_current(&s, "preload-start", 200_000));
+        assert!(retry_phase_is_current(&s, "party-imminent", 80_000));
+        assert!(!retry_phase_is_current(&s, "party-soon", 80_000));
+        assert!(!retry_phase_is_current(&s, "unexpected", 80_000));
     }
 }

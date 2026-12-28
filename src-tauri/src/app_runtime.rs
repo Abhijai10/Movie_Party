@@ -2988,14 +2988,17 @@ impl AppRuntime {
                 .schedule_gate
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if matches!(
-                db.claim_schedule_reminder(schedule, "preload-start"),
-                Ok(true)
+            if let Err(error) = self.dispatch_schedule_reminder(
+                &db,
+                schedule,
+                schedule_sync::ReminderNotice {
+                    kind: "preload-start",
+                    title: "Movie Party — Overdue Preload",
+                    body: "A scheduled session needs preloading. Open Movie Party for details.",
+                },
+                || true,
             ) {
-                let _ = self.inner.notifier.notify(
-                    "Movie Party — Overdue Preload",
-                    "A scheduled session needs preloading. Open Movie Party for details.",
-                );
+                eprintln!("MovieParty: local overdue reminder claim unavailable: {error}");
             }
             // IMPORTANT: this scan is notification-only. It must NEVER
             // change the schedule status — the scheduler worker is the only

@@ -21,8 +21,31 @@ use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
 
 pub const NOTIFICATION_APP_NAME: &str = "Movie Party";
 
+/// Whether the OS dispatch process could already have posted a reminder.
+/// Neither a submitted request nor an unknown outcome proves display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotificationFailure {
+    NotStarted(String),
+    OutcomeUnknown(String),
+}
+
+impl NotificationFailure {
+    fn message(self) -> String {
+        match self {
+            Self::NotStarted(message) | Self::OutcomeUnknown(message) => message,
+        }
+    }
+}
+
 pub trait Notifier: Send + Sync + std::fmt::Debug {
     fn notify(&self, title: &str, body: &str) -> Result<(), String>;
+
+    /// Existing/third-party adapters cannot assert a failure happened before
+    /// launch unless they implement this typed interface explicitly.
+    fn notify_with_outcome(&self, title: &str, body: &str) -> Result<(), NotificationFailure> {
+        self.notify(title, body)
+            .map_err(NotificationFailure::OutcomeUnknown)
+    }
 }
 
 /// Production notifier: native dispatch per platform.
@@ -31,6 +54,11 @@ pub struct NativeNotifier;
 
 impl Notifier for NativeNotifier {
     fn notify(&self, title: &str, body: &str) -> Result<(), String> {
+        self.notify_with_outcome(title, body)
+            .map_err(NotificationFailure::message)
+    }
+
+    fn notify_with_outcome(&self, title: &str, body: &str) -> Result<(), NotificationFailure> {
         #[cfg(target_os = "macos")]
         {
             native_macos_notify(title, body)
@@ -42,7 +70,9 @@ impl Notifier for NativeNotifier {
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             let _ = (title, body);
-            Err("MP-NOTIFY-001 native notifications are unsupported on this platform".to_string())
+            Err(NotificationFailure::OutcomeUnknown(
+                "MP-NOTIFY-001 native notifications are unsupported on this platform".into(),
+            ))
         }
     }
 }
@@ -92,8 +122,30 @@ impl Notifier for FailingNotifier {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn run_native_notification(
+    command: &mut std::process::Command,
+    program_name: &str,
+) -> Result<(), NotificationFailure> {
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|error| NotificationFailure::NotStarted(format!("{program_name}: {error}")))?;
+    match child.wait() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(NotificationFailure::OutcomeUnknown(format!(
+            "{program_name} exited with status {status}"
+        ))),
+        Err(error) => Err(NotificationFailure::OutcomeUnknown(format!(
+            "{program_name} wait failed: {error}"
+        ))),
+    }
+}
+
 #[cfg(target_os = "macos")]
-fn native_macos_notify(title: &str, body: &str) -> Result<(), String> {
+fn native_macos_notify(title: &str, body: &str) -> Result<(), NotificationFailure> {
     // User text is NEVER interpolated into AppleScript source. It travels
     // as real command arguments via `on run argv`, so quotes, apostrophes,
     // `&`, newlines, etc. cannot escape the string context.
@@ -102,24 +154,19 @@ set theTitle to item 1 of argv
 set theBody to item 2 of argv
 display notification theBody with title theTitle sound name \"default\"
 end run";
-    let result = std::process::Command::new("osascript")
-        .arg("-e")
-        .arg(script)
-        .arg("--")
-        .arg(title)
-        .arg(body)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .status();
-    match result {
-        Ok(s) if s.success() => Ok(()),
-        Ok(s) => Err(format!("osascript exited with status {s}")),
-        Err(e) => Err(format!("failed to run osascript: {e}")),
-    }
+    run_native_notification(
+        std::process::Command::new("/usr/bin/osascript")
+            .arg("-e")
+            .arg(script)
+            .arg("--")
+            .arg(title)
+            .arg(body),
+        "osascript",
+    )
 }
 
 #[cfg(target_os = "windows")]
-fn native_windows_notify(title: &str, body: &str) -> Result<(), String> {
+fn native_windows_notify(title: &str, body: &str) -> Result<(), NotificationFailure> {
     // Self-contained PowerShell toast (WinRT) with no external modules.
     // The toast XML is built and XML-escaped here in Rust, then passed to
     // PowerShell as base64 — never interpolated into the script source.
@@ -135,16 +182,15 @@ fn native_windows_notify(title: &str, body: &str) -> Result<(), String> {
          [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Movie Party').Show($toast)",
         encoded,
     );
-    let result = crate::process::quiet_command("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .status();
-    match result {
-        Ok(s) if s.success() => Ok(()),
-        Ok(s) => Err(format!("powershell exited with status {s}")),
-        Err(e) => Err(format!("failed to run powershell: {e}")),
-    }
+    run_native_notification(
+        crate::process::quiet_command("powershell").args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &script,
+        ]),
+        "powershell",
+    )
 }
 
 /// Escape text for inclusion in an XML text node (`& < >`).

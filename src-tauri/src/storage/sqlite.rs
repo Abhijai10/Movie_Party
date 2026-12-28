@@ -2784,15 +2784,8 @@ impl MoviePartyDb {
         .collect()
     }
 
-    /// At most one reminder of each controlled kind for the exact current
-    /// schedule version. Claim before best-effort OS notification; after a
-    /// crash between claim and delivery we intentionally do not repeat it.
-    pub fn claim_schedule_reminder(
-        &self,
-        schedule: &StoredSchedule,
-        kind: &str,
-    ) -> Result<bool, StorageError> {
-        if !matches!(
+    fn valid_reminder_kind(kind: &str) -> bool {
+        matches!(
             kind,
             "invitation"
                 | "preload-soon"
@@ -2801,18 +2794,104 @@ impl MoviePartyDb {
                 | "party-soon"
                 | "party-imminent"
                 | "missed"
-        ) {
-            return Ok(false);
+        )
+    }
+
+    /// At most one initial submission claim for the current exact reminder.
+    /// The row is not proof of display, and a restart never reinterprets it
+    /// as permission to resend an ambiguous in-flight OS request.
+    pub fn claim_schedule_reminder(
+        &self,
+        schedule: &StoredSchedule,
+        kind: &str,
+    ) -> Result<bool, StorageError> {
+        Ok(self
+            .claim_schedule_reminder_revision(schedule, kind)?
+            .is_some())
+    }
+
+    pub(crate) fn claim_schedule_reminder_revision(
+        &self,
+        schedule: &StoredSchedule,
+        kind: &str,
+    ) -> Result<Option<u64>, StorageError> {
+        if !Self::valid_reminder_kind(kind) {
+            return Ok(None);
         }
         let conn = lock_mutex(&self.conn)?;
-        let changed=conn.execute("INSERT INTO schedule_reminder_receipts(schedule_id,kind,revision,planned_preload_utc_ms,scheduled_start_utc_ms,guest_device_id)
+        let revision: Option<i64> = conn.query_row("INSERT INTO schedule_reminder_receipts(schedule_id,kind,revision,planned_preload_utc_ms,scheduled_start_utc_ms,guest_device_id)
                 SELECT schedule_id,?2,schedule_revision,planned_preload_utc_ms,scheduled_start_utc_ms,guest_device_id FROM schedules
-                 WHERE schedule_id=?1 AND room_id=?3 AND guest_device_id=?4 AND planned_preload_utc_ms=?5 AND scheduled_start_utc_ms=?6
+                 WHERE schedule_id=?1 AND room_id=?3 AND guest_device_id=?4 AND planned_preload_utc_ms=?5 AND scheduled_start_utc_ms=?6 AND media_id=?7
                  AND ((?2='missed' AND status='Missed') OR (?2!='missed' AND status NOT IN ('Deleted','Cancelled','Completed','Failed','Declined','Missed')))
                 ON CONFLICT(schedule_id,kind) DO UPDATE SET revision=excluded.revision,
                     planned_preload_utc_ms=excluded.planned_preload_utc_ms,scheduled_start_utc_ms=excluded.scheduled_start_utc_ms,
-                    guest_device_id=excluded.guest_device_id WHERE excluded.revision!=schedule_reminder_receipts.revision",
-            params![schedule.schedule_id,kind,schedule.room_id,schedule.guest_device_id,schedule.planned_preload_utc_ms,schedule.scheduled_start_utc_ms])
+                    guest_device_id=excluded.guest_device_id WHERE excluded.revision!=schedule_reminder_receipts.revision
+                RETURNING revision",
+            params![schedule.schedule_id,kind,schedule.room_id,schedule.guest_device_id,schedule.planned_preload_utc_ms,schedule.scheduled_start_utc_ms,schedule.media_id],
+            |row|row.get(0)).optional().map_err(|e|StorageError::Sqlite(e.to_string()))?;
+        revision
+            .map(u64::try_from)
+            .transpose()
+            .map_err(|_| StorageError::Sqlite("invalid reminder revision".into()))
+    }
+
+    /// A single additional durable claim, made immediately before retrying
+    /// only a known pre-launch failure. Refuses a retime/cancel/replacement,
+    /// an unclaimed initial attempt or an already unknown outcome.
+    pub(crate) fn claim_schedule_reminder_not_started_retry(
+        &self,
+        schedule: &StoredSchedule,
+        kind: &str,
+        revision: u64,
+    ) -> Result<bool, StorageError> {
+        self.record_schedule_reminder_local_state(schedule, kind, revision, true)
+    }
+
+    /// Keep ambiguity local and durable, never turn it into another send.
+    pub(crate) fn mark_schedule_reminder_outcome_unknown(
+        &self,
+        schedule: &StoredSchedule,
+        kind: &str,
+        revision: u64,
+    ) -> Result<bool, StorageError> {
+        self.record_schedule_reminder_local_state(schedule, kind, revision, false)
+    }
+
+    fn record_schedule_reminder_local_state(
+        &self,
+        schedule: &StoredSchedule,
+        kind: &str,
+        revision: u64,
+        retry: bool,
+    ) -> Result<bool, StorageError> {
+        let Ok(revision) = i64::try_from(revision) else {
+            return Ok(false);
+        };
+        if !Self::valid_reminder_kind(kind) {
+            return Ok(false);
+        }
+        let unknown = format!("unknown:{kind}");
+        let key = if retry {
+            format!("retry:{kind}")
+        } else {
+            unknown.clone()
+        };
+        let conn = lock_mutex(&self.conn)?;
+        let changed=conn.execute("INSERT INTO schedule_reminder_receipts(schedule_id,kind,revision,planned_preload_utc_ms,scheduled_start_utc_ms,guest_device_id)
+            SELECT s.schedule_id,?7,s.schedule_revision,s.planned_preload_utc_ms,s.scheduled_start_utc_ms,s.guest_device_id
+              FROM schedules s JOIN schedule_reminder_receipts initial ON initial.schedule_id=s.schedule_id
+                   AND initial.kind=?2 AND initial.revision=s.schedule_revision
+                   AND initial.planned_preload_utc_ms=s.planned_preload_utc_ms
+                   AND initial.scheduled_start_utc_ms=s.scheduled_start_utc_ms AND initial.guest_device_id=s.guest_device_id
+             WHERE s.schedule_id=?1 AND s.room_id=?3 AND s.guest_device_id=?4
+                   AND s.planned_preload_utc_ms=?5 AND s.scheduled_start_utc_ms=?6 AND s.schedule_revision=?8 AND s.media_id=?11
+                   AND ((?2='missed' AND s.status='Missed') OR (?2!='missed' AND s.status NOT IN ('Deleted','Cancelled','Completed','Failed','Declined','Missed')))
+                   AND (?9=0 OR NOT EXISTS (SELECT 1 FROM schedule_reminder_receipts u WHERE u.schedule_id=s.schedule_id AND u.kind=?10 AND u.revision=s.schedule_revision))
+             ON CONFLICT(schedule_id,kind) DO UPDATE SET revision=excluded.revision,
+                 planned_preload_utc_ms=excluded.planned_preload_utc_ms,scheduled_start_utc_ms=excluded.scheduled_start_utc_ms,
+                 guest_device_id=excluded.guest_device_id WHERE excluded.revision!=schedule_reminder_receipts.revision",
+            params![schedule.schedule_id,kind,schedule.room_id,schedule.guest_device_id,schedule.planned_preload_utc_ms,
+                schedule.scheduled_start_utc_ms,key,revision,i64::from(retry),unknown,schedule.media_id])
             .map_err(|e|StorageError::Sqlite(e.to_string()))?;
         Ok(changed == 1)
     }
