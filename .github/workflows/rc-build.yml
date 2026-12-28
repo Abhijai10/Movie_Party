@@ -84,10 +84,7 @@ jobs:
         shell: pwsh
         run: |
           $env:MOVIE_PARTY_LIBMPV_PATH = (Resolve-Path src-tauri/mpv_runtime/mpv-2.dll).Path
-          $gate = "media::direct::windows_w2::w2_windows_owned_direct_link_transport_and_hls_refusal"
-          $listed = cargo test --locked -p movie-party --lib $gate -- --list
-          if ($LASTEXITCODE -ne 0 -or -not ($listed -match ([regex]::Escape($gate)))) { throw "Missing Windows W2 direct-media gate" }
-          cargo test --locked -p movie-party --lib $gate -- --exact --test-threads=1 --nocapture
+          node scripts/verification/run-explicit-native-gates.mjs staged
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --test windows_native_surface_e2e -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -179,6 +176,9 @@ jobs:
             --skip tailnet_identity_matches_the_real_cli_output
           echo "Five physical tailnet/CLI gates require authorized owner devices; not passed here."
 
+      - name: Explicit isolated migration and range lifecycle gates
+        timeout-minutes: 15
+        run: node scripts/verification/run-explicit-native-gates.mjs staged
 
       - run: pnpm install --frozen-lockfile
 

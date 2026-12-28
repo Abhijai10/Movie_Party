@@ -97,8 +97,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.98.0
         with:
           components: rustfmt, clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Explicit runtime-independent migration and transport gates
+        timeout-minutes: 15
+        run: node ../scripts/verification/run-explicit-native-gates.mjs source
       # Tests are serialized on hosted runners: the lib and integration
       # suites include AppRuntime tests that spin real loopback QUIC
       # endpoints + wake loops, and serial execution keeps their timing
