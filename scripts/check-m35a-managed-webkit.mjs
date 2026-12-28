@@ -154,6 +154,15 @@ try {
     }
     console.log("PASS settings theme persisted and 9 real sections accessible");
 
+    await navigate("/src/test-ui/m31b.html?view=settings&playback-reply=null", "[data-testid=settings-general]");
+    const settingsNav = page.getByRole("navigation", { name: "Settings sections" });
+    await settingsNav.getByRole("button", { name: "Playback", exact: true }).click();
+    await page.getByTestId("settings-section-title-playback").waitFor();
+    await page.getByRole("alert").filter({ hasText: "Could not read playback state." }).waitFor();
+    await settingsNav.getByRole("button", { name: "Network", exact: true }).click();
+    await page.getByTestId("settings-section-title-network").waitFor();
+    console.log("PASS missing playback IPC reply preserves Settings and reports unavailability");
+
     await navigate("/src/test-ui/create.html?long=1", "[data-testid=upload-pick-btn]");
     assert(await page.getByTestId("prepare-cinema-btn").isDisabled());
     await page.getByTestId("upload-pick-btn").click();
@@ -208,8 +217,11 @@ try {
     await waitText("[aria-label='External streaming']", "watch in your browser, not in Cinema");
     assert.equal(await page.locator("body").getAttribute("data-explicit-provider"), null);
     await page.getByRole("button", { name: "Open service home page", exact: true }).click();
-    await page.waitForFunction(() => document.body.dataset.explicitProvider === "prime");
-    await page.getByRole("button", { name: "Start manual website room", exact: true }).click();
+    await page.waitForFunction(() => document.body.dataset.explicitProvider === "prime" &&
+      document.body.dataset.officialDiscovery === "true");
+    assert.equal(await page.locator("body").getAttribute("data-manual-return"), null);
+    await page.getByRole("button", { name: "Continue to manual room", exact: true }).click();
+    await page.waitForFunction(() => document.body.dataset.manualReturn === "confirmed");
     await waitText("aside", "Creating manualWebsite");
     await page.getByRole("button", { name: "Finish creation", exact: true }).click();
     await waitText("aside", "Created manualWebsite");

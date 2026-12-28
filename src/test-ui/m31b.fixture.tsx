@@ -21,7 +21,8 @@ import { EndPartyConfirmView } from "../views/EndPartyConfirmView";
 import { IncomingInvitation } from "../invites/IncomingInvitation";
 import { ReconnectOverlay } from "../overlays/ReconnectOverlay";
 import { providerRoomSnapshot } from "./room-fixture-state";
-import type { AppMetadataInfo, AppSnapshot, ProviderCapability, TailscaleReadiness } from "../backend/appRuntime";
+import type { AppMetadataInfo, AppSnapshot, PlaybackAdvancedSnapshot, ProviderCapability, TailscaleReadiness } from "../backend/appRuntime";
+import { DEFAULT_SUBTITLE_STYLE } from "../playback/personalization";
 import "../styles.css";
 
 const offline: TailscaleReadiness = {
@@ -51,6 +52,16 @@ let callFixture = {
 if(new URLSearchParams(location.search).get("role")==="host"){
   callFixture={...callFixture,room:{...callFixture.room,role:"HOST"}};
 }
+const emptyPlayback: PlaybackAdvancedSnapshot = {
+  revision: 1, qualityScope: null, qualityMode: "original", qualityTier: "original",
+  sourceHeight: 0, ladder: [], source: null, rendition: null, transcode: null,
+  subtitles: { active: false, format: null, language: null, style: DEFAULT_SUBTITLE_STYLE },
+  effectiveSubtitle: [], pip: { active: false, adapter: null, reportsPosition: false, closesOnRouteChange: true },
+  sharing: { sharing: false, active: null, history: [] },
+  liveSamples: 0, playing: false, isHost: false, transferActive: false, encoderAvailable: false,
+  modes: [], budgets: [], lastRefusal: null,
+};
+const malformedPlaybackReply = new URLSearchParams(window.location.search).get("playback-reply") === "null";
 let ghostBeforePrivacy = false;
 let fullscreen = false;
 mockWindows("main");
@@ -80,6 +91,9 @@ mockIPC((name, args) => {
       { id: "player", label: "Movie playback", state: "OK", detail: "Synthetic fixture" },
       { id: "microphone", label: "Microphone", state: "NOT_REQUESTED", detail: "Not requested here" },
     ];
+    case "playback_advanced_snapshot":
+    case "note_playback_advanced_source":
+      return malformedPlaybackReply ? null : emptyPlayback;
     case "get_provider_capabilities": return [provider];
     case "list_provider_diagnostics": return [];
     case "requested_sites": {

@@ -48,7 +48,12 @@ function PlaybackSlider({label,value,min,max,step,change,testId}:{label:string;v
 
 export function PlaybackPersonalizationPanel() {
   const [snapshot,writeSnapshot]=useState<PlaybackAdvancedSnapshot|null>(null);
-  const setSnapshot=useCallback((next:PlaybackAdvancedSnapshot)=>{writeSnapshot(prev=>(prev?.revision??0)>(next.revision??0)?prev:next);},[]);
+  const setSnapshot=useCallback((next:PlaybackAdvancedSnapshot)=>{
+    // A missing IPC reply must reject before entering React’s state updater.
+    const reply: unknown = next;
+    if (!reply || typeof reply !== "object" || Array.isArray(reply)) throw Error("Could not read playback state.");
+    writeSnapshot(prev=>(prev?.revision??0)>(next.revision??0)?prev:next);
+  },[]);
   const scope=snapshot?.qualityScope;
   const [device, setDevice] = useState(() => loadPersonalization().deviceOptions ?? DEFAULT_DEVICE_OPTIONS);
   const tierEpoch = useRef(0);

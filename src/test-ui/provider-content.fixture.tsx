@@ -95,8 +95,26 @@ if (query.has("discovery")) {
 }
 mockWindows("main");
 let releaseCreation: (() => void) | null = null;
+let nextManualReturn = 0;
+let pendingManualReturn: string | null = null;
 mockIPC((command, payload) => {
   if (command === "resolve_link_capability") return mockLinkResolution(payload);
+  if (command === "manual_provider_handoff") {
+    const step = (payload as { step: { kind: string; provider?: string; title?: string; ticket?: string } }).step;
+    if (step.kind === "discovery" && step.provider === "prime") {
+      document.body.dataset.explicitProvider = step.provider;
+      document.body.dataset.officialDiscovery = String(!step.title);
+      document.body.dataset.explicitTitle = step.title ?? "";
+      pendingManualReturn = "owned-manual-return-" + String(++nextManualReturn);
+      return pendingManualReturn;
+    }
+    if (step.kind === "return" && pendingManualReturn && step.ticket === pendingManualReturn) {
+      pendingManualReturn = null;
+      document.body.dataset.manualReturn = "confirmed";
+      return null;
+    }
+    throw Error("Unsupported owned provider fixture step.");
+  }
   if (command === "open_official_provider_site" && payload && "providerId" in payload) {
     document.body.dataset.explicitProvider = String(payload.providerId);
     document.body.dataset.officialDiscovery = String("discovery" in payload && payload.discovery === true);
@@ -135,11 +153,14 @@ function Fixture() {
           bottom: 0,
           right: 0,
           maxWidth: 440,
+          pointerEvents: "none",
         }}
       >
         <strong>Isolated mocked IPC fixture</strong>
         <p>{result}</p>
         <button
+          disabled={!creating}
+          style={{ pointerEvents: creating ? "auto" : "none" }}
           onClick={() => {
             releaseCreation?.();
           }}
