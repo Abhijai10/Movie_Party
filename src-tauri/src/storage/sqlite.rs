@@ -441,6 +441,35 @@ impl MoviePartyDb {
         Ok(())
     }
 
+    /// Rename only the current verified identity. The same deterministic
+    /// selection as get_identity is checked inside the atomic UPDATE, so
+    /// stale runtime state cannot recreate a missing row, overwrite a changed
+    /// public key or update a superseded identity. In particular, preserve
+    /// the stored protected-store reference and original creation metadata.
+    pub(crate) fn rename_current_identity(
+        &self,
+        device_id: &str,
+        public_key: &str,
+        display_name: &str,
+    ) -> Result<(), StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        let changed = conn
+            .execute(
+                "UPDATE device_identity SET display_name = ?3
+                 WHERE device_id = ?1 AND public_key = ?2
+                   AND device_id = (SELECT device_id FROM device_identity
+                                    ORDER BY created_at_ms DESC, device_id ASC LIMIT 1)",
+                params![device_id, public_key, display_name],
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        if changed != 1 {
+            return Err(StorageError::Sqlite(
+                "current device identity no longer matches".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Retrieve the stored device identity metadata, if any.
     ///
     /// Deterministic: the table is meant to hold exactly one row, but a failed

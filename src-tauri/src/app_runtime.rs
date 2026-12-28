@@ -2154,16 +2154,17 @@ impl AppRuntime {
                 return snapshot_from_state(&state);
             };
             let identity = self.inner.identity();
-            let stored = crate::storage::sqlite::StoredIdentity {
-                device_id: state.local_participant.id.clone(),
-                display_name: trimmed.to_string(),
-                public_key: identity.public_key_base64(),
-                platform: std::env::consts::OS.to_string(),
-                created_at_ms: wall_now_ms(),
-                key_label: Self::key_label_for(&state.local_participant.id),
-            };
-            if let Err(e) = db.upsert_identity(&stored) {
-                state.error = Some(format!("MP-STORE-001 failed to save the name: {e}"));
+            if identity.device_id != state.local_participant.id {
+                state.error = Some("MP-STORE-001 failed to save the name".into());
+                sync_room_snapshot(&mut state);
+                return snapshot_from_state(&state);
+            }
+            if let Err(e) = db.rename_current_identity(
+                &identity.device_id,
+                &identity.public_key_base64(),
+                trimmed,
+            ) {
+                state.error = Some(storage_failure_message("failed to save the name", &e));
                 sync_room_snapshot(&mut state);
                 return snapshot_from_state(&state);
             }
@@ -19374,6 +19375,126 @@ mod friends_tests {
         assert_eq!(stored.public_key, key_before);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A previously verified profile can have a different protected-store
+    /// label. Renaming must preserve the recorded reference and creation
+    /// metadata or the next startup can no longer restore the same identity.
+    #[tokio::test]
+    async fn m41i_rename_preserves_recovered_identity_reference_and_reopen() {
+        use crate::secure::{FakeKeyStore, SecureKeyStore};
+        use crate::storage::sqlite::{MoviePartyDb, StoredIdentity};
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("mp-m41i-rename-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir(&dir).expect("owned fixture directory");
+        let path = dir.join("fixture.sqlite");
+        let keys = Arc::new(FakeKeyStore::new());
+        let identity = crate::identity::DeviceIdentity::from_seed_for_tests(
+            "fixture-recovered-owner",
+            [7; 32],
+        );
+        let original = StoredIdentity {
+            device_id: identity.device_id.clone(),
+            display_name: "Original owner".into(),
+            public_key: identity.public_key_base64(),
+            platform: "macos".into(),
+            created_at_ms: 12345,
+            key_label: "fixture-original-protected-reference".into(),
+        };
+        keys.store_seed(&original.key_label, &identity.seed())
+            .unwrap();
+        let db = MoviePartyDb::open(&path).unwrap();
+        db.upsert_identity(&original).unwrap();
+        drop(db);
+
+        let runtime = AppRuntime::new_with_key_store_for_test(keys.clone());
+        runtime
+            .init_db_at(Some(path.clone()))
+            .expect("restore fixture");
+        assert_eq!(runtime.lock().local_participant.id, original.device_id);
+        let snapshot = runtime.set_display_name("Recovered owner");
+        assert!(snapshot.error.is_none(), "valid rename must succeed");
+        let after = runtime
+            .lock()
+            .db
+            .as_ref()
+            .unwrap()
+            .get_identity()
+            .unwrap()
+            .unwrap();
+        let reopened = AppRuntime::new_with_key_store_for_test(keys.clone());
+        let restored = reopened.init_db_at(Some(path.clone()));
+        let mut expected = original.clone();
+        expected.display_name = "Recovered owner".into();
+        println!("M41I original key label retained: {}; creation time retained: {}; reopening succeeds: {}",
+            after.key_label == original.key_label,
+            after.created_at_ms == original.created_at_ms,
+            restored.is_ok());
+        assert_eq!(after, expected, "only display name may change");
+        restored.expect("same protected reference must reopen");
+        assert_eq!(
+            reopened.lock().local_participant.display_name,
+            expected.display_name
+        );
+        assert_eq!(
+            reopened.inner.identity().public_key_base64(),
+            original.public_key
+        );
+        assert_eq!(keys.load_seed(&original.key_label).unwrap(), Some([7; 32]));
+        drop(reopened);
+        drop(runtime);
+        clean(dir);
+    }
+
+    /// A stale in-memory identity must not recreate a deleted row or replace
+    /// a different identity selected by a newer database state.
+    #[tokio::test]
+    async fn m41i_rename_refuses_missing_mismatched_or_superseded_identity() {
+        for case in ["missing", "mismatched", "superseded"] {
+            let (runtime, dir) = runtime_with_db();
+            let db = runtime.lock().db.clone().expect("owned fixture DB");
+            let original = db.get_identity().unwrap().unwrap();
+            match case {
+                "missing" => db.delete_identity().unwrap(),
+                "mismatched" => {
+                    let mut other = original.clone();
+                    other.public_key = crate::identity::DeviceIdentity::from_seed_for_tests(
+                        &original.device_id,
+                        [9; 32],
+                    )
+                    .public_key_base64();
+                    db.upsert_identity(&other).unwrap();
+                }
+                "superseded" => {
+                    let mut newer = original.clone();
+                    newer.device_id = "fixture-newer-owner".into();
+                    newer.public_key = crate::identity::DeviceIdentity::from_seed_for_tests(
+                        &newer.device_id,
+                        [10; 32],
+                    )
+                    .public_key_base64();
+                    newer.created_at_ms += 10_000;
+                    db.upsert_identity(&newer).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let before = db.get_identity().unwrap();
+            let snapshot = runtime.set_display_name("Accidental replacement");
+            assert!(snapshot.error.is_some(), "{case}: stale rename must fail");
+            assert_eq!(
+                runtime.lock().local_participant.display_name,
+                original.display_name
+            );
+            assert_eq!(
+                db.get_identity().unwrap(),
+                before,
+                "{case}: no metadata may change"
+            );
+            drop(db);
+            drop(runtime);
+            clean(dir);
+        }
     }
 
     /// A rename to an empty or over-long name is rejected with an error on
