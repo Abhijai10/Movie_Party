@@ -1072,8 +1072,7 @@ export async function listProviderDiagnostics(): Promise<StoredProviderDiagnosti
   return invoke<StoredProviderDiagnostic[]>("list_provider_diagnostics");
 }
 
-/** run the 30 s Provider Shared capture diagnostic (ffmpeg-CLI
- *  bridge) and persist the empirical classification. */
+/** Compatibility wrapper for the retired diagnostic. Native refuses without capture or writes. */
 export async function runProviderSharedDiagnostic(
   providerId: string,
 ): Promise<StoredProviderDiagnostic | null> {

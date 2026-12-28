@@ -1,27 +1,9 @@
-//! The Provider Shared **diagnostic** — the V1
-//! verification mechanism, deliberately experimental.
+//! Historical observations from the retired whole-display diagnostic.
 //!
-//! Scope per PRD §109: V1 ships Shared as an
-//! EXPERIMENTAL diagnostic (capture + encode + sample + black-frame
-//! classification + explicit Sync fallback offer). Full transport is
-//! deferred, CONDITIONAL on this spike passing on real DRM content.
-//!
-//! Mechanism: the **ffmpeg-CLI bridge** (the documented V1
-//! diagnostic mechanism). On macOS the bridge captures via the `avfoundation`
-//! capture device and encodes with `h264_videotoolbox`; the 30 s sample
-//! is classified by the existing black-frame/static detection
-//! (`crate::capture::classify_video_capture`), never by guesswork.
-//!
-//! Honesty rules baked in (§29/§38, no silent fallbacks):
-//! - ffmpeg absent → a typed, actionable error — never a fake "unavailable";
-//! - capture permission not granted → MP-CAPTURE-001, with the user told
-//!   how to grant it;
-//! - black/static frames while the provider reports playing →
-//!   MP-CAPTURE-002 (no usable picture; protection unknown);
-//! - failure policy per §69: ONE diagnostic retry, then offer Provider
-//!   manual separate-site playback explicitly — no auto-restart or mode switch.
-
-use std::path::PathBuf;
+//! Its frame statistics never identified the requested window or title,
+//! measured guest playback, or established whether capture was allowed.
+//! Existing records may be shown as historical evidence only; this module
+//! does not spawn a sampler, request permission or acquire a picture.
 
 use crate::capture::{
     classify_video_capture, failure_action, CaptureAvailability, CaptureFailureAction,
@@ -33,18 +15,10 @@ pub const DIAGNOSTIC_SAMPLE_SECONDS: u16 = 30;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DiagnosticError {
-    #[error("MP-DIAG-001 ffmpeg was not found on this device — install ffmpeg (brew install ffmpeg) and run the diagnostic again")]
-    FfmpegMissing,
-    #[error("MP-CAPTURE-001 screen-recording permission is required — grant it in System Settings › Privacy & Security › Screen Recording, then run the diagnostic again")]
-    PermissionDenied,
-    #[error("MP-CAPTURE-002 No usable picture was observed. Content protection is unknown; shared playback is unavailable.")]
-    ProtectedVideo,
     #[error("MP-DIAG-002 No frames were observed. Shared playback is unavailable.")]
     NoFrames,
     #[error("MP-DIAG-003 diagnostic command failed: {0}")]
     Command(String),
-    #[error("MP-STORE-001 the diagnostic could not be recorded: {0}")]
-    Store(String),
 }
 
 /// What a completed diagnostic concluded for one provider on this device.
@@ -57,18 +31,7 @@ pub struct DiagnosticOutcome {
     pub sample_seconds: u16,
 }
 
-/// Probe whether the ffmpeg CLI exists (the V1 bridge's only dependency).
-pub fn ffmpeg_present() -> bool {
-    crate::process::quiet_command("ffmpeg")
-        .arg("-version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
-}
-
-/// Frame statistics from a real captured sample. The ffmpeg bridge reports
+/// Historical frame statistics. The former ffmpeg bridge reported
 /// `signalstats` luma summaries; this struct keeps the honest measured
 /// values that feed `classify_video_capture`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -142,71 +105,6 @@ pub fn present_stored_diagnostic(
     record
 }
 
-/// The ffmpeg-CLI capture bridge (macOS V1): capture `seconds` from the
-/// default avfoundation video device into a raw luma-stats sample.
-///
-/// This runs the REAL capture for the diagnostic sample and returns the
-/// measured statistics. It never fabricates numbers: if the
-/// capture fails, callers receive the typed error instead.
-///
-/// `capture_index` is the avfoundation device index (1 = main screen).
-pub fn run_capture_sample(
-    seconds: u16,
-    capture_index: u8,
-    work_root: &std::path::Path,
-) -> Result<MeasuredSample, DiagnosticError> {
-    if !ffmpeg_present() {
-        return Err(DiagnosticError::FfmpegMissing);
-    }
-    std::fs::create_dir_all(work_root)
-        .map_err(|e| DiagnosticError::Command(format!("workdir: {e}")))?;
-
-    let stats_path: PathBuf = work_root.join("luma_stats.txt");
-    let input = format!(":{capture_index}");
-
-    // Capture the window and compute per-frame luma statistics in one pass.
-    // signalstats writes `lavfi.signalstats.YAVG` (mean luma) per frame;
-    // YMIN/YMAX spread gives the variance proxy; the changed-frame ratio is
-    // derived by the caller from the stats file's frame count deltas.
-    let output = crate::process::quiet_command("ffmpeg")
-        .arg("-y")
-        .arg("-f")
-        .arg("avfoundation")
-        .arg("-framerate")
-        .arg("30")
-        .arg("-video_device_index")
-        .arg(&input)
-        .arg("-t")
-        .arg(seconds.to_string())
-        .arg("-i")
-        .arg(&input)
-        .arg("-vf")
-        .arg("signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-")
-        .arg("-f")
-        .arg("null")
-        .arg("-")
-        .arg(&stats_path)
-        .output()
-        .map_err(|e| DiagnosticError::Command(format!("spawn ffmpeg: {e}")))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        // Permission-denied capture surfaces as an avfoundation open error.
-        if stderr.contains("Authorization") || stderr.contains("not authorized") {
-            return Err(DiagnosticError::PermissionDenied);
-        }
-        if stderr.contains("No such device") || stderr.contains("Could not find") {
-            return Err(DiagnosticError::PermissionDenied);
-        }
-        return Err(DiagnosticError::Command(format!(
-            "ffmpeg capture failed: {}",
-            stderr.chars().take(400).collect::<String>()
-        )));
-    }
-
-    parse_luma_stats(&stats_path)
-}
-
 /// Parse the signalstats output into the measured sample. Frame count is
 /// the number of YAVG lines; mean/variance from the luma series; the
 /// changed-frame ratio is the fraction of frames whose luma moved more
@@ -251,16 +149,6 @@ pub fn parse_luma_stats(path: &std::path::Path) -> Result<MeasuredSample, Diagno
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn missing_ffmpeg_is_an_honest_typed_error_not_a_silent_failure() {
-        // ffmpeg presence is machine-dependent; the guarantee under test is
-        // that the bridge NEVER fabricates a sample when ffmpeg is absent.
-        if !ffmpeg_present() {
-            let result = run_capture_sample(30, 1, std::path::Path::new("/tmp/mp-diag-test"));
-            assert!(matches!(result, Err(DiagnosticError::FfmpegMissing)));
-        }
-    }
 
     #[test]
     fn b4_no_display_classification_grants_shared_playback() {

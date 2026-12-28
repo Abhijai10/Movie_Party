@@ -1034,12 +1034,19 @@ fn continue_without_guest(
     runtime.continue_without_guest()
 }
 
+/// Compatibility IPC only: the old display-wide sampler did not validate a
+/// user-authorized window or title. Refuse before any runtime or OS access.
 #[tauri::command]
 fn run_provider_shared_diagnostic(
     provider_id: String,
-    runtime: tauri::State<'_, app_runtime::AppRuntime>,
 ) -> Result<crate::storage::sqlite::StoredProviderDiagnostic, String> {
-    runtime.run_provider_shared_diagnostic(provider_id)
+    if !crate::providers::sync::provider_capabilities()
+        .iter()
+        .any(|capability| capability.id == provider_id)
+    {
+        return Err("MP-PROVIDER-002 unsupported provider".into());
+    }
+    Err("MP-DIAG-004 The old display diagnostic is no longer available. Shared website playback is unavailable.".into())
 }
 
 #[tauri::command]
@@ -3024,6 +3031,24 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn b4_retired_display_diagnostic_rejects_all_registered_providers() {
+        let known = crate::providers::sync::provider_capabilities();
+        assert!(!known.is_empty());
+        for provider in known {
+            for _ in 0..2 {
+                assert_eq!(
+                    run_provider_shared_diagnostic(provider.id.clone()).unwrap_err(),
+                    "MP-DIAG-004 The old display diagnostic is no longer available. Shared website playback is unavailable."
+                );
+            }
+        }
+        assert_eq!(
+            run_provider_shared_diagnostic("unsupported-fixture".into()).unwrap_err(),
+            "MP-PROVIDER-002 unsupported provider"
+        );
+    }
 
     #[test]
     fn metadata_matches_protocol_v1() {

@@ -132,7 +132,6 @@ pub(super) fn reset_room_projection(state: &mut AppRuntimeState) {
     state.generic_media = crate::providers::generic::GenericRoomMedia::default();
     state.generic_source_token = None;
     state.generic_source_generation = state.generic_source_generation.wrapping_add(1);
-    state.provider_shared_attempts.clear();
     state.chat.clear();
     state.recent_chat.clear();
     state.reactions.clear();
