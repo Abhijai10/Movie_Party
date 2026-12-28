@@ -2,9 +2,10 @@ import { readFileSync } from "node:fs";
 import vm from "node:vm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { intersects } from "./visibility";
-import { acceptsMessage, contextKey, youtubeError } from "./types";
+import { acceptsMessage, contextKey, youtubeError, type PlayerEvent } from "./types";
+import { observationPump } from "./observationPump";
 const source = readFileSync(new URL("./bridge.js", import.meta.url), "utf8");
-function harness() {
+function harness({ autoStart = true, constructorThrows = false } = {}) {
   const messages: Record<string, unknown>[] = [],
     listeners: Record<string, (e: unknown) => unknown> = {};
   let state = 2,
@@ -48,6 +49,7 @@ function harness() {
   } = {
     YT: {
       Player: function (_id: string, options: { events: typeof events }) {
+        if (constructorThrows) throw new Error("fixture constructor refused");
         events = options.events;
         return api;
       },
@@ -56,6 +58,7 @@ function harness() {
       listeners[n] = f;
     },
   };
+  const script: { onerror?: () => void } = {};
   vm.runInNewContext(source, {
     window,
     parent,
@@ -73,7 +76,7 @@ function harness() {
     clearTimeout,
     setInterval,
     clearInterval,
-    document: { createElement: () => ({}), head: { appendChild: vi.fn() } },
+    document: { createElement: () => script, head: { appendChild: vi.fn() } },
     fetch: () =>
       Promise.resolve({
         ok: true,
@@ -85,8 +88,12 @@ function harness() {
           }),
       }),
   });
-  window.onYouTubeIframeAPIReady?.();
-  events.onReady?.();
+  const startApi = () => window.onYouTubeIframeAPIReady?.();
+  const ready = () => events.onReady?.();
+  if (autoStart) {
+    startApi();
+    ready();
+  }
   const send = (data: object, origin = "http://localhost:1420", sender: unknown = parent) => {
     const cmd = data as {type?: string; serial?: number};
     const defaults = cmd.type === "command" ? {command_id: "fixture-" + String(cmd.serial), expires_at_ms: Date.now() + 5000} : {};
@@ -95,7 +102,10 @@ function harness() {
   return {
     messages,
     api,
-    events,
+    get events() { return events; },
+    startApi,
+    ready,
+    scriptFailure: () => script.onerror?.(),
     send,
     setVideo: (id: string) => { video = id; },
     setState: (s: number) => {
@@ -277,6 +287,107 @@ describe("official YouTube bridge", () => {
     const h = harness();
     h.block();
     expect(h.messages.at(-1)?.error).toBe(1000);
+  });
+  it("retains a script failure across coalesced IPC observations until a successful official cue", async () => {
+    vi.useFakeTimers();
+    const h = harness({autoStart: false});
+    await vi.advanceTimersByTimeAsync(300);
+    let release = () => {};
+    const first = new Promise<void>((resolve) => { release = resolve; });
+    const got: PlayerEvent[] = [];
+    const pump = observationPump(async (event) => {
+      got.push(event);
+      if (got.length === 1) await first;
+    }, () => null);
+    const publish = () => { pump.add(h.messages.at(-1) as unknown as PlayerEvent); };
+    publish();
+    h.scriptFailure();
+    publish();
+    await vi.advanceTimersByTimeAsync(600);
+    publish();
+    release();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(got.at(-1)).toMatchObject({error: 1001, playable: false});
+    expect(pump.pending()).toBe(0);
+    h.startApi();
+    h.ready();
+    expect(h.messages.at(-1)).not.toHaveProperty("error");
+    expect(h.messages.at(-1)).toMatchObject({playable: false});
+    expect(h.api.cueVideoById).toHaveBeenCalledExactlyOnceWith("abcdefghijk");
+    expect(h.api.playVideo).not.toHaveBeenCalled();
+  });
+  it("reports and retains startup deadline failure even when player getters throw", async () => {
+    vi.useFakeTimers();
+    const h = harness({autoStart: false});
+    h.startApi();
+    h.api.getDuration = () => { throw new Error("fixture incomplete API"); };
+    await vi.advanceTimersByTimeAsync(15_600);
+    expect(h.messages.at(-1)).toMatchObject({
+      error: 1001, playable: false, player: {ready_state: 2, duration_ms: 0},
+    });
+    h.api.getDuration = () => 90;
+    h.ready();
+    expect(h.messages.at(-1)).not.toHaveProperty("error");
+    expect(h.messages.at(-1)).toMatchObject({playable: false});
+  });
+  it("a synchronous construction failure immediately reports the local load error", async () => {
+    vi.useFakeTimers();
+    const h = harness({autoStart: false, constructorThrows: true});
+    expect(() => h.startApi()).not.toThrow();
+    expect(h.messages.at(-1)).toMatchObject({error: 1001, playable: false});
+    await vi.advanceTimersByTimeAsync(600);
+    expect(h.messages.at(-1)).toMatchObject({error: 1001, playable: false});
+  });
+  it("failed cue does not silently clear startup failure; a later successful cue recovers", async () => {
+    vi.useFakeTimers();
+    const h = harness({autoStart: false});
+    h.startApi();
+    h.api.cueVideoById.mockImplementation(() => { throw new Error("fixture cue failed"); });
+    expect(() => h.ready()).not.toThrow();
+    expect(h.messages.at(-1)).toMatchObject({error: 1001, playable: false});
+    await vi.advanceTimersByTimeAsync(600);
+    expect(h.messages.at(-1)).toMatchObject({error: 1001, playable: false});
+    h.api.cueVideoById.mockImplementation(() => undefined);
+    h.ready();
+    expect(h.messages.at(-1)).not.toHaveProperty("error");
+    expect(h.messages.at(-1)).toMatchObject({playable: false});
+  });
+  it("startup failure cannot overwrite an explicit official provider denial", async () => {
+    vi.useFakeTimers();
+    const h = harness({autoStart: false});
+    h.startApi();
+    h.events.onError?.({data: 150});
+    const n = h.messages.length;
+    h.scriptFailure();
+    await vi.advanceTimersByTimeAsync(15_600);
+    expect(h.messages.slice(n).length).toBeGreaterThan(0);
+    expect(h.messages.slice(n).every((event) => event.error === 150 && !event.playable)).toBe(true);
+    h.ready();
+    expect(h.messages.at(-1)).toMatchObject({error: 150, playable: false});
+  });
+  it("gesture refusal invalidates old readiness and survives heartbeats until fresh matching advancement", async () => {
+    vi.useFakeTimers();
+    const h = harness();
+    h.send({type: "visible", visible: true});
+    h.setState(1);
+    await vi.advanceTimersByTimeAsync(300);
+    h.setState(2);
+    expect(h.messages.at(-1)).toMatchObject({playable: true});
+    h.block();
+    expect(h.messages.at(-1)).toMatchObject({error: 1000, playable: false, player: {ready_state: 2}});
+    await vi.advanceTimersByTimeAsync(600);
+    expect(h.messages.at(-1)).toMatchObject({error: 1000, playable: false});
+    h.setVideo("wrongvideo1");
+    h.setState(1);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(h.messages.at(-1)).toMatchObject({error: 1000, playable: false});
+    h.setVideo("abcdefghijk");
+    h.setState(1);
+    expect(h.messages.at(-1)).toMatchObject({error: 1000, playable: false});
+    await vi.advanceTimersByTimeAsync(300);
+    expect(h.messages.at(-1)).toMatchObject({playable: true, player: {ready_state: 4}});
+    expect(h.messages.at(-1)).not.toHaveProperty("error");
+    expect(h.api.playVideo).not.toHaveBeenCalled();
   });
   it("a live edge plays without seeking and refuses seeks honestly", async () => {
     vi.useFakeTimers();

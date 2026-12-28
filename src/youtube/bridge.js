@@ -35,6 +35,9 @@
     execution = 0,
     metadata = null,
     blocked = false,
+    initialized = false,
+    startupFailed = false,
+    gestureRequired = false,
     playerError = null;
   const observedVideo = () => {
     try {
@@ -43,24 +46,46 @@
         ? url.searchParams.get("v") : null;
     } catch { return null; }
   };
-  const post = (extra = {}) => {
+  const diagnostic = () => playerError ?? (startupFailed ? 1001 : gestureRequired ? 1000 : null);
+  const post = () => {
     if (stopped) return;
+    // An explicit failure must be reportable even when the API is not ready
+    // or one of its getters throws. Never manufacture playback evidence.
+    let sample = { id: null, duration: 0, position: 0, state: -1, fraction: 0 };
+    if (initialized) {
+      try {
+        sample = {
+          id: observedVideo(),
+          duration: player.getDuration() || 0,
+          position: player.getCurrentTime() || 0,
+          state: player.getPlayerState() ?? -1,
+          fraction: player.getVideoLoadedFraction() || 0,
+        };
+      } catch {
+        played = false;
+        previousSample = null;
+        if (diagnostic() === null) return;
+      }
+    }
     try {
-      const id = observedVideo();
-      const duration = player?.getDuration() || 0,
-        position = player?.getCurrentTime() || 0,
-        state = player?.getPlayerState() ?? -1;
-      const fraction = player?.getVideoLoadedFraction() || 0;
-      if (id !== video || playerError !== null || state === -1 || state === 5 || (previousSample
+      const { id, duration, position, state, fraction } = sample;
+      if (id !== video || playerError !== null || startupFailed || state === -1 || state === 5 || (previousSample
           && Math.abs(duration - previousSample.duration) > 1.5)) {
         played = false;
         previousSample = null;
       }
-      if (id === video && playerError === null) {
+      if (id === video && playerError === null && !startupFailed) {
         if (previousSample?.state === 1 && (state === 1 || state === 2)
-            && position - previousSample.position >= 0.05) played = true;
+            && position - previousSample.position >= 0.05) {
+          played = true;
+          // A fresh matching advance, not a command or state event alone,
+          // proves recovery from an autoplay/gesture refusal.
+          gestureRequired = false;
+        }
         previousSample = { duration, position, state };
       }
+      const error = diagnostic();
+      const ready = error === null && played && (state === 1 || state === 2);
       parent.postMessage(
         {
           type: "movieparty-youtube",
@@ -72,22 +97,28 @@
             position_ms: Math.max(0, Math.round(position * 1000)),
             duration_ms: Math.max(0, Math.round(duration * 1000)),
             buffer_ms: Math.max(0, Math.round((duration * fraction - position) * 1000)),
-            ready_state: played && (state === 1 || state === 2) ? 4 : 2,
+            ready_state: ready ? 4 : 2,
             paused: state !== 1,
             ended: state === 0,
             seeking: state === 3,
           },
-          playable: id === video && playerError === null && played && (state === 1 || state === 2) && visible,
-          ...(playerError === null ? {} : { error: playerError }),
+          playable: id === video && ready && visible,
+          ...(error === null ? {} : { error }),
           metadata,
           result: lastResult,
-          ...extra,
         },
         targetParent,
       );
     } catch {
-      /* API not ready yet; the bounded startup timer reports failure. */
+      /* A later heartbeat retries the current observation. */
     }
+  };
+  const failStartup = () => {
+    if (stopped || initialized) return;
+    startupFailed = true;
+    played = false;
+    previousSample = null;
+    post();
   };
   const dispose = () => {
     if (stopped) return;
@@ -138,6 +169,7 @@
       !Number.isSafeInteger(command.serial) ||
       typeof command.command_id !== "string" || !command.command_id ||
       command.serial < serial ||
+      !initialized ||
       !player
     )
       return;
@@ -233,49 +265,63 @@
     }
   });
   const timer = setInterval(() => post(), 300);
-  const startup = setTimeout(() => post({ error: 1001 }), 15000);
+  const startup = setTimeout(failStartup, 15000);
   window.onYouTubeIframeAPIReady = () => {
-    if (stopped) return;
-    player = new window.YT.Player("player", {
-      width: "100%",
-      height: "100%",
-      videoId: video,
-      playerVars: {
-        autoplay: 0,
-        controls: 1,
-        fs: 0,
-        playsinline: 1,
-        origin: location.origin,
-        widget_referrer: "https://app.movieparty.desktop",
-      },
-      events: {
-        onReady: () => {
-          clearTimeout(startup);
-          player.cueVideoById(video);
-          post();
+    if (stopped || player) return;
+    try {
+      player = new window.YT.Player("player", {
+        width: "100%",
+        height: "100%",
+        videoId: video,
+        playerVars: {
+          autoplay: 0,
+          controls: 1,
+          fs: 0,
+          playsinline: 1,
+          origin: location.origin,
+          widget_referrer: "https://app.movieparty.desktop",
         },
-        onStateChange: (event) => {
-          if (event.data === 1 && observedVideo() === video) {
-            playerError = null;
-          }
-          post();
+        events: {
+          onReady: () => {
+            if (stopped || initialized) return;
+            try {
+              player.cueVideoById(video);
+              initialized = true;
+              startupFailed = false;
+              clearTimeout(startup);
+              post();
+            } catch {
+              failStartup();
+            }
+          },
+          onStateChange: (event) => {
+            if (initialized && event.data === 1 && observedVideo() === video) {
+              playerError = null;
+            }
+            post();
+          },
+          onError: (event) => {
+            played = false;
+            previousSample = null;
+            playerError = event.data;
+            post();
+          },
+          onAutoplayBlocked: () => {
+            blocked = true;
+            gestureRequired = true;
+            played = false;
+            previousSample = null;
+            post();
+          },
         },
-        onError: (event) => {
-          played = false;
-          previousSample = null;
-          playerError = event.data;
-          post();
-        },
-        onAutoplayBlocked: () => {
-          blocked = true;
-          post({ error: 1000 });
-        },
-      },
-    });
+      });
+    } catch {
+      failStartup();
+    }
   };
   const script = document.createElement("script");
   script.src = "https://www.youtube.com/iframe_api";
-  script.onerror = () => post({ error: 1001 });
+  script.onerror = failStartup;
   document.head.appendChild(script);
   fetch(
     `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${video}`)}&format=json`,
