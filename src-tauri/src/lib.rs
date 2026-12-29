@@ -260,6 +260,7 @@ pub fn run() {
             open_room_official,
             open_saved_provider_site,
             manual_provider_handoff,
+            manual_provider_connection,
             join_party,
             mark_ready,
             retry_guest_canonical_media,
@@ -900,6 +901,74 @@ async fn manual_provider_handoff(
             |url| open_external_url(url).map_err(|_| "Could not open the official site.".into()),
         )
         .await
+}
+
+/// Additive typed local website lifecycle, retaining the old IPC for an older
+/// renderer. There is no provider authentication callback or token exchange.
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+enum ManualProviderConnectionStep {
+    Discovery {
+        provider: String,
+        title: Option<String>,
+    },
+    Saved {
+        session: String,
+    },
+    Status {
+        ticket: String,
+    },
+    Cancel {
+        ticket: String,
+    },
+    Return {
+        ticket: String,
+    },
+}
+
+#[tauri::command]
+async fn manual_provider_connection(
+    step: ManualProviderConnectionStep,
+    window: tauri::WebviewWindow,
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> Result<app_runtime::provider_connection::ManualConnectionView, String> {
+    use app_runtime::{
+        provider_connection::ManualConnectionView as View, youtube::OfficialRequest,
+    };
+    if window.label() != "main" {
+        return Err("Only the main window can continue this step.".into());
+    }
+    let request = match &step {
+        ManualProviderConnectionStep::Discovery { provider, title } => OfficialRequest::Discovery {
+            provider,
+            title: title.as_deref(),
+        },
+        ManualProviderConnectionStep::Saved { session } => OfficialRequest::Saved(session),
+        ManualProviderConnectionStep::Status { ticket } => {
+            return Ok(runtime.manual_provider_connection_status(ticket))
+        }
+        ManualProviderConnectionStep::Cancel { ticket } => {
+            return Ok(runtime.cancel_manual_provider_connection(ticket))
+        }
+        ManualProviderConnectionStep::Return { ticket } => {
+            return Ok(runtime.complete_manual_provider_connection(ticket))
+        }
+    };
+    // Do not expose raw launcher errors, provider URLs, credentials or account
+    // status. A successful nonblocking browser spawn is unverified only.
+    match runtime
+        .open_official_with_return(
+            request,
+            true,
+            |url| confirm_official_title(&window, url),
+            |url| open_external_url(url).map_err(|_| "Could not open the official site.".into()),
+        )
+        .await
+    {
+        Ok(Some(ticket)) => Ok(runtime.manual_provider_connection_status(&ticket)),
+        Ok(None) => Ok(View::cancelled()),
+        Err(_) => Ok(View::unavailable()),
+    }
 }
 
 #[tauri::command]

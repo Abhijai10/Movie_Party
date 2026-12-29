@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { CinemaButton } from "../components/mp/CinemaButton";
-import { manualProviderHandoff, type ProviderCapability, type ProviderResume } from "../backend/appRuntime";
+import { manualProviderConnection, type ManualProviderConnectionPending, type ManualProviderConnectionStep, type ManualProviderConnectionView, type ProviderCapability, type ProviderResume } from "../backend/appRuntime";
 import { useResolvedLink } from "../providers/pasteLink";
 import { VideoLinkForm } from "../components/mp/VideoLinkForm";
 import {
@@ -32,6 +32,21 @@ const notice = {
 const names = typeof Intl.DisplayNames === "function" ? new Intl.DisplayNames(["en"], { type: "region" }) : null;
 const regions = watchRegions.map((id) => ({ id, name: names?.of(id) ?? id }))
   .sort((a, b) => a.name.localeCompare(b.name));
+
+type LocalConnectionPhase = ManualProviderConnectionView["phase"] | "checking";
+const localConnectionMessage: Record<LocalConnectionPhase, string> = {
+  checking: "Checking the local website step…",
+  websiteSessionUnverified: "Sign in on the service if needed, then return here. Movie Party can’t verify sign-in or title access.",
+  cancelled: "Website step cancelled. No account was linked.",
+  expired: "Website step expired. Open the title again or start a manual room.",
+  unavailable: "Website step is unavailable or changed. Choose the current title again or check browser settings.",
+  manualReturnConfirmed: "Return confirmed. Account and title access remain unverified.",
+};
+const retireLocalTicket = (ticket: string) => {
+  // A stale continuation is local-only. Cancellation consumes only that
+  // exact ticket and never launches a website or a party.
+  void manualProviderConnection({ kind: "cancel", ticket }).catch(() => undefined);
+};
 
 export function StreamingCredits() {
   return <p className="tmdb-attribution">
@@ -102,33 +117,95 @@ export function StreamingPartySetup({ capabilities, resume, onCreateParty, onPas
   // completion create a new room after navigation, including an unmount.
   const owner = useMemo(() => [resume?.sessionId, resume?.url, source, selectedOffer, region, retry], [resume?.sessionId, resume?.url, source, selectedOffer, region, retry]);
   const live = useRef<object | null>(null);
+  const held = useRef<{ owner: object; ticket: string } | null>(null);
+  const activeOperation = useRef<object | null>(null);
+  const [receipt, setReceipt] = useState<{ owner: object; view: ManualProviderConnectionPending } | null>(null);
+  const [connection, setConnection] = useState<{ owner: object; phase: LocalConnectionPhase } | null>(null);
   useLayoutEffect(() => {
     live.current = owner;
-    return () => { live.current = null; };
+    return () => {
+      live.current = null;
+      const previous = held.current;
+      if (previous?.owner === owner) {
+        held.current = null;
+        retireLocalTicket(previous.ticket);
+      }
+    };
   }, [owner]);
-  const [receipt, setReceipt] = useState<{ owner: object; ticket: string } | null>(null);
-  const pending = receipt?.owner === owner ? receipt.ticket : null;
+  const pending = receipt?.owner === owner && held.current?.ticket === receipt.view.ticket ? receipt.view : null;
+  const phase = connection?.owner === owner ? connection.phase : null;
+  const clearReceipt = (retire: boolean) => {
+    const previous = held.current;
+    held.current = null;
+    setReceipt(null);
+    if (retire && previous) retireLocalTicket(previous.ticket);
+  };
   useEffect(() => {
-    if (pending) {
-      const timer = window.setTimeout(() => { setReceipt(null); }, 600_000);
-      return () => { window.clearTimeout(timer); };
-    }
+    if (!pending) return;
+    const refresh = async () => {
+      const current = held.current;
+      if (!current || current.ticket !== pending.ticket) return;
+      try {
+        const next = await manualProviderConnection({ kind: "status", ticket: current.ticket });
+        if (held.current !== current || live.current === null) return;
+        if (next.phase === "websiteSessionUnverified") {
+          setReceipt({ owner: current.owner, view: next });
+        } else {
+          held.current = null;
+          setReceipt(null);
+          setConnection({ owner: current.owner, phase: next.phase });
+        }
+      } catch {
+        if (held.current !== current || live.current === null) return;
+        held.current = null;
+        setReceipt(null);
+        retireLocalTicket(current.ticket);
+        setConnection({ owner: current.owner, phase: "unavailable" });
+      }
+    };
+    // Focus and expiry only revalidate the opaque local task. They never
+    // infer login or initiate a room, even after a successful status read.
+    const timer = window.setTimeout(() => { void refresh(); }, pending.remainingMs + 50);
+    const focus = () => { void refresh(); };
+    window.addEventListener("focus", focus);
+    return () => { window.clearTimeout(timer); window.removeEventListener("focus", focus); };
   }, [pending]);
   const clearChoice = () => { setSelectedOffer(""); setNotice(""); };
   const clearEpisode = () => {
     setEpisodeRequest(null); setEpisodeLookup(null); clearChoice();
   };
-  const openSite = async (step: Parameters<typeof manualProviderHandoff>[0]) => {
+  const openSite = async (step: ManualProviderConnectionStep) => {
     const at = live.current;
-    setOpening(true); setNotice(""); setReceipt(null);
+    if (at === null || activeOperation.current) return;
+    const op = {};
+    activeOperation.current = op;
+    setOpening(true); setNotice("");
+    setConnection({ owner, phase: "checking" });
+    // Return/cancel owns this one ticket, so don't cancel it before sending
+    // the requested operation. Starting another website supersedes the old.
+    clearReceipt(step.kind !== "return" && step.kind !== "cancel");
     try {
-      const ticket = await manualProviderHandoff(step);
-      if (live.current !== at) return;
-      if (step.kind === "return") await onCreateParty({ source: "manualWebsite" });
-      else if (ticket) setReceipt({ owner, ticket });
+      const result = await manualProviderConnection(step);
+      if (live.current !== at) {
+        if (result.phase === "websiteSessionUnverified") retireLocalTicket(result.ticket);
+        return;
+      }
+      setConnection({ owner, phase: result.phase });
+      if (step.kind === "return" && result.phase === "manualReturnConfirmed") {
+        await onCreateParty({ source: "manualWebsite" });
+      } else if (result.phase === "websiteSessionUnverified") {
+        held.current = { owner, ticket: result.ticket };
+        setReceipt({ owner, view: result });
+      }
+    } catch {
+      if ("ticket" in step) retireLocalTicket(step.ticket);
+      if (live.current === at) setConnection({ owner, phase: "unavailable" });
+    } finally {
+      if (activeOperation.current === op) {
+        activeOperation.current = null;
+        setOpening(false);
+      }
     }
-    catch { if (live.current === at) setNotice("Choose the current title again or check browser settings."); }
-    finally { setOpening(false); }
   };
   const searchEpisode = () => {
     const season = episodeNumber(seasonInput, true);
@@ -143,10 +220,14 @@ export function StreamingPartySetup({ capabilities, resume, onCreateParty, onPas
   const selectedTitle = episode ? `${title?.title ?? ""} · ${episode.title} (S${String(episode.season)} E${String(episode.episode)})` : title?.title;
   const busy = creating || opening;
   const startManual = <>
-    {pending && <p role="status" className="pc-help">Sign in on the service if needed, then return here. Movie Party can’t verify sign-in.</p>}
-    <CinemaButton size="settings" disabled={busy}
-      onClick={() => { void (pending ? openSite({ kind: "return", ticket: pending }) : onCreateParty({ source: "manualWebsite" })); }}>
-      {pending ? "Continue to manual room" : "Start manual website room"}</CinemaButton></>;
+    {phase && <p role="status" className="pc-help" data-testid="manual-connection-status">{localConnectionMessage[phase]}</p>}
+    <div className="provider-chooser-actions">
+      <CinemaButton size="settings" disabled={busy}
+        onClick={() => { void (pending ? openSite({ kind: "return", ticket: pending.ticket }) : onCreateParty({ source: "manualWebsite" })); }}>
+        {pending ? "Continue to manual room" : "Start manual website room"}</CinemaButton>
+      {pending && <CinemaButton size="settings" variant="ghost" disabled={busy}
+        onClick={() => { void openSite({ kind: "cancel", ticket: pending.ticket }); }}>Cancel website step</CinemaButton>}
+    </div></>;
 
   return (
     <section className="provider-chooser streaming-setup" aria-label="Streaming party setup">
@@ -261,7 +342,7 @@ export function StreamingPartySetup({ capabilities, resume, onCreateParty, onPas
           <CinemaButton size="settings" variant="neutral" disabled={busy}
             onClick={() => { void openSite({ kind: "discovery", provider: service.id }); }}>Open service home page</CinemaButton>
           <VideoLinkForm key={offer?.id} intent="officialExternal" action="openExternal" context={service.id} busy={busy} label="Official title link" button="Open title in browser"
-            onEdit={() => { live.current = {}; setReceipt(null); }}
+            onEdit={() => { live.current = {}; clearReceipt(true); setConnection(null); }}
             onLink={(url) => { void openSite({ kind: "discovery", provider: service.id, title: url }); }} />
           {startManual}
         </section>

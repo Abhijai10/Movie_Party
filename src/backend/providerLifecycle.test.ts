@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import {
-  BackendCommandError, manualProviderHandoff, updateAndBroadcastSchedule, deleteSchedule,
+  BackendCommandError, manualProviderHandoff, manualProviderConnection, updateAndBroadcastSchedule, deleteSchedule,
   getProviderCapabilities, inviteQrSvg, retentionSaveAs,
   createLocalParty,
   createOwnedParty,
@@ -53,6 +53,23 @@ describe("provider room command boundary", () => {
     expect(await manualProviderHandoff(back)).toBeNull();
     await expect(manualProviderHandoff(back)).rejects.toThrow("changed");
     expect(vi.mocked(invoke).mock.calls).toEqual([request, back, back].map(step => ["manual_provider_handoff", { step }]));
+  });
+  it("uses typed local website status, exact cancel/return and never claims account or title readiness", async () => {
+    const pending = {phase:"websiteSessionUnverified",accountStatus:"unverified",titleReady:false,ticket:"owned-ticket",remainingMs:23};
+    const cancelled = {phase:"cancelled",accountStatus:"unavailable",titleReady:false,ticket:null,remainingMs:null};
+    const confirmed = {phase:"manualReturnConfirmed",accountStatus:"unverified",titleReady:false,ticket:null,remainingMs:null};
+    const begin = {kind:"saved",session:"owned-row"} as const, status={kind:"status",ticket:"owned-ticket"} as const, cancel={kind:"cancel",ticket:"owned-ticket"} as const, back={kind:"return",ticket:"owned-ticket"} as const;
+    vi.mocked(invoke).mockClear().mockResolvedValueOnce(pending).mockResolvedValueOnce(pending).mockResolvedValueOnce(cancelled).mockResolvedValueOnce(confirmed);
+    expect(await manualProviderConnection(begin)).toEqual(pending);
+    expect(await manualProviderConnection(status)).toEqual(pending);
+    expect(await manualProviderConnection(cancel)).toEqual(cancelled);
+    expect(await manualProviderConnection(back)).toEqual(confirmed);
+    expect(vi.mocked(invoke).mock.calls).toEqual([begin,status,cancel,back].map(step=>["manual_provider_connection",{step}]));
+    // A status/focus read cannot manufacture a successful continuation.
+    for (const wrong of [confirmed,{...pending,ticket:"other"},{...pending,titleReady:true},{...pending,accountStatus:"verified"},{...pending,providerUrl:"private"},{...pending,remainingMs:600001}]) {
+      vi.mocked(invoke).mockResolvedValueOnce(wrong);
+      await expect(manualProviderConnection(status)).rejects.toThrow(/Invalid local website/);
+    }
   });
   it("keeps the exact schedule mutation IPC arguments, success, and error behavior", async () => {
     const input = { scheduleId: "sched", mediaId: "new-title", scheduledStartUtcMs: 111, plannedPreloadUtcMs: 22 };

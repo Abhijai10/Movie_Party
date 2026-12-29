@@ -115,6 +115,34 @@ mockIPC((command, payload) => {
     }
     throw Error("Unsupported owned provider fixture step.");
   }
+  if (command === "manual_provider_connection") {
+    const step = (payload as { step: { kind: string; provider?: string; title?: string; ticket?: string } }).step;
+    const pending = (ticket: string) => ({ phase:"websiteSessionUnverified", accountStatus:"unverified", titleReady:false, ticket, remainingMs:600_000 });
+    const inactive = (phase: "cancelled" | "unavailable") => ({phase, accountStatus:"unavailable", titleReady:false, ticket:null, remainingMs:null});
+    if (step.kind === "discovery" && step.provider === "prime") {
+      document.body.dataset.explicitProvider = step.provider;
+      document.body.dataset.officialDiscovery = String(!step.title);
+      document.body.dataset.explicitTitle = step.title ?? "";
+      pendingManualReturn = "owned-manual-return-" + String(++nextManualReturn);
+      return pending(pendingManualReturn);
+    }
+    if (!pendingManualReturn || step.ticket !== pendingManualReturn) return inactive("unavailable");
+    if (step.kind === "status") {
+      document.body.dataset.manualStatus = String(Number(document.body.dataset.manualStatus ?? "0") + 1);
+      return pending(pendingManualReturn);
+    }
+    if (step.kind === "cancel") {
+      pendingManualReturn = null;
+      document.body.dataset.manualCancelled = String(Number(document.body.dataset.manualCancelled ?? "0") + 1);
+      return inactive("cancelled");
+    }
+    if (step.kind === "return") {
+      pendingManualReturn = null;
+      document.body.dataset.manualReturn = "confirmed";
+      return {phase:"manualReturnConfirmed",accountStatus:"unverified",titleReady:false,ticket:null,remainingMs:null};
+    }
+    return inactive("unavailable");
+  }
   if (command === "open_official_provider_site" && payload && "providerId" in payload) {
     document.body.dataset.explicitProvider = String(payload.providerId);
     document.body.dataset.officialDiscovery = String("discovery" in payload && payload.discovery === true);

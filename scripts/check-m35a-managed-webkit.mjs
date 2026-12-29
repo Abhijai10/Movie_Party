@@ -220,6 +220,20 @@ try {
     await page.waitForFunction(() => document.body.dataset.explicitProvider === "prime" &&
       document.body.dataset.officialDiscovery === "true");
     assert.equal(await page.locator("body").getAttribute("data-manual-return"), null);
+    await waitText("[data-testid='manual-connection-status']", "can’t verify sign-in or title access");
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await page.waitForFunction(() => Number(document.body.dataset.manualStatus ?? "0") > 0);
+    assert.equal(await page.locator("body").getAttribute("data-manual-return"), null);
+    await page.getByRole("button", { name: "Cancel website step", exact: true }).click();
+    await waitText("[data-testid='manual-connection-status']", "Website step cancelled");
+    await page.waitForFunction(() => document.body.dataset.manualCancelled === "1");
+    assert.equal(await page.locator("body").getAttribute("data-manual-return"), null);
+    await page.getByRole("button", { name: "Open service home page", exact: true }).click();
+    await page.getByRole("button", { name: "Continue to manual room", exact: true }).waitFor();
+    await page.getByLabel("Official title link").fill("https://www.primevideo.com/detail/0FOO");
+    await page.waitForFunction(() => document.body.dataset.manualCancelled === "2");
+    assert.equal(await page.locator("body").getAttribute("data-manual-return"), null);
+    await page.getByRole("button", { name: "Open service home page", exact: true }).click();
     await page.getByRole("button", { name: "Continue to manual room", exact: true }).click();
     await page.waitForFunction(() => document.body.dataset.manualReturn === "confirmed");
     await waitText("aside", "Creating manualWebsite");

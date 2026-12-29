@@ -26,6 +26,7 @@ mod m33a_regressions;
 pub mod mobile;
 pub mod onboarding;
 mod provider_chooser;
+pub(crate) mod provider_connection;
 mod provider_evidence;
 mod provider_playback;
 mod provider_room;

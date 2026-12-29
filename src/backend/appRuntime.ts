@@ -842,6 +842,40 @@ export function manualProviderHandoff(step: ManualProviderStep): Promise<string 
   return invoke("manual_provider_handoff", { step });
 }
 
+/** Ordinary websites have no verified account or title-access callback.
+ * The typed local continuation is separate from both account and room state.
+ */
+export type ManualProviderConnectionStep = ManualProviderStep
+  | { kind: "status"; ticket: string } | { kind: "cancel"; ticket: string };
+export type ManualProviderConnectionPending = {
+  phase: "websiteSessionUnverified"; accountStatus: "unverified"; titleReady: false;
+  ticket: string; remainingMs: number;
+};
+export type ManualProviderConnectionView = ManualProviderConnectionPending
+  | { phase: "manualReturnConfirmed"; accountStatus: "unverified"; titleReady: false; ticket: null; remainingMs: null }
+  | { phase: "cancelled" | "expired" | "unavailable"; accountStatus: "unavailable"; titleReady: false; ticket: null; remainingMs: null };
+
+function checkedManualConnection(raw: unknown, step: ManualProviderConnectionStep): ManualProviderConnectionView {
+  if (!raw || typeof raw !== "object") throw Error("Invalid local website step.");
+  const v = raw as Record<string, unknown>;
+  if (Object.keys(v).sort().join(",") !== "accountStatus,phase,remainingMs,ticket,titleReady" || v.titleReady !== false)
+    throw Error("Invalid local website authority.");
+  if (v.phase === "websiteSessionUnverified" && (step.kind === "discovery" || step.kind === "saved" || step.kind === "status")
+    && v.accountStatus === "unverified" && typeof v.ticket === "string" && v.ticket.length > 0 && v.ticket.length <= 128
+    && !/[\x00-\x1f\x7f]/.test(v.ticket) && (step.kind !== "status" || v.ticket === step.ticket)
+    && typeof v.remainingMs === "number" && Number.isInteger(v.remainingMs) && v.remainingMs > 0 && v.remainingMs <= 600_000) {
+    return { phase: v.phase, accountStatus: v.accountStatus, titleReady: false, ticket: v.ticket, remainingMs: v.remainingMs };
+  }
+  if (v.phase === "manualReturnConfirmed" && step.kind === "return" && v.accountStatus === "unverified" && v.ticket === null && v.remainingMs === null)
+    return { phase: v.phase, accountStatus: v.accountStatus, titleReady: false, ticket: null, remainingMs: null };
+  if ((v.phase === "cancelled" || v.phase === "expired" || v.phase === "unavailable") && v.accountStatus === "unavailable" && v.ticket === null && v.remainingMs === null)
+    return { phase: v.phase, accountStatus: v.accountStatus, titleReady: false, ticket: null, remainingMs: null };
+  throw Error("Invalid local website step.");
+}
+export async function manualProviderConnection(step: ManualProviderConnectionStep): Promise<ManualProviderConnectionView> {
+  return checkedManualConnection(await invoke<unknown>("manual_provider_connection", { step }), step);
+}
+
 export function getProviderResume(sessionId: string): Promise<ProviderResume> {
   return invoke<ProviderResume>("provider_resume_candidate", { sessionId });
 }

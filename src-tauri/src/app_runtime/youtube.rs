@@ -19,7 +19,7 @@ pub struct YoutubeScope {
 }
 /// Private one-use snapshot for a native confirmation. No renderer or peer can
 /// manufacture the acknowledgement, or obtain reusable authority from it.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct OfficialOffer {
     generation: u64,
     canonical: String,
@@ -30,6 +30,7 @@ struct OfficialOffer {
 // Navigation only, process-local, one outstanding ticket. This isn't a
 // provider callback, an account token or access to a title. Store only the
 // native canonical public destination or an existing local history ID.
+#[derive(Clone)]
 enum ReturnRoute {
     Discovery {
         provider: String,
@@ -37,6 +38,7 @@ enum ReturnRoute {
     },
     Saved(String),
 }
+#[derive(Clone)]
 pub(super) struct ManualProviderReturn {
     id: String,
     opened: Instant,
@@ -109,6 +111,13 @@ impl ManagedApproval {
 impl AppRuntime {
     pub(crate) fn finish_manual_provider_return(&self, ticket: &str) -> Result<(), String> {
         const STALE: &str = "This step expired or changed. Choose the current title again.";
+        // Prevent an older return from completing while a new explicit native
+        // confirmation is in flight. This does not hold a source lock over UI.
+        let _prompt = self
+            .inner
+            .official_dialog
+            .try_acquire()
+            .map_err(|_| STALE)?;
         let task = self
             .inner
             .manual_provider_return
@@ -134,6 +143,113 @@ impl AppRuntime {
             }
         })
     }
+    /// A local status read never contacts a provider or opens anything. Match
+    /// an exact task and re-check the same native room/privacy/preferences and
+    /// saved-title authority as completion. Never expose its URL to IPC.
+    pub(crate) fn manual_provider_connection_status(
+        &self,
+        ticket: &str,
+    ) -> provider_connection::ManualConnectionView {
+        use provider_connection::ManualConnectionView as View;
+        let task = match self.inner.manual_provider_return.lock() {
+            Ok(state) => state.as_ref().filter(|t| t.id == ticket).cloned(),
+            Err(_) => None,
+        };
+        let Some(task) = task else {
+            return View::unavailable();
+        };
+        let ttl = Duration::from_secs(600);
+        if task.opened.elapsed() >= ttl {
+            let _ = self.cancel_manual_provider_connection(ticket);
+            return View::expired();
+        }
+        let request = match &task.route {
+            ReturnRoute::Discovery { provider, title } => OfficialRequest::Discovery {
+                provider,
+                title: title.as_deref(),
+            },
+            ReturnRoute::Saved(id) => OfficialRequest::Saved(id),
+        };
+        let checked = self.with_official_offer(request, |now| {
+            if now != task.offer {
+                return Err("Continuation retired.".into());
+            }
+            // Recheck exact task under the same lock order as opening. A stale
+            // read cannot restore a superseded or cancelled task.
+            let state = self
+                .inner
+                .manual_provider_return
+                .lock()
+                .map_err(|_| "Continuation unavailable.")?;
+            let current = state
+                .as_ref()
+                .filter(|t| t.id == ticket)
+                .ok_or("Continuation retired.")?;
+            let remaining = ttl.saturating_sub(current.opened.elapsed());
+            if remaining.is_zero() {
+                return Ok(View::expired());
+            }
+            Ok(View::pending(
+                current.id.clone(),
+                remaining.as_millis().max(1) as u64,
+            ))
+        });
+        match checked {
+            Ok(view)
+                if view.phase
+                    == provider_connection::ManualConnectionPhase::WebsiteSessionUnverified =>
+            {
+                view
+            }
+            Ok(view) => {
+                let _ = self.cancel_manual_provider_connection(ticket);
+                view
+            }
+            Err(_) => {
+                let _ = self.cancel_manual_provider_connection(ticket);
+                View::unavailable()
+            }
+        }
+    }
+
+    /// Exact cancellation never consumes another task, contacts a provider,
+    /// requests focus or grants any room access.
+    pub(crate) fn cancel_manual_provider_connection(
+        &self,
+        ticket: &str,
+    ) -> provider_connection::ManualConnectionView {
+        use provider_connection::ManualConnectionView as View;
+        match self.inner.manual_provider_return.lock() {
+            Ok(mut state) => {
+                if state.take_if(|t| t.id == ticket).is_some() {
+                    View::cancelled()
+                } else {
+                    View::unavailable()
+                }
+            }
+            Err(_) => View::unavailable(),
+        }
+    }
+
+    pub(crate) fn complete_manual_provider_connection(
+        &self,
+        ticket: &str,
+    ) -> provider_connection::ManualConnectionView {
+        use provider_connection::{ManualConnectionPhase, ManualConnectionView as View};
+        let status = self.manual_provider_connection_status(ticket);
+        if status.phase != ManualConnectionPhase::WebsiteSessionUnverified {
+            return status;
+        }
+        // The existing native one-use operation is still the sole authority.
+        match self.finish_manual_provider_return(ticket) {
+            Ok(()) => View::confirmed(),
+            Err(_) => {
+                let _ = self.cancel_manual_provider_connection(ticket);
+                View::unavailable()
+            }
+        }
+    }
+
     /// The generic discovery and history controls cannot substitute for room
     /// playback. Account setup accepts an official home page only.
     pub(crate) fn with_official_browsing<T>(
@@ -1793,6 +1909,107 @@ impl AppRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn b2_typed_local_connection_is_scoped_cancelable_expiring_and_never_ready() {
+        use crate::app_runtime::provider_connection::ManualConnectionPhase as Phase;
+        let r = AppRuntime::new();
+        let dir = std::env::temp_dir().join(format!("mp-b2-connection-{}", Uuid::now_v7()));
+        r.load_browser_preferences(dir.join("settings.json"));
+        let mut pref = r.browser_preferences();
+        pref.allow_official_window = true;
+        r.save_browser_preferences(pref).unwrap();
+        let request = OfficialRequest::Discovery {
+            provider: "netflix",
+            title: Some("https://www.netflix.com/title/12345678"),
+        };
+        let issue = || r.open_official_with_return(request, true, |_| async { true }, |_| Ok(()));
+        let first = issue().await.unwrap().unwrap();
+        let unknown = "not-the-current-ticket";
+        assert_eq!(
+            r.manual_provider_connection_status(unknown).phase,
+            Phase::Unavailable
+        );
+        assert_eq!(
+            r.cancel_manual_provider_connection(unknown).phase,
+            Phase::Unavailable
+        );
+        let view = r.manual_provider_connection_status(&first);
+        assert_eq!(view.phase, Phase::WebsiteSessionUnverified);
+        let serialized = serde_json::to_value(view).unwrap();
+        assert_eq!(serialized["accountStatus"], "unverified");
+        assert_eq!(serialized["titleReady"], false);
+        assert_eq!(serialized["ticket"], first);
+        assert!(serialized["remainingMs"]
+            .as_u64()
+            .is_some_and(|v| v > 0 && v <= 600_000));
+        assert!(!serialized.to_string().contains("netflix.com"));
+        let second = issue().await.unwrap().unwrap();
+        assert_eq!(
+            r.cancel_manual_provider_connection(&first).phase,
+            Phase::Unavailable
+        );
+        assert_eq!(
+            r.manual_provider_connection_status(&second).phase,
+            Phase::WebsiteSessionUnverified
+        );
+        assert_eq!(
+            r.cancel_manual_provider_connection(&second).phase,
+            Phase::Cancelled
+        );
+        assert_eq!(
+            r.complete_manual_provider_connection(&second).phase,
+            Phase::Unavailable
+        );
+        let expired = issue().await.unwrap().unwrap();
+        r.inner
+            .manual_provider_return
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .opened = Instant::now() - Duration::from_secs(601);
+        assert_eq!(
+            r.manual_provider_connection_status(&expired).phase,
+            Phase::Expired
+        );
+        assert_eq!(
+            r.complete_manual_provider_connection(&expired).phase,
+            Phase::Unavailable
+        );
+        let private = issue().await.unwrap().unwrap();
+        r.set_privacy_mode(true);
+        r.set_privacy_mode(false);
+        assert_eq!(
+            r.manual_provider_connection_status(&private).phase,
+            Phase::Unavailable
+        );
+        let busy = issue().await.unwrap().unwrap();
+        let prompt = r.inner.official_dialog.try_acquire().unwrap();
+        assert_eq!(
+            r.complete_manual_provider_connection(&busy).phase,
+            Phase::Unavailable
+        );
+        drop(prompt);
+        assert_eq!(
+            r.complete_manual_provider_connection(&busy).phase,
+            Phase::Unavailable
+        );
+        let last = issue().await.unwrap().unwrap();
+        let completed = r.complete_manual_provider_connection(&last);
+        assert_eq!(completed.phase, Phase::ManualReturnConfirmed);
+        let serialized = serde_json::to_value(completed).unwrap();
+        assert_eq!(serialized["accountStatus"], "unverified");
+        assert_eq!(serialized["titleReady"], false);
+        assert!(serialized["ticket"].is_null());
+        assert_eq!(
+            r.complete_manual_provider_connection(&last).phase,
+            Phase::Unavailable
+        );
+        assert!(!r.snapshot().room.active);
+        drop(r);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn b2_manual_return_is_local_one_use_and_not_a_provider_callback() {
         use crate::app_runtime::browser_preferences::BrowserChoice;
