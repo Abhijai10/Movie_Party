@@ -142,6 +142,7 @@ final class ExactVZResourceListener: NSObject, VZVirtioSocketListenerDelegate {
     private let worker = DispatchQueue(label: "mp.w4.owned.single-resource")
     private let lock = NSLock()
     private var connection: VZVirtioSocketConnection?
+    private var result: ExchangeResult?
     init(device: VZVirtioSocketDevice) {
         self.ownerDevice = device
         super.init()
@@ -167,10 +168,14 @@ final class ExactVZResourceListener: NSObject, VZVirtioSocketListenerDelegate {
             print("OWNED_VZ_RESOURCE_RESULT \(result)")
             lock.lock()
             connection = nil
+            self.result = result
             lock.unlock()
             incoming.close()
         }
         return true
+    }
+    func observedOutcome() -> ExchangeResult? {
+        lock.lock(); defer { lock.unlock() }; return result
     }
     // Called on the VM queue prior to stop. Interrupt the owned descriptor
     // without closing it underneath the worker; deadline bounds the join.
