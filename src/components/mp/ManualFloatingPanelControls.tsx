@@ -22,9 +22,11 @@ export function ManualFloatingPanelControls({ generation, roomId, onFloatingChan
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    void listen<Retired>("manual_companion_window_retired", ({ payload }) => {
+    void listen<unknown>("manual_companion_window_retired", ({ payload: raw }) => {
       const current = attempt.current;
-      if (disposed || !current || current.lease !== payload?.lease) return;
+      if (disposed || !current || typeof raw !== "object" || raw === null) return;
+      const payload = raw as Partial<Retired>;
+      if (current.lease !== payload.lease) return;
       if (payload.status !== "docked" && payload.status !== "restoreNeeded") return;
       setStatus(payload.status);
       setPending(false);

@@ -11,7 +11,7 @@ describe("B5 native manual floating companion boundary", () => {
     expect(ui).toContain('kind: "float", lease: current.lease, generation, roomId');
     expect(ui).toContain('!current.active || attempt.current !== current');
     expect(ui).toMatch(/if \(next === "floating" \|\| next === "restoreNeeded"\)[\s\S]*kind: "dock", lease: current\.lease/);
-    expect(ui).toContain('current.lease !== payload?.lease');
+    expect(ui).toContain('current.lease !== payload.lease');
     expect(ui).not.toMatch(/window\.open|openOfficial|sendChatMessage|requestPlayCountdown|captureStream|navigator\.mediaDevices/);
   });
   it("native owner and permissions are independent of the renderer", () => {
@@ -29,15 +29,15 @@ describe("B5 native manual floating companion boundary", () => {
     for(const mode of ["privacy", "ghost"]) {
       expect(lib).toMatch(new RegExp(`set_${mode}_mode_for_session\\(enabled, session_generation\\)\\?;[\\s\\S]{0,100}retire_for_snapshot`));
     }
-    const caps = JSON.parse(read("src-tauri/capabilities/default.json"));
+    const caps = JSON.parse(read("src-tauri/capabilities/default.json")) as { windows: string[]; permissions: string[] };
     expect(caps.windows).toEqual(["main"]);
     expect(caps.permissions).toEqual(["core:default", "core:window:allow-set-fullscreen"]);
   });
   it("uses the exact normal minimum and keeps the docked alternative", () => {
-    const cfg = JSON.parse(read("src-tauri/tauri.conf.json"));
+    const cfg = JSON.parse(read("src-tauri/tauri.conf.json")) as { app: { windows: [{ minWidth: number; minHeight: number }] } };
     const policy = read("src-tauri/src/manual_panel_policy.rs");
-    expect(policy).toContain(`width: ${cfg.app.windows[0].minWidth}.0`);
-    expect(policy).toContain(`height: ${cfg.app.windows[0].minHeight}.0`);
+    expect(policy).toContain(`width: ${String(cfg.app.windows[0].minWidth)}.0`);
+    expect(policy).toContain(`height: ${String(cfg.app.windows[0].minHeight)}.0`);
     expect(policy).toMatch(/set_floating\(false\);[\s\S]*set_minimum\(NORMAL_MINIMUM\);[\s\S]*resize\(lease.original\)/);
   });
 });

@@ -85,7 +85,7 @@ export function LobbyView({
   const isDraftTooLong = encodedDraftLength > CHAT_BODY_MAX_BYTES;
   const hideChat = snapshot.ghostMode || snapshot.privacyMode;
   const manual = snapshot.provider.mode === "MANUAL_WEBSITE";
-  const manualScope = manual && snapshot.room.active && snapshot.room.roomId ? `${snapshot.sessionGeneration}:${snapshot.room.roomId}` : "";
+  const manualScope = manual && snapshot.room.active && snapshot.room.roomId ? `${String(snapshot.sessionGeneration)}:${snapshot.room.roomId}` : "";
   const [compactRoom, setCompactRoom] = useState<string | null>(null);
   const [floatingRoom, setFloatingRoom] = useState<string | null>(null);
   const compactCompanion = !!manualScope && (compactRoom === manualScope || (!hideChat && floatingRoom === manualScope));
@@ -186,14 +186,14 @@ export function LobbyView({
         <div className="flex flex-wrap items-center gap-3">
           <StatusIndicator state={manual ? "idle" : "sync"} label={manual ? "Manual playback" : "Strict sync"} />
           {manualScope && <CinemaButton size="settings" variant="ghost" aria-pressed={compactCompanion} disabled={!hideChat && floatingRoom === manualScope}
-            onClick={() => setCompactRoom(compactCompanion ? null : manualScope)}>
+            onClick={() => { setCompactRoom(compactCompanion ? null : manualScope); }}>
             {compactCompanion ? "Full room" : "Compact companion"}
           </CinemaButton>}
           {roomModes}
         </div>
         {!hideChat && manualScope && snapshot.room.roomId && (
           <ManualFloatingPanelControls key={manualScope} generation={snapshot.sessionGeneration}
-            roomId={snapshot.room.roomId} onFloatingChange={floating => setFloatingRoom(floating ? manualScope : null)} />
+            roomId={snapshot.room.roomId} onFloatingChange={floating => { setFloatingRoom(floating ? manualScope : null); }} />
         )}
       </header>
 
