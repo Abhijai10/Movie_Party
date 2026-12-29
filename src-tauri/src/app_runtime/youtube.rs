@@ -591,8 +591,42 @@ pub struct EmbedEvent {
     pub player: Observation,
     pub playable: bool,
     pub metadata: Option<YoutubeMetadata>,
+    #[serde(default, deserialize_with = "deserialize_embed_error")]
     pub error: Option<u16>,
     pub result: Option<EmbedResult>,
+}
+
+// Provider codes documented by the IFrame API plus local, distinct wrapper
+// diagnostics. A missing error (the normal observation) is not a refusal.
+// Malformed, out-of-range or new codes must revoke readiness, not leave the
+// last playable observation authoritative because IPC rejected the field.
+fn normalize_embed_error(error: u16) -> u16 {
+    match error {
+        2 | 5 | 100 | 101 | 150 | 153 | 1000 | 1001 | 1002 => error,
+        _ => 1002,
+    }
+}
+fn terminal_embed_error(error: u16) -> bool {
+    !matches!(normalize_embed_error(error), 5 | 1000 | 1001)
+}
+fn deserialize_embed_error<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u16>, D::Error> {
+    Ok(Option::<serde_json::Value>::deserialize(d)?.map(|v| {
+        v.as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .map_or(1002, normalize_embed_error)
+    }))
+}
+fn embed_error_message(error: u16) -> &'static str {
+    match normalize_embed_error(error) {
+        2 => "YouTube rejected this video ID. Choose another supported video.",
+        100 => "This video is unavailable: it may be private, removed, age-restricted or not available in this region. Choose another video.",
+        101 | 150 => "The publisher does not allow this video to play in an embedded player. Choose another video or open YouTube separately.",
+        153 => "YouTube could not identify this embedded desktop player. Choose another video or open YouTube separately.",
+        1000 => "Click the YouTube play button to enable playback, then retry Ready.",
+        1001 => "The in-app YouTube player did not load. Check your connection and retry.",
+        5 => "YouTube could not play this embed. Choose another video or retry the player.",
+        _ => "YouTube reported an unrecognized playback error. Choose another video or open YouTube separately.",
+    }
 }
 impl EmbedEvent {
     fn fresh(&self) -> bool {
@@ -1077,6 +1111,14 @@ impl AppRuntime {
     }
 
     fn rollback_managed_return(&self, token: &str, reason: &str) -> Result<AppSnapshot, String> {
+        self.rollback_managed_return_with_refusal(token, reason, None)
+    }
+    fn rollback_managed_return_with_refusal(
+        &self,
+        token: &str,
+        reason: &str,
+        refusal: Option<u16>,
+    ) -> Result<AppSnapshot, String> {
         let mut state = self.lock();
         if !state
             .youtube
@@ -1087,8 +1129,22 @@ impl AppRuntime {
             return Err("The player return is no longer current.".into());
         }
         Self::restore_managed_return_locked(&mut state, reason);
-        let snapshot = snapshot_from_state(&state);
         let restored = state.chrome_session.is_some();
+        if let Some(error) = refusal {
+            let message = embed_error_message(error);
+            if restored {
+                // Retain only the already-approved prior owner. It still
+                // needs new Ready evidence; never start another browser.
+                state.error = Some(format!("{message} Previous browser retained; verify it again before Ready."));
+            } else {
+                state.youtube.error = Some(error);
+                state.youtube.verified_embed = None;
+                state.provider.readiness = crate::providers::sync::ProviderReadiness::Error;
+                state.provider.state = "ERROR · The replacement YouTube player refused playback.".into();
+                state.error = Some(message.into());
+            }
+        }
+        let snapshot = snapshot_from_state(&state);
         drop(state);
         if restored {
             self.spawn_chrome_crash_watcher();
@@ -1191,16 +1247,14 @@ impl AppRuntime {
                     .abs_diff(selection.evidence.duration_ms)
                     > 1500
                     || event.player.duration_ms.abs_diff(returning.duration_ms) > 1500);
-            let provider_denied = match event.error {
-                Some(2 | 5 | 100 | 101 | 150 | 153 | 1001) => true,
-                Some(1000) | None => false,
-                _ => return Some(Err("Unknown YouTube error.".into())),
-            };
+            let error = event.error.map(normalize_embed_error);
+            let provider_denied = error.is_some_and(|code| code != 1000);
             if expired || wrong_title || wrong_duration || provider_denied {
                 drop(state);
-                return Some(self.rollback_managed_return(
+                return Some(self.rollback_managed_return_with_refusal(
                     &returning.token,
                     "Cinema could not verify the replacement. Previous browser retained.",
+                    error.filter(|code| terminal_embed_error(*code)),
                 ));
             }
             let ready = event.error.is_none()
@@ -1392,11 +1446,17 @@ impl AppRuntime {
         }
         state.youtube.seq = event.seq;
         state.youtube.last_seen = Some(Instant::now());
-        if let Some(error) = event.error {
-            if ![2, 5, 100, 101, 150, 153, 1000, 1001].contains(&error) {
-                return Err("Unknown YouTube error".into());
-            }
+        if state.youtube.error.is_some_and(terminal_embed_error) {
+            return Ok(snapshot_from_state(&state));
+        }
+        if let Some(error) = event.error.map(normalize_embed_error) {
             state.youtube.error = Some(error);
+            if terminal_embed_error(error) {
+                state.provider.readiness = crate::providers::sync::ProviderReadiness::Error;
+                state.error = Some(embed_error_message(error).into());
+                state.youtube.verified_embed = None;
+                Self::invalidate_youtube_content(&mut state);
+            }
             return Ok(snapshot_from_state(&state));
         }
         if event.video_id.as_deref() != Some(&identity.content_id)
@@ -1489,6 +1549,11 @@ impl AppRuntime {
         {
             return Err("The in-app player is not active or its return is being confirmed".into());
         }
+        // Automatic shell reattachment or re-render cannot clear a provider
+        // refusal. New selection / explicit driver action resets authority.
+        if state.youtube.error.is_some_and(terminal_embed_error) {
+            return Err("The official player refused this title. Choose another video or open YouTube separately.".into());
+        }
         if state.youtube.server.is_none() {
             state.youtube.server = Some(Arc::new(EmbedServer::start()?));
         }
@@ -1536,11 +1601,16 @@ impl AppRuntime {
         state.youtube.lease = None;
         state.youtube.last_seen = None;
         Self::invalidate_youtube_content(&mut state);
-        state.provider.readiness = crate::providers::sync::ProviderReadiness::Unavailable;
+        let terminal = state.youtube.error.is_some_and(terminal_embed_error);
+        state.provider.readiness = if terminal {
+            crate::providers::sync::ProviderReadiness::Error
+        } else {
+            crate::providers::sync::ProviderReadiness::Unavailable
+        };
         if !Self::is_host_role(&state) {
             state
                 .guest_provider
-                .observe(ContentLoadingState::Opening, None)
+                .observe(if terminal { ContentLoadingState::Error } else { ContentLoadingState::Opening }, None)
                 .ok();
         }
         Ok(())
@@ -1565,6 +1635,7 @@ impl AppRuntime {
         if !state.youtube.enabled
             || state.youtube.handoff
             || state.youtube.return_to_embed.is_some()
+            || state.youtube.error.is_some_and(terminal_embed_error)
             || receipt.is_some_and(|receipt| {
                 !state.playback.is_pending(receipt)
                     || state.last_committed_operation_id.as_ref() != operation_id.as_ref()
@@ -1647,7 +1718,7 @@ impl AppRuntime {
         }
         let snapshot = {
             let mut state = self.lock();
-            if state.youtube.handoff {
+            if state.youtube.handoff || state.youtube.error.is_some_and(terminal_embed_error) {
                 return;
             }
             let expired = state.youtube.command.as_ref().is_some_and(|command| {
@@ -1705,6 +1776,7 @@ impl AppRuntime {
     ) -> bool {
         state.youtube.enabled
             && !state.youtube.handoff
+            && !state.youtube.error.is_some_and(terminal_embed_error)
             && state.youtube.lease.as_deref() == Some(lease)
             && state.youtube.seq == seq
             && Self::selected_provider(state)
@@ -1754,16 +1826,18 @@ impl AppRuntime {
             }
             state.youtube.seq = event.seq;
             state.youtube.last_seen = Some(Instant::now());
-            if let Some(error) = event.error {
-                if ![2, 5, 100, 101, 150, 153, 1000, 1001].contains(&error) {
-                    return Err("Unknown YouTube error".into());
-                }
+            // Refusal belongs to this exact current lease and cannot be
+            // masked by a later ordinary measurement or recovery diagnostic.
+            if state.youtube.error.is_some_and(terminal_embed_error) {
+                return Ok(snapshot_from_state(&state));
+            }
+            if let Some(error) = event.error.map(normalize_embed_error) {
                 state.youtube.error = Some(error);
-                if matches!(error, 2 | 100 | 101 | 150 | 153) {
+                if terminal_embed_error(error) {
                     state.youtube.verified_embed = None;
                 }
                 state.provider_gesture_required = error == 1000;
-                state.error=Some(if error==1000 {"Click the YouTube play button to enable playback, then retry Ready."}else if error==100 {"This video is unavailable: it may be private, removed, age-restricted or not available in this region. Choose another video."}else{"YouTube could not play this embed. Choose another video."}.into());
+                state.error = Some(embed_error_message(error).into());
                 state.provider.readiness = crate::providers::sync::ProviderReadiness::Error;
                 Self::invalidate_youtube_content(&mut state);
                 state.room_state = RoomState::Buffering;
@@ -2457,9 +2531,11 @@ mod tests {
             .youtube_preflight_event(event(&old_lease.lease, 1))
             .is_err());
         let mut unavailable = event(&preview.lease, 1);
-        unavailable.error = Some(153);
+        // Startup failure, unlike an explicit publisher/referrer refusal,
+        // can be followed by fresh exact playable paused evidence.
+        unavailable.error = Some(1001);
         let unavailable = host.youtube_preflight_event(unavailable).unwrap();
-        assert_eq!(unavailable.youtube.unwrap().error, Some(153));
+        assert_eq!(unavailable.youtube.unwrap().error, Some(1001));
         assert!(unavailable.provider_content.is_none());
 
         let evidence = |seq| {
@@ -2727,14 +2803,151 @@ mod tests {
         );
     }
     #[test]
+    fn b3_terminal_embed_same_lease_cannot_restore_ready() {
+        for code in [2, 100, 101, 150, 153] {
+            let r = host();
+            let a = r.youtube_attach().unwrap();
+            let selected = context(&r);
+            assert_eq!(
+                r.youtube_event(selected.clone(), event(&a.lease, 1)).unwrap().provider.readiness,
+                crate::providers::sync::ProviderReadiness::PlaybackReady
+            );
+            let mut denied = event(&a.lease, 2);
+            denied.error = Some(code);
+            r.youtube_event(selected.clone(), denied).unwrap();
+            // Already-refused title may not become ready from a stale PLAYING
+            // observation, even if the exact provider/lease/sequence matches.
+            let later = r.youtube_event(selected.clone(), event(&a.lease, 3)).unwrap();
+            assert_eq!(later.youtube.unwrap().error, Some(code));
+            assert_eq!(later.provider.readiness, crate::providers::sync::ProviderReadiness::Error);
+            assert!(!r.lock().local_participant.media_ready);
+            assert!(r.lock().youtube.verified_embed.is_none());
+            let mut recoverable = event(&a.lease, 4);
+            recoverable.error = Some(5);
+            assert_eq!(r.youtube_event(selected, recoverable).unwrap().youtube.unwrap().error, Some(code));
+        }
+    }
+
+    #[test]
+    fn b3_terminal_embed_cannot_take_new_commands_or_implicit_attachments() {
+        let r = host();
+        let a = r.youtube_attach().unwrap();
+        let selected = context(&r);
+        let mut denied = event(&a.lease, 1);
+        denied.error = Some(153);
+        r.youtube_event(selected.clone(), denied).unwrap();
+        assert!(!r.queue_youtube_command(Action::Play, 1000, None));
+        assert!(r.lock().youtube.command.is_none());
+        assert!(r.youtube_attach().is_err());
+        r.youtube_detach(&a.lease).unwrap();
+        assert_eq!(r.lock().provider.readiness, crate::providers::sync::ProviderReadiness::Error);
+        assert!(r.youtube_attach().is_err());
+        r.youtube_driver().unwrap();
+        let fresh = r.youtube_attach().unwrap();
+        assert_ne!(fresh.lease, a.lease);
+        assert!(r.youtube_event(selected, event(&a.lease, 2)).is_err());
+        assert_eq!(r.snapshot().youtube.unwrap().error, None);
+    }
+
+    #[test]
+    fn b3_malformed_wire_diagnostics_cannot_become_ready_or_spoof_absence() {
+        let json = serde_json::json!({
+            "lease": "synthetic-lease", "seq": 1, "videoId": "abcdefghijk",
+            "observedAtMs": 0, "player": event("synthetic-lease", 1).player,
+            "playable": true, "metadata": null, "result": null
+        });
+        for invalid in [
+            serde_json::json!(-1), serde_json::json!(65536), serde_json::json!(0.5),
+            serde_json::json!("153"), serde_json::json!({ "code": 153 }), serde_json::json!(999),
+        ] {
+            let mut wire = json.clone();
+            wire["error"] = invalid;
+            let decoded: EmbedEvent = serde_json::from_value(wire).unwrap();
+            assert_eq!(decoded.error, Some(1002));
+            assert!(terminal_embed_error(decoded.error.unwrap()));
+        }
+        let missing: EmbedEvent = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(missing.error, None);
+        for (wire, expected) in [(serde_json::json!(5), Some(5)), (serde_json::json!(1000), Some(1000)), (serde_json::json!(1001), Some(1001)), (serde_json::Value::Null, None)] {
+            let mut sample = json.clone();
+            sample["error"] = wire;
+            assert_eq!(serde_json::from_value::<EmbedEvent>(sample).unwrap().error, expected);
+        }
+    }
+
+    #[test]
+    fn b3_unknown_embed_failure_is_explicit_and_invalidates_ready() {
+        let r = host();
+        let a = r.youtube_attach().unwrap();
+        let selected = context(&r);
+        r.youtube_event(selected.clone(), event(&a.lease, 1)).unwrap();
+        let mut unrecognized = event(&a.lease, 2);
+        unrecognized.error = Some(999);
+        let refused = r.youtube_event(selected.clone(), unrecognized).unwrap();
+        assert_eq!(refused.youtube.unwrap().error, Some(1002));
+        assert_eq!(refused.provider.readiness, crate::providers::sync::ProviderReadiness::Error);
+        assert!(r.lock().youtube.verified_embed.is_none());
+        assert!(!r.lock().local_participant.media_ready);
+        assert_eq!(r.youtube_event(selected, event(&a.lease, 3)).unwrap().youtube.unwrap().error, Some(1002));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn b3_terminal_preflight_never_publishes_after_refusal() {
+        let _network = super::super::tests::loopback_env_lock().lock().await;
+        let root = std::env::temp_dir().join(format!("mp-b3-refusal-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&root).unwrap();
+        let runtime = AppRuntime::new_with_key_store_for_test(Arc::new(crate::secure::FakeKeyStore::new()));
+        runtime.init_db_at_path(&root.join("synthetic.sqlite3"));
+        runtime.init_cache_root_for_test(root.join("cache"));
+        runtime.set_room_browser_launcher(Arc::new(|_, _| panic!("no real provider")));
+        let ticket = "bd1ad98abad42ae29a0023f8b293cc01";
+        let attempt = runtime.begin_owned_creation(ticket).unwrap();
+        runtime.create_owned_youtube(&attempt, "https://www.youtube.com/watch?v=abcdefghijk").await.unwrap();
+        runtime.complete_owned_creation(ticket).unwrap();
+        let a = runtime.youtube_attach().unwrap();
+        let mut unavailable = event(&a.lease, 1);
+        unavailable.error = Some(153);
+        assert_eq!(runtime.youtube_preflight_event(unavailable).unwrap().youtube.unwrap().error, Some(153));
+        let later = runtime.youtube_preflight_event(event(&a.lease, 2)).unwrap();
+        assert!(later.provider_content.is_none());
+        assert_eq!(later.youtube.unwrap().error, Some(153));
+        assert!(runtime.youtube_attach().is_err());
+        assert!(!runtime.lock().local_participant.media_ready);
+        runtime.leave_party();
+        drop(runtime);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn b3_unknown_candidate_return_retires_only_candidate() {
+        let (r, selected, closes) = healthy_managed_return_fixture(true);
+        r.youtube_driver().unwrap();
+        let a = r.youtube_attach().unwrap();
+        let mut unrecognized = event(&a.lease, 1);
+        unrecognized.error = Some(999);
+        let refused = r.youtube_event(selected.clone(), unrecognized).unwrap();
+        assert!(refused.youtube.unwrap().managed_fallback);
+        assert!(r.lock().youtube.return_to_embed.is_none());
+        assert!(r.lock().chrome_session.is_some());
+        assert!(!r.lock().local_participant.media_ready);
+        assert_eq!(closes.load(Ordering::Relaxed), 0);
+        assert!(r.youtube_event(selected, event(&a.lease, 2)).is_err());
+        r.leave_party();
+    }
+
+    #[test]
     fn embed_errors_are_explicit_and_retry_clears_them() {
-        for code in [2, 5, 100, 101, 150, 153, 1000, 1001] {
+        for code in [2, 5, 100, 101, 150, 153, 1000, 1001, 1002] {
             let r = host();
             let a = r.youtube_attach().unwrap();
             let mut e = event(&a.lease, 1);
             e.error = Some(code);
             r.youtube_event(context(&r), e).unwrap();
             assert_eq!(r.lock().youtube.error, Some(code));
+            if terminal_embed_error(code) {
+                assert!(r.youtube_attach().is_err());
+                r.youtube_driver().unwrap(); // explicit action only, not a re-render
+            }
             r.youtube_attach().unwrap();
             assert_eq!(r.lock().youtube.error, None);
         }
@@ -2949,6 +3162,8 @@ mod tests {
         r.check_youtube_health();
         assert_eq!(r.snapshot().youtube.unwrap().error, Some(150));
         assert!(r.open_managed_youtube_fallback(&selection).is_err());
+        assert!(r.youtube_attach().is_err());
+        r.youtube_driver().unwrap();
         let replacement = r.youtube_attach().unwrap();
         let mut lost = event(&replacement.lease, 1);
         lost.error = Some(5);

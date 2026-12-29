@@ -319,7 +319,10 @@
             // Preserve the first authoritative refusal; a subsequent local
             // or provider error cannot replace it or reopen this lease.
             if (!terminalRefusal(playerError)) {
-              playerError = Number.isSafeInteger(event?.data) ? event.data : 1002;
+              // The official onError callback is not a source of our private
+              // gesture/startup diagnostics (1000/1001), even if it supplies
+              // those integers. Unrecognized/malformed codes fail closed.
+              playerError = [2, 5, 100, 101, 150, 153].includes(event?.data) ? event.data : 1002;
             }
             if (terminalRefusal(playerError)) {
               clearTimeout(startup);

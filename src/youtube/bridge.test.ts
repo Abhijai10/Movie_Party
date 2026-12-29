@@ -244,7 +244,7 @@ describe("official YouTube bridge", () => {
     await vi.advanceTimersByTimeAsync(600);
     expect(h.messages.at(-1)).toMatchObject({ playable: false, error: 150 });
   });
-  it.each([2, 100, 101, 150, 153, 999])("a terminal provider refusal %s cannot be cleared by a same-title PLAYING event", async (code) => {
+  it.each([2, 100, 101, 150, 153])("a terminal provider refusal %s cannot be cleared by a same-title PLAYING event", async (code) => {
     vi.useFakeTimers();
     const h = harness();
     h.send({ type: "visible", visible: true });
@@ -258,6 +258,11 @@ describe("official YouTube bridge", () => {
     expect(h.api.seekTo).not.toHaveBeenCalled();
     h.events.onError?.({ data: 5 });
     expect(h.messages.at(-1)?.error).toBe(code); // do not mask explicit refusal
+  });
+  it.each([-1, 65536, 999, 1000, 1001, 1002, 0.5])("unrecognized official callback %s cannot spoof the local recovery diagnostics", async (code) => {
+    vi.useFakeTimers(); const h = harness(); h.send({ type: "visible", visible: true });
+    h.events.onError?.({ data: code }); h.setState(1); await vi.advanceTimersByTimeAsync(300);
+    expect(h.messages.at(-1)).toMatchObject({ error: 1002, playable: false });
   });
   it("unknown malformed official error remains visible and cannot be reopened by a stray state", async () => {
     vi.useFakeTimers(); const h = harness(); h.send({ type: "visible", visible: true });
