@@ -191,6 +191,20 @@ describe("P2 explicit website-room fallback", () => {
     expect(link).not.toContain("useEffect");
   });
 
+  it("labels a manual website room and local companion honestly without granting native sync", () => {
+    const lobby = code(readFileSync("src/views/LobbyView.tsx", "utf8"));
+    const cue = code(readFileSync("src/components/mp/ManualCompanionCue.tsx", "utf8"));
+    expect(lobby).toContain('label={manual ? "Manual playback" : "Strict sync"}');
+    expect(lobby).toContain('!manual && <span>{bufferSeconds}s prepared</span>');
+    expect(lobby).toContain('!hideChat && manualScope && <ManualCompanionCue key={manualScope}');
+    expect(lobby).toContain("not automatic playback synchronization");
+    expect(lobby).toContain("room={manual ? undefined : snapshot.directVideo ?? undefined}");
+    expect(lobby).toContain("!manual && snapshot.youtube && <YoutubePanel");
+    expect(lobby).toContain("Compact companion");
+    expect(cue).toContain("Local cue only");
+    expect(cue).toContain('document.addEventListener("visibilitychange"');
+    expect(cue).not.toMatch(/invoke\(|requestPlayCountdown|sendChatMessage|setProvider|openOfficial/);
+  });
   it("does not grant a remote document the desktop shell's capability", () => {
     const cap = JSON.parse(readFileSync("src-tauri/capabilities/default.json", "utf8")) as {windows?: unknown; remote?: unknown};
     const config = JSON.parse(readFileSync("src-tauri/tauri.conf.json", "utf8")) as {app: {security: {capabilities: unknown; csp: string}}};

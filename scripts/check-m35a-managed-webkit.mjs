@@ -255,6 +255,23 @@ try {
     assert.equal(await page.locator("body").getAttribute("data-legacy-provider-called"), null);
     console.log("PASS public synthetic catalogue and explicit browser-only provider workflow; no real site opened");
 
+    await navigate("/src/test-ui/" + owned("manual-lobby"), ".lobby-screen");
+    await waitText("[aria-label='Manual countdown cue']", "Local cue only");
+    assert.equal(await page.getByText("Strict sync", { exact: true }).count(), 0);
+    assert.equal(await page.getByText(/\ds prepared/).count(), 0);
+    await page.getByRole("button", { name: "Compact companion", exact: true }).click();
+    assert((await page.locator(".lobby-screen").getAttribute("class")).includes("manual-companion-compact"));
+    await page.getByRole("button", { name: "Start 3-second cue", exact: true }).click();
+    await page.getByRole("button", { name: "Cancel countdown", exact: true }).click();
+    await waitText("[aria-label='Manual countdown cue']", "No active cue");
+    assert.equal(await page.getByTestId("lobby-continue-btn").count(), 0);
+    await page.getByRole("button", { name: "Full room", exact: true }).click();
+    assert(!(await page.locator(".lobby-screen").getAttribute("class")).includes("manual-companion-compact"));
+    await navigate("/src/test-ui/" + owned("manual-lobby") + "&private=1", ".lobby-screen");
+    assert.equal(await page.getByRole("region", { name: "Manual countdown cue" }).count(), 0);
+    assert.equal(await page.getByRole("button", { name: "Toggle lobby chat" }).count(), 0);
+    console.log("PASS manual external companion truth, local cue, compact layout and privacy fixtures");
+
     await navigate("/src/test-ui/" + owned("call-modes"), "[data-testid=room-ghost-mode]");
     await page.getByTestId("room-ghost-mode").click();
     await page.waitForFunction(() => document.querySelector("[data-testid=room-ghost-mode]")?.getAttribute("aria-pressed") === "true");

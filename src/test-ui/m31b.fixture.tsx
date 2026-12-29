@@ -123,7 +123,13 @@ mockIPC((name, args) => {
 function Fixture() {
   const params = new URLSearchParams(window.location.search);
   const view = params.get("view");
-  const [state, setState] = useState(view === "call-modes" ? callFixture : view === "ready-clock" ? {
+  const [state, setState] = useState(view === "manual-lobby" ? {
+    ...snapshot, screen: "LOBBY", privacyMode: params.has("private"), ghostMode: params.has("private"),
+    room: { ...snapshot.room, active: true, role: "HOST" as const, state: "LOBBY" as const },
+    media: null, directVideo: null, youtube: null, providerContent: null,
+    provider: { ...snapshot.provider, mode: "MANUAL_WEBSITE" as const, providerId: null, url: null },
+    sync: { ...snapshot.sync, roomState: "LOBBY" as const },
+  } : view === "call-modes" ? callFixture : view === "ready-clock" ? {
     ...snapshot, screen: "READY_CHECK", readyVote: "pending",
     room: { ...snapshot.room, role: "HOST" as const, state: "PAUSED" as const },
     media: { mediaId: "owned-clock-fixture", filename: "clock-scope.mp4", fileSize: 32768, container: "mp4", fullHash: "fixture", chunkSize: 32768, chunkCount: 1 },
@@ -201,6 +207,7 @@ function Fixture() {
     case "settings":
       page = <SettingsView snapshot={state} onBack={onBack} onSnapshot={setState} />;
       break;
+    case "manual-lobby":
     case "lobby":
       page = <LobbyView snapshot={state} chat={chat} onBack={onBack} onReady={onAction}
         onCinema={onAction} onToggleSharedControls={onAction} onSnapshot={setState}

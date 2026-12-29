@@ -8806,6 +8806,20 @@ input[type="range"].mp-range::-webkit-slider-thumb {
 .lobby-board { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); align-items: start; gap: var(--mp-gap); margin-top: clamp(18px,4vh,36px); padding-bottom: 36px; }
 .lobby-feature h1 { overflow-wrap: anywhere; }
 .lobby-still { height: clamp(125px,23vh,220px); margin-top: clamp(14px,4vh,34px); }
+/* The existing trusted lobby is also an explicit manual website companion.
+   Compact mode applies only within its room; no OS window/overlay is implied. */
+.manual-companion-summary { display: grid; gap: 1rem; margin-top: clamp(14px, 3vh, 24px); }
+.manual-companion-summary > p { font-size: .875rem; line-height: 1.5; max-width: 62ch; }
+.manual-companion-cue { display: grid; gap: .5rem; border-top: 1px solid var(--mp-border-quiet); padding-top: .875rem; }
+.manual-companion-cue h2 { font-size: 1rem; line-height: 1.25; font-weight: 600; margin: 0; }
+.manual-companion-cue > p { font-size: .875rem; line-height: 1.45; max-width: 55ch; margin: 0; }
+.manual-cue-actions { display: flex; flex-wrap: wrap; gap: .625rem 1rem; align-items: center; justify-content: space-between; }
+.manual-cue-clock { font-size: 1.125rem; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--mp-text); min-width: 0; overflow-wrap: anywhere; }
+.manual-companion-compact :is(.lobby-header,.lobby-board,.lobby-command-error) { max-width: 680px; }
+.manual-companion-compact .lobby-header { padding-top: 16px; }
+.manual-companion-compact .lobby-board { grid-template-columns: minmax(0, 1fr); gap: 22px; margin-top: 18px; }
+.manual-companion-compact .lobby-feature h1 { font-size: clamp(1.75rem, 4vw, 2.25rem); margin-top: 0; }
+.manual-companion-compact .lobby-controls { gap: 16px; }
 .lobby-media-meta { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-top: 16px; font-size: .8rem; color: var(--mp-text-2); }
 .lobby-connection-details { max-width: 100%; overflow-wrap: anywhere; font-size: .8rem; color: var(--mp-text-2); margin-top: 8px; }
 .lobby-connection-details dl > div { display: grid; grid-template-columns: minmax(5.5rem,auto) minmax(0,1fr); gap: 8px; }

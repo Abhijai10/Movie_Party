@@ -20,6 +20,7 @@ import { ChatCompose } from "../components/mp/ChatOverlay";
 import { CinemaButton } from "../components/mp/CinemaButton";
 import { SilkBackground } from "../components/mp/SilkBackground";
 import { StatusIndicator } from "../components/mp/StatusIndicator";
+import { ManualCompanionCue } from "../components/mp/ManualCompanionCue";
 import { CallTile } from "../overlays/CallTile";
 import { ChatBubbles } from "../overlays/ChatBubbles";
 import type { CallTileSessionState } from "../overlays/callTileState";
@@ -83,14 +84,17 @@ export function LobbyView({
   const isDraftTooLong = encodedDraftLength > CHAT_BODY_MAX_BYTES;
   const hideChat = snapshot.ghostMode || snapshot.privacyMode;
   const manual = snapshot.provider.mode === "MANUAL_WEBSITE";
+  const manualScope = manual && snapshot.room.active && snapshot.room.roomId ? `${snapshot.sessionGeneration}:${snapshot.room.roomId}` : "";
+  const [compactRoom, setCompactRoom] = useState<string | null>(null);
+  const compactCompanion = !!manualScope && compactRoom === manualScope;
 
   // A direct link has no title of its own: the headline shows the site, not a
   // 44px wall of unbroken URL (address details are opt-in below).
-  const title =
+  const title = manual ? "Website room" :
     (snapshot.privacyMode && snapshot.directVideo ? "Video link" : snapshot.directVideo?.title) ??
     snapshot.media?.filename ??
     snapshot.providerContent?.selection?.title ??
-    (snapshot.provider.url ? linkLabel(snapshot.provider.url) : manual ? "Website room" : "A Private Cinema");
+    (snapshot.provider.url ? linkLabel(snapshot.provider.url) : "A Private Cinema");
   const source =
     manual ? "External browser" : snapshot.directVideo ? "Video link" : snapshot.media != null
       ? "Local file"
@@ -152,7 +156,7 @@ export function LobbyView({
 
   return (
     <div
-      className={`lobby-screen mp-screen-scroll ${
+      className={`lobby-screen mp-screen-scroll ${compactCompanion ? "manual-companion-compact" : ""} ${
         snapshot.ghostMode || snapshot.privacyMode ? "social-hidden" : ""
       }`}
     >
@@ -178,7 +182,11 @@ export function LobbyView({
           <ArrowLeft className="w-4 h-4" strokeWidth={1.6} /> Leave lobby
         </button>
         <div className="flex flex-wrap items-center gap-3">
-          <StatusIndicator state="sync" label="Strict sync" />
+          <StatusIndicator state={manual ? "idle" : "sync"} label={manual ? "Manual playback" : "Strict sync"} />
+          {manualScope && <CinemaButton size="settings" variant="ghost" aria-pressed={compactCompanion}
+            onClick={() => setCompactRoom(compactCompanion ? null : manualScope)}>
+            {compactCompanion ? "Full room" : "Compact companion"}
+          </CinemaButton>}
           {roomModes}
         </div>
       </header>
@@ -192,9 +200,7 @@ export function LobbyView({
           transition={{ duration: 0.7 }}
           className="lobby-feature flex min-w-0 flex-col"
         >
-          <span className={wideEyebrowClass}>
-            Tonight's feature
-          </span>
+          {!manual && <span className={wideEyebrowClass}>Tonight's feature</span>}
           <h1 className="font-serif-display mp-text-fg text-[44px] xl:text-[56px] leading-[0.98] tracking-tight mt-4 max-w-3xl break-words">
             {title}
           </h1>
@@ -228,11 +234,16 @@ export function LobbyView({
             </div>
           </div>
 
-          {snapshot.youtube && <YoutubePanel snapshot={snapshot} onSnapshot={onSnapshot} lobbyActions={{
+          {!manual && snapshot.youtube && <YoutubePanel snapshot={snapshot} onSnapshot={onSnapshot} lobbyActions={{
             onOpenCinema: onCinema,
             onReady,
           }} />}
-          {snapshot.youtube?.enabled ? (
+          {manual ? (
+            <div className="manual-companion-summary">
+              <p className="mp-text-secondary">External companion mode. Your movie stays in your own browser. Movie Party provides the room, chat and call, not automatic playback synchronization.</p>
+              {!hideChat && manualScope && <ManualCompanionCue key={manualScope} />}
+            </div>
+          ) : snapshot.youtube?.enabled ? (
             <YoutubeSlot />
           ) : (
             <div
@@ -262,8 +273,8 @@ export function LobbyView({
             </div>
           )}
           <div className="lobby-media-meta">
-            {snapshot.media && <span>{formatBytes(snapshot.media.fileSize)}</span>}
-            <span>{bufferSeconds}s prepared</span>
+            {!manual && snapshot.media && <span>{formatBytes(snapshot.media.fileSize)}</span>}
+            {!manual && <span>{bufferSeconds}s prepared</span>}
             <span>{snapshot.network.connected ? "Private connection ready" : "Connection not ready"}</span>
           </div>
           <details className="lobby-connection-details">
@@ -271,7 +282,7 @@ export function LobbyView({
             <dl>
               <div><dt>Transport</dt><dd>{snapshot.network.transport}</dd></div>
               <div><dt>Route</dt><dd>{snapshot.network.path}</dd></div>
-              {snapshot.provider.url && <div><dt>Source address</dt><dd>{snapshot.provider.url}</dd></div>}
+              {!manual && !snapshot.privacyMode && snapshot.provider.url && <div><dt>Source address</dt><dd>{snapshot.provider.url}</dd></div>}
             </dl>
           </details>
         </m.section>
@@ -318,12 +329,12 @@ export function LobbyView({
           />
 
           {!snapshot.privacyMode && (manual || snapshot.directVideo?.ready === false) &&
-            <DirectVideoLink sessionGeneration={snapshot.sessionGeneration} room={snapshot.directVideo ?? undefined} onSnapshot={onSnapshot} />}
-          {!snapshot.youtube?.enabled && (
+            <DirectVideoLink sessionGeneration={snapshot.sessionGeneration} room={manual ? undefined : snapshot.directVideo ?? undefined} onSnapshot={onSnapshot} />}
+          {!manual && !snapshot.youtube?.enabled && (
             <ProviderRoomStatus snapshot={snapshot} onSnapshot={onSnapshot} />
           )}
-          <GenericMediaChooser snapshot={snapshot} onSnapshot={onSnapshot} />
-          <GenericSourcePanel snapshot={snapshot} onSnapshot={onSnapshot} isHost={isHost} />
+          {!manual && <GenericMediaChooser snapshot={snapshot} onSnapshot={onSnapshot} />}
+          {!manual && <GenericSourcePanel snapshot={snapshot} onSnapshot={onSnapshot} isHost={isHost} />}
           <InviteCard inviteCode={inviteCode} />
           {isHost ? (
             <PartyInviteFriends
