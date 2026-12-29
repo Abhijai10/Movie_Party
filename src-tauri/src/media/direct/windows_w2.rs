@@ -119,8 +119,19 @@ fn respond(
     Ok(())
 }
 
+#[cfg(not(feature = "w2-windows-native-candidate"))]
 #[test]
 fn w2_windows_owned_direct_link_transport_and_hls_refusal() {
+    owned_direct_link_and_hls_refusal(false);
+}
+
+#[cfg(feature = "w2-windows-native-candidate")]
+#[test]
+fn w2_windows_native_candidate_owned_direct_link_transport_and_hls_refusal() {
+    owned_direct_link_and_hls_refusal(true);
+}
+
+fn owned_direct_link_and_hls_refusal(native: bool) {
     use crate::providers::link_capability::{decide, LinkAction, LinkIntent};
     assert!(!decide(
         "https://owned.example/clip.m3u8",
@@ -203,10 +214,14 @@ fn w2_windows_owned_direct_link_transport_and_hls_refusal() {
         );
         let requests = o.calls.load(Ordering::Relaxed);
         let children = RANGE_SUBPROCESSES.load(Ordering::Relaxed) - children;
-        assert_eq!(
-            requests, children,
-            "existing per-range process path measured, not called reusable"
-        );
+        if native {
+            assert_eq!(children, 0, "native candidate must not start curl children");
+        } else {
+            assert_eq!(
+                requests, children,
+                "existing per-range process path measured, not called reusable"
+            );
+        }
         eprintln!("W2 Windows x64 actual {mime}: sampled probe={probe}ms, first frame including exact verification={first}ms, duration={duration}ms frames={frames}, requests={requests} curl processes={children}");
     }
 }

@@ -1,0 +1,149 @@
+{
+  "schema": 1,
+  "version": "8.24.0",
+  "source": {
+    "url": "https://curl.se/download/curl-8.24.0.tar.xz",
+    "bytes": 3043492,
+    "sha256": "fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174",
+    "signatureUrl": "https://curl.se/download/curl-8.24.0.tar.xz.asc",
+    "signatureBytes": 488,
+    "signatureSHA256": "a015edb44530b3ddd28e32aeb4db316bf37e075a0d0cda32e9d3be0849a6b8d9",
+    "publisherFingerprint": "27EDEAF22F3ABCEB50DB9A125CC908FDB71E12C2"
+  },
+  "profile": {
+    "architecture": "x86_64-pc-windows-msvc",
+    "compiler": "MSVC 14.44.35207",
+    "sdk": "10.0.26100.0",
+    "generator": "Ninja",
+    "configuration": "Release",
+    "crt": "MultiThreadedDLL",
+    "staticLibrary": "libcurl.lib",
+    "options": {
+      "BUILD_CURL_EXE": "OFF",
+      "BUILD_EXAMPLES": "OFF",
+      "BUILD_LIBCURL_DOCS": "OFF",
+      "BUILD_MISC_DOCS": "OFF",
+      "BUILD_SHARED_LIBS": "OFF",
+      "BUILD_STATIC_LIBS": "ON",
+      "BUILD_TESTING": "OFF",
+      "CURL_BROTLI": "OFF",
+      "CURL_CA_BUNDLE": "none",
+      "CURL_CA_PATH": "none",
+      "CURL_DISABLE_ALTSVC": "ON",
+      "CURL_DISABLE_CA_SEARCH": "ON",
+      "CURL_DISABLE_COOKIES": "ON",
+      "CURL_DISABLE_DICT": "ON",
+      "CURL_DISABLE_DOH": "ON",
+      "CURL_DISABLE_FILE": "ON",
+      "CURL_DISABLE_FTP": "ON",
+      "CURL_DISABLE_GOPHER": "ON",
+      "CURL_DISABLE_HSTS": "ON",
+      "CURL_DISABLE_HTTP_AUTH": "ON",
+      "CURL_DISABLE_IMAP": "ON",
+      "CURL_DISABLE_IPFS": "ON",
+      "CURL_DISABLE_LDAP": "ON",
+      "CURL_DISABLE_LDAPS": "ON",
+      "CURL_DISABLE_MIME": "ON",
+      "CURL_DISABLE_MQTT": "ON",
+      "CURL_DISABLE_NETRC": "ON",
+      "CURL_DISABLE_POP3": "ON",
+      "CURL_DISABLE_PROXY": "ON",
+      "CURL_DISABLE_RTSP": "ON",
+      "CURL_DISABLE_SMTP": "ON",
+      "CURL_DISABLE_TELNET": "ON",
+      "CURL_DISABLE_TFTP": "ON",
+      "CURL_DISABLE_WEBSOCKETS": "ON",
+      "CURL_ENABLE_SSL": "ON",
+      "CURL_STATIC_CRT": "OFF",
+      "CURL_TARGET_WINDOWS_VERSION": "0x0a00",
+      "CURL_USE_CMAKECONFIG": "OFF",
+      "CURL_USE_GSASL": "OFF",
+      "CURL_USE_GSSAPI": "OFF",
+      "CURL_USE_LIBBACKTRACE": "OFF",
+      "CURL_USE_LIBPSL": "OFF",
+      "CURL_USE_LIBSSH": "OFF",
+      "CURL_USE_LIBSSH2": "OFF",
+      "CURL_USE_OPENSSL": "OFF",
+      "CURL_USE_PKGCONFIG": "OFF",
+      "CURL_USE_SCHANNEL": "ON",
+      "CURL_WERROR": "ON",
+      "CURL_ZLIB": "OFF",
+      "CURL_ZSTD": "OFF",
+      "ENABLE_ARES": "OFF",
+      "ENABLE_CURL_MANUAL": "OFF",
+      "ENABLE_IPV6": "ON",
+      "ENABLE_THREADED_RESOLVER": "ON",
+      "ENABLE_UNIX_SOCKETS": "OFF",
+      "USE_LIBIDN2": "OFF",
+      "USE_NGHTTP2": "OFF",
+      "USE_NGTCP2": "OFF",
+      "USE_QUICHE": "OFF",
+      "USE_WIN32_IDN": "OFF"
+    },
+    "systemLibraries": [
+      "bcrypt",
+      "crypt32",
+      "secur32",
+      "ws2_32",
+      "iphlpapi"
+    ],
+    "protocols": [
+      "http",
+      "https"
+    ],
+    "tlsBackend": "Schannel"
+  },
+  "headers": {
+    "curl.h": {
+      "bytes": 136707,
+      "sha256": "7aa151db3841d4baaff20138b6f7340fddd156e435e564d1e05ea5477c3c95a9"
+    },
+    "curlver.h": {
+      "bytes": 3052,
+      "sha256": "812d3c3b72fa2aff7acbac7ba7e5d41605337fd0a59dc82bcc11d399b6fe6f42"
+    },
+    "easy.h": {
+      "bytes": 4000,
+      "sha256": "f101da02dd373151ea7b00082cb62c9d6e482361ab26b6d430ee96aab1b71565"
+    },
+    "header.h": {
+      "bytes": 2922,
+      "sha256": "e92525a91bb1119034dd45dd42d255ff9b6a49d964ca7105964e0107671b3395"
+    },
+    "mprintf.h": {
+      "bytes": 3078,
+      "sha256": "a79657fa15db71e732bcb58bc4645ab65bdb3222767f34be5bab56aa0d4f4cc9"
+    },
+    "multi.h": {
+      "bytes": 21210,
+      "sha256": "621048debd536e82084cefa22d0cf8444c02991b7ade28d5e1884dbadcbe0189"
+    },
+    "options.h": {
+      "bytes": 2402,
+      "sha256": "32fe87f843367d25a9db91a47386652402f08c9668617b4c51295ef31d93f8b0"
+    },
+    "stdcheaders.h": {
+      "bytes": 1362,
+      "sha256": "d7588b86814a35ffc3766ff6242e6f6705e04401fc9c208a195caff3503af81c"
+    },
+    "system.h": {
+      "bytes": 14943,
+      "sha256": "edb2c507a084448a5e3c7e2b9c65c408e22ffeaca5ab0c1ee2e76d82a21113fa"
+    },
+    "typecheck-gcc.h": {
+      "bytes": 58092,
+      "sha256": "62bf346ae4dc33bc61cd99a9e935c62dfbcd8120399cdbd5874d15897a57e681"
+    },
+    "urlapi.h": {
+      "bytes": 5870,
+      "sha256": "d888326d5bdebb84b5fe133d7ef7703d4e88732757ce4d6b0476f0c668d38a6e"
+    },
+    "websockets.h": {
+      "bytes": 3197,
+      "sha256": "05b70dbce5274aa6e360703bb17d67a0390fea18bf4437745a25b08b55d6962b"
+    }
+  },
+  "licenseSHA256": "82f2f4427d6545ee5aaac4f0b80428da6cc8ba41c2cf5da3a03680ec327b9681",
+  "releaseEnabled": false,
+  "artifactSHA256": null
+}

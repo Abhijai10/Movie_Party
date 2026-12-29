@@ -158,7 +158,10 @@ fn w2_current_source_pool_has_no_process_per_range_and_isolates_independent_owne
 /// A caller cancellation retires its native pool even when the token was set
 /// before entering the next range. A later uncancelled operation on the same
 /// owner and unchanged validated pin must establish a fresh connection.
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "windows", feature = "w2-windows-native-candidate")
+))]
 #[test]
 fn w2_cancelled_owner_does_not_reuse_retired_connection() {
     use std::sync::atomic::Ordering;

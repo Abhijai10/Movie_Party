@@ -13,11 +13,18 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [features]
 default = ["mpv"]
 mpv = ["dep:libloading"]
+# Developer-only, opt-in native Windows range transport. Default remains the
+# verified legacy route until the actual static candidate/Windows tests pass.
+w2-windows-native-candidate = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
-# Already locked for native dependencies; compile the fixed macOS libcurl bridge.
+# Already locked for native dependencies; compile the fixed typed libcurl bridge.
 cc = "1"
+# Both are existing locked application dependencies. The Windows candidate
+# checks the explicit verified static library and exact signed source headers.
+sha2 = "0.10"
+serde_json = "1"
 
 [dependencies]
 tauri = { version = "2", features = ["unstable"] }

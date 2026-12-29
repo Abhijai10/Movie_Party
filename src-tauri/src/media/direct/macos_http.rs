@@ -1,6 +1,7 @@
-//! On macOS use the system TLS-capable range client with one private easy
-//! handle per guarded source. This module deliberately exposes no general URL
-//! fetch, proxy configuration, credentials or unbounded response interface.
+//! Native TLS-capable range client with one private easy/multi pair per
+//! guarded source. macOS uses the system libcurl; the opt-in Windows
+//! developer candidate uses the reviewed static Schannel profile. This
+//! fixed boundary exposes no general URL fetch or ambient credentials.
 use super::*;
 use std::{
     ffi::{c_char, c_int, c_void, CString},

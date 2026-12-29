@@ -1,6 +1,6 @@
 //! A transport-neutral owner for one validated direct-range connection pool.
-//! A Windows reusable backend can implement the same private contract later.
-//! The existing Windows CLI path is deliberately unchanged until verified.
+//! The Windows native developer candidate shares the same owner and typed
+//! request contract. The default Windows CLI path remains until verified.
 
 use super::{remaining_budget, requested_bytes, DirectError, PinnedTarget, RangeResponse};
 use std::{
@@ -26,10 +26,16 @@ pub(super) trait RangeBackend: Sized {
     ) -> Result<RangeResponse, DirectError>;
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "windows", feature = "w2-windows-native-candidate")
+))]
 pub(super) type PlatformBackend = super::macos_http::Client;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "windows", feature = "w2-windows-native-candidate")
+))]
 impl RangeBackend for PlatformBackend {
     fn open(cancelled: &AtomicBool) -> Result<Self, DirectError> {
         Self::new_cancellable(cancelled)
@@ -48,15 +54,30 @@ impl RangeBackend for PlatformBackend {
     }
 }
 
-/// Until the real Windows reusable client is independently built and tested,
-/// preserve the current command transport and its exact arguments/errors.
-#[cfg(not(target_os = "macos"))]
+/// Without the developer-only native Windows candidate, preserve the
+/// existing command transport and its exact arguments/errors.
+#[cfg(not(any(
+    target_os = "macos",
+    all(target_os = "windows", feature = "w2-windows-native-candidate")
+)))]
 pub(super) type PlatformBackend = LegacyProcessBackend;
 
-#[cfg(any(not(target_os = "macos"), all(test, feature = "mpv")))]
+#[cfg(any(
+    not(any(
+        target_os = "macos",
+        all(target_os = "windows", feature = "w2-windows-native-candidate")
+    )),
+    all(test, feature = "mpv")
+))]
 pub(super) struct LegacyProcessBackend;
 
-#[cfg(any(not(target_os = "macos"), all(test, feature = "mpv")))]
+#[cfg(any(
+    not(any(
+        target_os = "macos",
+        all(target_os = "windows", feature = "w2-windows-native-candidate")
+    )),
+    all(test, feature = "mpv")
+))]
 impl RangeBackend for LegacyProcessBackend {
     fn open(_cancelled: &AtomicBool) -> Result<Self, DirectError> {
         Ok(Self)
@@ -159,7 +180,13 @@ impl<B: RangeBackend> OwnedRangeTransport<B> {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(
+    test,
+    any(
+        target_os = "macos",
+        all(target_os = "windows", feature = "w2-windows-native-candidate")
+    )
+))]
 impl OwnedRangeTransport<PlatformBackend> {
     pub(super) fn marker(&self) -> usize {
         self.backend.as_ref().expect("active pool").marker()

@@ -42,9 +42,9 @@ fn main() {
     let protocol_minor = protocol_constant(&main, "PROTOCOL_MINOR");
     println!("cargo:rustc-env=MOVIE_PARTY_BUILD_IDENTITY=MP_BUILD_IDENTITY_V1|{source}|{version}|{protocol_major}.{protocol_minor}|");
 
-    // Use the platform's existing TLS-capable HTTP library. The typed bridge
-    // compiles only for macOS; the reviewed Windows command transport stays
-    // available until its native client is independently verified.
+    // The same typed request boundary is used by macOS and the explicitly
+    // opted-in Windows native candidate. The default Windows path remains
+    // unchanged until static dependency and actual native verification.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-changed=src/media/direct/macos_http.c");
         cc::Build::new()
@@ -53,7 +53,167 @@ fn main() {
             .compile("movieparty_direct_http");
         println!("cargo:rustc-link-lib=curl");
     }
+    if std::env::var_os("CARGO_FEATURE_W2_WINDOWS_NATIVE_CANDIDATE").is_some()
+        && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+    {
+        windows_native_candidate();
+    }
     tauri_build::build();
+}
+
+/// Deliberately developer-only until a real reviewed Windows library and
+/// product acceptance exist. No runtime library discovery or default feature
+/// activation, and an ordinary release build cannot use this candidate.
+fn windows_native_candidate() {
+    use sha2::{Digest, Sha256};
+    use std::{collections::BTreeSet, fs, path::Path};
+    for name in [
+        "MP_W2_WINDOWS_CURL_ROOT",
+        "MP_W2_WINDOWS_CURL_LIB_SHA256",
+        "MP_RELEASE_SOURCE_SHA",
+    ] {
+        println!("cargo:rerun-if-env-changed={name}");
+    }
+    println!("cargo:rerun-if-changed=../scripts/release/windows-native-curl-pin.json");
+    println!("cargo:rerun-if-changed=src/media/direct/macos_http.c");
+    assert_eq!(
+        std::env::var("CARGO_CFG_TARGET_ARCH").as_deref(),
+        Ok("x86_64"),
+        "native Windows candidate requires the assessed AMD64 target"
+    );
+    assert_eq!(
+        std::env::var("CARGO_CFG_TARGET_ENV").as_deref(),
+        Ok("msvc"),
+        "native Windows candidate requires MSVC"
+    );
+    assert!(
+        matches!(
+            std::env::var("HOST").as_deref(),
+            Ok("aarch64-pc-windows-msvc" | "x86_64-pc-windows-msvc")
+        ),
+        "native Windows candidate requires actual Windows SDK/compiler"
+    );
+    assert!(
+        std::env::var_os("MP_RELEASE_SOURCE_SHA").is_none()
+            && std::env::var("PROFILE").as_deref() == Ok("debug"),
+        "unaccepted Windows transport is not a release candidate"
+    );
+    assert!(
+        !std::env::var("CARGO_CFG_TARGET_FEATURE")
+            .unwrap_or_default()
+            .split(',')
+            .any(|f| f == "crt-static"),
+        "the reviewed static libcurl uses the dynamic MSVC CRT"
+    );
+    let pin: serde_json::Value = serde_json::from_str(include_str!(
+        "../scripts/release/windows-native-curl-pin.json"
+    ))
+    .expect("read reviewed Windows curl provenance");
+    assert_eq!(pin["version"], "8.24.0");
+    assert_eq!(pin["releaseEnabled"], false);
+    assert!(
+        pin["artifactSHA256"].is_null(),
+        "a promoted release artifact requires separate build-contract review"
+    );
+    let root = std::path::PathBuf::from(
+        std::env::var_os("MP_W2_WINDOWS_CURL_ROOT")
+            .expect("provide the explicit reviewed local static libcurl prefix"),
+    );
+    assert!(root.is_absolute(), "an absolute local prefix is required");
+    fn require_plain(path: &Path, directory: bool) {
+        let meta = fs::symlink_metadata(path).expect("inspect exact Windows curl input");
+        assert!(
+            !meta.file_type().is_symlink() && meta.is_dir() == directory,
+            "unexpected Windows curl input type"
+        );
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            assert_eq!(
+                meta.file_attributes() & 0x400,
+                0,
+                "Windows curl prefix must not contain a reparse point"
+            );
+        }
+        if !directory {
+            assert!(meta.is_file(), "Windows curl input must be a regular file");
+        }
+    }
+    require_plain(&root, true);
+    let include = root.join("include");
+    let header_dir = include.join("curl");
+    let libdir = root.join("lib");
+    for dir in [&include, &header_dir, &libdir] {
+        require_plain(dir, true);
+    }
+    let headers = pin["headers"].as_object().expect("pinned header inventory");
+    let observed: BTreeSet<String> = fs::read_dir(&header_dir)
+        .expect("read explicit curl headers")
+        .map(|item| {
+            item.expect("read header entry")
+                .file_name()
+                .into_string()
+                .expect("header name is UTF-8")
+        })
+        .collect();
+    let expected: BTreeSet<String> = headers.keys().cloned().collect();
+    assert_eq!(
+        observed, expected,
+        "unexpected native curl header inventory"
+    );
+    for (name, entry) in headers {
+        let file = header_dir.join(name);
+        require_plain(&file, false);
+        let bytes = fs::read(&file).expect("read exact public curl header");
+        assert_eq!(Some(bytes.len() as u64), entry["bytes"].as_u64());
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&bytes)),
+            entry["sha256"].as_str().expect("pinned header digest")
+        );
+        println!("cargo:rerun-if-changed={}", file.display());
+    }
+    let lib = libdir.join("libcurl.lib");
+    require_plain(&lib, false);
+    let expected_lib = std::env::var("MP_W2_WINDOWS_CURL_LIB_SHA256")
+        .expect("provide the reviewed candidate build receipt's library SHA256");
+    assert!(
+        expected_lib.len() == 64 && expected_lib.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid Windows curl candidate digest"
+    );
+    assert!(
+        fs::metadata(&lib).expect("static curl archive size").len() <= 64 * 1024 * 1024,
+        "static curl archive exceeds the candidate size bound"
+    );
+    let bytes = fs::read(&lib).expect("read explicit static curl archive");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&bytes)),
+        expected_lib.to_ascii_lowercase(),
+        "static Windows curl digest differs from the reviewed candidate"
+    );
+    assert!(
+        bytes.starts_with(b"!<arch>\n"),
+        "expected COFF static archive"
+    );
+    println!("cargo:rerun-if-changed={}", lib.display());
+    cc::Build::new()
+        .file("src/media/direct/macos_http.c")
+        .include(&include)
+        .define("CURL_STATICLIB", None)
+        .define("MP_WINDOWS_MINIMAL_CURL", None)
+        .define("WIN32_LEAN_AND_MEAN", None)
+        .define("_WIN32_WINNT", "0x0A00")
+        .flag("/std:c11")
+        .static_crt(false)
+        .warnings(true)
+        .warnings_into_errors(true)
+        .compile("movieparty_direct_http");
+    println!("cargo:rustc-link-search=native={}", libdir.display());
+    println!("cargo:rustc-link-lib=static=libcurl");
+    // These are the system libs explicitly selected by the pinned upstream
+    // Schannel-only CMake profile; no additional third-party runtime DLL.
+    for name in ["bcrypt", "crypt32", "secur32", "ws2_32", "iphlpapi"] {
+        println!("cargo:rustc-link-lib={name}");
+    }
 }
 
 fn git_output(args: &[&str]) -> Option<String> {

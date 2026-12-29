@@ -23,7 +23,10 @@ mod hls;
 mod range_transport;
 #[cfg(all(test, feature = "mpv", target_os = "macos"))]
 pub(crate) use hls::w2_fixture::Origin as W2OwnedOrigin;
-#[cfg(target_os = "macos")]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "windows", feature = "w2-windows-native-candidate")
+))]
 mod macos_http;
 
 use serde::{Deserialize, Serialize};
@@ -1527,7 +1530,13 @@ mod direct_format_tests {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(
+    test,
+    any(
+        target_os = "macos",
+        all(target_os = "windows", feature = "w2-windows-native-candidate")
+    )
+))]
 mod m37a_transport_tests {
     use super::*;
     use std::{

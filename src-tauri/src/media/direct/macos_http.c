@@ -1,16 +1,30 @@
 /*
- * The macOS system libcurl connection cache for ONE guarded direct source.
- * URL policy, range totals, identity and room lifecycle are owned by Rust.
- * This shim uses only typed fixed C calls (no Rust variadic FFI). No config
- * file, proxy, cookies, credential store, redirect, or alternative protocol.
+ * The native libcurl connection cache for ONE guarded direct source.
+ * macOS uses its system library; the explicit Windows developer candidate
+ * uses a separately pinned static Schannel-only profile. URL policy, range
+ * totals, identity and room lifecycle remain owned by Rust.
+ * Fixed typed C calls, no general fetch or runtime library discovery.
  */
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#if !defined(MP_WINDOWS_MINIMAL_CURL) || !defined(CURL_STATICLIB)
+#error Windows native range client requires the reviewed static profile
+#endif
+#endif
 #include <curl/curl.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <stddef.h>
 #include <string.h>
+#if !defined(_WIN32)
 #include <arpa/inet.h>
 #include <sys/socket.h>
+#else
+#if LIBCURL_VERSION_NUM != 0x081800
+#error Windows native range client requires curl 8.24.0
+#endif
+#endif
 
 typedef int (*mp_cancelled)(const void *);
 
@@ -92,7 +106,7 @@ static curl_socket_t socket_cb(void *userdata, curlsocktype purpose,
             memcmp(&v4->sin_addr, t->address, 4) != 0) return CURL_SOCKET_BAD;
     } else if (address->family == AF_INET6 && address->addrlen >= sizeof(struct sockaddr_in6)) {
         const struct sockaddr_in6 *v6 = (const void *)&address->addr;
-        if (ntohs(v6->sin6_port) != t->port ||
+        if (ntohs(v6->sin6_port) != t->port || v6->sin6_scope_id != 0 ||
             memcmp(&v6->sin6_addr, t->address, 16) != 0) return CURL_SOCKET_BAD;
     } else return CURL_SOCKET_BAD;
     return socket(address->family, address->socktype, address->protocol);
@@ -105,9 +119,39 @@ static int progress_cb(void *userdata, curl_off_t a, curl_off_t b,
     return t->is_cancelled(t->cancel) ? 1 : 0;
 }
 
+#if defined(_WIN32)
+// Corroborate the independently verified static build profile at runtime.
+// This is not a substitute for the signed source/hash/CMake/link receipt.
+// Never select a different TLS backend or wider protocol set on failure.
+static int windows_static_profile(void) {
+    const curl_version_info_data *info = curl_version_info(CURLVERSION_NOW);
+    if (!info || info->version_num != LIBCURL_VERSION_NUM || !info->ssl_version ||
+        strncmp(info->ssl_version, "Schannel", 8) != 0 ||
+        (info->ssl_version[8] != '\0' && info->ssl_version[8] != '/') ||
+        !(info->features & CURL_VERSION_SSL) || !(info->features & CURL_VERSION_IPV6) ||
+        (info->features & (CURL_VERSION_HTTP2 | CURL_VERSION_HTTP3 |
+                           CURL_VERSION_LIBZ | CURL_VERSION_BROTLI |
+                           CURL_VERSION_ZSTD | CURL_VERSION_PSL)) ||
+        !info->protocols) return 0;
+    int http = 0, https = 0;
+    for (const char *const *p = info->protocols; *p; ++p) {
+        if (strcmp(*p, "http") == 0) ++http;
+        else if (strcmp(*p, "https") == 0) ++https;
+        else return 0;
+    }
+    return http == 1 && https == 1;
+}
+#endif
 // Rust invokes this once with OnceLock; no per-source global cleanup while
 // another source or platform framework may still be using libcurl.
-int mp_direct_http_global_init(void) { return curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK; }
+int mp_direct_http_global_init(void) {
+    if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) return 0;
+#if defined(_WIN32)
+    return windows_static_profile();
+#else
+    return 1;
+#endif
+}
 // The multi handle retains the connection cache for this single guarded source.
 // Polling it with a short maximum lets the owner retire a completely idle transfer
 // without waiting for libcurl's normally infrequent idle progress callback.
@@ -184,22 +228,45 @@ int mp_direct_http_range(void *handle, const char *url, const char *resolve,
     SET(CURLOPT_HTTPGET, 1L);
     SET(CURLOPT_RANGE, range);
     SET(CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
+    // HTTPS and HTTP only; Rust still permits HTTP solely for the owned
+    // fixture. No automatic redirect, origin or authorization decision.
+#if defined(_WIN32)
+    SET(CURLOPT_PROTOCOLS_STR, "http,https");
+    SET(CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+#else
     // Bitmask API works with supported older macOS system libcurl versions.
-    // HTTPS and HTTP only, and redirections are never automatic.
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     SET(CURLOPT_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
     SET(CURLOPT_REDIR_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
 #pragma clang diagnostic pop
+#endif
     SET(CURLOPT_FOLLOWLOCATION, 0L);
     SET(CURLOPT_MAXREDIRS, 0L);
+#if !defined(_WIN32)
     SET(CURLOPT_PROXY, "");
     SET(CURLOPT_NOPROXY, "*");
     SET(CURLOPT_NETRC, (long)CURL_NETRC_IGNORED);
+#else
+    // The exact Windows profile compiles proxy and netrc out. The pinned
+    // curl 8.24.0 setopt implementation does not expose those options.
+    // These assertions fail closed if a mismatched build ever exposes
+    // them; do not ignore arbitrary setopt errors on either platform.
+    if (curl_easy_setopt(curl, CURLOPT_PROXY, "") != CURLE_UNKNOWN_OPTION ||
+        curl_easy_setopt(curl, CURLOPT_NOPROXY, "*") != CURLE_UNKNOWN_OPTION ||
+        curl_easy_setopt(curl, CURLOPT_NETRC, (long)CURL_NETRC_IGNORED) != CURLE_UNKNOWN_OPTION)
+        goto finish;
+#endif
     SET(CURLOPT_HTTPAUTH, (long)CURLAUTH_NONE);
     SET(CURLOPT_UNRESTRICTED_AUTH, 0L);
     SET(CURLOPT_SSL_VERIFYPEER, 1L);
     SET(CURLOPT_SSL_VERIFYHOST, 2L);
+#if defined(_WIN32)
+    // Keep ordinary Schannel chain/name/revocation verification. No native
+    // client certificate auto-selection or relaxed revocation options.
+    SET(CURLOPT_SSL_OPTIONS, 0L);
+    SET(CURLOPT_SSL_SESSIONID_CACHE, 0L);
+#endif
     SET(CURLOPT_VERBOSE, 0L);
     if (timeout_ms < 1 || timeout_ms > 7000) goto finish;
     SET(CURLOPT_CONNECTTIMEOUT_MS, (long)(timeout_ms < 3000 ? timeout_ms : 3000));

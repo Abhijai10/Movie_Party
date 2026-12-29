@@ -1,6 +1,6 @@
 # W2: Windows direct-media transport decision
 
-**Status: partial shared implementation and scoped Mac runtime evidence; Windows native adapter and release acceptance remain open.** The macOS code uses an in-process libcurl client per source. Windows still starts its system curl executable for each exact range. That can handle the existing approved direct-file path, but does not meet the reusable-transport requirement. Do not enable HLS, new origins or mixed-platform green status on this basis.
+**Status: Mac-local pass; Windows native source candidate behind explicit developer-only feature, actual linked Windows and release acceptance remain open.** The macOS code uses an in-process libcurl client per source. Default Windows still starts its system curl executable for each exact range. The separately pinned native candidate is not enabled by default or permitted for a release. Do not enable HLS, new origins or mixed-platform green status on this basis.
 
 ## Proposed implementation
 
@@ -37,3 +37,67 @@ The common private seam is ready for a separately pinned, built and verified nat
 
 
 The exact-case runner `scripts/verification/run-explicit-native-gates.mjs` now wires the Mac ignored strict persistent and legacy comparison tests into native source CI and staged RC. Windows source CI runs the runtime-independent migration test; the staged Windows plan separately retains the existing direct-media/CLI decode/refusal test with exact one-test selection and actual execution count. The missing persistent Windows implementation is not a staged pass and is not claimed by the legacy gate. On Mac the actual new runner passed its three selected tests (the 39-case migration crash matrix; TCP reuse 0/0/1/0/2 with zero child launches; two exact legacy ranges, two children and none on cancellation); every named test was listed and one pass, zero failed/ignored was required. Local receipt SHA256 `9b0848e68aa7f0c202f589acc17d9a0a841055cff685e968c1e2140736d0a6ee`. No hosted CI, native Windows or release action took place.
+
+
+## December 29: actual portable toolchain prerequisite and gated native source
+
+- Existing Windows 11 ARM64 VM: independently verified portable Rust/Cargo
+  1.98.0 with ARM64 host and AMD64 target, existing MSVC 14.44.35207 and SDK
+  10.0.26100.0. All four official signed-manifest-bound components installed
+  into one local prefix, 190 files / 723,213,834 bytes, independently rehashed.
+  An actual AMD64 PE 8664 / PE32+ target compiled, linked and launched:
+  bits=64, target=x86_64, IsWow64Process2 success, process=0x0000,
+  native=0xAA64, win32_error=0. This resolves the prior bad architecture
+  assumption, not physical native x64 hardware. Guest receipt SHA256
+  563dd8c78a8fde292e4cb0cf34c8a20c815f906da172854eb97168a44b37f8a8.
+- [Pinned curl 8.24.0 source](../../scripts/release/windows-native-curl-pin.json)
+  matches the official publisher archive (3,043,492 bytes, SHA256
+  fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174), detached
+  signature and separately pinned publisher key
+  27EDEAF22F3ABCEB50DB9A125CC908FDB71E12C2. Actual gpgv exited 0; all
+  4,612 archive entries, 22,659,349 expanded bytes, safe regular files and
+  directories only, unique case-insensitive paths. This is the current
+  security-fixed stable release, including the Schannel resumption fix
+  [CVE-2026-115529](https://curl.se/docs/CVE-2026-115529.html). No unsigned
+  substitute or package manager library. Full upstream COPYING retained.
+- Candidate feature w2-windows-native-candidate is off by default and refuses
+  release profile, approved release source marker, non-Windows build host,
+  non-MSVC/non-AMD64 target and mismatched CRT. The explicit pinned-header
+  inventory and locally reviewed static-library digest must match. The
+  Windows C branch uses Winsock's socket type, fixed pre-connect address/port,
+  version/Schannel/protocol checks, and ordinary chain/name/revocation
+  verification. Proxy and netrc are compiled out and the two exact absent
+  option families must return UNKNOWN_OPTION; unexpected setopt results are
+  rejected, not ignored. No runtime DLL discovery, side fallback, or HLS on
+  Windows. The same private Rust owner and no automatic redirects remain.
+- Exact standalone Mac product C-shim + Rust C ABI harness: real 2/2
+  loopback tests, TCP connections 0/0/1/0/2, zero forbidden-port sockets,
+  active no-progress cancellation returned in 2ms; no media or provider
+  request. Receipt SHA256 e88abdc65364151e12142c7ef2b56e1d6bc7db140173b38dc3555c69b43664b9.
+  Exact build-contract Rust type-check against existing locked dependencies
+  also passed under an isolated Tauri stub (not product build), log SHA256
+  5b5732391524824ebe5f701e09edb12d5aa1eed28261cb90bd41b424cffd7ca1.
+  The [F03 file identity/source repair](M41F03_SOURCE_IDENTITY.md) has separate
+  actual Mac source test evidence; Windows-specific fixture remains pending.
+- [Bounded static dependency recipe](../../scripts/verification/build-w2-windows-static-curl.ps1)
+  uses already installed verified CMake 3.31.6-msvc6, Ninja 1.12.1, ARM64-host
+  AMD64 MSVC linker/compiler and SDK executables, exact signed-source hash,
+  one sequential build worker, static libcurl, Schannel-only HTTPS/HTTP,
+  no optional third-party libraries, no external download or global changes,
+  local owned prefix, exact generated CMake/headers/COFF inspections and
+  actual standalone C ABI PE/runtime tests. It is prepared, **not run**.
+  The actual guest RAM check (617,088KiB free versus 786,432KiB for F03
+  and 1GiB for this dependency compile) prevents starting the next build.
+  No threshold lowering, guest reconfiguration or user application shutdown.
+  Static archive hash, actual Windows compiled option behavior, native
+  loopback/TLS (including trust-positive test in an isolated authorized
+  profile), product native test run, Windows package and physical peers
+  remain distinct acceptance gates. No release, push or installed change.
+
+The original strict persistent pool test and the native candidate's new
+decoder test are registered under the explicit candidate feature. Run each
+singly on the actual Windows target with the verified static prefix/digest,
+never by matching zero tests or enabling a release build. The ordinary legacy
+Windows test retains its original per-child expectation and default mode.
+The existing Mac acceptance is not broadened by these candidate source
+changes.
