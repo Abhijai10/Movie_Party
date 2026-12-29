@@ -93,3 +93,11 @@ it("does not recommend separate playback when the native capability is off", () 
   expect(message(false)).not.toContain("Open YouTube separately");
   expect(message(true)).toContain("Open YouTube separately");
 });
+
+
+it("an unknown reported provider error cannot leave stale Ready or Cinema available", () => {
+  const unknown = render({ error: 999, canOpenOfficialWindow: true }, false, true);
+  expect(unknown).toContain("YouTube reported an unrecognized playback error");
+  expect(unknown).toMatch(/<button[^>]*disabled=""[^>]*data-testid="youtube-open-cinema"/);
+  expect(unknown).not.toContain('data-testid="youtube-ready-check"');
+});

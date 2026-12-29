@@ -98,6 +98,6 @@ export function youtubeError(code: number | null | undefined, canOpen = false): 
     case 1001:
       return "The player did not load. Check your connection and retry." + next;
     default:
-      return null;
+      return code == null ? null : "YouTube reported an unrecognized playback error." + next;
   }
 }

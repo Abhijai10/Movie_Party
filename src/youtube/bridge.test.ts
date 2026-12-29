@@ -16,6 +16,7 @@ function harness({ autoStart = true, constructorThrows = false } = {}) {
     blocked = false;
   const parent = { postMessage: (m: Record<string, unknown>) => messages.push(m) };
   let events: Record<string, (e?: { data: number }) => void> = {};
+  let playerOptions: Record<string, unknown> | null = null;
   const api = {
     getVideoUrl: () => "https://www.youtube.com/watch?v=" + video,
     getDuration: () => 90,
@@ -50,6 +51,7 @@ function harness({ autoStart = true, constructorThrows = false } = {}) {
     YT: {
       Player: function (_id: string, options: { events: typeof events }) {
         if (constructorThrows) throw new Error("fixture constructor refused");
+        playerOptions = options;
         events = options.events;
         return api;
       },
@@ -103,6 +105,7 @@ function harness({ autoStart = true, constructorThrows = false } = {}) {
     messages,
     api,
     get events() { return events; },
+    get playerOptions() { return playerOptions; },
     startApi,
     ready,
     scriptFailure: () => script.onerror?.(),
@@ -240,6 +243,62 @@ describe("official YouTube bridge", () => {
     h.events.onError?.({ data: 150 });
     await vi.advanceTimersByTimeAsync(600);
     expect(h.messages.at(-1)).toMatchObject({ playable: false, error: 150 });
+  });
+  it.each([2, 100, 101, 150, 153, 999])("a terminal provider refusal %s cannot be cleared by a same-title PLAYING event", async (code) => {
+    vi.useFakeTimers();
+    const h = harness();
+    h.send({ type: "visible", visible: true });
+    h.events.onError?.({ data: code });
+    h.setState(1); // delayed/stray callback from this same, now-refused lease
+    await vi.advanceTimersByTimeAsync(900);
+    expect(h.messages.at(-1)).toMatchObject({ error: code, playable: false, player: { ready_state: 2 } });
+    void h.send({ type: "command", serial: 1, action: "PLAY", target_ms: 5000 });
+    expect(h.messages.at(-1)?.result).toMatchObject({ outcome: "REJECTED" });
+    expect(h.api.playVideo).not.toHaveBeenCalled();
+    expect(h.api.seekTo).not.toHaveBeenCalled();
+    h.events.onError?.({ data: 5 });
+    expect(h.messages.at(-1)?.error).toBe(code); // do not mask explicit refusal
+  });
+  it("unknown malformed official error remains visible and cannot be reopened by a stray state", async () => {
+    vi.useFakeTimers(); const h = harness(); h.send({ type: "visible", visible: true });
+    h.events.onError?.(); h.setState(1); await vi.advanceTimersByTimeAsync(300);
+    expect(h.messages.at(-1)).toMatchObject({ error: 1002, playable: false });
+    expect(youtubeError(1002)).toContain("unrecognized playback error");
+  });
+  it("uses only documented visible official controls and the real wrapper/app identity", () => {
+    vi.useFakeTimers(); const h = harness();
+    expect(h.playerOptions).toMatchObject({ videoId: "abcdefghijk", width: "100%", height: "100%",
+      playerVars: { autoplay: 0, controls: 1, fs: 0, playsinline: 1,
+        origin: "http://127.0.0.1:1234", widget_referrer: "https://app.movieparty.desktop" } });
+    expect(h.api.playVideo).not.toHaveBeenCalled();
+    expect(h.api.seekTo).not.toHaveBeenCalled();
+  });
+  it("a terminal denial before ready does not cue the refused title again", () => {
+    vi.useFakeTimers(); const h = harness({ autoStart: false });
+    h.startApi(); h.events.onError?.({ data: 150 }); h.ready();
+    expect(h.api.cueVideoById).not.toHaveBeenCalled();
+    expect(h.messages.at(-1)).toMatchObject({ error: 150, playable: false });
+  });
+  it("terminal provider refusal immediately retires an in-flight official command", async () => {
+    vi.useFakeTimers(); const h = harness(); h.send({ type: "visible", visible: true });
+    void h.send({ type: "command", serial: 1, action: "PLAY", target_ms: 1000 });
+    h.events.onError?.({ data: 153 });
+    expect(h.messages.at(-1)).toMatchObject({ error: 153, playable: false, result: { outcome: "REJECTED" } });
+    h.setState(1); await vi.advanceTimersByTimeAsync(300);
+    expect(h.messages.at(-1)).toMatchObject({ error: 153, playable: false, result: { outcome: "REJECTED" } });
+  });
+  it("disposing an owned player attempts destroy even if pause fails", () => {
+    vi.useFakeTimers(); const h = harness();
+    h.api.pauseVideo.mockImplementation(() => { throw new Error("fixture pause failure"); });
+    h.send({ type: "dispose" });
+    expect(h.destroyed).toBe(true);
+  });
+  it("normal official HTML5 error recovery still needs fresh matching advancement", async () => {
+    vi.useFakeTimers(); const h = harness(); h.send({ type: "visible", visible: true });
+    h.events.onError?.({data:5}); h.setState(1);
+    expect(h.messages.at(-1)).toMatchObject({playable:false});
+    await vi.advanceTimersByTimeAsync(300);
+    expect(h.messages.at(-1)).toMatchObject({playable:true});
   });
   it("ignores forged origins, senders and duplicate commands", async () => {
     vi.useFakeTimers();

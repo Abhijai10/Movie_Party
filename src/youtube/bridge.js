@@ -39,6 +39,12 @@
     startupFailed = false,
     gestureRequired = false,
     playerError = null;
+  // Invalid/unavailable title (2/100), owner embedding refusal (101/150),
+  // missing identifying referrer (153), and unknown future provider errors
+  // end this exact lease. Only the existing HTML5 error recovery remains. A PLAYING event
+  // is not provider authorization. Only a new user-approved attachment may
+  // try a different/appropriately configured official player.
+  const terminalRefusal = (code) => code !== null && code !== 5;
   const observedVideo = () => {
     try {
       const url = new URL(player?.getVideoUrl() || "https://www.youtube.com/");
@@ -127,7 +133,11 @@
     clearTimeout(startup);
     execution++;
     try {
-      player?.pauseVideo();
+      if (!terminalRefusal(playerError) && observedVideo() === video) player?.pauseVideo();
+    } catch {
+      /* The owned player must still be destroyed if pause is refused. */
+    }
+    try {
       player?.destroy();
     } catch {
       /* already gone */
@@ -157,7 +167,7 @@
           if (active) settle(active, "CANCELLED");
         }
         try {
-          if (observedVideo() === video) player?.pauseVideo();
+          if (!terminalRefusal(playerError) && observedVideo() === video) player?.pauseVideo();
         } catch {
           /* API still loading */
         }
@@ -199,12 +209,14 @@
         throw new Error("player not verified");
       const startPosition = player.getCurrentTime();
       const startDuration = player.getDuration() || 0;
-      // A live edge reports no duration, so it exposes no seekable range: a
-      // seek can be neither honoured nor verified, and is refused honestly.
+      // Zero duration means no verified finite seekable timeline; it can be
+      // missing metadata, not proof of a live stream. YouTube also reports
+      // elapsed duration for live streams. As before, refuse unbounded seeks;
+      // a real live/VOD classification requires separately trusted metadata.
       // Ads stay YouTube's own content — only the official player API is used,
       // never ad elements, so nothing here blocks, skips or bypasses them.
-      const live = startDuration === 0;
-      if (command.action === "SEEK" && live) {
+      const noFiniteDuration = startDuration === 0;
+      if (command.action === "SEEK" && noFiniteDuration) {
         outcome = "REJECTED";
       } else {
         if (command.action === "PAUSE") player.pauseVideo();
@@ -212,7 +224,7 @@
           player.pauseVideo();
           player.seekTo(command.target_ms / 1000, true);
         } else {
-          if (!live && Math.abs(startPosition - command.target_ms / 1000) > 0.25)
+          if (!noFiniteDuration && Math.abs(startPosition - command.target_ms / 1000) > 0.25)
             player.seekTo(command.target_ms / 1000, true);
           player.playVideo();
         }
@@ -236,11 +248,11 @@
           }
           const state = player.getPlayerState(),
             position = player.getCurrentTime();
-          // A live position keeps moving while the command travels, so its
-          // target is the moment playback began, not an absolute position.
+          // Without a verified finite timeline, only actual advancement from
+          // the observed starting point can be measured, not absolute sync.
           const close =
-            live || Math.abs(position * 1000 - command.target_ms) <= 1500;
-          const advanced = position > (live ? startPosition : command.target_ms / 1000) + 0.05
+            noFiniteDuration || Math.abs(position * 1000 - command.target_ms) <= 1500;
+          const advanced = position > (noFiniteDuration ? startPosition : command.target_ms / 1000) + 0.05
             && (previous === null || position - previous >= 0.02);
           const paused = state === 2 && (previous === null || Math.abs(position - previous) <= 0.025);
           previous = position;
@@ -283,7 +295,7 @@
         },
         events: {
           onReady: () => {
-            if (stopped || initialized) return;
+            if (stopped || initialized || terminalRefusal(playerError)) return;
             try {
               player.cueVideoById(video);
               initialized = true;
@@ -295,15 +307,28 @@
             }
           },
           onStateChange: (event) => {
-            if (initialized && event.data === 1 && observedVideo() === video) {
+            if (initialized && event.data === 1 && observedVideo() === video && !terminalRefusal(playerError)) {
               playerError = null;
             }
             post();
           },
           onError: (event) => {
+            if (stopped) return;
             played = false;
             previousSample = null;
-            playerError = event.data;
+            // Preserve the first authoritative refusal; a subsequent local
+            // or provider error cannot replace it or reopen this lease.
+            if (!terminalRefusal(playerError)) {
+              playerError = Number.isSafeInteger(event?.data) ? event.data : 1002;
+            }
+            if (terminalRefusal(playerError)) {
+              clearTimeout(startup);
+              if (active) {
+                execution++;
+                settle(active, "REJECTED");
+                return;
+              }
+            }
             post();
           },
           onAutoplayBlocked: () => {
