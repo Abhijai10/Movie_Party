@@ -15,6 +15,12 @@ struct OwnedBootEvidence: Equatable {
         complete && cleanStop && serialBound
     }
 
+    static func delimitedSerial(_ serial: Data) -> Data {
+        var result = serial
+        result.append(0x0a)
+        return result
+    }
+
     static func classify(serial: Data, cleanStop: Bool, resource: ExchangeResult?,
                          overflow: Bool) -> Self {
         let lines = String(decoding: serial, as: UTF8.self).split(whereSeparator: \.isNewline)

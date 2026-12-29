@@ -32,5 +32,10 @@ import Foundation
         print("PASS marker order and kernel identity are exact")
         precondition(!evidence(all, overflow: true).accepted)
         print("PASS serial cap prevents positive result")
+        let observedTerminalTail = Data([0x1b,0x5d,0x31,0x30,0x34,0x1b,0x5c])
+        let delimited = OwnedBootEvidence.delimitedSerial(observedTerminalTail)
+        precondition(delimited.prefix(observedTerminalTail.count) == observedTerminalTail)
+        precondition(delimited.last == 0x0a && delimited.count == observedTerminalTail.count + 1)
+        print("PASS exact serial framing separates terminal tail from host marker")
     }
 }

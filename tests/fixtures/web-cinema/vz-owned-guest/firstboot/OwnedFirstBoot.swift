@@ -126,7 +126,11 @@ private final class BootDelegate: NSObject, VZVirtualMachineDelegate {
             try pipe.fileHandleForWriting.close()
             let drained = readerDone.wait(timeout: .now() + 3) == .success
             let (data, overflow) = serial.snapshot()
-            FileHandle.standardOutput.write(data)
+            // Host status uses C stdout, while serial is written directly.
+            // Flush and delimit the exact serial bytes so terminal reset
+            // controls cannot join the next host marker on one line.
+            fflush(stdout)
+            FileHandle.standardOutput.write(OwnedBootEvidence.delimitedSerial(data))
             let result = OwnedBootEvidence.classify(serial: data,
                 cleanStop: stopped && drained && delegate.acceptedStop(),
                 resource: broker.observedOutcome(), overflow: overflow || !drained)
