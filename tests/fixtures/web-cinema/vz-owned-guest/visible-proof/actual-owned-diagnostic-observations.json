@@ -1,0 +1,156 @@
+{
+  "drm": {
+    "actualReport": {
+      "drm": {
+        "cards": [
+          {
+            "dev": "226:0",
+            "device": "0000:00:08.0",
+            "deviceInfo": [
+              "DRIVER=virtio-pci",
+              "PCI_ID=1AF4:1050",
+              "MODALIAS=pci:v00001AF4d00001050sv00001AF4sd00000050bc03sc80i00"
+            ],
+            "driver": "virtio-pci",
+            "name": "card0"
+          }
+        ],
+        "classExists": true,
+        "connectors": [
+          {
+            "enabled": "enabled",
+            "modes": [
+              "1024x640",
+              "4096x2160",
+              "4096x2160",
+              "2560x1600",
+              "2560x1600",
+              "1920x1440",
+              "1856x1392",
+              "1792x1344",
+              "2048x1152",
+              "1920x1200",
+              "1920x1200",
+              "1920x1080",
+              "1600x1200",
+              "1680x1050",
+              "1680x1050",
+              "1400x1050",
+              "1400x1050",
+              "1600x900",
+              "1280x1024",
+              "1440x900",
+              "1440x900",
+              "1280x960",
+              "1366x768",
+              "1366x768",
+              "1360x768",
+              "1280x800",
+              "1280x800",
+              "1280x768",
+              "1280x768",
+              "1280x720",
+              "1024x768",
+              "800x600",
+              "800x600",
+              "848x480",
+              "640x480"
+            ],
+            "name": "card0-Virtual-1",
+            "status": "connected"
+          }
+        ]
+      },
+      "gpuModuleLoaded": true,
+      "kernel": "7.2.11-300.fc45.aarch64",
+      "modinfo": "/lib/modules/7.2.11-300.fc45.aarch64/kernel/drivers/gpu/drm/virtio/virtio-gpu.ko.xz",
+      "modinfoExit": 0,
+      "virtioGPU": {
+        "busExists": true,
+        "devices": [
+          {
+            "device": "0x0003",
+            "driver": "virtio_console",
+            "name": "virtio0",
+            "vendor": "0x1af4"
+          },
+          {
+            "device": "0x0002",
+            "driver": "virtio_blk",
+            "name": "virtio1",
+            "vendor": "0x1af4"
+          },
+          {
+            "device": "0x0002",
+            "driver": "virtio_blk",
+            "name": "virtio2",
+            "vendor": "0x1af4"
+          },
+          {
+            "device": "0x0010",
+            "driver": "virtio_gpu",
+            "name": "virtio3",
+            "vendor": "0x1af4"
+          },
+          {
+            "device": "0x0004",
+            "driver": "virtio_rng",
+            "name": "virtio4",
+            "vendor": "0x1af4"
+          }
+        ],
+        "gpu": [
+          {
+            "device": "0x0010",
+            "driver": "virtio_gpu",
+            "modalias": "virtio:d00000010v00001AF4",
+            "name": "virtio3",
+            "vendor": "0x1af4"
+          }
+        ]
+      }
+    },
+    "category": "NO_VIRTIO_GPU_DRM_CARD",
+    "diagnosticComplete": true,
+    "originalReceiptSHA256": "a08ea381647c2641b37d4b782367ea503dd7b83712645f8603ea4e4db0ac22ee",
+    "physicalCleanStockRun": true,
+    "stock633Unchanged": true
+  },
+  "weston": {
+    "capsEffectiveZero": false,
+    "diagnosticComplete": true,
+    "originalReceiptSHA256": "180488e22631f65513975d10b01b3de085b7fcb581d61583bb08eac7f2f668fd",
+    "rawOwnerProcess": {
+      "expectedGID": 1000,
+      "expectedUID": 1000,
+      "file": {
+        "gid": 0,
+        "mode": "0o100755",
+        "securityCapabilityHex": null,
+        "uid": 0
+      },
+      "pid": 817,
+      "serviceMainPID": 793,
+      "starttime": "815",
+      "status": {
+        "CapAmb": "0000000800000000",
+        "CapBnd": "000001ffffffffff",
+        "CapEff": "0000000800000000",
+        "CapInh": "0000000800000000",
+        "CapPrm": "0000000800000000",
+        "Gid": "1000\t1000\t1000\t1000",
+        "NoNewPrivs": "0",
+        "PPid": "793",
+        "Seccomp": "0",
+        "Seccomp_filters": "0",
+        "Uid": "1000\t1000\t1000\t1000"
+      },
+      "strictEffectiveCapabilitiesZero": false,
+      "strictUID": true,
+      "verifiedAncestry": true,
+      "verifiedExecutable": "/usr/bin/weston"
+    },
+    "strictNonrootWeston": false,
+    "uidMatches": true
+  }
+}

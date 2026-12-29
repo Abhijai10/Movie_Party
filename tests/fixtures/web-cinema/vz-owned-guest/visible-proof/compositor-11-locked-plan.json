@@ -1,0 +1,200 @@
+{
+  "RPMDownloads": 0,
+  "addedInstalledBytes": 7284231,
+  "expectedRowsAfter": 633,
+  "graphicsActivated": false,
+  "inboundCount": 11,
+  "individualSignaturesVerified": false,
+  "installationAuthorized": false,
+  "kernelChanges": 0,
+  "metadataReceiptSHA256": "9767bd9e28795edf7ca5783d06381304e55feba5d03be08993c8fd8394892f8a",
+  "newCount": 11,
+  "packages": [
+    {
+      "action": "dependency",
+      "identity": [
+        "libdisplay-info",
+        "0",
+        "0.3.0",
+        "2.fc45",
+        "aarch64"
+      ],
+      "installedBytes": 272898,
+      "repo": "base",
+      "rpmBytes": 94368,
+      "rpmHref": "Packages/l/libdisplay-info-0.3.0-2.fc45.aarch64.rpm",
+      "rpmSHA256": "ab10c7824fc81ad1d15f405ae42aae382164f9cfec2884bdd18c3861b5f2f449",
+      "rpmURL": "https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Everything/aarch64/os/Packages/l/libdisplay-info-0.3.0-2.fc45.aarch64.rpm"
+    },
+    {
+      "action": "dependency",
+      "identity": [
+        "libevdev",
+        "0",
+        "1.13.7",
+        "1.fc45",
+        "aarch64"
+      ],
+      "installedBytes": 137179,
+      "repo": "base",
+      "rpmBytes": 38722,
+      "rpmHref": "Packages/l/libevdev-1.13.7-1.fc45.aarch64.rpm",
+      "rpmSHA256": "e6d8251853002f4cf67994184286666068617e74e370a75137da03cc6fa9cf5a",
+      "rpmURL": "https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Everything/aarch64/os/Packages/l/libevdev-1.13.7-1.fc45.aarch64.rpm"
+    },
+    {
+      "action": "dependency",
+      "identity": [
+        "libglvnd-gles",
+        "1",
+        "1.7.0",
+        "10.fc45",
+        "aarch64"
+      ],
+      "installedBytes": 403530,
+      "repo": "base",
+      "rpmBytes": 30845,
+      "rpmHref": "Packages/l/libglvnd-gles-1.7.0-10.fc45.aarch64.rpm",
+      "rpmSHA256": "f0934dbf452fc1f4c5198833fffa270be2b65bc13400de17682f58a6e0e478b2",
+      "rpmURL": "https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Everything/aarch64/os/Packages/l/libglvnd-gles-1.7.0-10.fc45.aarch64.rpm"
+    },
+    {
+      "action": "dependency",
+      "identity": [
+        "libinput",
+        "0",
+        "1.33.1",
+        "1.fc45",
+        "aarch64"
+      ],
+      "installedBytes": 984186,
+      "repo": "updates",
+      "rpmBytes": 280415,
+      "rpmHref": "Packages/l/libinput-1.33.1-1.fc45.aarch64.rpm",
+      "rpmSHA256": "3b34455de61181ca4c5ee5500c60126dc0ac4a6edbfc8078af6cbd266fbe5ed3",
+      "rpmURL": "https://dl.fedoraproject.org/pub/fedora/linux/updates/45/Everything/aarch64/Packages/l/libinput-1.33.1-1.fc45.aarch64.rpm"
+    },
+    {
+      "action": "dependency",
+      "identity": [
+        "libseat",
+        "0",
+        "0.9.3",
+        "2.fc45",
+        "aarch64"
+      ],
+      "installedBytes": 72977,
+      "repo": "base",
+      "rpmBytes": 29210,
+      "rpmHref": "Packages/l/libseat-0.9.3-2.fc45.aarch64.rpm",
+      "rpmSHA256": "97d018583c0cbdc33d3f407f061f9c2d2089e9581a4b5a6d7326bf2d12c3fc21",
+      "rpmURL": "https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Everything/aarch64/os/Packages/l/libseat-0.9.3-2.fc45.aarch64.rpm"
+    },
+    {
+      "action": "dependency",
+      "identity": [
+        "libwacom",
+        "0",
+        "2.20.1",
+        "1.fc45",
+        "aarch64"
+      ],
+      "installedBytes": 153674,
+      "repo": "updates",
+      "rpmBytes": 51637,
+      "rpmHref": "Packages/l/libwacom-2.20.1-1.fc45.aarch64.rpm",
+      "rpmSHA256": "cfb707ecd688734243246db7c28b8172fa574b3e3948409ef144b077ff369df4",
+      "rpmURL": "https://dl.fedoraproject.org/pub/fedora/linux/updates/45/Everything/aarch64/Packages/l/libwacom-2.20.1-1.fc45.aarch64.rpm"
+    },
+    {
+      "action": "dependency",
+      "identity": [
+        "libwacom-data",
+        "0",
+        "2.20.1",
+        "1.fc45",
+        "noarch"
+      ],
+      "installedBytes": 1518471,
+      "repo": "updates",
+      "rpmBytes": 360681,
+      "rpmHref": "Packages/l/libwacom-data-2.20.1-1.fc45.noarch.rpm",
+      "rpmSHA256": "6252693a9a9afbbb5611419055d7d2ce54aa22c9c14cc4dc34ce0abc1b690a78",
+      "rpmURL": "https://dl.fedoraproject.org/pub/fedora/linux/updates/45/Everything/aarch64/Packages/l/libwacom-data-2.20.1-1.fc45.noarch.rpm"
+    },
+    {
+      "action": "dependency",
+      "identity": [
+        "libwayland-server",
+        "0",
+        "1.26.0",
+        "3.fc45",
+        "aarch64"
+      ],
+      "installedBytes": 137816,
+      "repo": "base",
+      "rpmBytes": 43604,
+      "rpmHref": "Packages/l/libwayland-server-1.26.0-3.fc45.aarch64.rpm",
+      "rpmSHA256": "5a0d69f3f5a2473edd466c87cc58640b9f456a03c9b11384764df449cf804920",
+      "rpmURL": "https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Everything/aarch64/os/Packages/l/libwayland-server-1.26.0-3.fc45.aarch64.rpm"
+    },
+    {
+      "action": "dependency",
+      "identity": [
+        "mtdev",
+        "0",
+        "1.1.6",
+        "13.fc45",
+        "aarch64"
+      ],
+      "installedBytes": 70789,
+      "repo": "base",
+      "rpmBytes": 21341,
+      "rpmHref": "Packages/m/mtdev-1.1.6-13.fc45.aarch64.rpm",
+      "rpmSHA256": "3dacb417ecc23b8386277423e5588a68bf1b069e6b34d928c4326bbb241ac155",
+      "rpmURL": "https://dl.fedoraproject.org/pub/fedora/linux/releases/45/Everything/aarch64/os/Packages/m/mtdev-1.1.6-13.fc45.aarch64.rpm"
+    },
+    {
+      "action": "target",
+      "identity": [
+        "weston",
+        "0",
+        "15.0.2",
+        "1.fc45",
+        "aarch64"
+      ],
+      "installedBytes": 1970774,
+      "repo": "updates",
+      "rpmBytes": 692161,
+      "rpmHref": "Packages/w/weston-15.0.2-1.fc45.aarch64.rpm",
+      "rpmSHA256": "641a6b5e4f10396163c361bba5f3b5d95be26f55f54b740326e99c2c000727b2",
+      "rpmURL": "https://dl.fedoraproject.org/pub/fedora/linux/updates/45/Everything/aarch64/Packages/w/weston-15.0.2-1.fc45.aarch64.rpm"
+    },
+    {
+      "action": "dependency",
+      "identity": [
+        "weston-libs",
+        "0",
+        "15.0.2",
+        "1.fc45",
+        "aarch64"
+      ],
+      "installedBytes": 1561937,
+      "repo": "updates",
+      "rpmBytes": 463189,
+      "rpmHref": "Packages/w/weston-libs-15.0.2-1.fc45.aarch64.rpm",
+      "rpmSHA256": "b7ce345a441798361a2e8a57c100dd051ccfb568381dcbd0af7c39630923926f",
+      "rpmURL": "https://dl.fedoraproject.org/pub/fedora/linux/updates/45/Everything/aarch64/Packages/w/weston-libs-15.0.2-1.fc45.aarch64.rpm"
+    }
+  ],
+  "primaryReceiptSHA256": "0acac7687824c5f602ff25e16132e6af79f656f56ff8c60ba038bd9dcdf2e261",
+  "providerActivation": false,
+  "removalCount": 0,
+  "replacementCount": 0,
+  "schema": 1,
+  "solverReceiptSHA256": "998608173af03a70552a3313af43676e0e327cf600f68419bf3c6b57667dc07c",
+  "stockInventoryRows": 622,
+  "stockInventorySHA256": "446d77b9e07d393ae015813f43b71e51c88e9a14869e7f8c0f3a0a26664996e5",
+  "totalRPMBytes": 2106173,
+  "upgradeCount": 0
+}
