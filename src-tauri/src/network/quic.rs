@@ -30,13 +30,19 @@ use uuid::Uuid;
 
 use crate::chat::{validate_received_chat_message, validate_received_reaction};
 use crate::identity::{verify_auth_request_signature, DeviceIdentity};
+#[path = "file_stamp.rs"]
+mod file_stamp;
+#[path = "served_chunk.rs"]
+mod served_chunk;
 #[path = "served_source.rs"]
 mod served_source;
 use crate::protocol::{
     SequenceTracker, ENVELOPE_V_MAJOR, ENVELOPE_V_MINOR, MAX_CONTROL_MESSAGE_BYTES,
 };
 use crate::sync::clock::ClockSample;
-use served_source::{bound_served_manifest, FileStamp, ServedManifest};
+#[cfg(test)]
+use file_stamp::FileStamp;
+use served_source::{bound_served_manifest, ServedManifest};
 
 pub const QUIC_TRANSPORT_NAME: &str = "quic";
 pub const MOVIE_PARTY_ALPN: &[&[u8]] = &[b"movieparty-v1"];
@@ -4010,7 +4016,7 @@ async fn handle_request(
                             Ok(source) => read_bound_chunk(
                                 std::path::Path::new(&source.path),
                                 chunk_index,
-                                Some(&source.stamp),
+                                Some(&source),
                             ),
                             Err(e) => Err(e),
                         };
@@ -4494,43 +4500,13 @@ fn read_chunk_from_file(
 fn read_bound_chunk(
     path: &std::path::Path,
     chunk_index: u64,
-    expected: Option<&FileStamp>,
+    expected: Option<&ServedManifest>,
 ) -> Result<(String, Vec<u8>), std::io::Error> {
-    use std::io::{Read, Seek, SeekFrom};
-
-    const CHUNK_SIZE: u64 = 1_048_576; // 1 MiB
-
-    let mut file = std::fs::File::open(path)?;
-    let opened = FileStamp::of(&file.metadata()?);
-    if expected.is_some_and(|stamp| stamp != &opened) {
-        return Err(std::io::Error::other(
-            "host movie changed; refresh its source",
-        ));
-    }
-    let file_size = opened.len;
-    // `chunk_index` is peer-controlled and unbounded; a plain `*` overflowed
-    // (a panic in a debug build, a silently wrapped offset in release).
-    let offset = chunk_index.checked_mul(CHUNK_SIZE).ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "chunk index out of range")
-    })?;
-    if offset >= file_size {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "chunk index out of range",
-        ));
-    }
-    let len = CHUNK_SIZE.min(file_size - offset) as usize;
-    let mut buf = vec![0u8; len];
-    file.seek(SeekFrom::Start(offset))?;
-    file.read_exact(&mut buf)?;
-    if FileStamp::of(&file.metadata()?) != opened {
-        return Err(std::io::Error::other(
-            "host movie changed while reading; retry the source",
-        ));
-    }
-    let hash =
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(blake3::hash(&buf).as_bytes());
-    Ok((hash, buf))
+    served_chunk::read_bound_chunk(
+        path,
+        chunk_index,
+        expected.map(|source| (&source.stamp, source.chunk_hashes.as_slice())),
+    )
 }
 
 fn goodput_bps(bytes: u64, elapsed: Duration) -> u64 {
@@ -7432,6 +7408,33 @@ mod tests {
         assert!(super::read_chunk_from_file(&path, 1u64 << 44).is_err());
         assert!(super::read_chunk_from_file(&path, u64::MAX).is_err());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn bound_chunk_requires_exact_private_snapshot_digest_even_with_matching_stamp() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::now_v7().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("movie.bin");
+        std::fs::write(&path, b"authorized block").unwrap();
+        let stamp = super::FileStamp::at_path(&path).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let (manifest, block_hashes) =
+            crate::media::manifest::build_bound_manifest(&path, &mut file, stamp.len).unwrap();
+        drop(file);
+        let mut entry = super::ServedManifest {
+            path: path.to_string_lossy().into_owned(),
+            stamp,
+            manifest,
+            chunk_hashes: std::sync::Arc::new(block_hashes),
+        };
+        let (_, bytes) = super::read_bound_chunk(&path, 0, Some(&entry)).unwrap();
+        assert_eq!(bytes, b"authorized block");
+        // Simulate a stale content authority under identical file metadata:
+        // no newly-read bytes may be relabelled as this manifest block.
+        entry.chunk_hashes = std::sync::Arc::new(vec![blake3::hash(b"different block")]);
+        assert!(super::read_bound_chunk(&path, 0, Some(&entry)).is_err());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     /// A reader that falls behind must keep reading. Both delivery loops used

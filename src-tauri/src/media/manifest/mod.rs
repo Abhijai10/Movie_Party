@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_CHUNK_SIZE_BYTES: u64 = 1_048_576;
 pub const FINGERPRINT_EDGE_BYTES: u64 = 4 * 1_048_576;
+// Shared with the cache geometry cap: at most 4 TiB at 1 MiB per block.
+pub(crate) const MAX_MEDIA_CHUNKS: u64 = 1 << 22;
 
 /// True when `media_id` is safe to use as a single path component.
 ///
@@ -124,6 +126,86 @@ pub fn build_manifest(path: &Path) -> Result<MediaManifest, ManifestError> {
     })
 }
 
+// Private host snapshot for authorized chunk serving. Full, edge and block
+// hashes cover the same single opened file, in one bounded streaming pass.
+// The private block list is not part of the existing wire MediaManifest.
+pub(crate) fn build_bound_manifest(
+    path: &Path,
+    file: &mut File,
+    file_size: u64,
+) -> Result<(MediaManifest, Vec<blake3::Hash>), ManifestError> {
+    let filename = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or(ManifestError::MissingFilename)?
+        .to_string();
+    let chunk_count = file_size.div_ceil(DEFAULT_CHUNK_SIZE_BYTES);
+    if chunk_count == 0 || chunk_count > MAX_MEDIA_CHUNKS {
+        return Err(ManifestError::InvalidManifest(
+            "invalid served media geometry",
+        ));
+    }
+    let capacity = usize::try_from(chunk_count)
+        .map_err(|_| ManifestError::InvalidManifest("invalid served chunk count"))?;
+    let mut block_hashes = Vec::new();
+    block_hashes
+        .try_reserve_exact(capacity)
+        .map_err(|_| std::io::Error::other("host movie chunk identity allocation failed"))?;
+    let mut buffer = vec![0u8; DEFAULT_CHUNK_SIZE_BYTES as usize];
+    let mut full = blake3::Hasher::new();
+    let mut first = blake3::Hasher::new();
+    let mut last = blake3::Hasher::new();
+    let edge_len = file_size.min(FINGERPRINT_EDGE_BYTES);
+    let last_start = file_size - edge_len;
+    let mut offset = 0u64;
+    file.seek(SeekFrom::Start(0))?;
+    while offset < file_size {
+        let n = DEFAULT_CHUNK_SIZE_BYTES.min(file_size - offset) as usize;
+        let bytes = &mut buffer[..n];
+        file.read_exact(bytes)?;
+        full.update(bytes);
+        block_hashes.push(blake3::hash(bytes));
+        if offset < edge_len {
+            let remaining = (edge_len - offset).min(n as u64) as usize;
+            first.update(&bytes[..remaining]);
+        }
+        let end = offset + n as u64;
+        if end > last_start {
+            let start = last_start.saturating_sub(offset) as usize;
+            last.update(&bytes[start..]);
+        }
+        offset = end;
+    }
+    if file.read(&mut [0u8; 1])? != 0 {
+        return Err(ManifestError::InvalidManifest(
+            "served media grew while hashing",
+        ));
+    }
+    debug_assert_eq!(block_hashes.len(), capacity);
+    let full_hash = URL_SAFE_NO_PAD.encode(full.finalize().as_bytes());
+    let quick_fingerprint = QuickFingerprint {
+        file_size,
+        first_hash: URL_SAFE_NO_PAD.encode(first.finalize().as_bytes()),
+        last_hash: URL_SAFE_NO_PAD.encode(last.finalize().as_bytes()),
+    };
+    Ok((
+        MediaManifest {
+            media_id: media_id(file_size, &full_hash),
+            filename,
+            file_size,
+            container: path
+                .extension()
+                .and_then(|value| value.to_str())
+                .map(str::to_ascii_lowercase),
+            full_hash,
+            quick_fingerprint,
+            chunk_size: DEFAULT_CHUNK_SIZE_BYTES,
+            chunk_count,
+        },
+        block_hashes,
+    ))
+}
+
 pub fn quick_fingerprint(path: &Path) -> Result<QuickFingerprint, ManifestError> {
     let mut file = File::open(path)?;
     let file_size = file.metadata()?.len();
@@ -188,6 +270,47 @@ mod tests {
         build_manifest, definitely_identical, MediaManifest, QuickFingerprint,
         DEFAULT_CHUNK_SIZE_BYTES,
     };
+
+    #[test]
+    fn private_bound_snapshot_matches_wire_manifest_and_exact_fixed_blocks() {
+        let dir = std::env::temp_dir().join(Uuid::now_v7().to_string());
+        fs::create_dir(&dir).expect("temp dir");
+        let path = dir.join("movie.mkv");
+        // Include a short file, overlapping edge fingerprints and a partial
+        // last 1MiB block beyond both 4MiB edges.
+        for size in [27usize, 5 * 1_048_576 + 17, 9 * 1_048_576 + 123] {
+            let bytes: Vec<u8> = (0..size)
+                .map(|i| (i.wrapping_mul(31) % 251) as u8)
+                .collect();
+            fs::write(&path, &bytes).unwrap();
+            let mut opened = File::open(&path).unwrap();
+            let (wire, digests) = super::build_bound_manifest(&path, &mut opened, size as u64)
+                .expect("bounded manifest");
+            assert_eq!(wire, build_manifest(&path).unwrap());
+            assert_eq!(
+                digests,
+                bytes
+                    .chunks(DEFAULT_CHUNK_SIZE_BYTES as usize)
+                    .map(blake3::hash)
+                    .collect::<Vec<_>>()
+            );
+        }
+        let mut opened = File::open(&path).unwrap();
+        assert!(super::build_bound_manifest(&path, &mut opened, 0).is_err());
+        assert!(super::build_bound_manifest(
+            &path,
+            &mut opened,
+            (super::MAX_MEDIA_CHUNKS + 1) * DEFAULT_CHUNK_SIZE_BYTES,
+        )
+        .is_err());
+        // A stale admitted size must not silently accept extra/truncated data.
+        let actual = opened.metadata().unwrap().len();
+        assert!(super::build_bound_manifest(&path, &mut opened, actual - 1).is_err());
+        assert!(super::build_bound_manifest(&path, &mut opened, actual + 1).is_err());
+        drop(opened);
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&dir).unwrap();
+    }
 
     #[test]
     fn detects_identical_and_different_files() {

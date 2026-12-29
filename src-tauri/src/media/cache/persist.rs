@@ -6,7 +6,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 pub(super) const HEADER: &str = "cache-manifest-v2.json";
 pub(super) const SUMS: &str = "chunk-digests-v2.bin";
 const LEASE: &str = ".cache-writer.lock";
-const MAX_CHUNKS: u64 = 1 << 22; // 4 TiB with protocol-sized chunks
+const MAX_CHUNKS: u64 = crate::media::manifest::MAX_MEDIA_CHUNKS; // 4 TiB at 1 MiB
 pub(super) fn plain(path: &Path) -> std::io::Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.is_file() => Ok(Some(m)),

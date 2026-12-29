@@ -1,43 +1,21 @@
 //! Match an actual host source to the manifest a guest requested. A stale
 //! rendition ID must never relabel bytes from the replacement or original.
+use super::file_stamp::FileStamp;
 use super::{Arc, ConnectionSession, Mutex};
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct FileStamp {
-    pub(super) len: u64,
-    changed: Option<std::time::SystemTime>,
-    #[cfg(unix)]
-    identity: (u64, u64, i64, i64),
-    #[cfg(windows)]
-    created: u64,
-}
-impl FileStamp {
-    pub(super) fn of(m: &std::fs::Metadata) -> Self {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        #[cfg(windows)]
-        use std::os::windows::fs::MetadataExt;
-        Self {
-            len: m.len(),
-            changed: m.modified().ok(),
-            #[cfg(unix)]
-            identity: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
-            #[cfg(windows)]
-            created: m.creation_time(),
-        }
-    }
-}
 #[derive(Debug, Clone)]
 pub(super) struct ServedManifest {
     pub(super) path: String,
     pub(super) stamp: FileStamp,
     pub(super) manifest: crate::media::manifest::MediaManifest,
+    // Private manifest snapshot; never serialized or sent to a peer.
+    pub(super) chunk_hashes: Arc<Vec<blake3::Hash>>,
 }
 pub(super) async fn bound_served_manifest(
     session: &Arc<Mutex<ConnectionSession>>,
     path: String,
     requested: Option<&str>,
 ) -> std::io::Result<ServedManifest> {
-    let stamp = FileStamp::of(&std::fs::metadata(&path)?);
+    let stamp = FileStamp::at_path(std::path::Path::new(&path))?;
     let cached = |path: &str, stamp: &FileStamp| {
         session
             .lock()
@@ -65,13 +43,19 @@ pub(super) async fn bound_served_manifest(
                 .manifest_inspection_gate
                 .clone();
             let _inspecting = gate.lock().await;
+            // Reopen after waiting for the gate; a path may have changed
+            // during another inspection. All manifest bytes use this handle.
+            let mut file = std::fs::File::open(&path)?;
+            let stamp = FileStamp::of(&file)?;
             if let Some(existing) = cached(&path, &stamp) {
                 return matching(existing);
             }
             let built = tokio::task::spawn_blocking(move || -> std::io::Result<ServedManifest> {
-                let m = crate::media::manifest::build_manifest(std::path::Path::new(&path))
-                    .map_err(std::io::Error::other)?;
-                if FileStamp::of(&std::fs::metadata(&path)?) != stamp {
+                let source_path = std::path::Path::new(&path);
+                let (manifest, chunk_hashes) =
+                    crate::media::manifest::build_bound_manifest(source_path, &mut file, stamp.len)
+                        .map_err(std::io::Error::other)?;
+                if FileStamp::of(&file)? != stamp || FileStamp::at_path(source_path)? != stamp {
                     return Err(std::io::Error::other(
                         "movie changed while preparing its manifest",
                     ));
@@ -79,7 +63,8 @@ pub(super) async fn bound_served_manifest(
                 Ok(ServedManifest {
                     path,
                     stamp,
-                    manifest: m,
+                    manifest,
+                    chunk_hashes: Arc::new(chunk_hashes),
                 })
             })
             .await
