@@ -1,4 +1,5 @@
 use std::process::Command;
+mod build_qualification;
 
 fn main() {
     // Record the *full* source and a stable binary marker for package
@@ -20,7 +21,7 @@ fn main() {
     let source = git_output(&["rev-parse", "--verify", "HEAD"])
         .filter(|sha| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
         .unwrap_or_else(|| "unknown".to_owned());
-    if let Ok(expected) = std::env::var("MP_RELEASE_SOURCE_SHA") {
+    let reviewed_source = if let Ok(expected) = std::env::var("MP_RELEASE_SOURCE_SHA") {
         assert!(
             expected.len() == 40 && source == expected,
             "release source mismatch: expected exact reviewed commit"
@@ -30,7 +31,10 @@ fn main() {
             Some(""),
             "release build refuses a dirty tracked source"
         );
-    }
+        true
+    } else {
+        false
+    };
     let short = source.get(..12).unwrap_or(&source);
     println!("cargo:rustc-env=MOVIE_PARTY_GIT_SHA={short}");
     println!("cargo:rustc-env=MOVIE_PARTY_FULL_GIT_SHA={source}");
@@ -41,6 +45,24 @@ fn main() {
     let protocol_major = protocol_constant(&main, "PROTOCOL_MAJOR");
     let protocol_minor = protocol_constant(&main, "PROTOCOL_MINOR");
     println!("cargo:rustc-env=MOVIE_PARTY_BUILD_IDENTITY=MP_BUILD_IDENTITY_V1|{source}|{version}|{protocol_major}.{protocol_minor}|");
+
+    // A source SHA is not proof of the release profile. The additive marker
+    // lets the package inspectors distinguish a real tracked-clean, optimized
+    // default-route release from a debug or developer-only transport build,
+    // even when they share the same commit/version/protocol.
+    let qualification = build_qualification::marker(build_qualification::Inputs {
+        source: &source,
+        version: &version,
+        profile: &std::env::var("PROFILE").unwrap_or_default(),
+        opt_level: &std::env::var("OPT_LEVEL").unwrap_or_default(),
+        debug: &std::env::var("DEBUG").unwrap_or_default(),
+        debug_assertions: std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_some(),
+        target_os: &std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default(),
+        developer_transport: std::env::var_os("CARGO_FEATURE_W2_WINDOWS_NATIVE_CANDIDATE")
+            .is_some(),
+        reviewed_source,
+    });
+    println!("cargo:rustc-env=MOVIE_PARTY_BUILD_QUALIFICATION={qualification}");
 
     // The same typed request boundary is used by macOS and the explicitly
     // opted-in Windows native candidate. The default Windows path remains

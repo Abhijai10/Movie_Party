@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {fileURLToPath} from "node:url";
 import {hashFile} from "./manifest.mjs";
+import {inspectBuildQualification} from "./build-qualification.mjs";
 export function verifyX64PE(file,{dll=false}={}){
   const b=fs.readFileSync(file);
   if(b.length<256||b.toString("ascii",0,2)!=="MZ") throw Error("Invalid PE DOS header");
@@ -17,6 +18,7 @@ export async function inspectWindows({app,dll,installer,source,version,notices,s
   // NSIS's launcher may itself be x86, installing an x64 payload.
   const marker="MP_BUILD_IDENTITY_V1|"+source+"|"+version+"|1.0|";
   if(!binary.includes(Buffer.from(marker)))throw Error("Windows app identity mismatch");
+  const qualification=inspectBuildQualification(binary,"windows-x64",source,version);
   if(!binary.includes(Buffer.from("movieparty"))) throw Error("Deep-link scheme absent from built Windows application");
   const phone=[];
   for(const name of ["index.html","app.js","styles.css"]){
@@ -25,7 +27,7 @@ export async function inspectWindows({app,dll,installer,source,version,notices,s
     phone.push({name,...await hashFile(file)});
   }
   if(!fs.lstatSync(notices).isFile() || !fs.readFileSync(notices,"utf8").includes("FFmpeg"))throw Error("Third-party notices missing");
-  return {verification:"native-inspected",architecture:"x64",embedded_identity:marker,signature_status:signature,
+  return {verification:"native-inspected",architecture:"x64",embedded_identity:marker,embedded_qualification:qualification,signature_status:signature,
     deep_link:true,phone_remote:phone,native_closure:{dll:await hashFile(dll),notice:await hashFile(notices)},
     licensing_verified:false,artifact:await hashFile(installer)};
 }

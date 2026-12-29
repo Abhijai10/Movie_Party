@@ -5,6 +5,7 @@ import crypto from "node:crypto";
 import {afterEach,describe,it,expect} from "vitest";
 import {create, hashFile, readPublicKey} from "./manifest.mjs";
 import {verifyCompleteCandidate} from "./verify-complete-candidate.mjs";
+import {expectedBuildQualification} from "./build-qualification.mjs";
 import {verifyX64PE} from "./verify-windows-package.mjs";
 import {inventoryDirectory} from "./artifacts.mjs";
 import {RUNTIME_LIBRARIES,LICENSE_FILES,verifyNativeRuntime} from "./verify-macos-native.mjs";
@@ -21,7 +22,7 @@ async function fixtureNativeClosure(dir,platform) {
 }
 const roots=[];
 const source="0123456789abcdef0123456789abcdef01234567",version="0.9.13",protocol="1.0";
-async function fixture({unsigned=false,missing=false,stale=false,phoneEdit,closureEdit,physicalEdit,hostedEdit}={}){
+async function fixture({unsigned=false,missing=false,stale=false,phoneEdit,closureEdit,physicalEdit,hostedEdit,qualificationEdit}={}){
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),"mp-guard-fixture-")); roots.push(dir);
   const directory=path.join(dir,"candidate");fs.mkdirSync(directory);
   const keys=crypto.generateKeyPairSync("ed25519");
@@ -42,6 +43,7 @@ async function fixture({unsigned=false,missing=false,stale=false,phoneEdit,closu
     const closure=await fixtureNativeClosure(dir,platform);
     evidence.artifacts.push({platform,artifact:{name,...await hashFile(file)},verification:"native-inspected",
       architecture:mac?"arm64":"x64",embedded_identity:"MP_BUILD_IDENTITY_V1|"+source+"|"+version+"|"+protocol+"|",
+      embedded_qualification:qualificationEdit?qualificationEdit(platform,expectedBuildQualification(platform,source,version)):expectedBuildQualification(platform,source,version),
       phone_remote:phoneEdit?phoneEdit(platform,phone):phone,deep_link:true,native_closure:closureEdit?closureEdit(platform,closure):closure,licensing_verified:true,
       signature_status:unsigned?"ad-hoc":mac?"developer-id":"authenticode-valid",notarization:"verified"});
   }
@@ -63,6 +65,16 @@ describe("complete candidate release gate (synthetic signed records only; no pla
     expect((await verifyCompleteCandidate(f)).source).toBe(source);
     await expect(verifyCompleteCandidate({...f,source:"a".repeat(40)})).rejects.toThrow(/identity/);
     await expect(verifyCompleteCandidate({...f,expectedPin:"b".repeat(64)})).rejects.toThrow(/authority/);
+  });
+  it.each([
+    ["missing",()=>undefined],
+    ["developer",q=>q.replace("|release|","|developer|")],
+    ["wrong transport",q=>q.replace("|legacy-cli|","|w2-developer-candidate|")],
+    ["unattested worktree",q=>q.replace("|tracked-clean-source|","|unattested-source|")],
+  ])("refuses a locally signed or public qualification that is %s", async(_label,edit)=>{
+    const f=await fixture({qualificationEdit:(p,q)=>p==="windows-x64"?edit(q):q});
+    await expect(verifyCompleteCandidate(f)).rejects.toThrow(/qualification/);
+    await expect(verifyCompleteCandidate({...f,publicRelease:false})).rejects.toThrow(/qualification/);
   });
   it("refuses missing peer artifact, unsigned code and old hosted evidence",async()=>{
     await expect(verifyCompleteCandidate(await fixture({missing:true}))).rejects.toThrow(/Both platform/);

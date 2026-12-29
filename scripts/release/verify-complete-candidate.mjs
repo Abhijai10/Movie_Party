@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { hashFile, readPublicKey, verifyRelease } from "./manifest.mjs";
 import {checkMacInspectionRecord} from "./verify-macos-native.mjs";
+import {expectedBuildQualification} from "./build-qualification.mjs";
 const RELEASE_REPOSITORY="Abhijai10/Movie_Party";
 const PIN="f4ef9d489b172f3a2a60a79eaaa74784eb6b0cba5efe4189e5f78490f412f2e9";
 const requiredPlatforms=["macos-aarch64","windows-x64"];
@@ -51,6 +52,8 @@ export async function verifyCompleteCandidate({directory,source,version,protocol
     requireCheck(item.verification==="native-inspected"&&item.embedded_identity==="MP_BUILD_IDENTITY_V1|"+source+"|"+version+"|"+protocol+"|"&&
       item.architecture===(platform==="macos-aarch64"?"arm64":"x64")&&item.deep_link===true&&
       item.licensing_verified===true,"Missing native/resource/license evidence: "+platform);
+    requireCheck(item.embedded_qualification===expectedBuildQualification(platform,source,version),
+      "Missing or conflicting exact binary release qualification: "+platform);
     try {
       if(platform==="macos-aarch64") checkMacInspectionRecord(item.native_closure);
       else {

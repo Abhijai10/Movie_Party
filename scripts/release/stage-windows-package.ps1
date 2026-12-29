@@ -49,7 +49,7 @@ try {
   New-Item -ItemType Directory -Path $candidate | Out-Null
   Copy-Item -LiteralPath $installer -Destination (Join-Path $candidate $name)
   $prov = [ordered]@{ schema=1; product="Movie Party"; version=$version; source_sha=$source; protocol="1.0"; platform="windows-x64";
-    verification=$proof.verification; architecture=$proof.architecture; embedded_identity=$proof.embedded_identity;
+    verification=$proof.verification; architecture=$proof.architecture; embedded_identity=$proof.embedded_identity; embedded_qualification=$proof.embedded_qualification;
     signature_status=$proof.signature_status; deep_link=$proof.deep_link; phone_remote=$proof.phone_remote;
     native_closure=$proof.native_closure; licensing_verified=$false;
     artifact=[ordered]@{name=$name; size=$proof.artifact.size; sha256=$proof.artifact.sha256} }

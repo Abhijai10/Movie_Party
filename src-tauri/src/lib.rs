@@ -506,6 +506,7 @@ fn app_metadata() -> AppMetadata {
         git_sha: option_env!("MOVIE_PARTY_GIT_SHA").unwrap_or("unknown"),
         source_sha: env!("MOVIE_PARTY_FULL_GIT_SHA"),
         build_identity: env!("MOVIE_PARTY_BUILD_IDENTITY"),
+        build_qualification: env!("MOVIE_PARTY_BUILD_QUALIFICATION"),
         protocol_major: PROTOCOL_MAJOR,
         protocol_minor: PROTOCOL_MINOR,
     }
@@ -3010,6 +3011,8 @@ struct AppMetadata {
     /// verification without launching an installed GUI or exposing any secret.
     source_sha: &'static str,
     build_identity: &'static str,
+    /// Additive package-qualification marker; older consumers may ignore it.
+    build_qualification: &'static str,
     protocol_major: u16,
     protocol_minor: u16,
 }
@@ -3062,6 +3065,21 @@ mod tests {
                 metadata.source_sha, metadata.app_version, PROTOCOL_MAJOR, PROTOCOL_MINOR
             )
         );
+        assert!(metadata.build_qualification.starts_with(&format!(
+            "MP_BUILD_QUALIFICATION_V1|{}|{}|",
+            metadata.source_sha, metadata.app_version
+        )));
+        let fields: Vec<_> = metadata.build_qualification.split('|').collect();
+        assert_eq!(fields.len(), 7);
+        assert!(matches!(fields[3], "release" | "developer"));
+        assert!(matches!(
+            fields[4],
+            "system-curl" | "legacy-cli" | "w2-developer-candidate" | "unsupported"
+        ));
+        assert!(matches!(
+            fields[5],
+            "tracked-clean-source" | "unattested-source"
+        ));
         assert!(
             metadata.source_sha == "unknown"
                 || (metadata.source_sha.len() == 40

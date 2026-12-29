@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {inspectBuildQualification} from "./build-qualification.mjs";
 // Clean, immutable macOS app archive for release candidates (MP-126).
 //
 //   node scripts/release/archive-macos.mjs --app "path/Movie Party.app" \
@@ -175,6 +176,9 @@ export async function verifyBundle(appDir, { version, sourceSha, skipCodesign = 
     const binary = fs.readFileSync(executablePath);
     const marker = "MP_BUILD_IDENTITY_V1|"+sourceSha+"|"+version+"|1.0|";
     if (!binary.includes(Buffer.from(marker))) fail("Executable lacks exact source/version/protocol identity");
+    let qualification;
+    try { qualification = inspectBuildQualification(binary, "macos-aarch64", sourceSha, version); }
+    catch (error) { fail(error.message); }
     const phone = [];
     for (const name of ["index.html", "app.js", "styles.css"]) {
       const file = fileURLToPath(new URL("../../src-tauri/mobile-web/" + name, import.meta.url));
@@ -189,7 +193,7 @@ export async function verifyBundle(appDir, { version, sourceSha, skipCodesign = 
     const signature = detail.stderr + detail.stdout;
     const signatureStatus = /Signature=adhoc/.test(signature) ? "ad-hoc" :
       /Authority=Developer ID Application:/.test(signature) ? "developer-id" : "other";
-    return {verification: "native-inspected", architecture: "arm64", embedded_identity: marker,
+    return {verification: "native-inspected", architecture: "arm64", embedded_identity: marker, embedded_qualification: qualification,
       signature_status: signatureStatus, notarization: "not-verified", deep_link: true,
       phone_remote: phone, native_closure: closure, licensing_verified:false};
 

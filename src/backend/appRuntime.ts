@@ -1283,6 +1283,8 @@ export type AppMetadataInfo = {
   /** The commit the binary was built from ("unknown" outside a git checkout),
    *  captured at build time so Diagnostics can name an exact build. */
   gitSha: string;
+  /** Optional on older installed versions; used for exact package qualification. */
+  buildQualification?: string;
   protocolMajor: number;
   protocolMinor: number;
 };
