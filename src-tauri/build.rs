@@ -27,10 +27,11 @@ fn main() {
             "release source mismatch: expected exact reviewed commit"
         );
         assert_eq!(
-            git_output(&["status", "--porcelain", "--untracked-files=no"]).as_deref(),
+            git_output(&["status", "--porcelain", "--untracked-files=normal"]).as_deref(),
             Some(""),
-            "release build refuses a dirty tracked source"
+            "release build refuses dirty tracked or nonignored untracked source"
         );
+        watch_exact_release_source();
         true
     } else {
         false
@@ -235,6 +236,63 @@ fn windows_native_candidate() {
     // Schannel-only CMake profile; no additional third-party runtime DLL.
     for name in ["bcrypt", "crypt32", "secur32", "ws2_32", "iphlpapi"] {
         println!("cargo:rustc-link-lib={name}");
+    }
+}
+
+/// Cargo may reuse the build script's output when another tracked source file
+/// changes. Explicit release builds must revalidate the clean-source claim as
+/// part of that incremental compilation, rather than retaining a stale marker.
+/// Developer builds keep their existing narrow watchers.
+fn watch_exact_release_source() {
+    let top = git_output(&["rev-parse", "--show-toplevel"]).expect("release source root");
+    let root = std::path::Path::new(&top);
+    let index = git_output(&["rev-parse", "--git-path", "index"]).expect("release source index");
+    println!("cargo:rerun-if-changed={index}");
+    let tracked = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "-z", "--cached"])
+        .output()
+        .expect("enumerate exact release source");
+    assert!(tracked.status.success(), "enumerate exact release source");
+    let mut count = 0;
+    for raw in tracked
+        .stdout
+        .split(|&byte| byte == 0)
+        .filter(|p| !p.is_empty())
+    {
+        let entry = std::str::from_utf8(raw).expect("UTF-8 release source path");
+        let rel = std::path::Path::new(entry);
+        assert!(
+            rel.components()
+                .all(|component| matches!(component, std::path::Component::Normal(_)))
+                && !entry.contains(['\r', '\n']),
+            "invalid tracked release source path"
+        );
+        println!("cargo:rerun-if-changed={}", root.join(rel).display());
+        count += 1;
+    }
+    assert!(count > 0, "empty tracked release source");
+    // Detect new nonignored source/assets below the actual input trees. Avoid
+    // watching the entire repository or src-tauri wholesale (targets/caches).
+    // Fresh stage validation separately rejects nonignored untracked files
+    // anywhere in the source tree before any new archive becomes visible.
+    for name in [
+        "src",
+        "public",
+        "src-tauri/src",
+        "src-tauri/mobile-web",
+        "src-tauri/icons",
+        "src-tauri/capabilities",
+        "src-tauri/third-party",
+        "extension",
+        "safari",
+        "scripts/release",
+    ] {
+        let dir = root.join(name);
+        if dir.is_dir() {
+            println!("cargo:rerun-if-changed={}", dir.display());
+        }
     }
 }
 

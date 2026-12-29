@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import {inspectBuildQualification} from "./build-qualification.mjs";
+import {checkReleaseSource} from "./check-release-source.mjs";
 // Clean, immutable macOS app archive for release candidates (MP-126).
 //
 //   node scripts/release/archive-macos.mjs --app "path/Movie Party.app" \
@@ -260,6 +261,7 @@ export async function createArchive(options) {
   const appPath = path.resolve(options.app);
   if (!fs.existsSync(appPath)) fail(`app bundle not found: ${appPath}`);
 
+  if (!options["skip-codesign"]) checkReleaseSource(sourceSha);
   const inspection = await verifyBundle(appPath, { version, sourceSha, skipCodesign: Boolean(options["skip-codesign"]) });
 
   for (const tool of ["zip", "unzip"]) {
@@ -364,6 +366,7 @@ export async function createArchive(options) {
     fs.mkdirSync(path.dirname(destinationDir),{recursive:true});
     if (fs.existsSync(destinationDir)) fail("Immutable candidate exists, refusing to overwrite: "+destinationDir);
     // Both files and checksums become visible together, on the same volume.
+    if (!options["skip-codesign"]) checkReleaseSource(sourceSha);
     fs.renameSync(candidate,destinationDir);
 
     console.log(`artifact: ${finalZip}`);

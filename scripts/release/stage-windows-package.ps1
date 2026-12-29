@@ -2,6 +2,8 @@ $ErrorActionPreference = "Stop"
 $version = $env:VERSION
 $source = $env:SOURCE_SHA
 if ($version -notmatch '^\d+\.\d+\.\d+$' -or $source -notmatch '^[0-9a-f]{40}$') { throw "Invalid exact identity" }
+node "$PSScriptRoot/check-release-source.mjs" $source
+if ($LASTEXITCODE -ne 0) { throw "Exact release source verification failed" }
 $base = "target/x86_64-pc-windows-msvc/release"
 $app = Join-Path $base "movie-party.exe"
 $installers = @(Get-ChildItem (Join-Path $base "bundle/nsis") -File -Filter "*.exe")
@@ -59,6 +61,8 @@ try {
   [IO.File]::WriteAllText((Join-Path $candidate "SHA256SUMS"),($sums -join [Environment]::NewLine)+[Environment]::NewLine)
   New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
   if (Test-Path -LiteralPath $destination) { throw "Immutable candidate appeared" }
+  node "$PSScriptRoot/check-release-source.mjs" $source
+  if ($LASTEXITCODE -ne 0) { throw "Exact release source changed during staging" }
   [IO.Directory]::Move((Resolve-Path $candidate).Path,[IO.Path]::GetFullPath($destination))
 } finally {
   Remove-Item -LiteralPath $stage -Force -Recurse

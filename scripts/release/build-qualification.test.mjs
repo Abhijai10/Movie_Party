@@ -1,9 +1,11 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import {execFileSync} from "node:child_process";
 import { afterEach, describe, expect, it } from "vitest";
 import { inspectWindows } from "./verify-windows-package.mjs";
 import { expectedBuildQualification, inspectBuildQualification } from "./build-qualification.mjs";
+import {checkReleaseSource} from "./check-release-source.mjs";
 
 const source = "0123456789abcdef0123456789abcdef01234567";
 const version = "0.9.13";
@@ -72,5 +74,33 @@ describe("release qualification marker (synthetic binary/evidence only)", () => 
     expect(inspectBuildQualification(Buffer.from(exact), "macos-aarch64", source, version)).toBe(exact);
     expect(() => inspectBuildQualification(Buffer.from("unqualified"), "macos-aarch64", source, version)).toThrow(/qualification/i);
     expect(() => inspectBuildQualification(Buffer.from(exact.replace("|system-curl|", "|legacy-cli|")), "macos-aarch64", source, version)).toThrow(/qualification/i);
+  });
+});
+
+
+describe("fresh native staging source guard", () => {
+  it("requires the exact clean revision and refuses tracked or nonignored untracked input after a build", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mp-release-source-fixture-"));
+    roots.push(root);
+    const git = (...args) => execFileSync("git", ["-C", root, ...args], {encoding:"utf8", stdio:["ignore","pipe","pipe"]});
+    git("-c", "init.templateDir=", "init", "-q");
+    fs.writeFileSync(path.join(root,".gitignore"),"target/\n");
+    fs.writeFileSync(path.join(root,"source.txt"),"original");
+    git("-c", "core.hooksPath=/dev/null", "add", ".");
+    git("-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-c", "user.name=Owned fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "owned fixture");
+    const sha = git("rev-parse", "HEAD").trim();
+    expect(checkReleaseSource(sha,root)).toBe(true);
+    expect(() => checkReleaseSource("a".repeat(40),root)).toThrow(/mismatch/i);
+    fs.mkdirSync(path.join(root,"target"));
+    fs.writeFileSync(path.join(root,"target/build-result"),"ignored generated build");
+    expect(checkReleaseSource(sha,root)).toBe(true);
+    fs.writeFileSync(path.join(root,"source.txt"),"different");
+    expect(() => checkReleaseSource(sha,root)).toThrow(/dirty/);
+    fs.writeFileSync(path.join(root,"source.txt"),"original");
+    expect(checkReleaseSource(sha,root)).toBe(true);
+    fs.writeFileSync(path.join(root,"additional.js"),"new untracked packaging input");
+    expect(() => checkReleaseSource(sha,root)).toThrow(/dirty/);
+    fs.unlinkSync(path.join(root,"additional.js"));
+    expect(checkReleaseSource(sha,root)).toBe(true);
   });
 });
