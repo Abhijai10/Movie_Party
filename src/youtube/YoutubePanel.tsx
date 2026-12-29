@@ -51,6 +51,7 @@ export function YoutubePanel({
   return (
     <section className={`youtube-panel${lobbyActions ? " youtube-lobby-panel" : ""}`} aria-label="YouTube playback details">
       <h2>{youtube.metadata?.title ?? selection?.title ?? "YouTube preview"}</h2>
+      {youtube.enabled && !youtube.managedFallback && <p className="mp-text-secondary" aria-label="Player origin">Official YouTube player · youtube.com</p>}
       {message && <p role="alert" id="youtube-lobby-gate">{message}</p>}
       {lobbyActions && !youtube.managedFallback && (
         <>

@@ -1,5 +1,5 @@
 import { observationPump } from "./observationPump";
-import { messageDue, sameSlotBox, unobscured, type SlotBox } from "./visibility";
+import { messageDue, sameSlotBox, singlePlayerSlot, playerSlotBox, type SlotBox } from "./visibility";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { AppSnapshot } from "../backend/appRuntime";
@@ -94,7 +94,7 @@ export function shouldAutoStart(
 function playerKey(snapshot: AppSnapshot | null): string | null {
   const selected = snapshot?.providerContent?.selection;
   const preview = snapshot?.youtube?.previewVideoId;
-  if (!snapshot?.room.roomId) return null;
+  if (!snapshot?.room.roomId || snapshot.room.active === false) return null;
   const owner = snapshot.room.roomId+":"+String(snapshot.sessionGeneration);
   return preview ? owner+":preview:"+preview
     : selected?.provider === "youtube" ? owner+":"+contextKey(selected) : null;
@@ -129,7 +129,7 @@ export function YoutubeRuntime({
     ownedLease = useRef<string | null>(null);
   current.current = snapshot;
   output.current = onSnapshot;
-  const [attachment, setAttachment] = useState<Attachment | null>(null),
+  const [attachment, setAttachment] = useState<(Attachment & { binding: string }) | null>(null),
     [error, setError] = useState<string | null>(null);
   const [box, setBox] = useState<{
     left: number;
@@ -175,10 +175,12 @@ export function YoutubeRuntime({
     if (!scope) return;
     setError(null);
     setAttachment(null);
+    setBox(null);
     stopYoutubeFrame();
     const send = (data: object) => {
-      if (lease && frame.current?.contentWindow)
-        frame.current.contentWindow.postMessage({ ...data, lease: lease.lease }, lease.origin);
+      if (!lease || !frame.current?.contentWindow) return false;
+      frame.current.contentWindow.postMessage({ ...data, lease: lease.lease }, lease.origin);
+      return true;
     };
     const request = acquireFrame(scope);
     const shutdown = () => {
@@ -203,7 +205,7 @@ export function YoutubeRuntime({
         const hash = new URLSearchParams(url.hash.slice(1));
         hash.set("parent", location.origin);
         url.hash = hash.toString();
-        setAttachment({ ...value, url: url.href });
+        setAttachment({ ...value, url: url.href, binding: key });
       })
       .catch(() => {
         if (!disposed) setError("Could not load the in-app player. Retry or open YouTube separately.");
@@ -247,58 +249,42 @@ export function YoutubeRuntime({
     let lastVisibleAt = Number.NEGATIVE_INFINITY;
     let lastCommandKey: string | null = null;
     let lastCommandAt = Number.NEGATIVE_INFINITY;
-    const timer = window.setInterval(() => {
-      const node = document.querySelector<HTMLElement>("[data-youtube-slot]");
-      const rect = node?.getBoundingClientRect();
-      visible = Boolean(
-        rect &&
-        rect.width >= 200 &&
-        rect.height >= 200 &&
-        rect.top >= 0 &&
-        rect.left >= 0 &&
-        rect.bottom <= innerHeight &&
-        rect.right <= innerWidth &&
-        !pausedForHandoff && document.visibilityState === "visible" &&
-        node &&
-        unobscured(node),
-      );
-      let nextBox: SlotBox | null = null;
-      if (rect) {
-        const parent = node?.parentElement?.getBoundingClientRect();
-        if (parent && (rect.top < parent.top || rect.bottom > parent.bottom)) visible = false;
-        nextBox = {
-          left: rect.left,
-          top: rect.top,
-          width: rect.width,
-          height: rect.height,
-          visible,
-        };
-      } else {
-        visible = false;
-      }
+    const sample = () => {
+      if (disposed) return;
+      const node = singlePlayerSlot(document.querySelectorAll<HTMLElement>("[data-youtube-slot]"));
+      const nextBox = playerSlotBox(node, innerWidth, innerHeight,
+        !pausedForHandoff && document.visibilityState === "visible");
+      visible = nextBox?.visible ?? false;
       if (!sameSlotBox(lastBox, nextBox)) {
         lastBox = nextBox;
         setBox(nextBox);
       }
-      const now = Date.now();
-      if (messageDue(visible !== lastVisible, lastVisibleAt, now)) {
+      const now = performance.now();
+      // A pre-attachment tick is not a sent heartbeat. Retry as soon as an
+      // actual frame exists, then continue normal bounded reassertion.
+      if (messageDue(visible !== lastVisible, lastVisibleAt, now) && send({ type: "visible", visible })) {
         lastVisible = visible;
         lastVisibleAt = now;
-        send({ type: "visible", visible });
       }
       const command = current.current?.youtube?.command;
       if (!command) return;
       const commandKey = [command.serial, command.action, command.target_ms].join(":");
       const sendable = visible || command.action === "PAUSE";
-      if (sendable && messageDue(commandKey !== lastCommandKey, lastCommandAt, now)) {
+      if (sendable && messageDue(commandKey !== lastCommandKey, lastCommandAt, now) &&
+          send({ type: "command", ...command })) {
         lastCommandKey = commandKey;
         lastCommandAt = now;
-        send({ type: "command", ...command });
       }
-    }, 100);
+    };
+    const timer = window.setInterval(sample, 100);
+    // Background timers can be throttled. A visibility change is an immediate
+    // local pause/hide input, not a reason to wait for the next interval.
+    document.addEventListener("visibilitychange", sample);
+    sample();
     return () => {
       pump.clear();
       clearInterval(timer);
+      document.removeEventListener("visibilitychange", sample);
       window.removeEventListener("message", receive);
       shutdown();
       if (disposeCurrent?.dispose === shutdown) disposeCurrent = null;
@@ -306,7 +292,7 @@ export function YoutubeRuntime({
   }, [enabled, key]);
   return (
     <>
-      {attachment && (
+      {enabled && attachment && attachment.binding === key && (
         <iframe
           ref={frame}
           src={attachment.url}

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { messageDue, sameSlotBox, unobscured } from "./visibility";
+import { messageDue, sameSlotBox, unobscured, singlePlayerSlot, playerSlotBox } from "./visibility";
 
 type Box = { left: number; right: number; top: number; bottom: number };
 
@@ -28,6 +28,7 @@ function element(
   const node = {
     getBoundingClientRect: () => rect(box),
     getClientRects: rects,
+    isConnected: opts.mounted !== false,
     parentElement: opts.parent ?? null,
   };
   styles.set(node, { visibility: "visible", opacity: "1", contain: "none", ...opts.style });
@@ -82,6 +83,30 @@ describe("player-obstruction guard", () => {
     for (const part of WATCHED) expect(seenSelectors[0]).toContain(part);
   });
 
+  it("pauses for the actual chat compose bar and nested roster controls", () => {
+    const onPlayer = element({ left: 500, right: 950, top: 250, bottom: 340 });
+    vi.stubGlobal("document", { querySelectorAll: (selector: string) =>
+      selector.includes(".chat-compose-bar") ? [onPlayer] : [] });
+    expect(unobscured(element(SLOT))).toBe(false);
+    vi.stubGlobal("document", { querySelectorAll: (selector: string) =>
+      selector.includes(".cinema-roster-popover") ? [onPlayer] : [] });
+    expect(unobscured(element(SLOT))).toBe(false);
+  });
+
+  it("refuses a hidden slot and one clipped by a paint-contained parent", () => {
+    expect(unobscured(element(SLOT, { style: { visibility: "hidden" } }))).toBe(false);
+    const hidden = element({ left: 0, right: 1200, top: 0, bottom: 900 }, { style: { opacity: "0" } });
+    expect(unobscured(element(SLOT, { parent: hidden }))).toBe(false);
+    const clip = element({ left: 0, right: 500, top: 0, bottom: 900 }, { style: { contain: "paint" } });
+    expect(unobscured(element(SLOT, { parent: clip }))).toBe(false);
+  });
+
+  it("ignores a transitively hidden overlay instead of pausing movie playback", () => {
+    const hidden = element({ left: 0, right: 1200, top: 0, bottom: 900 }, { style: { opacity: "0" } });
+    overlayNodes = [element({ left: 700, right: 1000, top: 100, bottom: 300 }, { parent: hidden })];
+    expect(unobscured(element(SLOT))).toBe(true);
+  });
+
   it("allows playback when social surfaces sit beside the player", () => {
     overlayNodes = [element({ left: 920, right: 1200, top: 20, bottom: 500 })];
     expect(unobscured(element(SLOT))).toBe(true);
@@ -125,6 +150,24 @@ describe("player-obstruction guard", () => {
       element({ left: 100, right: 1400, top: 100, bottom: 400 }, { parent: dockClip }),
     ];
     expect(unobscured(element(SLOT))).toBe(true);
+  });
+});
+
+describe("exact current player slot", () => {
+  it("refuses transitional duplicate and absent slots, never selecting the first", () => {
+    const one = element(SLOT), two = element(SLOT);
+    expect(singlePlayerSlot([])).toBeNull();
+    expect(singlePlayerSlot([one, two])).toBeNull();
+    expect(singlePlayerSlot([one])).toBe(one);
+    expect(singlePlayerSlot([element(SLOT, { mounted: false })])).toBeNull();
+  });
+  it("hides a document or handoff immediately and rejects invalid geometry", () => {
+    const one = element(SLOT);
+    expect(playerSlotBox(one, 1280, 900, true)?.visible).toBe(true);
+    expect(playerSlotBox(one, 1280, 900, false)?.visible).toBe(false);
+    expect(playerSlotBox(one, 800, 900, true)?.visible).toBe(false);
+    expect(playerSlotBox(one, NaN, 900, true)).toBeNull();
+    expect(playerSlotBox(element({ ...SLOT, left: NaN }), 1280, 900, true)).toBeNull();
   });
 });
 

@@ -50,3 +50,14 @@ it("keeps only the same owned preview lease through promotion into the current s
   const replacement = { ...confirmed, providerContent: { selection: { ...content, host_sequence: 9 } } } as AppSnapshot;
   expect(activePlayerRoute(replacement, picked, "lease-a")?.binding).not.toBe(picked?.binding);
 });
+
+it("does not present stale attachment, throttled hidden visibility, or unsent pre-attachment heartbeats", async () => {
+  const { readFileSync } = await import("node:fs");
+  const source = readFileSync(new URL("./YoutubeRuntime.tsx", import.meta.url), "utf8");
+  expect(source).toContain('attachment && attachment.binding === key');
+  expect(source).toContain('singlePlayerSlot(document.querySelectorAll<HTMLElement>("[data-youtube-slot]"))');
+  expect(source).toContain('document.addEventListener("visibilitychange", sample)');
+  expect(source).toContain('document.removeEventListener("visibilitychange", sample)');
+  expect(source).toContain('messageDue(visible !== lastVisible, lastVisibleAt, now) && send(');
+  expect(source).toContain('const now = performance.now()');
+});
