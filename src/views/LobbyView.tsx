@@ -21,6 +21,7 @@ import { CinemaButton } from "../components/mp/CinemaButton";
 import { SilkBackground } from "../components/mp/SilkBackground";
 import { StatusIndicator } from "../components/mp/StatusIndicator";
 import { ManualCompanionCue } from "../components/mp/ManualCompanionCue";
+import { ManualFloatingPanelControls } from "../components/mp/ManualFloatingPanelControls";
 import { CallTile } from "../overlays/CallTile";
 import { ChatBubbles } from "../overlays/ChatBubbles";
 import type { CallTileSessionState } from "../overlays/callTileState";
@@ -86,7 +87,8 @@ export function LobbyView({
   const manual = snapshot.provider.mode === "MANUAL_WEBSITE";
   const manualScope = manual && snapshot.room.active && snapshot.room.roomId ? `${snapshot.sessionGeneration}:${snapshot.room.roomId}` : "";
   const [compactRoom, setCompactRoom] = useState<string | null>(null);
-  const compactCompanion = !!manualScope && compactRoom === manualScope;
+  const [floatingRoom, setFloatingRoom] = useState<string | null>(null);
+  const compactCompanion = !!manualScope && (compactRoom === manualScope || (!hideChat && floatingRoom === manualScope));
 
   // A direct link has no title of its own: the headline shows the site, not a
   // 44px wall of unbroken URL (address details are opt-in below).
@@ -183,12 +185,16 @@ export function LobbyView({
         </button>
         <div className="flex flex-wrap items-center gap-3">
           <StatusIndicator state={manual ? "idle" : "sync"} label={manual ? "Manual playback" : "Strict sync"} />
-          {manualScope && <CinemaButton size="settings" variant="ghost" aria-pressed={compactCompanion}
+          {manualScope && <CinemaButton size="settings" variant="ghost" aria-pressed={compactCompanion} disabled={!hideChat && floatingRoom === manualScope}
             onClick={() => setCompactRoom(compactCompanion ? null : manualScope)}>
             {compactCompanion ? "Full room" : "Compact companion"}
           </CinemaButton>}
           {roomModes}
         </div>
+        {!hideChat && manualScope && snapshot.room.roomId && (
+          <ManualFloatingPanelControls key={manualScope} generation={snapshot.sessionGeneration}
+            roomId={snapshot.room.roomId} onFloatingChange={floating => setFloatingRoom(floating ? manualScope : null)} />
+        )}
       </header>
 
       <main

@@ -1247,6 +1247,17 @@ export async function setCallDucking(enabled: boolean): Promise<AppSnapshot> {
   return invokeSnapshot("set_call_ducking", { enabled });
 }
 
+export type ManualPanelResult = "floating" | "docked" | "restoreNeeded" | "unavailable";
+export type ManualPanelRequest =
+  | { kind: "float"; lease: string; generation: number; roomId: string }
+  | { kind: "dock"; lease: string };
+
+export async function manualCompanionWindow(request: ManualPanelRequest): Promise<ManualPanelResult> {
+  const value = await invokeChecked<unknown>("manual_companion_window", { request });
+  if (value === "floating" || value === "docked" || value === "restoreNeeded" || value === "unavailable") return value;
+  throw new Error("Movie Party returned an unknown window state.");
+}
+
 export async function setPrivacyMode(enabled: boolean, sessionGeneration?: number): Promise<AppSnapshot> {
   return invokeSnapshot("set_privacy_mode", { enabled, ...(sessionGeneration === undefined ? {} : { sessionGeneration }) });
 }

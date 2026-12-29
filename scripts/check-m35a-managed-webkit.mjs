@@ -279,8 +279,16 @@ try {
     assert.equal(await page.getByTestId("lobby-continue-btn").count(), 0);
     await page.getByRole("button", { name: "Full room", exact: true }).click();
     assert(!(await page.locator(".lobby-screen").getAttribute("class")).includes("manual-companion-compact"));
+    await page.getByRole("button", { name: "Float companion", exact: true }).click();
+    await page.getByRole("button", { name: "Dock window", exact: true }).waitFor();
+    assert((await page.locator(".lobby-screen").getAttribute("class")).includes("manual-companion-compact"));
+    assert(await page.getByRole("button", { name: "Full room", exact: true }).isDisabled());
+    await page.getByRole("button", { name: "Dock window", exact: true }).click();
+    await page.getByRole("button", { name: "Float companion", exact: true }).waitFor();
+    assert(!(await page.locator(".lobby-screen").getAttribute("class")).includes("manual-companion-compact"));
     await navigate("/src/test-ui/" + owned("manual-lobby") + "&private=1", ".lobby-screen");
     assert.equal(await page.getByRole("region", { name: "Manual countdown cue" }).count(), 0);
+    assert.equal(await page.getByRole("button", { name: "Float companion", exact: true }).count(), 0);
     assert.equal(await page.getByRole("button", { name: "Toggle lobby chat" }).count(), 0);
     console.log("PASS manual external companion truth, local cue, compact layout and privacy fixtures");
 

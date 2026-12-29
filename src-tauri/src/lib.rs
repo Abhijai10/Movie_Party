@@ -9,6 +9,8 @@ pub mod encode;
 pub mod friends;
 pub mod identity;
 pub mod media;
+mod manual_panel;
+mod manual_panel_policy;
 pub mod mobile;
 pub mod network;
 pub mod notifications;
@@ -123,6 +125,12 @@ pub fn run() {
         .manage(PendingDeepLinks::default())
         .manage(VerifiedLocalProfile::default())
         .manage(ChromeOperations::default())
+        .manage(manual_panel::ManualPanel::default())
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Resized(_)) {
+                manual_panel::retire_for_native_mode(window);
+            }
+        })
         .manage(media::player::native_surface::NativeVideoSurfaceState::default())
         .manage(playback::commands::PlaybackAdvancedState::new())
         .setup(|app| {
@@ -252,6 +260,7 @@ pub fn run() {
             supply_direct_video,
             cancel_direct_check,
             open_manual_website,
+            manual_panel::manual_companion_window,
             complete_owned_party,
             cancel_owned_party,
             get_provider_capabilities,
@@ -654,27 +663,43 @@ fn open_external_url(url: &str) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn show_home(runtime: tauri::State<'_, app_runtime::AppRuntime>) -> app_runtime::AppSnapshot {
-    runtime.return_home()
+fn show_home(
+    app: tauri::AppHandle,
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> app_runtime::AppSnapshot {
+    let snapshot = runtime.return_home();
+    manual_panel::retire_for_snapshot(&app, &snapshot);
+    snapshot
 }
 
 #[tauri::command]
-fn show_join_party(runtime: tauri::State<'_, app_runtime::AppRuntime>) -> app_runtime::AppSnapshot {
-    runtime.show_join_party()
+fn show_join_party(
+    app: tauri::AppHandle,
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> app_runtime::AppSnapshot {
+    let snapshot = runtime.show_join_party();
+    manual_panel::retire_for_snapshot(&app, &snapshot);
+    snapshot
 }
 
 #[tauri::command]
 fn show_join_party_for_invite(
+    app: tauri::AppHandle,
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
 ) -> Result<app_runtime::AppSnapshot, String> {
-    runtime.show_join_party_for_invite()
+    let snapshot = runtime.show_join_party_for_invite()?;
+    manual_panel::retire_for_snapshot(&app, &snapshot);
+    Ok(snapshot)
 }
 
 #[tauri::command]
 fn request_end_party(
+    app: tauri::AppHandle,
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
 ) -> app_runtime::AppSnapshot {
-    runtime.request_end_party()
+    let snapshot = runtime.request_end_party();
+    manual_panel::retire_for_snapshot(&app, &snapshot);
+    snapshot
 }
 
 #[tauri::command]
@@ -1211,22 +1236,26 @@ fn handle_failure_event(
 
 #[tauri::command]
 fn leave_party(
+    app: tauri::AppHandle,
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
     advanced: tauri::State<'_, playback::commands::PlaybackAdvancedState>,
 ) -> app_runtime::AppSnapshot {
     let snapshot = runtime.leave_party();
+    manual_panel::retire_for_snapshot(&app, &snapshot);
     advanced.forget_room();
     snapshot
 }
 
 #[tauri::command]
 fn leave_party_for_invite(
+    app: tauri::AppHandle,
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
     advanced: tauri::State<'_, playback::commands::PlaybackAdvancedState>,
     room_id: String,
     room_generation: u64,
 ) -> Result<app_runtime::AppSnapshot, String> {
     let snapshot = runtime.leave_party_if_current(Some((&room_id, room_generation)))?;
+    manual_panel::retire_for_snapshot(&app, &snapshot);
     advanced.forget_room();
     Ok(snapshot)
 }
@@ -1377,20 +1406,26 @@ fn set_camera_enabled(
 
 #[tauri::command]
 fn set_privacy_mode(
+    app: tauri::AppHandle,
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
     enabled: bool,
     session_generation: Option<u64>,
 ) -> Result<app_runtime::AppSnapshot, String> {
-    runtime.set_privacy_mode_for_session(enabled, session_generation)
+    let snapshot = runtime.set_privacy_mode_for_session(enabled, session_generation)?;
+    manual_panel::retire_for_snapshot(&app, &snapshot);
+    Ok(snapshot)
 }
 
 #[tauri::command]
 fn set_ghost_mode(
+    app: tauri::AppHandle,
     runtime: tauri::State<'_, app_runtime::AppRuntime>,
     enabled: bool,
     session_generation: Option<u64>,
 ) -> Result<app_runtime::AppSnapshot, String> {
-    runtime.set_ghost_mode_for_session(enabled, session_generation)
+    let snapshot = runtime.set_ghost_mode_for_session(enabled, session_generation)?;
+    manual_panel::retire_for_snapshot(&app, &snapshot);
+    Ok(snapshot)
 }
 
 #[tauri::command]

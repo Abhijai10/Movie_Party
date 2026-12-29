@@ -119,6 +119,7 @@ impl TauriSink {
 
 impl SnapshotSink for TauriSink {
     fn emit(&self, snapshot: &AppSnapshot) {
+        crate::manual_panel::queue_snapshot_retirement(&self.app_handle, snapshot);
         let _ = self.app_handle.emit("app_snapshot_pushed", snapshot);
     }
 }

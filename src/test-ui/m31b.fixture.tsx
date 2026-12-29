@@ -64,6 +64,7 @@ const emptyPlayback: PlaybackAdvancedSnapshot = {
 const malformedPlaybackReply = new URLSearchParams(window.location.search).get("playback-reply") === "null";
 let ghostBeforePrivacy = false;
 let fullscreen = false;
+let manualPanelLease: string | null = null;
 mockWindows("main");
 mockIPC((name, args) => {
   if (name === "resolve_link_capability") return mockLinkResolution(args);
@@ -86,6 +87,19 @@ mockIPC((name, args) => {
     case "detach_native_video_surface":
     case "resize_native_video_surface":
       return callFixture;
+    case "manual_companion_window": {
+      // Synthetic acknowledgement only; no native window manipulation.
+      const request = (args as { request: { kind: string; lease: string } }).request;
+      if (request.kind === "float" && !manualPanelLease) {
+        manualPanelLease = request.lease;
+        return "floating";
+      }
+      if (request.kind === "dock") {
+        if (manualPanelLease === request.lease) manualPanelLease = null;
+        return "docked";
+      }
+      return "unavailable";
+    }
     case "get_tailscale_readiness": return offline;
     case "get_prerequisite_statuses": return [
       { id: "player", label: "Movie playback", state: "OK", detail: "Synthetic fixture" },
