@@ -15,6 +15,9 @@ $clock=[Diagnostics.Stopwatch]::StartNew()
 $utf8=[Text.UTF8Encoding]::new($false)
 function Need([bool]$Okay,[string]$Why){if(-not $Okay){throw $Why}}
 function Sha([string]$Path){return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()}
+# CMake serializes RC compiler paths into generated CMake code; native backslashes
+# must not be interpreted as escapes. Keep the real verified tool paths unchanged.
+function CMakePath([string]$Path){return $Path.Replace('\','/')}
 function Guard {
     Need ($clock.Elapsed.TotalSeconds -lt 900) '15-minute dependency limit'
     Need ([IO.DriveInfo]::new('C:\').AvailableFreeSpace -ge 15GB) 'Guest C: residual limit'
@@ -133,7 +136,7 @@ try {
     $incdirs=@((Join-Path $vc 'include'),(Join-Path $kits 'Include\10.0.26100.0\um'),(Join-Path $kits 'Include\10.0.26100.0\shared'),(Join-Path $kits 'Include\10.0.26100.0\ucrt'))
     foreach($d in ($libdirs+$incdirs)){Need (Test-Path -LiteralPath $d -PathType Container) 'Exact SDK folder missing'}
     $child=@{PATH=(@($vcbin,$sdkbin,(Split-Path -Parent $tools.cmake.Path),(Split-Path -Parent $tools.ninja.Path),(Join-Path $env:SystemRoot 'System32'),$env:SystemRoot) -join ';');LIB=($libdirs -join ';');INCLUDE=($incdirs -join ';')}
-    $configureArgs=@('-S',$srcroot,'-B',$build,'-G','Ninja','-DCMAKE_BUILD_TYPE=Release',('-DCMAKE_MAKE_PROGRAM='+$tools.ninja.Path),('-DCMAKE_C_COMPILER='+$tools.cl.Path),('-DCMAKE_LINKER='+$tools.link.Path),('-DCMAKE_AR='+$tools.lib.Path),('-DCMAKE_RC_COMPILER='+$tools.rc.Path),('-DCMAKE_MT='+$tools.mt.Path),'-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL',('-DCMAKE_INSTALL_PREFIX='+$prefix),'-DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF','-DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF')
+    $configureArgs=@('-S',(CMakePath $srcroot),'-B',(CMakePath $build),'-G','Ninja','-DCMAKE_BUILD_TYPE=Release',('-DCMAKE_MAKE_PROGRAM='+(CMakePath $tools.ninja.Path)),('-DCMAKE_C_COMPILER='+(CMakePath $tools.cl.Path)),('-DCMAKE_LINKER='+(CMakePath $tools.link.Path)),('-DCMAKE_AR='+(CMakePath $tools.lib.Path)),('-DCMAKE_RC_COMPILER='+(CMakePath $tools.rc.Path)),('-DCMAKE_MT='+(CMakePath $tools.mt.Path)),'-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL',('-DCMAKE_INSTALL_PREFIX='+(CMakePath $prefix)),'-DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF','-DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF')
     foreach($op in $pin.profile.options.PSObject.Properties){$configureArgs+=('-D'+$op.Name+'='+$op.Value)}
     $null=Run 'configure' $tools.cmake.Path $configureArgs 120 $child
     $cache=Get-Content -LiteralPath (Join-Path $build 'CMakeCache.txt') -Raw
@@ -145,8 +148,8 @@ try {
         Need ($config -match ('(?m)^#define '+$name+' 1\r?$')) ('Required compiled option: '+$name)
     }
     Need ($config -notmatch '(?m)^#define (USE_OPENSSL|USE_GNUTLS|USE_WOLFSSL|USE_MBEDTLS|USE_RUSTLS|USE_NGHTTP2|USE_NGTCP2) 1\r?$') 'Unexpected alternate backend'
-    $null=Run 'static-build' $tools.cmake.Path @('--build',$build,'--target','libcurl_static','--parallel','1') 570 $child
-    $null=Run 'owned-install-prefix' $tools.cmake.Path @('--install',$build,'--prefix',$prefix) 45 $child
+    $null=Run 'static-build' $tools.cmake.Path @('--build',(CMakePath $build),'--target','libcurl_static','--parallel','1') 570 $child
+    $null=Run 'owned-install-prefix' $tools.cmake.Path @('--install',(CMakePath $build),'--prefix',(CMakePath $prefix)) 45 $child
     $inc=Join-Path $prefix 'include';$headers=Join-Path $inc 'curl'
     $seenHeaders=@(Get-ChildItem -LiteralPath $headers -Force)
     Need ($seenHeaders.Count -eq @($pin.headers.PSObject.Properties).Count) 'Public header count mismatch'

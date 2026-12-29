@@ -1,6 +1,6 @@
 # W2: Windows direct-media transport decision
 
-**Status: Mac-local pass; Windows native source candidate behind explicit developer-only feature, actual linked Windows and release acceptance remain open.** The macOS code uses an in-process libcurl client per source. Default Windows still starts its system curl executable for each exact range. The separately pinned native candidate is not enabled by default or permitted for a release. Do not enable HLS, new origins or mixed-platform green status on this basis.
+**Status: Mac-local pass and actual Windows AMD64-emulated static Schannel dependency/C ABI subgate pass; developer-only candidate remains disabled by default, full Windows product-native/TLS-positive, physical and release acceptance remain open.** The macOS code uses an in-process libcurl client per source. Default Windows still starts its system curl executable for each exact range. The separately pinned native candidate is not enabled by default or permitted for a release. Do not enable HLS, new origins or mixed-platform green status on this basis.
 
 ## Proposed implementation
 
@@ -101,3 +101,22 @@ never by matching zero tests or enabling a release build. The ordinary legacy
 Windows test retains its original per-child expectation and default mode.
 The existing Mac acceptance is not broadened by these candidate source
 changes.
+
+## 2026-12-30 02:07 IST — actual owner W2 controlled dependency configuration failed
+
+Actual owner verified prepared portable Rust/Cargo and normal current-user session, fresh 1,192,104 KiB RAM free, C:139,477,577,728 bytes; the exact F03 identity fixture then passed 2/2 on actual Windows AMD64 emulation (separate [F03 evidence](M41F03_SOURCE_IDENTITY.md)). The same exact one-command handoff proceeded to W2 and verified archive-list, archive-types, archive-extract and vswhere. The CMake configure child actually exited 1 before any static dependency build or ABI test. Original owner console SHA-256 `1034fa46e3c1d525bb4c60cdcf2201b797ac8d753ad58b0fbe6d57586e338565` (3,426 bytes). The exact invocation-owned configure stdout/stderr are requested read-only; root cause not inferred and no repeat. Windows persistence remains disabled by default, no release/product compile/package/physical or TLS-positive acceptance. Earlier preflight refusal remains historical evidence.
+
+### Actual configure-log diagnosis (02:09 IST) and narrow W2-only candidate
+
+Read-only exact owner configure stdout 160 B SHA-256 `f4fb36f1f711d8d572f5c4c5768fb4baadffcb6625170b60550aea20dfcd1852`, stderr 1,278 B SHA-256 `ae448f0271c4e2bc183cff3e9623e56d154405e08c58788f6e3e93ecbc900187`: CMake 3.31.6-msvc6 detected MSVC 19.44.35228.0 and curl 8.24.0, then generated `CMakeRCCompiler.cmake:1` could not parse the ordinary Windows SDK RC executable path containing native `\P` (invalid character escape during Windows-MSVC enable_language). This is an observed CMake argument serialization defect rather than a Schannel/security/source failure. Actual owner diagnostic text SHA-256 `9ab589cca33d6aae8ea604334eebe2fd40c49e0b00e3faa0f6ac7f6c1627e5a3` (2,618 bytes).
+
+The exact runner now normalizes only paths passed to CMake (the selected verified executable paths, source/build/install locations); native tool execution and hashes, dependency/source pin, profile, strict checks, capability and resource guards unchanged. The exact reverse transformation reproduces the original runner `8549b075db7a47fcf08459cce0af616433660e0f88f053170b5a450f969fd063`. Revised runner SHA-256 `34354857f48e85b74fe8b23450f21283c49e5e9eb8df3b49d164736e504365f7`, exact staged five-file manifest `169985023fbd10cec1bd71d3e495c8d2fe41ad50b6ff5da63c4a26844a81d397`. Pending actual W2-only run on the same signed-in guest with the fresh unchanged guards; F03 is not repeated. No static linkage or ABI pass is claimed in advance.
+
+### Actual revised static Schannel dependency and C ABI gate PASS (02:16 IST)
+
+The revised runner completed all 15 actual steps in the owner's ordinary Windows console on the existing ARM64 guest. CMake configure now passed, followed by static build, owned prefix, exact header/COFF inventory, actual C shim compile/archive, Rust AMD64 ABI link/PE/import checks, exact two test registrations and actual loopback execution. The retained original CMake configuration red and the actual narrowly revised green establish the path-representation correction, without changing the verified toolchain, source or security profile.
+
+- Exact static archive: 2,436,736 bytes, SHA-256 `4e15e069a0e561efecb6e0b2b3f9ad58bd2ecb08631dd939c798ad184e89fbcf`, 12 exact public headers, 193 AMD64 COFF objects, owned local prefix. The pinned archive/source, pin, shared C shim and ABI probe digests match the reviewed inputs. No libcurl DLL substitution.
+- Exact probe PE SHA-256 `06eaee0bf813cafbbfeba2aa66712464e4d11a2deabe5f766635bae21edd2c1c`. Both actual tests PASS, zero failed/ignored, 0.22 s. Cancellation 129 ms, exact reused connection IDs 0/0/1/0/2, forbidden pre-connect count 0.
+- Exact owner console SHA-256 `45f4a068162f948cb25cd3fc6391bc38698edfd7072cb960c39c44ce735a07c2` (3,569 bytes); independently parsed and scope-checked owner-provided JSON line SHA-256 `b426c2b007623e343efe055c47177ceae7ef93be71a4bfa3fed89526e0c5b219`. Guest-produced binary and archive digests are reported from the verified runner, not independently re-read from a guest filesystem in this session.
+- Receipt explicitly says GuestNativeX64Hardware=false, ProductBuild=false, ProductTest=false, ReleaseEnabled=false, TLSPositiveAcceptance=false. F03's separate exact Windows source fixture also passed2/2. This is a genuine Windows emulated source/ABI subgate, not complete Windows W2, Mac/Windows physical matrix, product linkage, TLS trust-positive acceptance or release evidence. The candidate's default-off and release refusal remain unchanged. Keep the precise tested prefix/receipt for any separately reviewed next developer-only product-native compile; do not promote the library digest to the release pin.

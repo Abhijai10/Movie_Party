@@ -43,3 +43,7 @@ the exact harness remains ready, no threshold change/VM configuration change.
 Full Windows product/native serving test and physical peer matrix remain
 required. This source candidate does not increase the accepted original prompt
 count, enable Windows HLS, or update the installed app.
+
+## 2026-12-30 02:07 IST — actual Windows AMD64 source fixture PASS
+
+The owner ran the exact previously staged and hash-verified ordinary-sign-in console fixture on the existing Windows 11 ARM64 guest after real capacity passed. Actual compiled AMD64 PE binary SHA-256 `7b4d612a582246112efa9f98b98b9df2ac4dafa7ff94d29a924c7e957029750e`, exact production `file_stamp.rs` SHA-256 `31fd89f59d6a28784b88baf0ba64f7ccbf12a0ae9627c8e5c36db7b8fb94aae4`, matching locked windows-sys 0.61.2 and windows-link 0.2.1. Both actual tests passed (2/2, zero failed/ignored, 0.22 s): same-handle rewrite with restored times (legacy accepts; change-time refuses) and same-path same-size same-times replacement (legacy accepts; opened handle identity refuses). The exact owner console output is retained verbatim; SHA-256 `1034fa46e3c1d525bb4c60cdcf2201b797ac8d753ad58b0fbe6d57586e338565` (3,426 bytes). This supersedes the previous RAM-blocked identity test attempt. It proves the scoped production FileStamp source regression on actual Windows AMD64 emulation, not native x64 hardware, a product build, full native serving/QUIC, package or physical peers. No rerun.
