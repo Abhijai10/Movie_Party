@@ -33,10 +33,10 @@ therefore **no feature flag, no capture code, and no change to `shared_available
 | Native consent UI | `SCContentSharingPicker` — "the system screen-sharing control, as the recommended approach for letting people select content sources and manage active streams" | Apple, same page |
 | Permission | Screen-recording TCC, declared with `NSScreenCaptureUsageDescription` | Apple, same page |
 | Audio | Application audio is captured through SCK as well | Apple framework surface; repo's own plan names "ScreenCaptureKit Application Audio" |
-| Existing groundwork | `src-tauri/src/capture/macos/sck_probe.swift` (a real SCK frame probe) and `diagnostic_plan()` naming SCK + VideoToolbox H.264 + SCK application audio | this repository |
+| Current groundwork | Historical display-wide probe retired; `src-tauri/src/capture/macos/sck_probe.swift` now contains a disabled, owned-single-window-only picker/local renderer prototype, source-typechecked but never run. No app/provider audio, encoding or production route | this repository; [B4 current scope](docs/M41B4_OWNED_WINDOW_PROTOTYPE.md) |
 
 Consequence: on macOS the *capture* half is feasible with the OS's own picker as
-the consent surface, and the repo has already done a probe.
+the consent surface. The old display-wide diagnostic cannot certify a window. The newer owned-window source remains physically unverified.
 
 ### 2.2 Windows
 
