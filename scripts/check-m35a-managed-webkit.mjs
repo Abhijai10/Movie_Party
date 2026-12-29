@@ -203,6 +203,18 @@ try {
     await checkStaleRead();
     console.log("PASS preferred-browser label, honest paired/connected/disconnected/failed-read and Safari guidance fixtures");
 
+    await navigate("/src/test-ui/"+owned("settings"), ".settings-layout");
+    await page.getByRole("button", {name:"Browser setup",exact:true}).click();
+    const siteSettings = page.getByRole("region", {name:"Requested websites"});
+    await siteSettings.getByLabel("HTTPS homepage").fill("https://classroom.example.org");
+    await siteSettings.getByRole("button", {name:"Save site",exact:true}).click();
+    await waitText("[aria-label='Requested websites']", "Unverified origin");
+    await waitText("[aria-label='Requested websites']", "A saved homepage grants no access");
+    await siteSettings.getByRole("button", { name:"Remove https://classroom.example.org",exact:true }).click();
+    await waitText("[aria-label='Requested websites']", "Removed.");
+    assert.equal(await siteSettings.getByRole("button", { name:"Remove https://classroom.example.org",exact:true }).count(),0);
+    console.log("PASS requested site static status/add/remove fixture without browsing");
+
     await navigate("/src/test-ui/provider-content.html?discovery=1", "#stream-search");
     await page.locator("#stream-search").fill("Fixture outage");
     await waitText(".streaming-setup", "TMDB is busy");

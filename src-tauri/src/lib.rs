@@ -325,6 +325,7 @@ pub fn run() {
             browser_preferences,
             save_browser_preferences,
             requested_sites,
+            requested_site_statuses,
             browser_availability,
             companion_status,
             companion_start,
@@ -2208,6 +2209,20 @@ fn requested_sites(
         return Err("Only the main window can edit requested sites.".into());
     }
     runtime.requested_sites(edit)
+}
+
+/// Additive typed local site registry and static status. Registration grants
+/// no DNS, player, external launch or authorization. Older renderer IPC stays.
+#[tauri::command]
+fn requested_site_statuses(
+    window: tauri::WebviewWindow,
+    edit: app_runtime::browser_preferences::requested_sites::RequestedSiteEdit,
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+) -> Result<Vec<app_runtime::browser_preferences::requested_sites::RequestedSiteView>, String> {
+    if window.label() != "main" {
+        return Err("Only the main window can edit requested sites.".into());
+    }
+    runtime.requested_site_statuses(edit)
 }
 
 #[tauri::command]

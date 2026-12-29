@@ -59,6 +59,44 @@ fn homepage(s: &str) -> Result<String, String> {
     }
     Ok(format!("https://{lower}"))
 }
+/// Only the existing exact local route classifier is used. A saved homepage
+/// never grants playback, browser permission, title readiness or an account.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum RequestedSiteRoute {
+    OfficialVideoLinkRequired,
+    ManualWebsiteOnly,
+    PublisherIntegrationUnavailable,
+    UnverifiedOrigin,
+}
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestedSiteView {
+    homepage: String,
+    route: RequestedSiteRoute,
+    contacted: bool,
+    in_cinema_enabled: bool,
+}
+fn site_view(stored: String) -> Result<RequestedSiteView, String> {
+    if homepage(&stored)? != stored {
+        return Err(STORAGE.into());
+    }
+    let url = url::Url::parse(&stored).map_err(|_| STORAGE)?;
+    let route = match origin_kind(&url) {
+        OriginKind::Blocked => return Err("This site is excluded from Movie Party.".into()),
+        OriginKind::Youtube => RequestedSiteRoute::OfficialVideoLinkRequired,
+        OriginKind::Subscription => RequestedSiteRoute::ManualWebsiteOnly,
+        OriginKind::VimeoPage => RequestedSiteRoute::PublisherIntegrationUnavailable,
+        OriginKind::Other => RequestedSiteRoute::UnverifiedOrigin,
+    };
+    Ok(RequestedSiteView {
+        homepage: stored,
+        route,
+        contacted: false,
+        in_cinema_enabled: false,
+    })
+}
+
 fn apply(path: &Path, edit: RequestedSiteEdit) -> Result<Vec<String>, String> {
     let mut sites: BTreeSet<String> = match std::fs::File::open(path) {
         Ok(f) => {
@@ -128,6 +166,15 @@ impl AppRuntime {
         let base = store.path.as_ref().ok_or(STORAGE)?;
         apply(&base.with_file_name("requested-sites-v1.json"), edit)
     }
+    pub fn requested_site_statuses(
+        &self,
+        edit: RequestedSiteEdit,
+    ) -> Result<Vec<RequestedSiteView>, String> {
+        self.requested_sites(edit)?
+            .into_iter()
+            .map(site_view)
+            .collect()
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -162,6 +209,28 @@ mod tests {
         ] {
             assert!(homepage(v).is_err(), "{v}");
         }
+    }
+    #[test]
+    fn requested_site_status_is_static_exact_origin_evidence_never_a_playback_grant() {
+        use RequestedSiteRoute::*;
+        for (origin, expected) in [
+            ("https://www.youtube.com", OfficialVideoLinkRequired),
+            ("https://www.netflix.com", ManualWebsiteOnly),
+            ("https://vimeo.com", PublisherIntegrationUnavailable),
+            ("https://example.org", UnverifiedOrigin),
+            ("https://youtube.com.example.org", UnverifiedOrigin),
+            ("https://netflix.com.example.org", UnverifiedOrigin),
+        ] {
+            let view = site_view(origin.into()).unwrap();
+            assert_eq!(view.route, expected);
+            assert!(!view.contacted && !view.in_cinema_enabled);
+            let data = serde_json::to_value(view).unwrap();
+            assert_eq!(data["homepage"], origin);
+            assert_eq!(data["contacted"], false);
+            assert_eq!(data["inCinemaEnabled"], false);
+        }
+        assert!(site_view("https://cinejoy.pk".into()).is_err());
+        assert!(site_view("https://example.org/secret?token=x".into()).is_err());
     }
     #[test]
     fn site_registry_changes_only_the_separate_local_store() {

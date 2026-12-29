@@ -1,43 +1,47 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { commandErrorMessage } from "../backend/appRuntime";
 import { CinemaButton } from "../components/mp/CinemaButton";
+import { requestedSiteCopy, requestedSiteRows, type RequestedSiteRow } from "../providers/requestedSiteStatus";
 type Edit = { op: "list" } | { op: "add" | "remove"; homepage: string };
-const edit = (change: Edit) => invoke<string[]>("requested_sites", { edit: change });
+const edit = (change: Edit) => invoke<unknown>("requested_site_statuses", { edit: change }).then(requestedSiteRows);
 export function RequestedSites() {
-  const [sites, setSites] = useState<string[]>([]),
+  const [sites, setSites] = useState<RequestedSiteRow[]>([]),
     [url, setUrl] = useState(""),
     [busy, setBusy] = useState(true),
     [notice, say] = useState("");
+  const live = useRef(false);
+  const request = useRef<object | null>(null);
   useEffect(() => {
-    let live = true;
+    live.current = true;
+    const owner = {};
+    request.current = owner;
     edit({ op: "list" })
       .then(
-        (v) => {
-          if (live) setSites(v);
-        },
-        () => {
-          if (live) say("Cannot read saved sites.");
-        },
+        (v) => { if (live.current && request.current === owner) setSites(v); },
+        () => { if (live.current && request.current === owner) say("Cannot read saved sites."); },
       )
       .finally(() => {
-        if (live) setBusy(false);
+        if (live.current && request.current === owner) { request.current = null; setBusy(false); }
       });
-    return () => {
-      live = false;
-    };
+    return () => { live.current = false; request.current = null; };
   }, []);
   async function save(op: "add" | "remove", homepage: string) {
+    if (!live.current || request.current) return;
+    const owner = {};
+    request.current = owner;
     setBusy(true);
     say("");
     try {
-      setSites(await edit({ op, homepage }));
+      const next = await edit({ op, homepage });
+      if (!live.current || request.current !== owner) return;
+      setSites(next);
       if (op === "add") setUrl("");
       say(op === "add" ? "Saved on this device." : "Removed.");
     } catch (e) {
-      say(typeof e === "string" ? e : commandErrorMessage(e, "Could not save the change."));
+      if (live.current && request.current === owner) say(typeof e === "string" ? e : commandErrorMessage(e, "Could not save the change."));
     } finally {
-      setBusy(false);
+      if (live.current && request.current === owner) { request.current = null; setBusy(false); }
     }
   }
   return (
@@ -75,15 +79,19 @@ export function RequestedSites() {
       </form>
       <ul>
         {sites.map((s) => (
-          <li className="flex items-center justify-between gap-2" key={s}>
-            <span className="min-w-0 break-all text-sm mp-text-secondary">{s}</span>{" "}
+          <li className="flex items-start justify-between gap-3 py-2 border-b mp-border-rule last:border-b-0" key={s.homepage}>
+            <div className="min-w-0 space-y-1">
+              <p className="break-all text-sm mp-text-fg">{s.homepage}</p>
+              <p className="text-xs font-semibold mp-text-secondary">{requestedSiteCopy[s.route].label}</p>
+              <p className="text-xs mp-text-muted leading-relaxed">{requestedSiteCopy[s.route].detail}</p>
+            </div>{" "}
             <CinemaButton
               size="settings"
               variant="ghost"
               disabled={busy}
-              aria-label={"Remove " + s}
+              aria-label={"Remove " + s.homepage}
               onClick={() => {
-                void save("remove", s);
+                void save("remove", s.homepage);
               }}
             >
               Remove
