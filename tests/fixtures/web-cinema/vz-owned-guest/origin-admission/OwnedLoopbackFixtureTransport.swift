@@ -61,17 +61,40 @@ struct OwnedLoopbackTopology {
 }
 
 enum OwnedFixtureFailure: Error, Equatable {
-    case invalidInvocation, system(Int32), deadline, invalidPeer, invalidFrame, closed
+    case invalidInvocation, system(Int32), deadline, invalidPeer, invalidFrame, closed, retired
 }
 
 /// Real local socket bound to one invocation-owned endpoint, no DNS or proxy.
 /// A single absolute deadline covers connect+send+read; exact descriptor always
 /// closes. No response leaves this function until bounded EOF and exact token,
 /// identity and body are checked. No TLS/protocol fallback or redirect parser.
+enum OwnedFixtureScene {
+    case historicalOpaque, guestRenderer
+    func body(_ resource: OwnedOriginResource) -> Data {
+        guard self == .guestRenderer else { return OwnedLoopbackTopology.body(resource) }
+        switch resource {
+        case .document:
+            return Data("""
+<!doctype html><meta charset="utf-8"><title>MPW4 owned finite fixture</title>
+<style>body{margin:0;display:grid;place-items:center;height:100vh;background:#162039;color:white;font:24px sans-serif}main{padding:32px;background:#452e73;border-radius:12px}img{display:block;margin:10px auto 0;image-rendering:pixelated}</style>
+<main id="owned">MPW4-OWNED-RESOURCE-V1<img id="owned-asset" src="owned.png" width="32" height="32" alt=""></main>
+""".utf8)
+        case .asset:
+            return Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAJElEQVR42mOQOLkOjjjzUuEIlzjDINRAjCJk8cGoYTQeBoUGAJHHNZA4vqGnAAAAAElFTkSuQmCC")!
+        }
+    }
+}
+
+struct OwnedVerifiedFixtureResponse {
+    let envelope: OwnedResponseEnvelope
+    let body: Data
+}
+
 struct OwnedLoopbackFixtureTransport {
     let topology: OwnedLoopbackTopology
-    private func wait(_ fd: Int32, events: Int16, deadline: UInt64) throws {
+    private func wait(_ fd: Int32, events: Int16, deadline: UInt64, retired: () -> Bool = { false }) throws {
         while true {
+            guard !retired() else { throw OwnedFixtureFailure.retired }
             let now = DispatchTime.now().uptimeNanoseconds
             guard now < deadline else { throw OwnedFixtureFailure.deadline }
             var p = pollfd(fd: fd, events: events, revents: 0)
@@ -83,7 +106,8 @@ struct OwnedLoopbackFixtureTransport {
             if p.revents & (events | Int16(POLLERR | POLLHUP)) != 0 { return }
         }
     }
-    private func connectExact(_ endpoint: OwnedLoopbackEndpoint, deadline: UInt64) throws -> Int32 {
+    private func connectExact(_ endpoint: OwnedLoopbackEndpoint, deadline: UInt64, retired: () -> Bool = { false }) throws -> Int32 {
+        guard !retired() else { throw OwnedFixtureFailure.retired }
         let fd = socket(endpoint.family, SOCK_STREAM, IPPROTO_TCP)
         guard fd >= 0 else { throw OwnedFixtureFailure.system(errno) }
         var success = false
@@ -91,14 +115,16 @@ struct OwnedLoopbackFixtureTransport {
         var one: Int32 = 1
         guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0, fcntl(fd, F_SETFD, FD_CLOEXEC) == 0,
               setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size)) == 0 else { throw OwnedFixtureFailure.system(errno) }
+        guard !retired() else { throw OwnedFixtureFailure.retired }
         let rc = endpoint.address { Darwin.connect(fd, $0, $1) }
         if rc != 0 {
             guard errno == EINPROGRESS || errno == EWOULDBLOCK else { throw OwnedFixtureFailure.system(errno) }
-            try wait(fd, events: Int16(POLLOUT), deadline: deadline)
+            try wait(fd, events: Int16(POLLOUT), deadline: deadline, retired: retired)
             var failure: Int32 = 0, len = socklen_t(MemoryLayout<Int32>.size)
             guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &failure, &len) == 0 else { throw OwnedFixtureFailure.system(errno) }
             guard failure == 0 else { throw OwnedFixtureFailure.system(failure) }
         }
+        guard !retired() else { throw OwnedFixtureFailure.retired }
         guard endpoint.matchesPeer(fd) else { throw OwnedFixtureFailure.invalidPeer }
         success = true
         return fd
@@ -118,30 +144,38 @@ struct OwnedLoopbackFixtureTransport {
     }
 
     func exchange(_ ticket: OwnedConnectionTicket) throws -> OwnedResponseEnvelope {
+        try verifiedExchange(ticket, scene: .historicalOpaque).envelope
+    }
+
+    func verifiedExchange(_ ticket: OwnedConnectionTicket, scene: OwnedFixtureScene,
+                          retired: () -> Bool = { false }) throws -> OwnedVerifiedFixtureResponse {
         // Documentation pin remains a logical fixture role. It is never dialed.
         // Only the independently owned literal loopback mapping can be selected.
         let resource = ticket.resource
         guard ticket.destination == resource.address, ticket.host == resource.host, ticket.port == 443 else { throw OwnedFixtureFailure.invalidPeer }
         let deadline = DispatchTime.now().uptimeNanoseconds + 600_000_000
-        let fd = try connectExact(topology.endpoint(resource), deadline: deadline)
+        let fd = try connectExact(topology.endpoint(resource), deadline: deadline, retired: retired)
         defer { close(fd) }
         let request = Data("MPW4/2 \(topology.nonce) \(resource.rawValue)\n".utf8)
         try request.withUnsafeBytes { buf in
             var offset = 0
             while offset < buf.count {
-                try wait(fd, events: Int16(POLLOUT), deadline: deadline)
+                try wait(fd, events: Int16(POLLOUT), deadline: deadline, retired: retired)
+                guard !retired() else { throw OwnedFixtureFailure.retired }
                 let n = send(fd, buf.baseAddress!.advanced(by: offset), buf.count - offset, 0)
                 if n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) { continue }
                 guard n > 0 else { throw OwnedFixtureFailure.closed }
                 offset += n
             }
         }
+        guard !retired() else { throw OwnedFixtureFailure.retired }
         guard shutdown(fd, SHUT_WR) == 0 else { throw OwnedFixtureFailure.system(errno) }
-        let expectedBody = OwnedLoopbackTopology.body(resource)
+        let expectedBody = scene.body(resource)
         let frame = Data("MPW4/2 200 \(topology.nonce) \(resource.rawValue) \(expectedBody.count)\n".utf8) + expectedBody
         var actual = Data(), bytes = [UInt8](repeating: 0, count: 512)
         while true {
-            try wait(fd, events: Int16(POLLIN), deadline: deadline)
+            try wait(fd, events: Int16(POLLIN), deadline: deadline, retired: retired)
+            guard !retired() else { throw OwnedFixtureFailure.retired }
             let n = bytes.withUnsafeMutableBytes { recv(fd, $0.baseAddress, $0.count, 0) }
             if n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) { continue }
             guard n >= 0 else { throw OwnedFixtureFailure.system(errno) }
@@ -150,8 +184,12 @@ struct OwnedLoopbackFixtureTransport {
             actual.append(contentsOf: bytes.prefix(n))
             guard frame.starts(with: actual) else { throw OwnedFixtureFailure.invalidFrame }
         }
+        guard !retired() else { throw OwnedFixtureFailure.retired }
         guard actual == frame else { throw OwnedFixtureFailure.invalidFrame }
-        return OwnedResponseEnvelope(status: 200, contentType: resource.contentType, byteCount: expectedBody.count,
-                                     redirectPresent: false, authChallengePresent: false)
+        // Return only the verified actual payload, not an expected constant
+        // substituted after transport. Fixed response equality above binds it.
+        let receivedBody = Data(actual.suffix(expectedBody.count))
+        return .init(envelope: .init(status: 200, contentType: resource.contentType, byteCount: receivedBody.count,
+                                    redirectPresent: false, authChallengePresent: false), body: receivedBody)
     }
 }
