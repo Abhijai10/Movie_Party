@@ -15,11 +15,13 @@ import {
   addWatchlistEntry,
   listWatchlist,
   moveWatchlistEntry,
+  moveWatchlistProposedEntry,
   pickWatchlistFile,
   resolveWatchlistFile,
   removeWatchlistEntry,
   setWatchlistWatched,
   type WatchlistEntry,
+  type VisibleWatchlistMove,
 } from "../backend/appRuntime";
 import { searchTmdbMovies, type TmdbSuggestion } from "../home/tmdbSearch";
 
@@ -65,6 +67,7 @@ export function watchlistErrorCopy(code: string): string {
   if (code.includes("MP-WATCH-011")) return "Local file missing or changed. Choose it again.";
   if (code.includes("MP-WATCH-009")) return "Saved list and deletion history full. No changes saved.";
   if (code.includes("MP-WATCH-008")) return "That movie is no longer on the list — it may have been removed on another device.";
+  if (code.includes("MP-WATCH-012")) return "The watchlist order changed. Try the move again.";
   if (code.includes("MP-STORE-001")) return "The watchlist could not be saved. Check that the app can write to its data folder.";
   return "That change did not go through. Try again.";
 }
@@ -78,6 +81,13 @@ export function splitWatchlist(entries: WatchlistEntry[]): {
     proposed: entries.filter((entry) => !entry.watched),
     watched: entries.filter((entry) => entry.watched),
   };
+}
+
+/** The native command checks the exact same two active, unwatched rows. */
+export function visibleMoveScope(rows: WatchlistEntry[], index: number, delta: -1 | 1): VisibleWatchlistMove | null {
+  const entry = rows[index], neighbor = rows[index + delta];
+  return entry && neighbor && !entry.watched && !neighbor.watched && !entry.deleted && !neighbor.deleted
+    ? { entry, neighbor, delta } : null;
 }
 
 function sourceLabel(entry: WatchlistEntry): string {
@@ -156,7 +166,11 @@ export function WatchlistView({ onBack, onSchedule, liveRevision, syncNotice }: 
       if (readEpoch.current === epoch) setLoad({ kind: "ready", entries: next });
       else await refresh();
     } catch (error) {
-      if (alive.current) setFormError(watchlistErrorCopy(error instanceof Error ? error.message : String(error)));
+      const code = error instanceof Error ? error.message : String(error);
+      if (alive.current) {
+        setFormError(watchlistErrorCopy(code));
+        if (code.includes("MP-WATCH-012")) await refresh();
+      }
     } finally {
       mutating.current = false;
       if (alive.current) setBusy(false);
@@ -232,6 +246,10 @@ export function WatchlistView({ onBack, onSchedule, liveRevision, syncNotice }: 
   const renderRow = (entry: WatchlistEntry, index: number, total: number, saved = false) => {
     const {entryId:id,title,year,posterPath,watched,updatedAtMs,updatedByDeviceId}=entry;
     const move=(delta:number)=>runMutation(()=>moveWatchlistEntry(id,delta));
+    const moveProposed = (delta: -1 | 1) => {
+      const scope = visibleMoveScope(sections.proposed, index, delta);
+      if (scope && scope.entry.entryId === id) void runMutation(() => moveWatchlistProposedEntry(scope));
+    };
     const iconButton=(Icon:typeof ArrowUp,label:string,action:()=>void,disabled=false,name?:string,pressed?:boolean,danger=false)=>
       <button type="button" className={danger?"qi-icon-btn qi-btn--danger":"qi-icon-btn"} aria-label={label}
         aria-pressed={pressed} disabled={busy||disabled} data-testid={name?`watchlist-${name}-${id}`:undefined} onClick={action}>
@@ -250,8 +268,8 @@ export function WatchlistView({ onBack, onSchedule, liveRevision, syncNotice }: 
           {saved ? (
             <button type="button" className="qi-btn" disabled={busy} onClick={() => void move(-(ACTIVE_LIMIT+index))}>Move to active list</button>
           ) : !watched && <>
-            {iconButton(ArrowUp,`Move ${title} up`,()=>void move(-1),index===0)}
-            {iconButton(ArrowDown,`Move ${title} down`,()=>void move(1),index===total-1)}
+            {iconButton(ArrowUp,`Move ${title} up`,()=>{moveProposed(-1);},index===0)}
+            {iconButton(ArrowDown,`Move ${title} down`,()=>{moveProposed(1);},index===total-1)}
           </>}
           {iconButton(Check,watched?`Put ${title} back on the list`:`Mark ${title} watched`,()=>void runMutation(()=>setWatchlistWatched(id,!watched)),false,"watched",watched)}
           {!saved && !watched && onSchedule && <button type="button" className="qi-btn" onClick={()=>{

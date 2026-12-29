@@ -112,7 +112,8 @@ let entries: WatchlistEntry[] = [
 ];
 
 function live(): WatchlistEntry[] {
-  return entries.filter((entry) => !entry.deleted);
+  return entries.filter((entry) => !entry.deleted).sort((a,b) =>
+    b.priority-a.priority || a.createdAtMs-b.createdAtMs || (a.entryId < b.entryId ? -1 : a.entryId > b.entryId ? 1 : 0));
 }
 
 function stamp(entry: WatchlistEntry): WatchlistEntry {
@@ -162,6 +163,26 @@ mockIPC((command, payload) => {
       entries = entries.map((entry) =>
         entry.entryId === entryId ? stamp({ ...entry, deleted: true }) : entry,
       );
+      return [...live()];
+    }
+    case "move_watchlist_proposed_entry": {
+      const {scope} = payload as {scope: import("../backend/appRuntime").VisibleWatchlistMove};
+      const list=live();
+      const proposed=list.slice(0,200).filter(row=>!row.watched);
+      const source=proposed.findIndex(row=>row.entryId===scope.entry.entryId);
+      const neighbor=proposed[source+scope.delta];
+      if(source<0 || ![-1,1].includes(scope.delta) || !neighbor ||
+        JSON.stringify(proposed[source])!==JSON.stringify(scope.entry) ||
+        JSON.stringify(neighbor)!==JSON.stringify(scope.neighbor)) return Promise.reject(new Error("MP-WATCH-012 fixture stale"));
+      const a=list.findIndex(r=>r.entryId===scope.entry.entryId),b=list.findIndex(r=>r.entryId===scope.neighbor.entryId);
+      const sourceRow=list[a],neighborRow=list[b];
+      if(!sourceRow||!neighborRow)return Promise.reject(new Error("MP-WATCH-012 fixture stale"));
+      list[a]=neighborRow;list[b]=sourceRow;
+      const ranks=new Map(list.map((row,index)=>[row.entryId,list.length-index]));
+      entries=entries.map(row=>{
+        const priority=ranks.get(row.entryId);
+        return priority!==undefined&&priority!==row.priority?stamp({...row,priority}):row;
+      });
       return [...live()];
     }
     case "move_watchlist_entry": {

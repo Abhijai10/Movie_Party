@@ -398,6 +398,7 @@ pub fn run() {
             resolve_watchlist_file,
             set_watchlist_priority,
             move_watchlist_entry,
+            move_watchlist_proposed_entry,
             set_watchlist_watched,
             remove_watchlist_entry,
             get_social_view,
@@ -2823,6 +2824,14 @@ fn move_watchlist_entry(
     delta: i32,
 ) -> Result<Vec<crate::watchlist::WatchlistEntry>, String> {
     runtime.move_watchlist_entry(&entry_id, delta)
+}
+
+#[tauri::command]
+fn move_watchlist_proposed_entry(
+    runtime: tauri::State<'_, app_runtime::AppRuntime>,
+    scope: crate::watchlist::VisibleWatchlistMove,
+) -> Result<Vec<crate::watchlist::WatchlistEntry>, String> {
+    runtime.move_watchlist_proposed_entry(&scope)
 }
 
 #[tauri::command]

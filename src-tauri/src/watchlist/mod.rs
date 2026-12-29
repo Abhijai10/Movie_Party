@@ -60,6 +60,8 @@ pub enum WatchlistError {
     RetainedCapacity,
     #[error("MP-WATCH-010 invalid watchlist page")]
     InvalidPage,
+    #[error("MP-WATCH-012 visible watchlist order changed")]
+    StaleVisibleMove,
 }
 
 /// One proposed movie.
@@ -428,6 +430,71 @@ pub fn find_duplicate<'a>(
 pub fn touch(entry: &mut WatchlistEntry, device_id: &str, now_ms: i64) {
     entry.updated_at_ms = now_ms.max(entry.updated_at_ms.saturating_add(1));
     entry.updated_by_device_id = device_id.to_string();
+}
+
+/// Local UI-only authority for an active unwatched row move. Both exact rows
+/// are the versions actually displayed to the user, not peer mutation data.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VisibleWatchlistMove {
+    pub entry: WatchlistEntry,
+    pub neighbor: WatchlistEntry,
+    pub delta: i32,
+}
+
+/// Swap two adjacent displayed active unwatched slots against the latest
+/// transaction-owned rows. A watched row between them must not absorb the
+/// move; watched and retained overflow positions are never moved by this
+/// operation. Keep the existing full-list reorder separately for promotion.
+pub fn reorder_visible_proposal(
+    entries: &mut [WatchlistEntry],
+    scope: &VisibleWatchlistMove,
+    device_id: &str,
+    now_ms: i64,
+) -> Result<(), WatchlistError> {
+    if !matches!(scope.delta, -1 | 1) || scope.entry.entry_id == scope.neighbor.entry_id {
+        return Err(WatchlistError::StaleVisibleMove);
+    }
+    let mut live: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| !entry.deleted)
+        .map(|(index, _)| index)
+        .collect();
+    live.sort_by(|left, right| display_order(&entries[*left], &entries[*right]));
+    let proposed: Vec<usize> = live
+        .iter()
+        .take(MAX_WATCHLIST_ENTRIES)
+        .enumerate()
+        .filter(|(_, index)| !entries[**index].watched)
+        .map(|(global_position, _)| global_position)
+        .collect();
+    let from = proposed
+        .iter()
+        .position(|position| entries[live[*position]].entry_id == scope.entry.entry_id)
+        .ok_or(WatchlistError::StaleVisibleMove)?;
+    let to = (from as i32 + scope.delta)
+        .try_into()
+        .ok()
+        .filter(|to: &usize| *to < proposed.len())
+        .ok_or(WatchlistError::StaleVisibleMove)?;
+    let (left, right) = (proposed[from], proposed[to]);
+    // Exact row comparison also handles the deterministic equal-stamp peer
+    // conflict: do not act on a different displayed title or a different
+    // neighbour merely because its actor/time stamp survived a merge.
+    if entries[live[left]] != scope.entry || entries[live[right]] != scope.neighbor {
+        return Err(WatchlistError::StaleVisibleMove);
+    }
+    live.swap(left, right);
+    for (rank, index) in live.iter().enumerate() {
+        let entry = &mut entries[*index];
+        let new_priority = (live.len() - rank) as u32;
+        if entry.priority != new_priority {
+            entry.priority = new_priority;
+            touch(entry, device_id, now_ms);
+        }
+    }
+    Ok(())
 }
 
 /// Move an entry one slot up (`delta = -1`) or down (`delta = 1`) in the

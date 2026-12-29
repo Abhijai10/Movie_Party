@@ -13953,6 +13953,168 @@ mod tests {
     }
 
     #[test]
+    fn watchlist_visible_move_crosses_interleaved_watched_row() {
+        let runtime = runtime_with_db();
+        // Native creation inserts each new proposal at the highest rank.
+        let b = runtime
+            .add_watchlist_entry(watchlist_input("B proposal", "online"))
+            .expect("add B")[0]
+            .entry_id
+            .clone();
+        let w = runtime
+            .add_watchlist_entry(watchlist_input("W watched", "online"))
+            .expect("add W")[0]
+            .entry_id
+            .clone();
+        let a = runtime
+            .add_watchlist_entry(watchlist_input("A proposal", "online"))
+            .expect("add A")[0]
+            .entry_id
+            .clone();
+        let before = runtime.set_watchlist_watched(&w, true).expect("mark W");
+        assert_eq!(
+            before.iter().map(|e| e.entry_id.as_str()).collect::<Vec<_>>(),
+            vec![a.as_str(), w.as_str(), b.as_str()]
+        );
+        let watched = before[1].clone();
+        let scope = crate::watchlist::VisibleWatchlistMove {
+            entry: before[2].clone(),
+            neighbor: before[0].clone(),
+            delta: -1,
+        };
+        let after = runtime.move_watchlist_proposed_entry(&scope).expect("B up");
+        let visible = after
+            .iter()
+            .take(crate::watchlist::MAX_WATCHLIST_ENTRIES)
+            .filter(|e| !e.watched)
+            .map(|e| e.entry_id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(visible, vec![b.as_str(), a.as_str()], "one click must swap visible neighbors");
+        assert_eq!(after[1], watched, "a watched row keeps its global slot and stamp");
+        let durable = runtime.list_watchlist().expect("durable rows");
+        assert_eq!(durable, after);
+        assert_eq!(after.iter().map(|e| e.entry_id.as_str()).collect::<Vec<_>>(),
+                   vec![b.as_str(), w.as_str(), a.as_str()]);
+        assert!(runtime.move_watchlist_proposed_entry(&scope).unwrap_err().contains("MP-WATCH-012"));
+        assert_eq!(runtime.list_watchlist().unwrap(), after, "stale replay must not write");
+        let down = crate::watchlist::VisibleWatchlistMove {
+            entry: after[0].clone(),
+            neighbor: after[2].clone(),
+            delta: 1,
+        };
+        let restored = runtime.move_watchlist_proposed_entry(&down).expect("B down");
+        assert_eq!(restored.iter().map(|e| e.entry_id.as_str()).collect::<Vec<_>>(),
+                   vec![a.as_str(), w.as_str(), b.as_str()]);
+        assert_eq!(restored[1], watched, "watched row remains unchanged");
+    }
+
+    #[test]
+    fn watchlist_visible_move_refuses_changed_same_stamp_row_and_edges() {
+        let runtime = runtime_with_db();
+        runtime.add_watchlist_entry(watchlist_input("B proposal", "online")).unwrap();
+        runtime.add_watchlist_entry(watchlist_input("A proposal", "online")).unwrap();
+        let before=runtime.list_watchlist().unwrap();
+        let up=crate::watchlist::VisibleWatchlistMove {
+            entry: before[1].clone(), neighbor: before[0].clone(), delta: -1,
+        };
+        let mut edge=up.clone();
+        edge.delta=1;
+        assert!(runtime.move_watchlist_proposed_entry(&edge).unwrap_err().contains("MP-WATCH-012"));
+        edge.delta=2;
+        assert!(runtime.move_watchlist_proposed_entry(&edge).unwrap_err().contains("MP-WATCH-012"));
+        edge.delta=0;
+        assert!(runtime.move_watchlist_proposed_entry(&edge).unwrap_err().contains("MP-WATCH-012"));
+        assert_eq!(runtime.list_watchlist().unwrap(), before);
+        // Existing peer LWW rule has deterministic full-row fallback even at
+        // equal actor/time stamp; a stale exact displayed row must be retired.
+        let mut peer=before[0].clone();
+        peer.title="Z peer changed title".into();
+        let merged=runtime.merge_peer_watchlist(vec![peer.clone()]).unwrap();
+        assert_eq!(merged[0],peer);
+        assert_eq!(merged[0].updated_at_ms,before[0].updated_at_ms);
+        assert_eq!(merged[0].updated_by_device_id,before[0].updated_by_device_id);
+        assert!(runtime.move_watchlist_proposed_entry(&up).unwrap_err().contains("MP-WATCH-012"));
+        assert_eq!(runtime.list_watchlist().unwrap(),merged);
+        // New exact current rows may act; stale watched/visibility cannot.
+        let fresh=crate::watchlist::VisibleWatchlistMove {
+            entry: merged[1].clone(), neighbor: merged[0].clone(), delta: -1,
+        };
+        let changed=runtime.move_watchlist_proposed_entry(&fresh).expect("fresh redone move");
+        let watched=runtime.set_watchlist_watched(&changed[0].entry_id,true).unwrap();
+        let old=crate::watchlist::VisibleWatchlistMove {
+            entry: changed[1].clone(), neighbor: changed[0].clone(), delta: -1,
+        };
+        assert!(runtime.move_watchlist_proposed_entry(&old).unwrap_err().contains("MP-WATCH-012"));
+        assert_eq!(runtime.list_watchlist().unwrap(), watched);
+    }
+
+    #[test]
+    fn watchlist_visible_move_uses_active_boundary_and_preserves_global_promotion() {
+        let seed = runtime_with_db()
+            .add_watchlist_entry(watchlist_input("Synthetic seed", "online")).unwrap()[0].clone();
+        let runtime=runtime_with_db();
+        let rows=(0..=crate::watchlist::MAX_WATCHLIST_ENTRIES).map(|i|{
+            let mut row=seed.clone();
+            row.entry_id=format!("owned-active-{i}");
+            row.title=format!("Owned film {i}");
+            row.priority=(crate::watchlist::MAX_WATCHLIST_ENTRIES+1-i) as u32;
+            row
+        }).collect::<Vec<_>>();
+        // Existing wire/merge page maximum stays 200; retained overflow
+        // arises by receiving more than one valid peer page.
+        let first=crate::watchlist::MAX_SYNC_ENTRIES;
+        runtime.merge_peer_watchlist(rows[..first].to_vec()).unwrap();
+        let before=runtime.merge_peer_watchlist(rows[first..].to_vec()).unwrap();
+        assert_eq!(before.len(),201);
+        let scope=crate::watchlist::VisibleWatchlistMove {
+            entry:before[199].clone(),neighbor:before[200].clone(),delta:1,
+        };
+        assert!(runtime.move_watchlist_proposed_entry(&scope).unwrap_err().contains("MP-WATCH-012"));
+        assert_eq!(runtime.list_watchlist().unwrap(),before);
+        let permitted=crate::watchlist::VisibleWatchlistMove {
+            entry:before[199].clone(),neighbor:before[198].clone(),delta:-1,
+        };
+        let after=runtime.move_watchlist_proposed_entry(&permitted).unwrap();
+        assert_eq!(after[198].entry_id,before[199].entry_id);
+        assert_eq!(after[199].entry_id,before[198].entry_id);
+        assert_eq!(after[200],before[200]);
+        assert_eq!(&after[..198],&before[..198]);
+        // The existing saved-row promotion still moves across the global list.
+        let promoted=runtime.move_watchlist_entry(&after[200].entry_id,-200).unwrap();
+        assert_eq!(promoted[0].entry_id,after[200].entry_id);
+        assert_eq!(promoted.len(),201);
+    }
+
+    #[test]
+    fn watchlist_visible_move_concurrent_exact_scopes_commit_only_once() {
+        use std::sync::Barrier;
+        let runtime=runtime_with_db();
+        runtime.add_watchlist_entry(watchlist_input("B proposal", "online")).unwrap();
+        runtime.add_watchlist_entry(watchlist_input("A proposal", "online")).unwrap();
+        let before=runtime.list_watchlist().unwrap();
+        let scope=crate::watchlist::VisibleWatchlistMove {
+            entry:before[1].clone(),neighbor:before[0].clone(),delta:-1,
+        };
+        let gate=Arc::new(Barrier::new(3));
+        let jobs=(0..2).map(|_|{
+            let runtime=runtime.clone();let scope=scope.clone();let gate=gate.clone();
+            std::thread::spawn(move || {
+                gate.wait();
+                runtime.move_watchlist_proposed_entry(&scope)
+            })
+        }).collect::<Vec<_>>();
+        gate.wait();
+        let results=jobs.into_iter().map(|j|j.join().unwrap()).collect::<Vec<_>>();
+        assert_eq!(results.iter().filter(|r|r.is_ok()).count(),1);
+        let error=results.iter().find_map(|r|r.as_ref().err()).unwrap();
+        assert!(error.contains("MP-WATCH-012"),"{error}");
+        let durable=runtime.list_watchlist().unwrap();
+        assert_eq!(durable[0].entry_id,before[1].entry_id);
+        assert_eq!(durable[1].entry_id,before[0].entry_id);
+        assert_eq!(results.iter().find_map(|r|r.as_ref().ok()).unwrap(),&durable);
+    }
+
+    #[test]
     fn re_proposing_a_movie_does_not_duplicate_it() {
         let runtime = runtime_with_db();
         runtime

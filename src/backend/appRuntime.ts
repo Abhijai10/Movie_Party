@@ -1453,6 +1453,17 @@ export async function moveWatchlistEntry(
   return invokeChecked<WatchlistEntry[]>("move_watchlist_entry", { entryId, delta });
 }
 
+export type VisibleWatchlistMove = {
+  entry: WatchlistEntry;
+  neighbor: WatchlistEntry;
+  delta: -1 | 1;
+};
+
+/** Exact displayed rows are revalidated with adjacency in the native DB transaction. */
+export async function moveWatchlistProposedEntry(scope: VisibleWatchlistMove): Promise<WatchlistEntry[]> {
+  return invokeChecked<WatchlistEntry[]>("move_watchlist_proposed_entry", { scope });
+}
+
 export async function setWatchlistWatched(
   entryId: string,
   watched: boolean,

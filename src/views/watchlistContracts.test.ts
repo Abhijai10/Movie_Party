@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { splitWatchlist, watchlistErrorCopy } from "./WatchlistView";
+import { splitWatchlist, visibleMoveScope, watchlistErrorCopy } from "./WatchlistView";
 import type { WatchlistEntry } from "../backend/appRuntime";
 
 function read(path: string): string {
@@ -41,9 +41,52 @@ describe("watchlist screen contracts", () => {
     expect(watched.map((item) => item.title)).toEqual(["Heat"]);
   });
 
+  it("passes the exact visible unwatched neighbour across an interleaved watched row", () => {
+    const a = entry({entryId:"a",title:"A",priority:3});
+    const w = entry({entryId:"w",title:"W",priority:2,watched:true});
+    const b = entry({entryId:"b",title:"B",priority:1});
+    const {proposed} = splitWatchlist([a,w,b]);
+    expect(visibleMoveScope(proposed,1,-1)).toEqual({entry:b,neighbor:a,delta:-1});
+    expect(visibleMoveScope(proposed,0,1)).toEqual({entry:a,neighbor:b,delta:1});
+    expect(visibleMoveScope(proposed,0,-1)).toBeNull();
+    expect(visibleMoveScope(proposed,1,1)).toBeNull();
+    expect(visibleMoveScope([a,w],0,1)).toBeNull();
+    expect(visibleMoveScope([a,{...b,deleted:true}],0,1)).toBeNull();
+  });
+
+  it("uses exact displayed full rows and never selects a retained overflow neighbour", () => {
+    const rows=Array.from({length:201},(_,i)=>entry({entryId:String(i),title:"Owned "+String(i),priority:201-i}));
+    const proposed=splitWatchlist(rows.slice(0,200)).proposed;
+    const scope=visibleMoveScope(proposed,198,1);
+    expect(scope).toEqual({entry:rows[198],neighbor:rows[199],delta:1});
+    expect(visibleMoveScope(proposed,199,1)).toBeNull();
+    const equalStampPeer={...rows[199],title:"Different same-stamp title"};
+    expect(scope?.neighbor.updatedAtMs).toBe(equalStampPeer.updatedAtMs);
+    expect(scope?.neighbor).not.toEqual(equalStampPeer);
+  });
+
+  it("the displayed arrows use scoped adjacency; saved promotion retains global move", () => {
+    const source = read("./WatchlistView.tsx");
+    const backend = read("../backend/appRuntime.ts");
+    const rust = read("../../src-tauri/src/lib.rs");
+    expect(source).toContain("visibleMoveScope(sections.proposed, index, delta)");
+    expect(source).toContain("moveWatchlistProposedEntry(scope)");
+    expect(source).toContain("()=>{moveProposed(-1);}");
+    expect(source).toContain("()=>{moveProposed(1);}");
+    expect(source).toContain("move(-(ACTIVE_LIMIT+index))");
+    expect(source).toContain("moveWatchlistEntry(id,delta)");
+    expect(source).toContain('if (code.includes("MP-WATCH-012")) await refresh();');
+    expect(backend).toContain('"move_watchlist_proposed_entry", { scope }');
+    expect(backend).toContain('"move_watchlist_entry", { entryId, delta }');
+    expect(rust).toContain("move_watchlist_proposed_entry,");
+    expect(rust).toContain("runtime.move_watchlist_proposed_entry(&scope)");
+    expect(rust).toContain("runtime.move_watchlist_entry(&entry_id, delta)");
+  });
+
   it("explains each backend watchlist code in plain words", () => {
     expect(watchlistErrorCopy("MP-WATCH-001 empty title")).toContain("title");
     expect(watchlistErrorCopy("MP-WATCH-008 unknown entry")).toContain("another device");
+    expect(watchlistErrorCopy("MP-WATCH-012 visible watchlist order changed")).toContain("order changed");
     expect(watchlistErrorCopy("MP-STORE-001 io")).toContain("could not be saved");
     expect(watchlistErrorCopy("something else")).toContain("Try again");
   });

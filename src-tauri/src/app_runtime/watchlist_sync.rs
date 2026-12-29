@@ -221,6 +221,16 @@ impl AppRuntime {
         })
     }
 
+    pub fn move_watchlist_proposed_entry(
+        &self,
+        scope: &crate::watchlist::VisibleWatchlistMove,
+    ) -> Result<Vec<WatchlistEntry>, String> {
+        let identity = self.inner.identity();
+        self.change_watchlist(|rows| {
+            crate::watchlist::reorder_visible_proposal(rows, scope, &identity.device_id, wall_now_ms())
+        })
+    }
+
     pub fn set_watchlist_watched(
         &self,
         entry_id: &str,
