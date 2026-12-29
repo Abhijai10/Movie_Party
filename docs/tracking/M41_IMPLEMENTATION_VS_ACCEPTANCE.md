@@ -112,3 +112,7 @@ Actual exact no-NIC stock633 run verified ordinary nonroot service/Weston/Chromi
 ## Actual shared Watchlist relative-order fix (00:35 IST)
 
 [Native actual mixed-row red→green and scoped evidence](../M41G_SOCIAL_SCHEDULE_REPORT.md): active Unwatched arrows now move exact displayed neighbours transactionally; watched positioning, overflow/global movement, peer stamp/capacity and optional notes decision remain intact. Actual 4/4 new native runtime +19/19 existing native scoped tests, 16/16 frontend ordinary source/unit and TypeScript/lint exit0. Separate local browser target refused before DOM interaction, no retry or actual UI acceptance. This is an additional verified local defect repair, not a new original prompt acceptance. Original count unchanged.
+
+## Direct-link form local cancellation/scope ownership repair (00:46 IST)
+
+[M41E exact red→green source/unit evidence](../M41E_TRANSFER_REPORT.md): actual original 5/8 race failures, now 11/11 new ownership cases plus 28/28 existing direct/provider unit and source contracts; TypeScript and scoped ESLint exit0. Matching confirmed cancel retires its exact check immediately, stale check/cancel messages and A→B→A completions cannot overwrite current scope, genuine failures remain visible. Native APIs, supported direct/manual policy and visual design unchanged. No actual browser/native/physical/provider verification added. Original count remains 18/22 supported/gated source, 2 W4/B3 partial, 2 K/L verification-primary; local11/22 and original accepted10/22. No activation, package, release or push.

@@ -1,7 +1,8 @@
-import { useState } from "react";
-import { cancelDirectCheck, commandErrorMessage, supplyDirectVideo, type AppSnapshot, type ExactProgress } from "../../backend/appRuntime";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { cancelDirectCheck, supplyDirectVideo, type AppSnapshot, type ExactProgress } from "../../backend/appRuntime";
 import { exactCost } from "../../providers/pasteLink";
 import { VideoLinkForm } from "./VideoLinkForm";
+import { createDirectCheckUi, emptyDirectCheckView } from "./directCheckUi";
 
 export function DirectCheckProgress({ progress }: { progress?: ExactProgress }) {
   if (!progress) return null;
@@ -17,20 +18,30 @@ export function DirectVideoLink({ room, sessionGeneration, onSnapshot }: {
   sessionGeneration: number;
   onSnapshot: (snapshot: AppSnapshot) => void;
 }) {
-  const [error, setError] = useState("");
-  const [checking, setChecking] = useState(false);
-  const busy = checking || room?.checking === true;
-  const checkId = room?.checkId;
-  const report = (work: Promise<AppSnapshot>, fallback: string) =>
-    work.then(onSnapshot).catch((reason: unknown) => { setError(commandErrorMessage(reason, fallback)); });
   const scope = { sessionGeneration, mediaId: room?.mediaId ?? null };
+  const { mediaId } = scope;
+  const owner = useMemo(() => ({ sessionGeneration, mediaId }), [sessionGeneration, mediaId]);
+  const snapshotRef = useRef(onSnapshot);
+  useLayoutEffect(() => { snapshotRef.current = onSnapshot; }, [onSnapshot]);
+  const [local, setLocal] = useState(() => emptyDirectCheckView(null));
+  const [ui] = useState(() => createDirectCheckUi({
+    apply: (next) => { snapshotRef.current(next); },
+    publish: setLocal,
+  }));
+  useLayoutEffect(() => {
+    ui.activate(owner);
+    return () => { ui.deactivate(owner); };
+  }, [owner, ui]);
+  const checkId = room?.checking ? room.checkId : undefined;
+  useLayoutEffect(() => { ui.observe(owner, checkId); }, [owner, checkId, ui]);
+  const view = local.owner === owner ? local : emptyDirectCheckView(owner);
+  const busy = view.checking || view.cancelling || room?.checking === true;
+  const error = view.error;
   return <section className="rounded-xl border mp-border-rule mp-bg-wash px-4 py-3">
     <VideoLinkForm busy={busy} scope={scope} intent={room ? "directRoom" : "manualRoom"} action={room ? "checkDirect" : "openExternal"} label={room ? "Your video link" : "Public HTTPS page"}
       button={busy ? "Checking…" : room ? "Check link" : "Open in my browser"}
       onLink={(url) => {
-        setChecking(true);
-        setError("");
-        void report(supplyDirectVideo(url, !room, scope), "Link check failed.").finally(() => { setChecking(false); });
+        void ui.check(owner, () => supplyDirectVideo(url, !room, scope));
       }} />
     <p className="mp-text-muted text-xs mt-2">{room
       ? /^direct-v[34]:/.test(room.mediaId)
@@ -40,8 +51,8 @@ export function DirectVideoLink({ room, sessionGeneration, onSnapshot }: {
           : "Same-version own MP4/WebM. Sampled bytes/timeline, not full hash."
       : "Video plays outside Movie Party. Check access/edition/ads; sign in if needed. Manual sync; chat/calls here."}</p>
     <DirectCheckProgress progress={room?.progress} />
-    {checkId && <button type="button" className="mp-text-muted text-xs underline" onClick={() => {
-      void report(cancelDirectCheck(checkId), "Cancellation failed.");
+    {checkId && <button type="button" className="mp-text-muted text-xs underline" disabled={view.cancelling} onClick={() => {
+      void ui.cancel(owner, checkId, () => cancelDirectCheck(checkId));
     }}>Cancel check</button>}
     {error && <p role="alert" className="mp-text-danger text-sm mt-2">{error}</p>}
   </section>;
