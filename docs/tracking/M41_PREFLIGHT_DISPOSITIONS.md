@@ -2,6 +2,8 @@
 
 **Snapshot: local engineering through this ledger update, 2026-12-29 IST.** This is the starting evidence for the final review, not a release sign-off. The latest work is local source, not a rebuilt or updated installed app. The original queue is **17 entries** in the revised playbook (master + A–H + W1–W4 + I–L) and **5 entries** in the browser/sign-in addendum: **22**. Findings, commits and individual tests are not extra prompts.
 
+**Separate implementation count:** see [the exact 22-entry implementation versus acceptance crosswalk](M41_IMPLEMENTATION_VS_ACCEPTANCE.md), including 15 supported/gated source-ready slices, 5 partial/no-go and 2 verification-primary. These do not alter the following accepted counts.
+
 **Counts:** 10 original tracker acceptances, through W1. An additional **Mac-local engineering pass**, W2, makes **11/22** on that narrower basis. W4 separately has an explicit **documented Mac no-go**, a permitted disposition in the playbook but not a positive capability result. Nine other prompts have partial engineering/evidence (W3, I, J, K, B1–B5); L is at preflight reconciliation, not its final two-pass review. The first ten are the scoped dispositions recorded by their original reports, not ten newly certified physical features. The subsequent owner decision to omit optional G2 notes closes that product decision only; counts stay 10/22 original and 11/22 on the narrower Mac-local basis.
 
 | Original entry | Disposition | Local evidence and important remainder |
