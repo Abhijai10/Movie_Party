@@ -14,3 +14,7 @@ the converter Debian base or build a second broad container.
 ## Actual pure source proof
 
 `owned_render_evidence.py` validates exact diagnostic table/overall, independent renderer kernel markers, owned DOM text, bounded PNG CRC/deflate/dimensions/filter layout and known background+card+text pixel colors. Refuses blank, damaged, wrong dimensions, duplicate status, false namespace, wrong UID/caps and similar-not-exact content. Four pure test groups pass, using synthetic DOM, process status and PNG only. No browser or user data used; this is a proof contract for a later genuine runtime, not proof Chromium works or any protected content may be played.
+
+## Conditional stock renderer continuation
+
+The earlier actual stock first boot and 442 unchanged RPM inventory/assume-no solver have passed; exact185 official package artifacts are all downloaded and hash verified, not yet signature/installation accepted. [Signed closure and conditional owned renderer](../inventory-proof/README.md) specifies the actual reviewed next stage. Guest proof remains disabled in tracked source. Use stock Chromium version159.0.8154.112 only after 185 individual signatures, exact transaction test and exact622 final RPM manifest. Guest-root observer of exact invocation-owned descendant kernel status avoids loosening ptrace or renderer sandbox. Direct pipe internal diagnostics, immutable owned card, on-guest synthetic PNG only, independently monitored host loopback denial; no remote debug TCP, no live websites or provider. Actual renderer not yet run.
