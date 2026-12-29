@@ -50,6 +50,46 @@ describe("settings metadata rows", () => {
     ).toBe("—");
   });
 
+  const full = "70b05dff1234" + "a".repeat(28);
+  const exact = (targetOs = "macos", targetArch = "aarch64", route = "system-curl"): AppMetadataInfo => ({
+    ...REAL, sourceSha:full, buildIdentity:`MP_BUILD_IDENTITY_V1|${full}|${REAL.appVersion}|1.0|`,
+    buildQualification:`MP_BUILD_QUALIFICATION_V1|${full}|${REAL.appVersion}|release|${route}|tracked-clean-source|`,
+    targetOs, targetArch,
+  });
+  it("shows consistent exact local source and target, without claiming publisher or package trust", () => {
+    const mac = metadataDisplay(exact());
+    expect(mac.sourceCommit).toBe(full);
+    expect(mac.target).toBe("macOS ARM64 portable app");
+    expect(mac.qualification).toContain("package trust not checked");
+    expect(mac.expectedArtifact).toBe("Movie-Party-v0.9.9-70b05dff1234-macos-aarch64.app.zip");
+    const win = metadataDisplay(exact("windows","x86_64","legacy-cli"));
+    expect(win.target).toBe("Windows x64 installer");
+    expect(win.expectedArtifact).toBe("Movie-Party-v0.9.9-70b05dff1234-windows-x64-setup.exe");
+    const older = metadataDisplay(REAL);
+    expect(older.sourceCommit).toBe("Not reported");
+    expect(older.qualification).toBe("Not reported by this build");
+    expect(older.expectedArtifact).toBeNull();
+  });
+  it("never treats conflicting, developer, unattested or wrong-platform markers as an expected release artifact", () => {
+    const good = exact();
+    for (const input of [
+      {...good, buildQualification:good.buildQualification!.replace("|release|", "|developer|")},
+      {...good, buildQualification:good.buildQualification!.replace("|system-curl|", "|w2-developer-candidate|")},
+      {...good, buildQualification:good.buildQualification!.replace("|tracked-clean-source|", "|unattested-source|")},
+      {...good, buildQualification:good.buildQualification!.replace("|system-curl|", "|legacy-cli|")},
+      {...good, targetArch:"x86_64"}, {...good, gitSha:"deadbeef"}, {...good, sourceSha:"b".repeat(40)},
+      {...good, buildIdentity:"wrong"}, {...good, protocolMinor:2}, {...good, buildQualification:"garbage"},
+    ]) {
+      const view = metadataDisplay(input);
+      expect(view.expectedArtifact).toBeNull();
+      expect(view.qualification).not.toContain("reviewed source reported");
+    }
+    const settings = readFileSync(new URL("./SettingsView.tsx",import.meta.url), "utf8");
+    expect(settings).toContain("Verify a manual update or recover a prior build");
+    expect(settings).toContain("Movie Party does not download, replace or install itself");
+    expect(settings).toContain("Never restore an old copy over upgraded data");
+  });
+
   it("falls back to the placeholder when the backend did not answer", () => {
     expect(metadataDisplay(null)).toEqual(UNKNOWN_METADATA);
     expect(metadataDisplay(null).appVersion).toBe("—");

@@ -26,6 +26,10 @@ export type MetadataDisplay = {
   appVersion: string;
   build: string;
   protocol: string;
+  sourceCommit: string;
+  qualification: string;
+  target: string;
+  expectedArtifact: string | null;
 };
 
 /** The placeholder shown until (or unless) the backend answers. */
@@ -33,6 +37,10 @@ export const UNKNOWN_METADATA: MetadataDisplay = {
   appVersion: "—",
   build: "—",
   protocol: "—",
+  sourceCommit: "Not reported",
+  qualification: "Not reported by this build",
+  target: "Not reported by this build",
+  expectedArtifact: null,
 };
 
 /**
@@ -46,10 +54,46 @@ export function metadataDisplay(info: AppMetadataInfo | null): MetadataDisplay {
   if (info == null) {
     return UNKNOWN_METADATA;
   }
+  const appVersion = typeof info.appVersion === "string" && info.appVersion.length > 0 ? info.appVersion : "—";
+  const version = /^\d+\.\d+\.\d+$/.test(appVersion) ? appVersion : null;
+  const source = typeof info.sourceSha === "string" && /^[0-9a-f]{40}$/.test(info.sourceSha) ? info.sourceSha : null;
+  const protocolNumber = Number.isInteger(info.protocolMajor) && info.protocolMajor >= 0
+    && Number.isInteger(info.protocolMinor) && info.protocolMinor >= 0 ? `${info.protocolMajor}.${info.protocolMinor}` : null;
+  const platform = info.targetOs === "macos" && info.targetArch === "aarch64" ? "macos-aarch64"
+    : info.targetOs === "windows" && info.targetArch === "x86_64" ? "windows-x64" : null;
+  const target = platform === "macos-aarch64" ? "macOS ARM64 portable app"
+    : platform === "windows-x64" ? "Windows x64 installer"
+    : info.targetOs || info.targetArch ? "Not an assessed release target" : UNKNOWN_METADATA.target;
+  let qualification = UNKNOWN_METADATA.qualification;
+  if (info.buildQualification != null) {
+    const fields = typeof info.buildQualification === "string" ? info.buildQualification.split("|") : [];
+    const [marker, mSource, mVersion, profile, route, authority, end] = fields;
+    const expectedRoute = platform === "macos-aarch64" ? "system-curl" : platform === "windows-x64" ? "legacy-cli" : null;
+    const identity = source && version && protocolNumber ? `MP_BUILD_IDENTITY_V1|${source}|${version}|${protocolNumber}|` : null;
+    const valid = fields.length === 7 && marker === "MP_BUILD_QUALIFICATION_V1" && end === ""
+      && identity != null && info.buildIdentity === identity && mSource === source && mVersion === version
+      && typeof info.gitSha === "string" && /^[0-9a-f]{7,40}$/.test(info.gitSha) && source?.startsWith(info.gitSha)
+      && typeof profile === "string" && ["release", "developer"].includes(profile)
+      && typeof route === "string" && ["system-curl", "legacy-cli", "w2-developer-candidate", "unsupported"].includes(route)
+      && typeof authority === "string" && ["tracked-clean-source", "unattested-source"].includes(authority);
+    if (!valid) qualification = "Conflicting or unverified build metadata";
+    else if (profile === "developer" || route === "w2-developer-candidate") qualification = "Developer-only build; not release-qualified";
+    else if (route !== expectedRoute) qualification = "Unsupported or conflicting target / transport";
+    else if (authority !== "tracked-clean-source") qualification = "Release profile without reviewed source authority";
+    else qualification = "Release profile and reviewed source reported; package trust not checked";
+  }
+  // Exact current-build *name* only, never a download offer or proof the file
+  // exists. A signed complete manifest still has to bind the actual bytes.
+  const expectedArtifact = qualification === "Release profile and reviewed source reported; package trust not checked" && platform && version && source
+    ? `Movie-Party-v${version}-${source.slice(0, 12)}-${platform}${platform === "macos-aarch64" ? ".app.zip" : "-setup.exe"}` : null;
   return {
-    appVersion: info.appVersion,
-    build: info.gitSha.length > 0 ? info.gitSha : "—",
-    protocol: `V${String(info.protocolMajor)}.${String(info.protocolMinor)}`,
+    appVersion,
+    build: typeof info.gitSha === "string" && info.gitSha.length > 0 ? info.gitSha : "—",
+    protocol: protocolNumber == null ? "—" : `V${protocolNumber}`,
+    sourceCommit: source ?? UNKNOWN_METADATA.sourceCommit,
+    qualification,
+    target,
+    expectedArtifact,
   };
 }
 

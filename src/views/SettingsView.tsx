@@ -677,9 +677,30 @@ export function SettingsView({ snapshot, onBack, onSnapshot, showPhone,listening
               <Row label="Build" hint="Commit this binary was built from">
                 <span className="font-mono text-xs">{metadata.build}</span>
               </Row>
-              <Row label="Protocol version" hint="Wire compatibility (ADR-0001)">
+              <Row label="Source commit" hint="Full source of this build, when reported by the native app">
+                <span className="font-mono text-xs break-all select-all">{metadata.sourceCommit}</span>
+              </Row>
+              <Row label="Build qualification" hint="Local marker only; not an artifact signature or OS publisher trust">
+                <span className="break-words">{metadata.qualification}</span>
+              </Row>
+              <Row label="Package target" hint="A qualified package name when reported; not a download or trust guarantee">
+                <span>{metadata.target}</span>
+                {metadata.expectedArtifact && <span className="block font-mono text-xs break-all select-all">{metadata.expectedArtifact}</span>}
+              </Row>
+              <Row label="Protocol version" hint="Wire version only; matching approved builds and compatible playback routes also matter">
                 {metadata.protocol}
               </Row>
+              <Row label="Updates" hint="Signed channel and package publisher trust must be checked separately">
+                Manual only
+              </Row>
+              <details className="border-b mp-border-rule py-3 text-sm mp-text-secondary">
+                <summary className="mp-text-fg cursor-pointer">Verify a manual update or recover a prior build</summary>
+                <ol className="list-decimal pl-5 space-y-2 mt-3 max-w-prose">
+                  <li>Use the trusted release set and verify its signed manifest, channel, expected version, full source, target, protocol and exact artifact bytes. Verify the operating-system publisher trust separately. A displayed version or local marker is not a signature.</li>
+                  <li>Finish the party and quit Movie Party before installing. Keep the working app and a verified, compatible profile backup. Movie Party does not download, replace or install itself.</li>
+                  <li>If the new app fails to start, preserve its profile and any newer writes. Never restore an old copy over upgraded data or open it with an incompatible older version. Stop if trust, identity or compatibility is unclear.</li>
+                </ol>
+              </details>
               <Row label="Tailscale path">
                 <span className="mp-text-muted text-xs">{snapshot.network.path}</span>
               </Row>

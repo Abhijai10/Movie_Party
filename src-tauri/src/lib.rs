@@ -508,6 +508,8 @@ fn app_metadata() -> AppMetadata {
         source_sha: env!("MOVIE_PARTY_FULL_GIT_SHA"),
         build_identity: env!("MOVIE_PARTY_BUILD_IDENTITY"),
         build_qualification: env!("MOVIE_PARTY_BUILD_QUALIFICATION"),
+        target_os: std::env::consts::OS,
+        target_arch: std::env::consts::ARCH,
         protocol_major: PROTOCOL_MAJOR,
         protocol_minor: PROTOCOL_MINOR,
     }
@@ -3082,6 +3084,8 @@ struct AppMetadata {
     build_identity: &'static str,
     /// Additive package-qualification marker; older consumers may ignore it.
     build_qualification: &'static str,
+    target_os: &'static str,
+    target_arch: &'static str,
     protocol_major: u16,
     protocol_minor: u16,
 }
@@ -3207,6 +3211,11 @@ mod tests {
             "appName",
             "appVersion",
             "gitSha",
+            "sourceSha",
+            "buildIdentity",
+            "buildQualification",
+            "targetOs",
+            "targetArch",
             "protocolMajor",
             "protocolMinor",
         ] {
@@ -3215,6 +3224,8 @@ mod tests {
 
         // The build script always writes something: a 7–40 character hex commit
         // or the literal "unknown". Never an empty string that renders blank.
+        assert_eq!(json["targetOs"], std::env::consts::OS);
+        assert_eq!(json["targetArch"], std::env::consts::ARCH);
         let sha = json["gitSha"].as_str().expect("gitSha is a string");
         assert!(!sha.is_empty(), "gitSha must not be empty");
         assert!(
