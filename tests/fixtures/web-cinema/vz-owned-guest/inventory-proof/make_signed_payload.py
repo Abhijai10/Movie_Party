@@ -10,8 +10,8 @@ RENDER=SOURCE.parent/"renderer-proof"
 LOCK_SHA="872c535c19af9629f2b9df2f057200ee8983e7f849a5b83d35a69b9af07909f5"
 FETCH_SHA="ff83a7dd0a28df9c450c1a4626d9313ec695a18038198f6bacdd7268eb80ff16"
 KEY_SHA="846912c73a910dab32da8ef0c0d68cb89d11ff514f598d2d1dd96d04d58b2425"
-GUEST_SHA="fb0165f33b408f38452660527fb6e3f43bc085bccf47719f706be8bb24c53582"
-RENDER_SHA="2751d2750476047c0e91c30462cdceb9002e6c836698d54a7c151da747b4df50"
+GUEST_SHA="09220e4e80fc9032fddce1b426e8df375092a16fc5e2777ade994145aa973603"
+RENDER_SHA="6769e549e0463c0ed323b8479de5fda14e983460902571fda6d83ee052b593e1"
 def h(b):return hashlib.sha256(b).hexdigest()
 def clone(source,dest,n,wanted):
     require(source.stat().st_size==n and sha(source)==wanted and not dest.exists(),"COW source hash")
@@ -27,7 +27,10 @@ def seed():
     for key in (b"APPROVED_SIGNED_CLOSURE",b"APPROVED_EXACT_INSTALL",b"APPROVED_EXACT_RENDER"):
         old=key+b" = False\n";require(a.count(old)==1,"disabled profile");a=a.replace(old,key+b" = True\n")
     old=b"APPROVED_OWNED_RENDER = False\n";require(b.count(old)==1,"disabled renderer");b=b.replace(old,b"APPROVED_OWNED_RENDER = True\n")
-    for name,data in (("mpw4-owned-signed-closure.py",a),("mpw4-owned-renderer.py",b),("owned_render_evidence.py",c)):
+    spool=(SOURCE/"fresh_serial_evidence.py").read_bytes()
+    require(h(spool)=="810eadc65362a7e38cf01feb0fc53a9a1963c4a79af78895fba751543da305be","exact serial source")
+    sources["serialSpool"]=h(spool)
+    for name,data in (("mpw4-owned-signed-closure.py",a),("mpw4-owned-renderer.py",b),("owned_render_evidence.py",c),("fresh_serial_evidence.py",spool)):
         files.append({"path":"/usr/local/libexec/"+name,"owner":"root:root","permissions":"0644","encoding":"b64","content":base64.b64encode(data).decode("ascii")})
     obj={"hostname":"mp-w4-owned","manage_etc_hosts":False,"preserve_hostname":False,"disable_root":True,"ssh_pwauth":False,
          "ssh_deletekeys":False,"ssh_genkeytypes":[],"users":[],"package_update":False,"package_upgrade":False,

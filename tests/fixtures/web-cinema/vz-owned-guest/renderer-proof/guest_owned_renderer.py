@@ -23,6 +23,19 @@ def external_boundary():
         require(code==errno.ECONNREFUSED,"guest-loopback-probe")
         results.append(code)
     return results
+class ProtocolError(ValueError):
+    def __init__(self,code,message):
+        self.code=code
+        self.message="".join(c for c in str(message) if 32<=ord(c)<127)[:160]
+        super().__init__(f"CDP protocol {self.code}: {self.message}")
+    @property
+    def navigation_transition(self):
+        return self.code==-32000 and self.message in (
+            "Execution context was destroyed.",
+            "Cannot find context with specified id",
+            "Cannot find default execution context",
+        )
+class NavigationPending(ValueError):pass
 class PipeCDP:
     def __init__(self,writefd,readfd,log):
         self.writefd=writefd;self.readfd=readfd;self.buffer=b"";self.counter=0;self.log=log
@@ -41,7 +54,9 @@ class PipeCDP:
             while b"\0" in self.buffer:
                 line,self.buffer=self.buffer.split(b"\0",1);obj=json.loads(line)
                 if obj.get("id")==n:
-                    require("error" not in obj and isinstance(obj.get("result"),dict),"CDP-response")
+                    if "error" in obj:
+                        e=obj["error"];raise ProtocolError(e.get("code"),e.get("message"))
+                    require(isinstance(obj.get("result"),dict),"CDP-response")
                     return obj["result"]
                 require("id" not in obj,"unexpected-CDP-id")
             remain=deadline-time.monotonic()
@@ -50,10 +65,29 @@ class PipeCDP:
                 b=os.read(self.readfd,65536);require(b,"CDP-eof")
                 self.buffer+=b;require(len(self.buffer)<=3*1024**2,"CDP-recv-cap")
         raise TimeoutError("CDP-deadline")
-    def text(self,session):
-        x=self.call("Runtime.evaluate",{"expression":"document.documentElement.outerHTML","returnByValue":True},session)
-        require("exceptionDetails" not in x and isinstance(x.get("result",{}).get("value"),str),"CDP-dom")
-        return x["result"]["value"].encode("utf-8")
+    def navigate(self,session,url):
+        require(url in ("chrome://sandbox/","file:///var/tmp/mpw4-owned-render/owned.html"),"owned-navigation")
+        x=self.call("Page.navigate",{"url":url},session,timeout=15)
+        if x.get("errorText"):raise ValueError("Page.navigate: "+str(x["errorText"])[:160])
+        require(not x.get("isDownload") and isinstance(x.get("frameId"),str),"owned-navigation-response")
+    def snapshot(self,session):
+        expression="(()=>({href:location.href,ready:document.readyState,html:document.documentElement?document.documentElement.outerHTML:null}))()"
+        try:x=self.call("Runtime.evaluate",{"expression":expression,"returnByValue":True},session,timeout=5)
+        except ProtocolError as e:
+            if e.navigation_transition:raise NavigationPending(str(e)) from None
+            raise
+        if "exceptionDetails" in x:
+            d=x["exceptionDetails"];msg=str(d.get("text",""))[:160]
+            raise ValueError("CDP evaluation exception: "+msg)
+        value=x.get("result",{}).get("value")
+        # A navigation can briefly return no by-value result, e.g. undefined
+        # when its execution context has not yet become available. Retry
+        # only this explicit transition during bounded expected navigation.
+        if value is None and x.get("result",{}).get("type")=="undefined":
+            raise NavigationPending("CDP temporarily undefined")
+        require(isinstance(value,dict) and set(value)=={"href","ready","html"},"CDP snapshot contract")
+        require(isinstance(value["href"],str) and value["ready"] in ("loading","interactive","complete") and (value["html"] is None or isinstance(value["html"],str)),"CDP snapshot fields")
+        return value
 def descendants(pid):
     seen=set();todo=[pid]
     while todo:
@@ -65,12 +99,20 @@ def descendants(pid):
         seen.add(n);require(all(x.isdecimal() for x in children),"proc-children")
         todo.extend(map(int,children))
     return seen-{pid}
-def renderers(pid,uid):
+def renderers(cdp,pid,uid):
     # Root's guest-only observer verifies actual descendants, executable and
     # kernel status. A sandboxed renderer need not expose /proc/exe to its
     # own nonroot uid; never lower ptrace or dumpability to obtain evidence.
     request=ROOT/"renderer-observe.json";receipt=ROOT/"renderer-kernel-receipt.json"
-    with request.open("x") as out:json.dump({"browserPID":pid,"uid":uid},out);out.flush();os.fsync(out.fileno())
+    deadline=time.monotonic()+4;reported=[]
+    while time.monotonic()<deadline:
+        info=cdp.call("SystemInfo.getProcessInfo",timeout=4).get("processInfo")
+        require(isinstance(info,list) and len(info)<=96,"CDP-owned-process-list")
+        reported=[r.get("id") for r in info if r.get("type")=="renderer"]
+        if reported:break
+        time.sleep(.2)
+    require(0<len(reported)<=16 and len(set(reported))==len(reported) and all(type(p)==int and 0<p<2**31 for p in reported),"CDP-renderer-process-IDs")
+    with request.open("x") as out:json.dump({"browserPID":pid,"uid":uid,"rendererPIDs":reported},out);out.flush();os.fsync(out.fileno())
     deadline=time.monotonic()+8
     while time.monotonic()<deadline:
         if receipt.is_file():
@@ -80,14 +122,38 @@ def renderers(pid,uid):
             return r["rendererProcesses"]
         time.sleep(.1)
     raise TimeoutError("independent-renderer-observation")
-def wait_dom(cdp,session,validator):
-    deadline=time.monotonic()+12;last=None
-    while time.monotonic()<deadline:
-        raw=cdp.text(session)
-        try:return validator(raw),raw
-        except ValueError as e:last=e
-        time.sleep(.2)
+def wait_dom(cdp,session,validator,expected,previous,timeout=12,pause=time.sleep,clock=time.monotonic):
+    deadline=clock()+timeout;last=None
+    while clock()<deadline:
+        try:
+            x=cdp.snapshot(session)
+            href,ready,html=x["href"],x["ready"],x["html"]
+            if href not in (expected,previous):
+                raise ValueError("unexpected owned navigation target "+href[:160])
+            if href!=expected or ready!="complete" or html is None:
+                raise NavigationPending("owned navigation not yet complete")
+            raw=html.encode("utf-8")
+            try:return validator(raw),raw
+            except ValueError as e:
+                # sandbox diagnostics populate asynchronously even when
+                # document readiness is complete. Only these specific
+                # states may wait; an invalid owned-card DOM fails now.
+                if expected=="chrome://sandbox/" and str(e) in ("diagnostics","stock-sandbox-layer","overall-sandbox"):
+                    raise NavigationPending("sandbox diagnostic pending: "+str(e)) from None
+                raise
+        except NavigationPending as e:last=e
+        pause(.2)
     raise ValueError("actual-render-dom-"+str(last))
+def wait_group_quiet(pid,timeout=8,probe=os.killpg,clock=time.monotonic,pause=time.sleep):
+    """Browser process may exit before its exact owned group is reaped.
+    Never count a signalled or still-live group as clean.
+    """
+    deadline=clock()+timeout
+    while True:
+        try:probe(pid,0)
+        except ProcessLookupError:return True
+        if clock()>=deadline:return False
+        pause(.1)
 def main():
     require(APPROVED_OWNED_RENDER and os.getuid()!=0 and os.getuid()==os.geteuid(),"renderer-profile")
     require(len(CARD)==300 and hashlib.sha256(CARD).hexdigest()==HASH,"owned-card")
@@ -126,39 +192,51 @@ def main():
             session=cdp.call("Target.attachToTarget",{"targetId":target,"flatten":True})["sessionId"]
             require(isinstance(session,str) and 0<len(session)<128,"session")
             cdp.call("Page.enable",session=session)
-            cdp.call("Page.navigate",{"url":"chrome://sandbox"},session)
-            sandbox,sandbox_raw=wait_dom(cdp,session,sandbox_dom)
+            cdp.navigate(session,"chrome://sandbox/")
+            sandbox,sandbox_raw=wait_dom(cdp,session,sandbox_dom,"chrome://sandbox/","about:blank")
+            (ROOT/"sandbox-dom.txt").write_bytes(sandbox_raw)
             cdp.call("Emulation.setDeviceMetricsOverride",{"width":640,"height":360,"deviceScaleFactor":1,"mobile":False},session)
-            cdp.call("Page.navigate",{"url":html.as_uri()},session)
-            dom,dom_raw=wait_dom(cdp,session,owned_dom)
-            processes=renderers(p.pid,os.getuid())
+            cdp.navigate(session,html.as_uri())
+            dom,dom_raw=wait_dom(cdp,session,owned_dom,html.as_uri(),"chrome://sandbox/")
+            processes=renderers(cdp,p.pid,os.getuid())
             pic=cdp.call("Page.captureScreenshot",{"format":"png","fromSurface":True,"clip":{"x":0,"y":0,"width":640,"height":360,"scale":1}},session)
             data=base64.b64decode(pic["data"],validate=True)
             png=owned_png(data)
             (ROOT/"owned-render.png").write_bytes(data)
-            (ROOT/"sandbox-dom.txt").write_bytes(sandbox_raw)
             (ROOT/"owned-dom.txt").write_bytes(dom_raw)
             # Fixed synthetic guest-only request, no real site or DNS.
             expression="Promise.all(['http://127.0.0.1:45942/owned-denied','http://[::1]:45943/owned-denied'].map(u=>fetch(u,{signal:AbortSignal.timeout(1000)}).then(()=>false,()=>true)))"
             res=cdp.call("Runtime.evaluate",{"expression":expression,"awaitPromise":True,"returnByValue":True},session)
-            require(res.get("result",{}).get("value")==[True,True],"browser-egress-refusal")
+            browser_refusals=res.get("result",{}).get("value")
+            require(browser_refusals==[True,True],"browser-egress-refusal")
             after=external_boundary()
+            # Persist actual observed protocol results, not expected values.
+            probes={"guestProbeBefore":before,"guestProbeAfter":after,"browserLoopbackRefusal":browser_refusals,"version":version["product"]}
+            with (ROOT/"pre-close-probes.json").open("x") as record:
+                json.dump(probes,record,sort_keys=True);record.write("\n");record.flush();os.fsync(record.fileno())
             try:cdp.call("Browser.close",timeout=4)
             except (ValueError,TimeoutError):pass # Chromium may close pipe before reply; exit code below is authoritative
             require(p.wait(timeout=12)==0,"browser-clean-stop")
-            try:
-                os.killpg(p.pid,0)
-            except ProcessLookupError:pass
-            else:raise ValueError("owned-process-group-still-live")
+            require(wait_group_quiet(p.pid),"owned-process-group-not-quiescent")
             closed=True;require(log.stat().st_size<=256*1024,"browser-log-cap")
         print(json.dumps({"sandbox":sandbox,"rendererProcesses":processes,"ownedDOM":dom,"ownedPNG":png,
-                          "guestProbeBefore":before,"guestProbeAfter":after,"browserLoopbackRefusal":[True,True],
+                          "guestProbeBefore":before,"guestProbeAfter":after,"browserLoopbackRefusal":browser_refusals,
                           "version":version["product"],"cleanStop":True,"providerRuns":0},sort_keys=True),flush=True)
     finally:
-        if p is not None and p.poll() is None:
-            os.killpg(p.pid,signal.SIGTERM)
+        if p is not None and not closed and p.poll() is None:
+            # Refused path only: the still-unreaped Popen child is the exact
+            # start_new_session group leader. Never signal a numeric group
+            # after its leader has exited (possible identifier reuse).
+            # The bounded outer owned guest shutdown handles any residual
+            # processes after leader exit; that remains a red lifecycle.
+            try:os.killpg(p.pid,signal.SIGTERM)
+            except ProcessLookupError:pass
             try:p.wait(timeout=3)
-            except subprocess.TimeoutExpired:os.killpg(p.pid,signal.SIGKILL);p.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                if p.poll() is None:
+                    try:os.killpg(p.pid,signal.SIGKILL)
+                    except ProcessLookupError:pass
+                    p.wait(timeout=2)
         for fd in (cmdw,resr):
             try:os.close(fd)
             except OSError:pass

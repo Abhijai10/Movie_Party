@@ -1,7 +1,7 @@
 """Developer-only no-NIC exact RPM trust and stock transaction proof.
 No product/provider. Tracked install false; separate reviewed derivative only.
 """
-import base64,hashlib,json,os,pwd,re,selectors,signal,stat,subprocess,time
+import base64,hashlib,json,os,pwd,re,selectors,signal,stat,subprocess,time,threading
 from pathlib import Path
 
 APPROVED_SIGNED_CLOSURE = False
@@ -81,42 +81,89 @@ def run(args,seconds=20,limit=MAX_OUT,observer=None):
             try:p.wait(timeout=3)
             except subprocess.TimeoutExpired:os.killpg(p.pid,signal.SIGKILL);p.wait(timeout=2)
 def emit(fd,b):
-    view=memoryview(b)
-    while view:
-        n=os.write(fd,view);require(n>0,"serial-write");view=view[n:]
+    fd.write(b)
 def marker(fd,s):emit(fd,(s+"\n").encode("ascii"))
 def framed(fd,label,b):
     a=base64.b64encode(b).decode("ascii");parts=[a[i:i+768] for i in range(0,len(a),768)]
-    marker(fd,f"MPW4_{label}_BEGIN bytes={len(b)} sha256={sha(b)} chunks={len(parts)}")
-    for i,p in enumerate(parts):marker(fd,f"MPW4_{label}_PART {i} {p}")
-    marker(fd,f"MPW4_{label}_END")
+    lines=[f"MPW4_{label}_BEGIN bytes={len(b)} sha256={sha(b)} chunks={len(parts)}"]
+    lines.extend(f"MPW4_{label}_PART {i} {piece}" for i,piece in enumerate(parts))
+    lines.append(f"MPW4_{label}_END")
+    emit(fd,("\n".join(lines)+"\n").encode("ascii"))
 def inventory(n=442):
     c,b=run(["/usr/bin/rpm","-qa","--qf","%{NAME}\t%{EPOCHNUM}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\n"],seconds=20,limit=128*1024)
     require(c==0,"inventory-query")
     return read_rows(b,n)
-def child_pids(pid):
-    seen=set();todo=[pid]
+def child_pids(pid,proc=Path("/proc"),all_threads=True):
+    # Linux children is a task-specific list, not the complete thread
+    # group's children. Only enumerate tasks of the exact owned subtree;
+    # never scan unrelated /proc directories.
+    seen=set();todo=[pid];task_count=0
     while todo:
         n=todo.pop()
         if n in seen:continue
         require(len(seen)<96,"owned-child-bound")
-        try:a=(Path(f"/proc/{n}/task/{n}/children")).read_text().split()
+        taskdir=proc/str(n)/"task"
+        try:
+            tids=sorted(taskdir.iterdir()) if all_threads else [taskdir/str(n)]
         except FileNotFoundError:continue
-        seen.add(n);require(all(v.isdecimal() for v in a),"owned-child-list")
-        todo.extend(map(int,a))
+        require(all(t.name.isdecimal() for t in tids),"owned-task-name")
+        task_count+=len(tids);require(task_count<=1024,"owned-task-bound")
+        seen.add(n)
+        for tid in tids:
+            try:
+                raw=(tid/"children").read_text()
+            except FileNotFoundError:continue # task exit, next bounded observation rechecks
+            require(len(raw)<=32768,"owned-child-list-size")
+            a=raw.split();require(all(v.isdecimal() and 0<int(v)<2**31 for v in a),"owned-child-list")
+            todo.extend(map(int,a))
     return seen-{pid}
+def renderer_token(raw,binary):
+    require(len(raw)<=32768,"owned-commandline-size")
+    a=[x for x in raw.split(b"\0") if x]
+    # Linux process-title rewriting may combine argv into one exact string.
+    # Only classify exact tokens for the verified package executable.
+    if len(a)==1 and b" " in a[0]:a=a[0].split()
+    if not a:return False
+    allowed={str(binary).encode(),binary.name.encode()}
+    return a[0] in allowed and b"--type=renderer" in a
+def linux_thread_child_fixture(fd):
+    # Actual stock Linux fixture, no network or child beyond one owned sleep.
+    # Spawn it from a secondary thread and independently verify it through
+    # the task-specific child list and complete owned-tree walker.
+    ready=threading.Event();state={}
+    def worker():
+        try:
+            state["tid"]=threading.get_native_id()
+            state["child"]=subprocess.Popen(["/usr/bin/sleep","5"],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        finally:ready.set()
+        try:
+            if "child" in state:state["child"].wait(timeout=8)
+        except subprocess.TimeoutExpired:pass
+    thread=threading.Thread(target=worker,daemon=True);thread.start()
+    require(ready.wait(3) and "child" in state,"linux-thread-fixture")
+    p=state["child"]
+    try:
+        raw=Path(f"/proc/{os.getpid()}/task/{state['tid']}/children").read_text().split()
+        main=child_pids(os.getpid(),all_threads=False);all_tasks=child_pids(os.getpid())
+        require(str(p.pid) in raw and p.pid in all_tasks and p.pid not in main,"linux-thread-fixture-red-green")
+        marker(fd,"MPW4_LINUX_THREAD_CHILD_RED_GREEN_OK")
+    finally:
+        if p.poll() is None:p.terminate()
+        p.wait(timeout=3);thread.join(timeout=3)
+        require(not thread.is_alive(),"linux-thread-fixture-clean-stop")
 def renderer_proof(fd):
     import sys
     sys.path.insert(0,"/usr/local/libexec")
-    from owned_render_evidence import renderer_process_status
+    from owned_render_evidence import renderer_process_status,sandbox_dom,owned_dom,owned_png
     user=pwd.getpwnam("mpfixture");require(user.pw_uid>0 and user.pw_shell=="/usr/sbin/nologin","fixture-user")
     require(len(os.getgrouplist(user.pw_name,user.pw_gid))==1,"fixture-groups")
     c,b=run(["/usr/bin/rpm","-qf","--qf","%{NAME}\n","/usr/lib64/chromium-browser/chromium-browser"])
     require(c==0 and b.strip()==b"chromium","browser-package")
-    c,b=run(["/usr/bin/rpm","--verify","chromium","chromium-common"],seconds=50)
+    c,b=run(["/usr/bin/rpm","--verify","--noscripts","chromium","chromium-common"],seconds=50)
     framed(fd,"CHROMIUM_RPM_VERIFY",b);require(c==0 and not b.strip(),"browser-package-verify")
+    linux_thread_child_fixture(fd)
     root=Path("/var/tmp/mpw4-owned-render");root.mkdir(mode=0o700);os.chown(root,user.pw_uid,user.pw_gid)
-    request=root/"renderer-observe.json";receipt=root/"renderer-kernel-receipt.json";observed=[]
+    request=root/"renderer-observe.json";receipt=root/"renderer-kernel-receipt.json";observed=[];observationStarted=[]
     def observe(runuser_pid):
         if observed or not request.exists():return
         st=request.lstat();require(stat.S_ISREG(st.st_mode) and st.st_uid==user.pw_uid and st.st_size<=1024 and st.st_nlink==1,"render-observe-request")
@@ -124,41 +171,75 @@ def renderer_proof(fd):
             raw=f.read(1025)
         try:r=json.loads(raw)
         except json.JSONDecodeError:return # worker still writing its tiny exact request
-        pid=r["browserPID"];uid=r["uid"]
-        require(isinstance(pid,int) and uid==user.pw_uid and pid in child_pids(runuser_pid),"owned-browser-parent")
+        require(set(r)=={"browserPID","uid","rendererPIDs"},"render-observe-fields")
+        pid=r["browserPID"];uid=r["uid"];reported=r["rendererPIDs"]
+        require(isinstance(pid,int) and uid==user.pw_uid and isinstance(reported,list) and 0<len(reported)<=16
+                and len(set(reported))==len(reported) and all(type(p)==int and 0<p<2**31 for p in reported),"renderer-PIDs")
+        if not observationStarted:observationStarted.append(time.monotonic())
         binary=Path("/usr/lib64/chromium-browser/chromium-browser")
+        tree=child_pids(pid);outer=child_pids(runuser_pid)
+        if pid not in outer or not set(reported)<=tree:
+            if time.monotonic()-observationStarted[0]<5:return
+            framed(fd,"CHROMIUM_OBSERVER_REFUSAL",json.dumps({"ownedTreeCount":len(tree),"reportedCount":len(reported),"reportedInOwnedTree":len(set(reported)&tree),"browserInOwnedTree":pid in outer},sort_keys=True).encode())
+            raise ValueError("owned-renderer-ancestry")
         require(Path(f"/proc/{pid}/exe").resolve(strict=True)==binary,"owned-browser-executable")
         statuses=[]
-        for child in child_pids(pid):
+        for child in reported:
             q=Path(f"/proc/{child}")
             try:
-                args=(q/"cmdline").read_bytes().split(b"\0")
-                if b"--type=renderer" not in args:continue
                 require((q/"exe").resolve(strict=True)==binary,"renderer-executable")
+                require(renderer_token((q/"cmdline").read_bytes(),binary),"renderer-process-token")
                 statuses.append(renderer_process_status((q/"status").read_bytes(),uid))
-            except FileNotFoundError:continue
-        require(0<len(statuses)<=16,"owned-renderer-count")
+            except FileNotFoundError:
+                if time.monotonic()-observationStarted[0]<5:return
+                raise ValueError("owned-renderer-disappeared") from None
+        require(len(statuses)==len(reported),"owned-renderer-count")
         value={"browserPID":pid,"uid":uid,"rendererProcesses":statuses}
         a=(json.dumps(value,sort_keys=True)+"\n").encode()
         # Exclusive root-owned response; independent root receipt is retained
         # in our memory and serial instead of trusting a child file.
-        with os.fdopen(os.open(receipt,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o444),"wb") as f:
+        temp=root/"renderer-kernel-receipt.tmp"
+        with os.fdopen(os.open(temp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o444),"wb") as f:
             f.write(a);f.flush();os.fsync(f.fileno())
+        os.link(temp,receipt,follow_symlinks=False);temp.unlink()
         observed.append(value);framed(fd,"CHROMIUM_KERNEL_OBSERVED",a)
     c,b=run(["/usr/sbin/runuser","-u","mpfixture","--","/usr/bin/python3","/usr/local/libexec/mpw4-owned-renderer.py"],seconds=150,observer=observe)
     framed(fd,"CHROMIUM_RENDER_EVIDENCE",b)
+    # Independently validate only the exact owned guest-generated synthetic
+    # files, even if the browser later refuses clean teardown. No screenshot
+    # or DOM leaves the guest; report verified metrics and digests only.
+    independent=None
+    actual_files={"sandbox":(root/"sandbox-dom.txt",256*1024,sandbox_dom),"ownedDOM":(root/"owned-dom.txt",256*1024,owned_dom),"ownedPNG":(root/"owned-render.png",2*1024*1024,owned_png)}
+    if all(path.is_file() for path,_,_ in actual_files.values()):
+        independent={}
+        for key,(path,cap,verify) in actual_files.items():
+            st=path.lstat();require(stat.S_ISREG(st.st_mode) and st.st_uid==user.pw_uid and st.st_nlink==1 and st.st_size<=cap,"owned-render-output-file")
+            with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW),"rb") as f:
+                data=f.read(cap+1)
+            require(len(data)==st.st_size,"owned-render-output-size")
+            independent[key]=verify(data)
+        probe=root/"pre-close-probes.json";st=probe.lstat()
+        require(stat.S_ISREG(st.st_mode) and st.st_uid==user.pw_uid and st.st_nlink==1 and st.st_size<=4096,"owned-probe-evidence")
+        with os.fdopen(os.open(probe,os.O_RDONLY|os.O_NOFOLLOW),"rb") as f:probe_raw=f.read(4097)
+        z=json.loads(probe_raw)
+        require(set(z)=={"guestProbeBefore","guestProbeAfter","browserLoopbackRefusal","version"} and z["guestProbeBefore"]==z["guestProbeAfter"]==[111,111] and z["browserLoopbackRefusal"]==[True,True] and "159.0.8154.112" in z["version"],"pre-close-egress")
+        independent.update(z)
+        framed(fd,"CHROMIUM_OUTPUT_OBSERVED",json.dumps(independent,sort_keys=True).encode())
+    if c!=0:
+        log=root/"browser.log"
+        if log.is_file() and not log.is_symlink():
+            with log.open("rb") as f:
+                end=log.stat().st_size;f.seek(max(0,end-65536));framed(fd,"CHROMIUM_FAILURE_LOG",f.read(65536))
     require(c==0 and len(observed)==1,"stock-renderer-run")
-    r=json.loads(b);require(r["rendererProcesses"]==observed[0]["rendererProcesses"] and r["cleanStop"] and r["providerRuns"]==0,"render-observation")
+    r=json.loads(b);require(independent is not None and all(r[k]==v for k,v in independent.items()) and r["rendererProcesses"]==observed[0]["rendererProcesses"] and r["cleanStop"] and r["providerRuns"]==0,"render-observation")
     require(r["sandbox"]=={"stockNamespace":True,"pidNamespace":True,"networkNamespace":True,"seccompBPF":True,"seccompTSYNC":True,"overall":True},"sandbox")
     require(r["ownedDOM"]["ownedMarker"]=="MPW4-OWNED-RESOURCE-V1" and r["ownedPNG"]["width"]==640 and r["ownedPNG"]["height"]==360 and r["guestProbeBefore"]==[111,111] and r["guestProbeAfter"]==[111,111] and r["browserLoopbackRefusal"]==[True,True],"renderer-actual")
     marker(fd,"MPW4_STOCK_OWNED_RENDERER_COMPLETE")
 def main():
     require(APPROVED_SIGNED_CLOSURE and os.getuid()==0 and os.uname().machine=="aarch64","profile")
     os.mkdir(WORK,0o700);os.mkdir(MOUNT,0o700);guard(2*1024**3 if APPROVED_EXACT_INSTALL else 1024**3)
-    fd=None
-    for d in ("/dev/hvc0","/dev/ttyAMA0","/dev/ttyS0"):
-        if Path(d).is_char_device():fd=os.open(d,os.O_WRONLY|os.O_NOCTTY);break
-    require(fd is not None,"serial")
+    from fresh_serial_evidence import SerialSpool
+    fd=SerialSpool(WORK/"serial-proof.spool")
     mounted=False
     try:
         release=Path("/etc/os-release").read_text().splitlines()
@@ -218,5 +299,5 @@ def main():
         if mounted:
             c=subprocess.run(["/usr/bin/umount",str(MOUNT)],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10).returncode
             if c:marker(fd,"MPW4_RPM_PAYLOAD_UNMOUNT_REFUSED")
-        os.close(fd)
+        fd.close()
 if __name__=="__main__":main()
