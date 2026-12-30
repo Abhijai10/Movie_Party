@@ -213,11 +213,7 @@ pub(super) fn reset_room_projection(state: &mut AppRuntimeState) {
 /// but its UI prompt can only be published into the same ended generation.
 pub(super) struct EndedRoom {
     teardown: DeferredTeardown,
-    history: Option<(
-        Arc<crate::storage::sqlite::MoviePartyDb>,
-        crate::continue_watching::ContinueCandidate,
-        u64,
-    )>,
+    history: Option<continue_watching::RetirementHistoryWrite>,
     retention: Option<(Arc<crate::storage::sqlite::MoviePartyDb>, String)>,
     snapshot: AppSnapshot,
     generation: u64,
@@ -230,9 +226,7 @@ impl EndedRoom {
         flush: bool,
         remote_reason: Option<String>,
     ) -> Self {
-        let history = runtime
-            .retirement_watch_record(state)
-            .map(|(db, c)| (db, c, runtime.inner.history_epoch.load(Ordering::Acquire)));
+        let history = runtime.capture_retirement_history(state);
         let retention = if state.guest_cache.is_some() && state.local_participant.role == "Guest" {
             state
                 .db
@@ -269,16 +263,8 @@ impl EndedRoom {
     }
     pub(super) fn finish(self, runtime: &AppRuntime) -> AppSnapshot {
         self.teardown.run();
-        if let Some((db, candidate, epoch)) = self.history {
-            let _gate = runtime
-                .inner
-                .history_gate
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if epoch == runtime.inner.history_epoch.load(Ordering::Acquire) {
-                let _ = db.upsert_continue_watching(&candidate);
-                let _ = db.prune_continue_watching(crate::continue_watching::MAX_RECORDED_SESSIONS);
-            }
+        if let Some(history) = self.history {
+            runtime.persist_retirement_history(history);
         }
         let entry = self.retention.and_then(|(db, media_id)| {
             db.list_cache_entries()

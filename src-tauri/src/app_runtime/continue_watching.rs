@@ -84,6 +84,88 @@ pub(super) struct ProviderWatchObservation {
     duration_ms: u64,
 }
 type HistoryPlayer = std::sync::Weak<Mutex<dyn LocalPlayer + Send + Sync>>;
+/// Local in-flight history authority. The registry holds weak entries so
+/// dismissing one record need not invalidate pending writes for every movie.
+#[derive(Default)]
+pub(super) struct HistoryPermits {
+    records: HashMap<(usize, String), std::sync::Weak<HistoryRecordFence>>,
+}
+
+#[derive(Default)]
+struct HistoryRecordFence {
+    revoked: AtomicBool,
+    next_sequence: AtomicU64,
+    completed_through: AtomicU64,
+}
+
+pub(super) struct HistoryPermit {
+    clear_epoch: u64,
+    sequence: u64,
+    fence: Arc<HistoryRecordFence>,
+}
+
+impl HistoryPermits {
+    fn issue(
+        &mut self,
+        db: &Arc<MoviePartyDb>,
+        id: &str,
+        clear_epoch: u64,
+    ) -> Option<HistoryPermit> {
+        self.records.retain(|_, weak| weak.strong_count() != 0);
+        let key = (Arc::as_ptr(db) as usize, id.to_owned());
+        let fence = if let Some(existing) = self.records.get(&key).and_then(|weak| weak.upgrade()) {
+            existing
+        } else {
+            let new = Arc::new(HistoryRecordFence::default());
+            self.records.insert(key, Arc::downgrade(&new));
+            new
+        };
+        let sequence = fence
+            .next_sequence
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
+            .ok()?
+            + 1;
+        Some(HistoryPermit {
+            clear_epoch,
+            sequence,
+            fence,
+        })
+    }
+
+    fn revoke(&mut self, db: &Arc<MoviePartyDb>, id: &str) {
+        let key = (Arc::as_ptr(db) as usize, id.to_owned());
+        if let Some(fence) = self.records.remove(&key).and_then(|weak| weak.upgrade()) {
+            fence.revoked.store(true, Ordering::Release);
+        }
+        self.records.retain(|_, weak| weak.strong_count() != 0);
+    }
+}
+
+impl HistoryPermit {
+    fn active(&self, clear_epoch: u64) -> bool {
+        self.clear_epoch == clear_epoch && !self.fence.revoked.load(Ordering::Acquire)
+    }
+
+    fn allows_save(&self, clear_epoch: u64) -> bool {
+        self.active(clear_epoch)
+            && self.sequence > self.fence.completed_through.load(Ordering::Acquire)
+    }
+
+    fn confirm_completion(&self) {
+        self.fence
+            .completed_through
+            .fetch_max(self.sequence, Ordering::AcqRel);
+    }
+}
+
+/// The exact local row captured before room retirement. Its permit survives
+/// the room's lifetime, but not an explicit same-record dismissal or clear.
+pub(super) struct RetirementHistoryWrite {
+    db: Arc<MoviePartyDb>,
+    candidate: ContinueCandidate,
+    permit: HistoryPermit,
+}
+
 #[derive(Default)]
 pub(super) struct HistoryQueue {
     running: bool,
@@ -101,13 +183,13 @@ pub(super) struct NativeWatchCheckpoint {
 
 pub(super) enum WatchCheckpointWrite {
     Save {
-        epoch: u64,
+        permit: HistoryPermit,
         source: String,
         db: Arc<MoviePartyDb>,
         candidate: ContinueCandidate,
     },
     Completed {
-        epoch: u64,
+        permit: HistoryPermit,
         db: Arc<MoviePartyDb>,
         id: String,
         updated_at_ms: i64,
@@ -414,6 +496,18 @@ impl AppRuntime {
         Ok(views)
     }
 
+    // Issued while state is held by the capture path. Dismissal takes the
+    // history gate, then state, then the permit registry; persistence never
+    // takes the registry before state or the history gate.
+    fn history_write_permit(&self, db: &Arc<MoviePartyDb>, id: &str) -> Option<HistoryPermit> {
+        let clear_epoch = self.inner.history_epoch.load(Ordering::Acquire);
+        self.inner
+            .history_permits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .issue(db, id, clear_epoch)
+    }
+
     /// Forget one recorded session (the user removed it from the list).
     pub fn dismiss_continue_watching(&self, session_id: &str) -> Result<Vec<ResumeView>, String> {
         let _gate = self
@@ -426,15 +520,34 @@ impl AppRuntime {
             .map_err(|error| format!("continue watching could not be removed: {error}"))?;
         {
             let mut state = self.lock();
-            if self
-                .interrupted_session_record(&state)
-                .is_some_and(|(_, c)| c.session_id == session_id)
+            // The DB captured by the dismiss action may outlive its former
+            // runtime slot. Do not alter a newly attached store's checkpoint.
+            if state
+                .db
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &db))
             {
-                state.dismissed_watch_scope =
-                    Some((state.session_generation, session_id.to_owned()));
+                let matching_checkpoint = state
+                    .native_watch_checkpoint
+                    .as_ref()
+                    .is_some_and(|checkpoint| checkpoint.session_id == session_id);
+                if matching_checkpoint
+                    || self
+                        .interrupted_session_record(&state)
+                        .is_some_and(|(_, c)| c.session_id == session_id)
+                {
+                    state.dismissed_watch_scope =
+                        Some((state.session_generation, session_id.to_owned()));
+                }
+                if matching_checkpoint {
+                    state.native_watch_checkpoint = None;
+                }
             }
-            state.native_watch_checkpoint = None;
-            self.inner.history_epoch.fetch_add(1, Ordering::AcqRel);
+            self.inner
+                .history_permits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .revoke(&db, session_id);
         }
         self.refresh_continue_watching_in(&db)
     }
@@ -454,6 +567,7 @@ impl AppRuntime {
             state.dismissed_watch_scope = Some((state.session_generation, candidate.session_id));
         }
         self.inner.history_epoch.fetch_add(1, Ordering::AcqRel);
+        state.native_watch_checkpoint = None;
         state.continue_watching.clear();
         Ok(Vec::new())
     }
@@ -514,9 +628,12 @@ impl AppRuntime {
                 .native_watch_checkpoint
                 .take()
                 .filter(|p| p.source == source)?;
+            let db = s.db.clone()?;
+            let permit = self.history_write_permit(&db, &previous.session_id)?;
+            permit.confirm_completion();
             return Some(WatchCheckpointWrite::Completed {
-                epoch: self.inner.history_epoch.load(Ordering::Acquire),
-                db: s.db.clone()?,
+                permit,
+                db,
                 id: previous.session_id,
                 updated_at_ms: previous.updated_at_ms,
             });
@@ -547,6 +664,7 @@ impl AppRuntime {
             return None;
         }
         let (db, candidate) = self.interrupted_session_record(s)?;
+        let permit = self.history_write_permit(&db, &candidate.session_id)?;
         s.native_watch_checkpoint = Some(NativeWatchCheckpoint {
             source: source.clone(),
             session_id: candidate.session_id.clone(),
@@ -555,7 +673,7 @@ impl AppRuntime {
             at: now,
         });
         Some(WatchCheckpointWrite::Save {
-            epoch: self.inner.history_epoch.load(Ordering::Acquire),
+            permit,
             source,
             db,
             candidate,
@@ -633,11 +751,12 @@ impl AppRuntime {
             .history_gate
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let epoch = match &write {
-            WatchCheckpointWrite::Save { epoch, .. }
-            | WatchCheckpointWrite::Completed { epoch, .. } => *epoch,
+        let clear_epoch = self.inner.history_epoch.load(Ordering::Acquire);
+        let permitted = match &write {
+            WatchCheckpointWrite::Save { permit, .. } => permit.allows_save(clear_epoch),
+            WatchCheckpointWrite::Completed { permit, .. } => permit.active(clear_epoch),
         };
-        if epoch != self.inner.history_epoch.load(Ordering::Acquire) {
+        if !permitted {
             return;
         }
         match write {
@@ -650,6 +769,7 @@ impl AppRuntime {
                 {
                     let state = self.lock();
                     if state.session_generation != generation
+                        || state.room_state == RoomState::Ended
                         || Self::ballot_source(&state).as_deref() != Some(source.as_str())
                         || player.as_ref().is_some_and(|p| {
                             state
@@ -830,6 +950,34 @@ impl AppRuntime {
     ) -> Option<(Arc<MoviePartyDb>, ContinueCandidate)> {
         Self::refresh_native_watch_for_retirement(state);
         self.interrupted_session_record(state)
+    }
+
+    pub(super) fn capture_retirement_history(
+        &self,
+        state: &mut AppRuntimeState,
+    ) -> Option<RetirementHistoryWrite> {
+        let (db, candidate) = self.retirement_watch_record(state)?;
+        let permit = self.history_write_permit(&db, &candidate.session_id)?;
+        Some(RetirementHistoryWrite {
+            db,
+            candidate,
+            permit,
+        })
+    }
+
+    pub(super) fn persist_retirement_history(&self, write: RetirementHistoryWrite) {
+        let _gate = self
+            .inner
+            .history_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if write
+            .permit
+            .allows_save(self.inner.history_epoch.load(Ordering::Acquire))
+        {
+            let _ = write.db.upsert_continue_watching(&write.candidate);
+            let _ = write.db.prune_continue_watching(MAX_RECORDED_SESSIONS);
+        }
     }
 
     #[cfg(test)]
@@ -1759,5 +1907,279 @@ mod tests {
         }
         let db = runtime.lock().db.clone().expect("db");
         assert!(db.list_continue_watching().expect("rows").is_empty());
+    }
+
+    // M41 S8 ordinary local Continue Watching ownership regression fixtures.
+    fn m41_s8_local_checkpoint(
+        runtime: &AppRuntime,
+    ) -> (WatchCheckpointWrite, u64, Arc<MoviePartyDb>, String, i64) {
+        let mut state = runtime.lock();
+        let generation = state.session_generation;
+        let db = state.db.clone().expect("owned DB");
+        let write = runtime
+            .watch_checkpoint(&mut state, false)
+            .expect("actual proved local B checkpoint");
+        let (id, stamp) = match &write {
+            WatchCheckpointWrite::Save { candidate, .. } => {
+                (candidate.session_id.clone(), candidate.updated_at_ms)
+            }
+            _ => panic!("expected save"),
+        };
+        (write, generation, db, id, stamp)
+    }
+
+    fn m41_s8_local_eof(runtime: &AppRuntime) -> Option<WatchCheckpointWrite> {
+        // This exercises the exact history handoff after the already-confirmed
+        // native EOF observation; no actual decoder, quality, sharing or network action.
+        let mut state = runtime.lock();
+        state.room_state = RoomState::Ended;
+        runtime.watch_checkpoint(&mut state, true)
+    }
+
+    fn m41_s8_other_row(runtime: &AppRuntime, media: &str) -> (String, i64) {
+        let views = runtime
+            .record_continue_watching(record(Some(media), "Owned separate local movie", 7000))
+            .expect("synthetic local row");
+        let wanted = format!("media:{media}");
+        let view = views
+            .iter()
+            .find(|v| v.candidate.session_id == wanted)
+            .expect("exact separate row");
+        (wanted, view.candidate.updated_at_ms)
+    }
+
+    fn m41_s8_has(db: &MoviePartyDb, id: &str) -> bool {
+        db.list_continue_watching()
+            .expect("owned local rows")
+            .iter()
+            .any(|c| c.session_id == id)
+    }
+
+    #[test]
+    fn m41_s8_unrelated_dismiss_during_b_playback_keeps_eof_work() {
+        let (runtime, owner, _) = retirement_fixture(paused_retirement_snapshot(), true);
+        let (a, _) = m41_s8_other_row(&runtime, "m41-s8-synthetic-a");
+        let (save, generation, db, b, _) = m41_s8_local_checkpoint(&runtime);
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), save);
+        assert_ne!(a, b);
+        assert!(m41_s8_has(&db, &a) && m41_s8_has(&db, &b));
+        let views = runtime
+            .dismiss_continue_watching(&a)
+            .expect("dismiss only A");
+        assert_eq!(views.len(), 1);
+        assert!(m41_s8_has(&db, &b) && !m41_s8_has(&db, &a));
+        let complete = m41_s8_local_eof(&runtime);
+        let emitted = complete.is_some();
+        if let Some(write) = complete {
+            runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), write);
+        }
+        let b_left = m41_s8_has(&db, &b);
+        println!(
+            "S8_A_DISMISS_BEFORE_B_EOF a_removed={} b_terminal_emitted={} b_row_retained={}",
+            !m41_s8_has(&db, &a),
+            emitted,
+            b_left
+        );
+        assert!(
+            !b_left,
+            "unrelated A dismissal must not leave the completed B row resumable"
+        );
+    }
+
+    #[test]
+    fn m41_s8_unrelated_dismiss_preserves_already_emitted_b_completion() {
+        let (runtime, owner, _) = retirement_fixture(paused_retirement_snapshot(), true);
+        let (a, _) = m41_s8_other_row(&runtime, "m41-s8-earlier-a");
+        let (save, generation, db, b, _) = m41_s8_local_checkpoint(&runtime);
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), save);
+        let completed = m41_s8_local_eof(&runtime).expect("confirmed B EOF before A dismissal");
+        runtime
+            .dismiss_continue_watching(&a)
+            .expect("dismiss only A with B complete pending");
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), completed);
+        let b_left = m41_s8_has(&db, &b);
+        println!(
+            "S8_A_DISMISS_AFTER_B_EOF a_removed={} b_row_retained={}",
+            !m41_s8_has(&db, &a),
+            b_left
+        );
+        assert!(
+            !b_left,
+            "unrelated A deletion must not invalidate previously emitted B completion"
+        );
+    }
+
+    #[test]
+    fn m41_s8_control_dismissing_current_b_prevents_pending_save_resurrection() {
+        let (runtime, owner, _) = retirement_fixture(paused_retirement_snapshot(), true);
+        let (save, generation, db, b, _) = m41_s8_local_checkpoint(&runtime);
+        // Seed this exact checkpoint as previously durable; the queued Save
+        // represents the delayed duplicate allowed by the existing producer.
+        if let WatchCheckpointWrite::Save { candidate, .. } = &save {
+            db.upsert_continue_watching(candidate).unwrap();
+        } else {
+            panic!("expect save");
+        }
+        assert!(m41_s8_has(&db, &b));
+        runtime
+            .dismiss_continue_watching(&b)
+            .expect("explicit current movie dismissal");
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), save);
+        assert!(!m41_s8_has(&db, &b));
+        assert!(runtime
+            .interrupted_session_record(&runtime.lock())
+            .is_none());
+        println!("S8_CURRENT_DISMISS_CONTROL pending save not resurrected");
+    }
+
+    #[test]
+    fn m41_s8_delayed_same_b_save_cannot_revive_confirmed_eof() {
+        let (runtime, owner, _) = retirement_fixture(paused_retirement_snapshot(), true);
+        let (old, generation, db, b, _) = m41_s8_local_checkpoint(&runtime);
+        if let WatchCheckpointWrite::Save { candidate, .. } = &old {
+            db.upsert_continue_watching(candidate).unwrap();
+        } else {
+            panic!("expected old checkpoint");
+        }
+        assert!(m41_s8_has(&db, &b));
+        let complete = m41_s8_local_eof(&runtime).expect("genuine B terminal");
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), complete);
+        assert!(!m41_s8_has(&db, &b), "positive completed deletion");
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), old);
+        let revived = m41_s8_has(&db, &b);
+        println!(
+            "S8_OLD_SAVE_AFTER_EOF removed_before_late_save=true b_revived={}",
+            revived
+        );
+        assert!(
+            !revived,
+            "late same-generation B save cannot revive its completed history row"
+        );
+    }
+
+    #[test]
+    fn m41_s8_unrelated_dismiss_preserves_pending_b_save() {
+        let (runtime, owner, _) = retirement_fixture(paused_retirement_snapshot(), true);
+        let (a, _) = m41_s8_other_row(&runtime, "m41-s8-unrelated-a-before-save");
+        let (save, generation, db, b, _) = m41_s8_local_checkpoint(&runtime);
+        runtime.dismiss_continue_watching(&a).unwrap();
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), save);
+        assert!(m41_s8_has(&db, &b));
+        assert!(!m41_s8_has(&db, &a));
+    }
+
+    #[test]
+    fn m41_s8_retirement_persistence_checks_exact_item_and_global_clear() {
+        let (runtime, _owner, _) = retirement_fixture(paused_retirement_snapshot(), true);
+        let (a, _) = m41_s8_other_row(&runtime, "m41-s8-unrelated-retirement");
+        let retired = {
+            let mut state = runtime.lock();
+            runtime.capture_retirement_history(&mut state).unwrap()
+        };
+        let db = retired.db.clone();
+        let b = retired.candidate.session_id.clone();
+        assert_ne!(a, b);
+        runtime.dismiss_continue_watching(&a).unwrap();
+        runtime.persist_retirement_history(retired);
+        assert!(m41_s8_has(&db, &b));
+        assert!(!m41_s8_has(&db, &a));
+        let late = {
+            let mut state = runtime.lock();
+            runtime.capture_retirement_history(&mut state).unwrap()
+        };
+        runtime.dismiss_continue_watching(&b).unwrap();
+        runtime.persist_retirement_history(late);
+        assert!(!m41_s8_has(&db, &b));
+
+        let (runtime, _owner, _) = retirement_fixture(paused_retirement_snapshot(), true);
+        let prior = {
+            let mut state = runtime.lock();
+            runtime.capture_retirement_history(&mut state).unwrap()
+        };
+        let db = prior.db.clone();
+        let b = prior.candidate.session_id.clone();
+        runtime.clear_continue_watching().unwrap();
+        runtime.persist_retirement_history(prior);
+        assert!(!m41_s8_has(&db, &b));
+    }
+
+    #[test]
+    fn m41_s8_record_permit_is_database_scoped_and_weak_registry_reclaims() {
+        let runtime = runtime_with_db();
+        let a = Arc::new(MoviePartyDb::open_in_memory().unwrap());
+        let b = Arc::new(MoviePartyDb::open_in_memory().unwrap());
+        let one = runtime
+            .history_write_permit(&a, "exact-synthetic-record")
+            .unwrap();
+        let two = runtime
+            .history_write_permit(&b, "exact-synthetic-record")
+            .unwrap();
+        {
+            let mut leases = runtime.inner.history_permits.lock().unwrap();
+            leases.revoke(&a, "exact-synthetic-record");
+        }
+        let epoch = runtime.inner.history_epoch.load(Ordering::Acquire);
+        assert!(!one.active(epoch));
+        assert!(two.active(epoch));
+        let replacement = runtime
+            .history_write_permit(&a, "exact-synthetic-record")
+            .unwrap();
+        assert!(replacement.active(epoch));
+        drop(one);
+        drop(two);
+        drop(replacement);
+        for i in 0..100 {
+            let permit = runtime
+                .history_write_permit(&a, &format!("owned-completed-{i}"))
+                .unwrap();
+            drop(permit);
+        }
+        assert!(runtime.inner.history_permits.lock().unwrap().records.len() <= 1);
+    }
+
+    #[test]
+    fn m41_s8_new_genuine_same_item_view_survives_old_completed_scope() {
+        let (runtime, owner, _) = retirement_fixture(paused_retirement_snapshot(), true);
+        let (old, generation, db, b, _) = m41_s8_local_checkpoint(&runtime);
+        if let WatchCheckpointWrite::Save { candidate, .. } = &old {
+            db.upsert_continue_watching(candidate).unwrap();
+        } else {
+            panic!("expected save");
+        }
+        let finish = m41_s8_local_eof(&runtime).unwrap();
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), finish);
+        assert!(!m41_s8_has(&db, &b));
+        let fresh = {
+            let mut state = runtime.lock();
+            state.room_state = RoomState::Playing;
+            AppRuntime::observe_native_watch(
+                &mut state,
+                &owner,
+                &crate::media::player::PlayerSnapshot {
+                    state: PlayerState::Playing,
+                    position_ms: 14000,
+                    duration_ms: Some(90000),
+                    ..Default::default()
+                },
+                true,
+            );
+            runtime.watch_checkpoint(&mut state, false).unwrap()
+        };
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), fresh);
+        let current = db
+            .list_continue_watching()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.session_id == b)
+            .unwrap();
+        assert_eq!(current.position_ms, 14000);
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), old);
+        let current = db
+            .list_continue_watching()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.session_id == b)
+            .unwrap();
+        assert_eq!(current.position_ms, 14000);
     }
 }
