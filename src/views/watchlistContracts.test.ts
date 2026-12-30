@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { splitWatchlist, visibleMoveScope, watchlistErrorCopy } from "./WatchlistView";
+import { splitWatchlist, visibleMoveScope, watchlistErrorCopy, watchlistSelectionCurrent } from "./WatchlistView";
 import type { WatchlistEntry } from "../backend/appRuntime";
 
 function read(path: string): string {
@@ -81,6 +81,42 @@ describe("watchlist screen contracts", () => {
     expect(rust).toContain("move_watchlist_proposed_entry,");
     expect(rust).toContain("runtime.move_watchlist_proposed_entry(&scope)");
     expect(rust).toContain("runtime.move_watchlist_entry(&entry_id, delta)");
+  });
+
+  it("opens Movie night only for the identical current active unwatched movie", () => {
+    const selected = entry({entryId:"chosen",title:"Fixture movie",mediaId:"fixture.mkv",sourceKind:"localFile"});
+    const ready = (rows: WatchlistEntry[], epoch=7) => ({kind:"ready" as const,entries:rows,epoch});
+    const matches = (rows: WatchlistEntry[]) => watchlistSelectionCurrent(ready(rows),7,selected);
+    expect(matches([{...selected}])).toBe(true);
+    expect(matches([Object.fromEntries(Object.entries(selected).reverse()) as WatchlistEntry])).toBe(true);
+    for (const changed of [
+      {title:"New title"},{year:2001},{tmdbId:71},{posterPath:"fixture.png"},
+      {sourceKind:"online"},{mediaId:"replacement.mkv"},{priority:2},
+      {watched:true},{deleted:true},{addedByDeviceId:"another"},{addedByName:"Other name"},
+      {createdAtMs:8},{updatedAtMs:8},{updatedByDeviceId:"different"},
+    ]) {
+      expect(matches([{...selected,...changed}]),`changed ${Object.keys(changed).join(",")}`).toBe(false);
+    }
+    expect(matches([])).toBe(false);
+    const other=Array.from({length:200},(_,i)=>entry({entryId:String(i),title:"Fixture other "+String(i)}));
+    expect(matches([...other.slice(0,199),selected])).toBe(true);
+    expect(matches([...other,selected])).toBe(false);
+    expect(watchlistSelectionCurrent(ready([selected]),8,selected)).toBe(false);
+    expect(watchlistSelectionCurrent({kind:"loading"},7,selected)).toBe(false);
+    expect(watchlistSelectionCurrent({kind:"error",message:"read failed"},7,selected)).toBe(false);
+    expect(watchlistSelectionCurrent(ready([{...selected}],8),8,selected)).toBe(true);
+  });
+
+  it("checks current list generation before and after local file resolution and offers a retry", () => {
+    const source=read("./WatchlistView.tsx");
+    expect(source).toContain('setLoad({ kind: "ready", entries, epoch })');
+    expect(source).toContain('setLoad({ kind: "ready", entries: next, epoch })');
+    expect(source).toContain("watchlistSelectionCurrent(currentLoad.current,readEpoch.current,entry)");
+    expect(source).toContain("if(!current()){retry();return;}");
+    expect(source).toContain("if(!alive.current||scheduleEpoch.current!==epoch)return;");
+    expect(source).toContain("if(current())onSchedule(entry,path);else retry();");
+    expect(source).toContain("The watchlist changed. Choose the movie again.");
+    expect(source).toContain('void resolveWatchlistFile(id).then(open,()=>{open(null);});');
   });
 
   it("explains each backend watchlist code in plain words", () => {

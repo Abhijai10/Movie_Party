@@ -36,7 +36,7 @@ type WatchlistViewProps = {
 
 type LoadState =
   | { kind: "loading" }
-  | { kind: "ready"; entries: WatchlistEntry[] }
+  | { kind: "ready"; entries: WatchlistEntry[]; epoch: number }
   | { kind: "error"; message: string };
 
 type ProposalDraft = {
@@ -90,6 +90,16 @@ export function visibleMoveScope(rows: WatchlistEntry[], index: number, delta: -
     ? { entry, neighbor, delta } : null;
 }
 
+/** A delayed local-file lookup may open only the same active, unwatched movie. */
+export function watchlistSelectionCurrent(load: LoadState, epoch: number, selected: WatchlistEntry): boolean {
+  const row = load.kind === "ready" && load.epoch === epoch
+    ? load.entries.slice(0, ACTIVE_LIMIT).find((entry) => entry.entryId === selected.entryId)
+    : undefined;
+  return !!row && !row.watched && !row.deleted
+    && Object.keys(row).length === Object.keys(selected).length
+    && (Object.keys(selected) as (keyof WatchlistEntry)[]).every((key) => row[key] === selected[key]);
+}
+
 function sourceLabel(entry: WatchlistEntry): string {
   return entry.sourceKind === "localFile" ? "Local file" : "Watch online";
 }
@@ -130,7 +140,7 @@ export function WatchlistView({ onBack, onSchedule, liveRevision, syncNotice }: 
     const current = () => alive.current && readEpoch.current === epoch;
     try {
       const entries = await listWatchlist();
-      if (current()) setLoad({ kind: "ready", entries });
+      if (current()) setLoad({ kind: "ready", entries, epoch });
     } catch {
       if (current()) setLoad({ kind: "error", message: "The watchlist could not be loaded. Check data folder access." });
     }
@@ -152,7 +162,7 @@ export function WatchlistView({ onBack, onSchedule, liveRevision, syncNotice }: 
   const entries = load.kind === "ready" ? load.entries : [];
   const overflow=entries.slice(ACTIVE_LIMIT);
   const page=Math.min(overflowPage,Math.max(0,Math.ceil(overflow.length/20)-1));
-  const currentRows=useRef(entries);currentRows.current=entries;
+  const currentLoad=useRef(load);currentLoad.current=load;
   const associationPending = draft.fileName !== null && draft.attachmentFor !== association(draft);
 
   const runMutation = useCallback(async (action: () => Promise<WatchlistEntry[]>) => {
@@ -163,7 +173,7 @@ export function WatchlistView({ onBack, onSchedule, liveRevision, syncNotice }: 
     try {
       const next = await action();
       if (!alive.current) return;
-      if (readEpoch.current === epoch) setLoad({ kind: "ready", entries: next });
+      if (readEpoch.current === epoch) setLoad({ kind: "ready", entries: next, epoch });
       else await refresh();
     } catch (error) {
       const code = error instanceof Error ? error.message : String(error);
@@ -244,7 +254,7 @@ export function WatchlistView({ onBack, onSchedule, liveRevision, syncNotice }: 
   };
 
   const renderRow = (entry: WatchlistEntry, index: number, total: number, saved = false) => {
-    const {entryId:id,title,year,posterPath,watched,updatedAtMs,updatedByDeviceId}=entry;
+    const {entryId:id,title,year,posterPath,watched}=entry;
     const move=(delta:number)=>runMutation(()=>moveWatchlistEntry(id,delta));
     const moveProposed = (delta: -1 | 1) => {
       const scope = visibleMoveScope(sections.proposed, index, delta);
@@ -272,10 +282,15 @@ export function WatchlistView({ onBack, onSchedule, liveRevision, syncNotice }: 
             {iconButton(ArrowDown,`Move ${title} down`,()=>{moveProposed(1);},index===total-1)}
           </>}
           {iconButton(Check,watched?`Put ${title} back on the list`:`Mark ${title} watched`,()=>void runMutation(()=>setWatchlistWatched(id,!watched)),false,"watched",watched)}
-          {!saved && !watched && onSchedule && <button type="button" className="qi-btn" onClick={()=>{
+          {!saved && !watched && onSchedule && <button type="button" className="qi-btn" disabled={busy} onClick={()=>{
             const epoch=++scheduleEpoch.current;
+            const current=()=>!mutating.current&&watchlistSelectionCurrent(currentLoad.current,readEpoch.current,entry);
+            const retry=()=>{setFormError("The watchlist changed. Choose the movie again.");};
+            if(!current()){retry();return;}
+            setFormError(null);
             const open=(path:string|null)=>{
-              if(alive.current&&scheduleEpoch.current===epoch&&currentRows.current.some(row=>row.entryId===id&&row.updatedAtMs===updatedAtMs&&row.updatedByDeviceId===updatedByDeviceId))onSchedule(entry,path);
+              if(!alive.current||scheduleEpoch.current!==epoch)return;
+              if(current())onSchedule(entry,path);else retry();
             };
             void resolveWatchlistFile(id).then(open,()=>{open(null);});
           }}>Movie night</button>}
