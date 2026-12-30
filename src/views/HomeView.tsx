@@ -380,9 +380,14 @@ export function HomeView({
                     <div className={detailRowClass}>
                       <p className="text-sm mp-text-fg truncate">{candidate.mediaTitle}</p>
                       <p className="text-xs mp-text-muted shrink-0">
-                        {formatResumeClock(candidate.positionMs)} in
+                        {formatResumeClock(candidate.positionMs)} {candidate.interruptedPlayback ? "saved" : "in"}
                       </p>
                     </div>
+                    {candidate.interruptedPlayback ? (
+                      <p className="text-xs mp-text-muted mt-1" data-testid={`resume-interrupted-${candidate.sessionId}`}>
+                        Interrupted playback · Last saved position
+                      </p>
+                    ) : null}
                     <div className={homeCardFooterClass}>
                       <p className="text-xs mp-text-muted">
                         {candidate.canResume
@@ -391,7 +396,9 @@ export function HomeView({
                                 ? ` · ${candidate.participants.join(", ")}`
                                 : ""
                             }`
-                          : resumeBlockedCopy(candidate.blocked)}
+                          : candidate.interruptedPlayback && candidate.blocked === "finished"
+                            ? "The last saved position is outside the resumable range."
+                            : resumeBlockedCopy(candidate.blocked)}
                       </p>
                       <div className="flex items-center gap-4 shrink-0">
                         {onDismissResume ? (
@@ -403,7 +410,7 @@ export function HomeView({
                             className={homeQuietActionClass}
                             data-testid={`resume-dismiss-${candidate.sessionId}`}
                           >
-                            Not now
+                            {candidate.interruptedPlayback ? "Dismiss" : "Not now"}
                           </button>
                         ) : null}
                         {candidate.canResume ? (
@@ -416,7 +423,9 @@ export function HomeView({
                             className="rounded-lg border mp-border-border mp-bg-wash hover:mp-bg-hover px-4 py-1.5 text-xs tracking-wider uppercase mp-text-fg transition disabled:opacity-50 disabled:cursor-wait"
                             data-testid={`resume-continue-${candidate.sessionId}`}
                           >
-                            {resumingSessionId === candidate.sessionId ? "Opening…" : resumeActionCopy(candidate.sourceKind).action}
+                            {resumingSessionId === candidate.sessionId ? "Opening…" :
+                              candidate.interruptedPlayback && candidate.sourceKind === "localFile"
+                                ? "Resume" : resumeActionCopy(candidate.sourceKind).action}
                           </button>
                         ) : null}
                       </div>

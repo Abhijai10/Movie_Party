@@ -198,14 +198,17 @@ struct CensusRow {
     latest: Option<(std::sync::Weak<HistoryRecordFence>, u64)>,
 }
 impl CensusRow {
+    fn has_later_capture(&self, permit: &HistoryPermit) -> bool {
+        self.latest.as_ref().is_some_and(|(weak, sequence)| {
+            *sequence > permit.sequence
+                && weak
+                    .upgrade()
+                    .is_some_and(|fence| Arc::ptr_eq(&fence, &permit.fence))
+        })
+    }
+
     fn newer_than(&self, terminal: &TerminalRecord) -> bool {
-        self.stamp > terminal.updated_at_ms
-            || self.latest.as_ref().is_some_and(|(weak, sequence)| {
-                *sequence > terminal.permit.sequence
-                    && weak
-                        .upgrade()
-                        .is_some_and(|fence| Arc::ptr_eq(&fence, &terminal.permit.fence))
-            })
+        self.stamp > terminal.updated_at_ms || self.has_later_capture(&terminal.permit)
     }
 }
 #[derive(Clone)]
@@ -534,6 +537,7 @@ fn interrupted_candidate(
             participants: input.participants,
             updated_at_ms: now_ms,
             room_id: input.room_id,
+            interrupted_playback: false,
         },
         now_ms,
     )
@@ -682,6 +686,7 @@ impl AppRuntime {
                 participants: input.participants,
                 updated_at_ms: now_ms,
                 room_id: input.room_id,
+                interrupted_playback: false,
             },
             now_ms,
         )
@@ -849,6 +854,15 @@ impl AppRuntime {
                 .unwrap_or_else(|e| e.into_inner());
             if !queue.ready(db) {
                 return Err(queue.unavailable_copy().into());
+            }
+            // Equal wall-clock stamps can occur on two captures. Never let
+            // an older retirement/save clear a newer observed checkpoint.
+            if queue
+                .rows
+                .get(&candidate.session_id)
+                .is_some_and(|row| row.has_later_capture(permit))
+            {
+                return Ok(());
             }
             queue.reserved = Some(HistoryReservation {
                 id: candidate.session_id.clone(),
@@ -1266,7 +1280,7 @@ impl AppRuntime {
         }) {
             return None;
         }
-        let (db, candidate) = self.interrupted_session_record(s)?;
+        let (db, mut candidate) = self.interrupted_session_record(s)?;
         let mode = self
             .inner
             .history_queue
@@ -1294,6 +1308,9 @@ impl AppRuntime {
             }
             CheckpointMode::Save => {}
         }
+        // Persist the uncertainty in the same row/atomic write as the actual
+        // saved progress, before a later EOF/retirement write can be lost.
+        candidate.interrupted_playback = true;
         let permit = self.history_write_permit(&db, &candidate.session_id)?;
         s.native_watch_checkpoint = Some(NativeWatchCheckpoint {
             source: source.clone(),
@@ -3400,6 +3417,7 @@ mod tests {
                     participants: input.participants,
                     updated_at_ms: i as i64 + 10,
                     room_id: input.room_id,
+                    interrupted_playback: false,
                 },
                 i as i64 + 10,
             )
@@ -3454,5 +3472,283 @@ mod tests {
             .unwrap()
             .owns(&replacement));
         m41_s8_unfreeze_history_worker(&runtime);
+    }
+
+    // M41 S8 approved interrupted-playback recovery causal regressions.
+    fn m41_s8_restart_marker(candidate: &ContinueCandidate) -> bool {
+        serde_json::to_value(candidate)
+            .unwrap()
+            .get("interruptedPlayback")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    fn m41_s8_restart_cold_reader(db: &Arc<MoviePartyDb>) -> AppRuntime {
+        let runtime = AppRuntime::new();
+        runtime.lock().db = Some(db.clone());
+        runtime
+    }
+
+    #[test]
+    fn m41_s8_restart_saved_checkpoint_is_explicitly_uncertain_in_cold_controller() {
+        let (runtime, owner, _) = retirement_fixture(paused_retirement_snapshot(), true);
+        let (ordinary, _) = m41_s8_other_row(&runtime, "owned-normal-record");
+        let (write, generation, db, id, _) = m41_s8_local_checkpoint(&runtime);
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), write);
+        drop(runtime);
+        drop(owner);
+        let replacement = m41_s8_restart_cold_reader(&db);
+        let views = replacement.refresh_continue_watching().unwrap();
+        let owned = views.iter().find(|v| v.candidate.session_id == id).unwrap();
+        let normal = views
+            .iter()
+            .find(|v| v.candidate.session_id == ordinary)
+            .unwrap();
+        println!(
+            "S8_RESTART_CHECKPOINT marker={} ordinary_marker={} saved_position={}",
+            m41_s8_restart_marker(&owned.candidate),
+            m41_s8_restart_marker(&normal.candidate),
+            owned.candidate.position_ms
+        );
+        assert_eq!(owned.candidate.position_ms, 7000);
+        assert!(!m41_s8_restart_marker(&normal.candidate));
+        assert!(
+            m41_s8_restart_marker(&owned.candidate),
+            "previous active checkpoint must be explicitly uncertain after cold restart"
+        );
+    }
+
+    #[test]
+    fn m41_s8_restart_failed_terminal_write_leaves_user_reviewable_saved_checkpoint() {
+        let (runtime, owner, _) = retirement_fixture(paused_retirement_snapshot(), true);
+        let (write, generation, db, id, _) = m41_s8_local_checkpoint(&runtime);
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), write);
+        db.execute_sql_for_test("CREATE TRIGGER owned_s8_restart_fault BEFORE DELETE ON continue_watching BEGIN SELECT RAISE(ABORT,'synthetic'); END;").unwrap();
+        let eof = m41_s8_local_eof(&runtime).unwrap();
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), eof);
+        assert!(runtime
+            .inner
+            .history_queue
+            .lock()
+            .unwrap()
+            .terminals
+            .contains_key(&id));
+        // Drop all old runtime/coordinator state with the actual saved row
+        // still in the isolated in-memory store; no file-backed operation.
+        drop(runtime);
+        drop(owner);
+        db.execute_sql_for_test("DROP TRIGGER owned_s8_restart_fault")
+            .unwrap();
+        let replacement = m41_s8_restart_cold_reader(&db);
+        let views = replacement.refresh_continue_watching().unwrap();
+        assert_eq!(views.len(), 1);
+        let c = &views[0].candidate;
+        println!(
+            "S8_RESTART_LOST_EOF marker={} saved_position={}",
+            m41_s8_restart_marker(c),
+            c.position_ms
+        );
+        assert_eq!(c.session_id, id);
+        assert_eq!(c.position_ms, 7000);
+        assert!(m41_s8_restart_marker(c),"lost terminal intent cannot silently become ordinary confirmed history after controller replacement");
+        assert!(replacement
+            .dismiss_continue_watching(&id)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn m41_s8_restart_late_old_retirement_cannot_clear_newer_equal_stamp_checkpoint() {
+        let (runtime, owner, _) = retirement_fixture(paused_retirement_snapshot(), true);
+        let mut old_retired = {
+            let mut s = runtime.lock();
+            runtime.capture_retirement_history(&mut s).unwrap()
+        };
+        assert_eq!(old_retired.candidate.position_ms, 8200);
+        {
+            let mut s = runtime.lock();
+            s.room_state = RoomState::Playing;
+            AppRuntime::observe_native_watch(
+                &mut s,
+                &owner,
+                &crate::media::player::PlayerSnapshot {
+                    state: PlayerState::Playing,
+                    position_ms: 16000,
+                    duration_ms: Some(90000),
+                    ..Default::default()
+                },
+                true,
+            );
+        }
+        let (newer, generation, db, id, stamp) = m41_s8_local_checkpoint(&runtime);
+        assert_eq!(old_retired.candidate.session_id, id);
+        old_retired.candidate.updated_at_ms = stamp;
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), newer);
+        runtime.persist_retirement_history(old_retired);
+        let row = db.list_continue_watching().unwrap().remove(0);
+        println!(
+            "S8_RESTART_EQUAL_STAMP_LATE_RETIREMENT marker={} saved_position={}",
+            m41_s8_restart_marker(&row),
+            row.position_ms
+        );
+        assert_eq!(
+            row.position_ms, 16000,
+            "older retirement must not overwrite the newer exact same-stamp view"
+        );
+        assert!(
+            m41_s8_restart_marker(&row),
+            "newer active marker must survive old retirement"
+        );
+    }
+
+    #[test]
+    fn m41_s8_restart_graceful_retirement_restores_ordinary_history() {
+        let (runtime, owner, _) = retirement_fixture(paused_retirement_snapshot(), true);
+        let (write, generation, db, id, _) = m41_s8_local_checkpoint(&runtime);
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), write);
+        assert!(m41_s8_restart_marker(
+            &db.list_continue_watching().unwrap()[0]
+        ));
+        let normal = {
+            let mut state = runtime.lock();
+            runtime.capture_retirement_history(&mut state).unwrap()
+        };
+        assert!(!normal.candidate.interrupted_playback);
+        runtime.persist_retirement_history(normal);
+        drop(runtime);
+        drop(owner);
+        let cold = m41_s8_restart_cold_reader(&db);
+        let views = cold.refresh_continue_watching().unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].candidate.session_id, id);
+        assert_eq!(views[0].candidate.position_ms, 8200);
+        assert!(!m41_s8_restart_marker(&views[0].candidate));
+        println!("S8_RESTART_GRACEFUL ordinary_marker=false");
+    }
+
+    #[test]
+    fn m41_s8_restart_confirmed_completion_is_absent_not_interrupted() {
+        let (runtime, owner, _) = retirement_fixture(paused_retirement_snapshot(), true);
+        let (write, generation, db, _, _) = m41_s8_local_checkpoint(&runtime);
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), write);
+        let eof = m41_s8_local_eof(&runtime).unwrap();
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), eof);
+        drop(runtime);
+        drop(owner);
+        let cold = m41_s8_restart_cold_reader(&db);
+        assert!(cold.refresh_continue_watching().unwrap().is_empty());
+        println!("S8_RESTART_CONFIRMED_EOF absent");
+    }
+
+    #[test]
+    fn m41_s8_restart_failed_retirement_preserves_uncertainty_then_success_reconciles() {
+        let (runtime, owner, _) = retirement_fixture(paused_retirement_snapshot(), true);
+        let (write, generation, db, _, _) = m41_s8_local_checkpoint(&runtime);
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), write);
+        let normal = {
+            let mut state = runtime.lock();
+            runtime.capture_retirement_history(&mut state).unwrap()
+        };
+        db.execute_sql_for_test("CREATE TRIGGER owned_s8_restart_update_fault BEFORE UPDATE ON continue_watching BEGIN SELECT RAISE(ABORT,'synthetic'); END;").unwrap();
+        runtime.persist_retirement_history(normal);
+        let rows = db.list_continue_watching().unwrap();
+        assert_eq!(rows[0].position_ms, 7000);
+        assert!(m41_s8_restart_marker(&rows[0]));
+        db.execute_sql_for_test("DROP TRIGGER owned_s8_restart_update_fault")
+            .unwrap();
+        let views = runtime.refresh_continue_watching().unwrap();
+        assert!(m41_s8_restart_marker(&views[0].candidate));
+        let retry = {
+            let mut state = runtime.lock();
+            runtime.capture_retirement_history(&mut state).unwrap()
+        };
+        runtime.persist_retirement_history(retry);
+        let views = runtime.refresh_continue_watching().unwrap();
+        assert!(!m41_s8_restart_marker(&views[0].candidate));
+    }
+
+    #[test]
+    fn m41_s8_restart_failed_first_checkpoint_does_not_fabricate_marker() {
+        let (runtime, owner, _) = retirement_fixture(paused_retirement_snapshot(), true);
+        let db = runtime.lock().db.clone().unwrap();
+        let (id, _) = m41_s8_other_row(&runtime, "retirement-owned-history");
+        assert!(!m41_s8_restart_marker(
+            &db.list_continue_watching().unwrap()[0]
+        ));
+        let (write, generation, _, candidate_id, _) = m41_s8_local_checkpoint(&runtime);
+        assert_eq!(id, candidate_id);
+        db.execute_sql_for_test("CREATE TRIGGER owned_s8_restart_first_fault BEFORE UPDATE ON continue_watching BEGIN SELECT RAISE(ABORT,'synthetic'); END;").unwrap();
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), write);
+        assert!(!runtime.inner.history_queue.lock().unwrap().healthy);
+        assert!(!m41_s8_restart_marker(
+            &db.list_continue_watching().unwrap()[0]
+        ));
+        drop(runtime);
+        drop(owner);
+        db.execute_sql_for_test("DROP TRIGGER owned_s8_restart_first_fault")
+            .unwrap();
+        let cold = m41_s8_restart_cold_reader(&db);
+        let views = cold.refresh_continue_watching().unwrap();
+        assert_eq!(views[0].candidate.session_id, id);
+        assert!(!m41_s8_restart_marker(&views[0].candidate));
+        println!("S8_RESTART_NO_DURABLE_MARKER explicit_precommit_limit");
+    }
+
+    #[test]
+    fn m41_s8_restart_explicit_new_observation_and_dismiss_or_clear_stay_exact() {
+        let (original, player, _) = retirement_fixture(paused_retirement_snapshot(), true);
+        let (write, generation, db, id, _) = m41_s8_local_checkpoint(&original);
+        original.persist_watch_checkpoint(generation, Some(Arc::downgrade(&player)), write);
+        drop(original);
+        drop(player);
+        let (newer, player, _) = retirement_fixture(paused_retirement_snapshot(), true);
+        newer.lock().db = Some(db.clone());
+        let saved = newer.refresh_continue_watching().unwrap();
+        assert!(m41_s8_restart_marker(&saved[0].candidate));
+        {
+            let mut state = newer.lock();
+            state.room_state = RoomState::Playing;
+            AppRuntime::observe_native_watch(
+                &mut state,
+                &player,
+                &crate::media::player::PlayerSnapshot {
+                    state: PlayerState::Playing,
+                    position_ms: 18000,
+                    duration_ms: Some(90000),
+                    ..Default::default()
+                },
+                true,
+            );
+        }
+        let (next, generation, _, new_id, _) = m41_s8_local_checkpoint(&newer);
+        assert_eq!(new_id, id);
+        newer.persist_watch_checkpoint(generation, Some(Arc::downgrade(&player)), next);
+        let rows = db.list_continue_watching().unwrap();
+        assert!(m41_s8_restart_marker(&rows[0]));
+        assert_eq!(rows[0].position_ms, 18000);
+        let late = {
+            let mut state = newer.lock();
+            state.native_watch_checkpoint.as_mut().unwrap().at =
+                Instant::now() - Duration::from_secs(6);
+            AppRuntime::observe_native_watch(
+                &mut state,
+                &player,
+                &crate::media::player::PlayerSnapshot {
+                    state: PlayerState::Playing,
+                    position_ms: 19000,
+                    duration_ms: Some(90000),
+                    ..Default::default()
+                },
+                true,
+            );
+            newer.watch_checkpoint(&mut state, false).unwrap()
+        };
+        assert!(newer.dismiss_continue_watching(&id).unwrap().is_empty());
+        newer.persist_watch_checkpoint(generation, Some(Arc::downgrade(&player)), late);
+        assert!(db.list_continue_watching().unwrap().is_empty());
+        let (another, _) = m41_s8_other_row(&newer, "restart-other-ordinary");
+        assert!(m41_s8_has(&db, &another));
+        assert!(newer.clear_continue_watching().unwrap().is_empty());
+        assert!(db.list_continue_watching().unwrap().is_empty());
     }
 }

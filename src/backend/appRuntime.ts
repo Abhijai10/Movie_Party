@@ -1388,6 +1388,8 @@ export type ContinueCandidate = {
   participants: string[];
   updatedAtMs: number;
   roomId: string | null;
+  /** A saved active checkpoint whose normal retirement/completion was not committed. */
+  interruptedPlayback?: boolean;
 };
 
 /** The candidate plus the availability decision already made by the backend. */

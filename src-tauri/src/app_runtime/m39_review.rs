@@ -520,6 +520,7 @@ fn retired_history_cannot_overwrite_a_newer_resume_position() {
         participants: vec!["Host".into()],
         updated_at_ms: 2000,
         room_id: Some("new".into()),
+        interrupted_playback: false,
     };
     db.upsert_continue_watching(&entry).unwrap();
     entry.updated_at_ms = 1000;

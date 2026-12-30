@@ -64,6 +64,14 @@ pub struct ContinueCandidate {
     pub participants: Vec<String>,
     pub updated_at_ms: i64,
     pub room_id: Option<String>,
+    /// True only for a saved observed checkpoint whose ordinary retirement or
+    /// confirmed completion has not yet been committed. Old history is ordinary.
+    #[serde(default, skip_serializing_if = "history_marker_is_clear")]
+    pub interrupted_playback: bool,
+}
+
+fn history_marker_is_clear(value: &bool) -> bool {
+    !*value
 }
 
 /// Why a recorded session cannot be resumed automatically.
@@ -455,6 +463,7 @@ mod tests {
             participants: vec!["Ada".to_string(), "Grace".to_string()],
             updated_at_ms: 1_000,
             room_id: Some("room-1".to_string()),
+            interrupted_playback: false,
         }
     }
 
@@ -648,5 +657,19 @@ mod tests {
         assert!(value.get("sessionId").is_some());
         assert!(value.get("positionMs").is_some());
         assert!(value.get("sourceKind").is_some());
+    }
+
+    #[test]
+    fn interrupted_playback_marker_roundtrips_and_legacy_rows_stay_ordinary() {
+        let mut entry = candidate("localFile", None);
+        let old = serde_json::to_value(&entry).unwrap();
+        assert!(old.get("interruptedPlayback").is_none());
+        let parsed: ContinueCandidate = serde_json::from_value(old).unwrap();
+        assert!(!parsed.interrupted_playback);
+        entry.interrupted_playback = true;
+        let active = serde_json::to_value(&entry).unwrap();
+        assert_eq!(active["interruptedPlayback"], serde_json::Value::Bool(true));
+        let parsed: ContinueCandidate = serde_json::from_value(active).unwrap();
+        assert_eq!(parsed, entry);
     }
 }
