@@ -126,6 +126,7 @@ export function CinemaView({
   const [callStripCollapsed, setCallStripCollapsed] = useState(false);
   const prefersReducedMotion = useReducedMotion();
   const controlsTimer = useRef<number | null>(null);
+  const controlsDeadline = useRef(0);
   const movieFrameRef = useRef<HTMLDivElement | null>(null);
   const ghostUiSnapshotRef = useRef<GhostUiSnapshot | null>(null);
   const isGhostMode = snapshot.ghostMode;
@@ -257,27 +258,32 @@ export function CinemaView({
     };
   }, [localMediaId, onSnapshot, snapshot.provider.mode]);
 
+  const controlsHeld = isComposing || isHistoryOpen || isPrivacyMode;
+  const showControls = useCallback(() => {
+    controlsDeadline.current = performance.now() + 3_200;
+    setControlsVisible(true);
+    if (controlsHeld || controlsTimer.current !== null) return;
+    const check = () => {
+      controlsTimer.current = null;
+      const remaining = controlsDeadline.current - performance.now();
+      if (remaining > 0) {
+        controlsTimer.current = window.setTimeout(check, Math.ceil(remaining));
+      } else if (!document.activeElement?.closest(".cinema-dock")) {
+        setControlsVisible(false);
+      }
+    };
+    controlsTimer.current = window.setTimeout(check, 3_200);
+  }, [controlsHeld]);
+
   useEffect(() => {
-    if (isComposing || isHistoryOpen || isPrivacyMode) {
-      setControlsVisible(true);
-      return;
-    }
-    if (!controlsVisible) {
-      return;
-    }
-
-    controlsTimer.current = window.setTimeout(() => {
-      if (document.activeElement?.closest(".cinema-dock")) return;
-      setControlsVisible(false);
-    }, 3_200);
-
+    if (controlsHeld || controlsVisible) showControls();
     return () => {
       if (controlsTimer.current != null) {
         window.clearTimeout(controlsTimer.current);
         controlsTimer.current = null;
       }
     };
-  }, [isComposing, isHistoryOpen, isPrivacyMode, controlsVisible]);
+  }, [controlsHeld, controlsVisible, showControls]);
 
   useEffect(() => {
     if (isHistoryVisible && !isGhostMode && !isPrivacyMode && chat.unread) markChatRead();
@@ -335,7 +341,7 @@ export function CinemaView({
   }, [reactionTrayOpen, isSocialHiddenMode]);
 
   const revealControls = (event?: MouseEvent<HTMLElement>) => {
-    setControlsVisible(true);
+    showControls();
     if (event && !prefersReducedMotion) {
       const bounds = event.currentTarget.getBoundingClientRect();
       event.currentTarget.style.setProperty(
@@ -388,7 +394,7 @@ export function CinemaView({
         event.target.closest("input, textarea, select, button, summary, a, [contenteditable=true], [role=slider], [role=dialog]");
       if (event.key === "Escape") setChatVisibility(closedChatOverlay);
       if (interactive || event.repeat) return;
-      setControlsVisible(true);
+      showControls();
       const action = cinemaShortcut(event.key, !playbackDisabled, canToggleChat(isSocialHiddenMode));
       if (!action) return;
       event.preventDefault();
@@ -404,7 +410,7 @@ export function CinemaView({
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => { window.removeEventListener("keydown", handleKeyDown); };
-  }, [call, isSocialHiddenMode, playbackDisabled, seek, toggleChatVisibility, togglePlayback]);
+  }, [call, isSocialHiddenMode, playbackDisabled, seek, showControls, toggleChatVisibility, togglePlayback]);
 
   const sendMessage = (event: SyntheticEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -577,6 +583,9 @@ export function CinemaView({
         aria-label="Movie"
         onMouseMove={revealControls}
         onFocus={() => {
+          revealControls();
+        }}
+        onBlur={() => {
           revealControls();
         }}
       >
