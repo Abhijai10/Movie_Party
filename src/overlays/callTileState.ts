@@ -47,6 +47,7 @@ export type RemoteCallPresentation = {
 };
 
 const tileMargin = 12;
+const obstacleClearance = 6;
 
 export function createCallTileSessionState(
   mode: "VIDEO_VOICE" | "VOICE_ONLY" | "OFF" = "VIDEO_VOICE",
@@ -195,6 +196,43 @@ export function clampCallTilePosition(
 /** Nearest usable parking spot in viewport coordinates. Protect only occupied
  * chrome, not the empty horizontal space between status and room actions. */
 export type TileObstacle = { left: number; right: number; top: number; bottom: number };
+
+/**
+ * A full-width dock anchored at the bottom cannot be avoided horizontally.
+ * Limit only the rendered height, using observed viewport-relative bounds
+ * and the same clearance as parking. A narrow/floating dock can still be
+ * avoided by ordinary parking; it must not unnecessarily resize the card.
+ */
+export function callTileDockHeightLimit(
+  viewport: { width: number; height: number },
+  dock: TileObstacle | null | undefined,
+  reservedTopPx = 0,
+  reservedBottomPx = 0,
+): number | null {
+  if (!dock || ![viewport.width, viewport.height, dock.left, dock.right, dock.top, dock.bottom,
+    reservedTopPx, reservedBottomPx].every(Number.isFinite) ||
+    viewport.width <= tileMargin * 2 || viewport.height <= 0 ||
+    dock.right <= dock.left || dock.bottom <= dock.top ||
+    dock.left > tileMargin || dock.right < viewport.width - tileMargin ||
+    dock.bottom < viewport.height - tileMargin || dock.top >= viewport.height) {
+    return null;
+  }
+  const top = tileMargin + Math.max(0, reservedTopPx);
+  const bottom = Math.min(dock.top - obstacleClearance,
+    viewport.height - tileMargin - Math.max(0, reservedBottomPx));
+  return Math.max(0, Math.floor(bottom - top));
+}
+
+/**
+ * Keep the user's requested height distinct from the temporary rendered
+ * limit. If a viewport cannot even fit the minimum, keep its controls
+ * usable and let ordinary parking choose the closest reachable position.
+ * Voice bars already shorter than the video minimum stay at their height.
+ */
+export function renderedCallTileHeight(requested: number, limit: number | null): number {
+  const minimum = Math.min(requested, CAMERA_CARD_MIN_HEIGHT_PX);
+  return limit === null ? requested : Math.min(requested, Math.max(minimum, limit));
+}
 export function parkCallTile(
   desired: CallTilePosition,
   viewport: { width: number; height: number },
@@ -206,7 +244,7 @@ export function parkCallTile(
   const clamp = (p: CallTilePosition) => clampCallTilePosition(p, viewport, tile, reservedBottom, reservedTop);
   const point = clamp(desired);
   const boxes = obstacles.filter(b => b.right > b.left && b.bottom > b.top)
-    .map(b => ({ left: b.left - 6, right: b.right + 6, top: b.top - 6, bottom: b.bottom + 6 }));
+    .map(b => ({ left: b.left - obstacleClearance, right: b.right + obstacleClearance, top: b.top - obstacleClearance, bottom: b.bottom + obstacleClearance }));
   function overlap({ x, y }: CallTilePosition) {
     return boxes.reduce((sum, b) => sum +
       Math.max(0, Math.min(x + tile.width, b.right) - Math.max(x, b.left)) *

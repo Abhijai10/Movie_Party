@@ -7,6 +7,8 @@ import {
   parkCallTile,
   clampCameraCardHeight,
   clampCameraCardSize,
+  callTileDockHeightLimit,
+  renderedCallTileHeight,
   closeCallTileLocally,
   createCallTileSessionState,
   defaultCallTileHeight,
@@ -280,5 +282,49 @@ describe("M8A — the overlay gives the movie its area back", () => {
       heightPx: 132,
     };
     expect(withModeDefaultHeight(resized, "VIDEO_VOICE", "VOICE_ONLY")).toBe(resized);
+  });
+});
+
+
+// M41 08: actual 900×600 dock consumes 127px. Keep the requested
+// camera size independent from a temporary safe viewport limit.
+describe("M41 ordinary call tile dock fit", () => {
+  const small = { width: 900, height: 600 };
+  const smallDock = { left: 0, right: 900, top: 473, bottom: 600 };
+  const large = { width: 1280, height: 800 };
+  const largeDock = { left: 0, right: 1280, top: 673, bottom: 800 };
+  it("fits a requested 480px tile above the exact full-width dock", () => {
+    const limit = callTileDockHeightLimit(small, smallDock);
+    expect(limit).toBe(455);
+    const height = renderedCallTileHeight(480, limit);
+    const position = parkCallTile({ x: 114, y: 12 }, small, { width: 360, height }, [smallDock]);
+    expect(position.y + height).toBeLessThanOrEqual(smallDock.top - 6);
+  });
+  it("does not reduce a fitting height or mutate the requested large size", () => {
+    const requested = 480;
+    expect(renderedCallTileHeight(requested, callTileDockHeightLimit(small, smallDock))).toBe(455);
+    expect(renderedCallTileHeight(requested, callTileDockHeightLimit(large, largeDock))).toBe(480);
+    expect(renderedCallTileHeight(150, callTileDockHeightLimit(small, smallDock))).toBe(150);
+  });
+  it("uses ordinary parking for narrow, detached or absent dock geometry", () => {
+    expect(callTileDockHeightLimit(small, { ...smallDock, left: 220, right: 620 })).toBeNull();
+    expect(callTileDockHeightLimit(small, { ...smallDock, bottom: 500 })).toBeNull();
+    expect(callTileDockHeightLimit(small, null)).toBeNull();
+    expect(callTileDockHeightLimit(small, { ...smallDock, top: NaN })).toBeNull();
+    expect(renderedCallTileHeight(480, null)).toBe(480);
+  });
+  it("keeps controls at their minimum when geometry cannot fit, including the voice bar", () => {
+    const impossible = callTileDockHeightLimit(small, { ...smallDock, top: 80 });
+    expect(impossible).toBe(62);
+    expect(renderedCallTileHeight(480, impossible)).toBe(150);
+    expect(renderedCallTileHeight(VOICE_CARD_DEFAULT_HEIGHT_PX, impossible)).toBe(VOICE_CARD_DEFAULT_HEIGHT_PX);
+    const position = parkCallTile({ x: 400, y: 560 }, small, {
+      width: 360, height: renderedCallTileHeight(480, impossible),
+    }, [{ ...smallDock, top: 80 }]);
+    expect(position.y).toBeGreaterThanOrEqual(12);
+    expect(position.y + 150).toBeLessThanOrEqual(small.height);
+  });
+  it("accounts for separate explicitly occupied top and bottom strips", () => {
+    expect(callTileDockHeightLimit(small, smallDock, 20, 132)).toBe(424);
   });
 });

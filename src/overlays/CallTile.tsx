@@ -6,6 +6,8 @@ import {
   parkCallTile,
   clampCameraCardSize,
   clampCameraCardHeight,
+  callTileDockHeightLimit,
+  renderedCallTileHeight,
   saveCallTilePosition,
   deriveRemoteCallPresentation,
   receivesLiveTrack,
@@ -77,6 +79,10 @@ export function CallTile({
   }, [callMode, session, onSessionChange]);
   const dragOffset = useRef({ x: 0, y: 0 });
   const activePointerId = useRef<number | null>(null);
+  const dragOrigin = useRef({ x: 0, y: 0 });
+  const draggedBeyondTap = useRef(false);
+  const [dockHeightLimit, setDockHeightLimit] = useState<number | null>(null);
+  const visibleHeight = renderedCallTileHeight(session.heightPx, dockHeightLimit);
   const [isDragging, setIsDragging] = useState(false);
   const resizeCleanup=useRef<(()=>void)|null>(null);
   useEffect(()=>()=>resizeCleanup.current?.(),[]);
@@ -94,6 +100,11 @@ export function CallTile({
   );
   const showLiveRemoteVideo = remote.showVideo && !videoSuppressed;
   const hasLocalVideo = (localStream?.getVideoTracks().length ?? 0) > 0;
+
+  const readDockHeightLimit = useCallback(() => {
+    const dock = tileRef.current?.closest(".cinema-shell")?.querySelector(".cinema-dock")?.getBoundingClientRect();
+    return callTileDockHeightLimit({ width: window.innerWidth, height: window.innerHeight }, dock, reservedTopPx, reservedBottomPx);
+  }, [reservedTopPx, reservedBottomPx]);
 
   const clampPosition = useCallback(
     (x: number, y: number, size?: { width: number; height: number }) => {
@@ -120,15 +131,33 @@ export function CallTile({
     [onSessionChange, session],
   );
 
-  const resizeFrom=(width:number,height:number,dx:number,dy:number)=>{
-    const sizePx=clampCameraCardSize(width+dx),heightPx=clampCameraCardHeight(height+dy);
-    updateSession({sizePx,heightPx,position:clampPosition(session.position.x,session.position.y,{width:sizePx,height:heightPx})});
+  const resizeFrom = (width: number, height: number, dx: number, dy: number) => {
+    const sizePx = clampCameraCardSize(width + dx);
+    const heightPx = clampCameraCardHeight(height + dy);
+    const limit = readDockHeightLimit();
+    setDockHeightLimit(limit);
+    updateSession({
+      sizePx,
+      heightPx,
+      position: clampPosition(session.position.x, session.position.y, {
+        width: sizePx,
+        height: renderedCallTileHeight(heightPx, limit),
+      }),
+    });
   };
 
-  useEffect(() => {
-    if (placement === "inline") return;
+  useLayoutEffect(() => {
+    if (placement === "inline" || session.isHidden) return;
     const handleResize = () => {
-      const position = clampPosition(session.position.x, session.position.y);
+      const limit = readDockHeightLimit();
+      setDockHeightLimit(limit);
+      // Do not rewrite the requested session size on temporary window
+      // reflow; a larger safe viewport restores that size automatically.
+      const fitted = session.isMinimized || limit === null ? undefined : {
+        width: session.sizePx,
+        height: renderedCallTileHeight(session.heightPx, limit),
+      };
+      const position = clampPosition(session.position.x, session.position.y, fitted);
       if (position.x !== session.position.x || position.y !== session.position.y) {
         updateSession({ position });
       }
@@ -144,7 +173,7 @@ export function CallTile({
       observer?.disconnect();
       window.removeEventListener("resize", handleResize);
     };
-  }, [clampPosition, placement, session, updateSession]);
+  }, [clampPosition, placement, readDockHeightLimit, session, updateSession]);
 
   useEffect(() => {
     document.body.classList.toggle("call-tile-dragging", isDragging);
@@ -173,6 +202,8 @@ export function CallTile({
 
     const rect = event.currentTarget.getBoundingClientRect();
     dragOffset.current = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+    dragOrigin.current = { x: event.clientX, y: event.clientY };
+    draggedBeyondTap.current = false;
     activePointerId.current = event.pointerId;
     event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
@@ -184,6 +215,9 @@ export function CallTile({
       return;
     }
     event.preventDefault();
+    if (Math.hypot(event.clientX - dragOrigin.current.x, event.clientY - dragOrigin.current.y) > 4) {
+      draggedBeyondTap.current = true;
+    }
     updateSession({
       position: clampPosition(event.clientX - dragOffset.current.x, event.clientY - dragOffset.current.y),
     });
@@ -213,13 +247,19 @@ export function CallTile({
               left: session.position.x,
               top: session.position.y,
               width: `${String(session.sizePx)}px`,
-              height: `${String(session.heightPx)}px`,
+              height: `${String(visibleHeight)}px`,
             }
       }
       title={session.isMinimized ? `${peerName} — click to restore` : undefined}
       onClick={
         session.isMinimized
           ? () => {
+              // Pointer capture may dispatch a click after a real drag.
+              // Consume that click, but a deliberate tap still restores.
+              if (draggedBeyondTap.current) {
+                draggedBeyondTap.current = false;
+                return;
+              }
               onSessionChange(restoreCallTile(session));
             }
           : undefined
@@ -242,7 +282,7 @@ export function CallTile({
             if (!horizontal && !vertical) return;
             event.preventDefault();
             event.stopPropagation();
-            resizeFrom(session.sizePx,session.heightPx,horizontal*COMPACT_RESIZE_STEP,vertical*COMPACT_RESIZE_STEP);
+            resizeFrom(session.sizePx, visibleHeight, horizontal * COMPACT_RESIZE_STEP, vertical * COMPACT_RESIZE_STEP);
           }}
           onPointerDown={(event) => {
             event.preventDefault();
@@ -250,7 +290,7 @@ export function CallTile({
             const startX = event.clientX;
             const startY = event.clientY;
             const startSize = session.sizePx;
-            const startHeight = session.heightPx;
+            const startHeight = visibleHeight;
             resizeCleanup.current?.();
             const pointer=event.pointerId;
             const onMove=(move:PointerEvent)=>{
