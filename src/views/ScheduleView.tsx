@@ -90,6 +90,28 @@ export function preloadEarliestOnly(recommendedUtcMs: number, bufferMinutes: num
   return recommendedUtcMs - bufferMinutes * 60_000;
 }
 
+/**
+ * An edit keeps the original planned lead unless the user deliberately
+ * changes the earlier-only slider. A fresh estimate may require an even
+ * earlier preload; never let an old or explicitly adjusted lead go later
+ * than that recommendation.
+ */
+export function plannedPreloadWithIntent(
+  recommendedUtcMs: number,
+  scheduledStartUtcMs: number,
+  previous: Pick<StoredSchedule, "scheduledStartUtcMs" | "plannedPreloadUtcMs"> | null,
+  explicitEarlierMinutes: number | null,
+): number {
+  if (!previous || explicitEarlierMinutes !== null) {
+    return preloadEarliestOnly(recommendedUtcMs, explicitEarlierMinutes ?? 0);
+  }
+  const leadMs = previous.scheduledStartUtcMs - previous.plannedPreloadUtcMs;
+  const retained = scheduledStartUtcMs - leadMs;
+  return Number.isFinite(leadMs) && leadMs >= 0 && Number.isFinite(retained)
+    ? Math.min(recommendedUtcMs, retained)
+    : recommendedUtcMs;
+}
+
 function formatTimeLabel(utcMs: number): string {
   return new Date(utcMs).toLocaleString(undefined, {
     weekday: "short",
@@ -149,7 +171,8 @@ export function ScheduleView({
   );
   const [chosenInstant,setChosenInstant] = useState<number|null>(editing?.scheduledStartUtcMs ?? null);
   const [callMode, setCallMode] = useState<CallMode>("VIDEO_VOICE");
-  const [preloadMinutesEarly, setPreloadMinutesEarly] = useState(0);
+  // null means untouched; retain a saved lead until an explicit slider adjustment.
+  const [preloadMinutesEarly, setPreloadMinutesEarly] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -255,9 +278,20 @@ export function ScheduleView({
   // §18: preload can move EARLIER only. The slider adds buffer minutes on
   // top of the recommended start; it cannot shave the safe point.
   const plannedPreloadUtcMs =
-    recommendedPreloadUtcMs != null
-      ? preloadEarliestOnly(recommendedPreloadUtcMs, preloadMinutesEarly)
+    recommendedPreloadUtcMs != null && scheduledUtcMs != null
+      ? plannedPreloadWithIntent(recommendedPreloadUtcMs, scheduledUtcMs, editing, preloadMinutesEarly)
       : editing?.plannedPreloadUtcMs ?? null;
+  const visiblePreloadBuffer = recommendedPreloadUtcMs !== null && plannedPreloadUtcMs !== null
+    ? Math.max(0, Math.round((recommendedPreloadUtcMs - plannedPreloadUtcMs) / 60_000))
+    : 0;
+  const retainedPreloadNote = editing && preloadMinutesEarly === null &&
+    plannedPreloadUtcMs !== null && recommendedPreloadUtcMs !== null &&
+    plannedPreloadUtcMs < recommendedPreloadUtcMs ? (
+      <p className={scheduleMetadataClass} data-testid="schedule-retained-preload">
+        <CalendarClock className="w-4 h-4 mp-text-muted" strokeWidth={1.6} />
+        Saved earlier preload retained: {formatTimeLabel(plannedPreloadUtcMs)}
+      </p>
+    ) : null;
 
   const guestOnline = guest?.connected ?? false;
   const guestName = guest?.displayName ?? "your partner";
@@ -580,16 +614,17 @@ export function ScheduleView({
                     Recommended preload start: {formatTimeLabel(recommendedPreloadUtcMs)}
                   </p>
                 ) : null}
+                {retainedPreloadNote}
                 <label className="block pt-1">
                   <span className="text-xs mp-text-muted">
-                    Move preload earlier (safety buffer): {preloadMinutesEarly} min
+                    Move preload earlier (safety buffer): {visiblePreloadBuffer} min
                   </span>
                   <input
                     type="range"
                     min={0}
                     max={180}
                     step={15}
-                    value={preloadMinutesEarly}
+                    value={Math.min(180, visiblePreloadBuffer)}
                     onChange={(event) => {
                       setPreloadMinutesEarly(Number(event.target.value));
                     }}
@@ -614,6 +649,7 @@ export function ScheduleView({
                     Preload begins 15 minutes before show time at the latest.
                   </p>
                 ) : null}
+                {retainedPreloadNote}
               </div>
             )}
 
