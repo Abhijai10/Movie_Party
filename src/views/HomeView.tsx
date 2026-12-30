@@ -48,6 +48,9 @@ type HomeViewProps = {
   onDeleteSchedule?: (scheduleId: string) => void;
   /** M9B: interrupted parties this device recorded, newest first. */
   resumeCandidates?: ResumeView[];
+  /** History is intentionally hidden until the authoritative local read recovers. */
+  resumeNotice?: string | null;
+  onRefreshResume?: () => void;
   /** Session id currently being reopened, so its button shows progress. */
   resumingSessionId?: string | null;
   /** M9B: reopen one interrupted party. Absent when the caller cannot. */
@@ -165,6 +168,8 @@ export function HomeView({
   onEditSchedule,
   onDeleteSchedule,
   resumeCandidates = [],
+  resumeNotice = null,
+  onRefreshResume,
   resumingSessionId = null,
   onResume = () => undefined,
   onDismissResume,
@@ -342,7 +347,7 @@ export function HomeView({
               recorded: the movie that stopped mid-play, the position it
               stopped at, and whether the source can still be reopened.
               A blocked record is explained, never offered as a dead button. */}
-          {resumeCandidates.length > 0 ? (
+          {resumeCandidates.length > 0 || resumeNotice ? (
             <section className="mt-10" data-testid="home-resume" aria-label="Continue watching">
               <div className="flex items-baseline justify-between gap-4 mb-3">
                 <p className={sectionEyebrowClass}>
@@ -359,8 +364,14 @@ export function HomeView({
                   </button>
                 ) : null}
               </div>
+              {resumeNotice ? (
+                <div className={homeNotePanelClass} role="status" data-testid="home-resume-unavailable">
+                  <p className="text-sm mp-text-muted">{resumeNotice}</p>
+                  {onRefreshResume ? <button type="button" onClick={onRefreshResume} className={homeQuietActionClass}>Retry</button> : null}
+                </div>
+              ) : null}
               <ul className="space-y-3">
-                {resumeCandidates.map((candidate) => (
+                {(resumeNotice ? [] : resumeCandidates).map((candidate) => (
                   <li
                     key={candidate.sessionId}
                     className={homeNotePanelClass}

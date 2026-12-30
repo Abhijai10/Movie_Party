@@ -1020,6 +1020,65 @@ impl MoviePartyDb {
         Ok(())
     }
 
+    /// Atomic ordinary history write and existing shelf prune. Return the
+    /// exact row census before the same transaction commits, so a failed
+    /// mutation cannot widen the worker's bounded terminal ownership set.
+    pub(crate) fn save_continue_watching_with_census(
+        &self,
+        candidate: &crate::continue_watching::ContinueCandidate,
+        keep: usize,
+    ) -> Result<(bool, Vec<(String, i64)>), StorageError> {
+        let payload =
+            serde_json::to_string(candidate).map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let mut conn = lock_mutex(&self.conn)?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let changed = tx
+            .execute(
+                "INSERT INTO continue_watching (session_id, payload, updated_at_ms)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                    payload = excluded.payload,
+                    updated_at_ms = excluded.updated_at_ms
+                 WHERE excluded.updated_at_ms >= continue_watching.updated_at_ms",
+                params![candidate.session_id, payload, candidate.updated_at_ms],
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?
+            != 0;
+        tx.execute(
+            "DELETE FROM continue_watching WHERE session_id NOT IN (
+                SELECT session_id FROM continue_watching
+                ORDER BY updated_at_ms DESC LIMIT ?1
+             )",
+            params![keep as i64],
+        )
+        .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let rows = Self::history_census_on(&tx)?;
+        tx.commit()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok((changed, rows))
+    }
+
+    fn history_census_on(conn: &Connection) -> Result<Vec<(String, i64)>, StorageError> {
+        let mut stmt = conn
+            .prepare("SELECT session_id, updated_at_ms FROM continue_watching ORDER BY session_id LIMIT ?1")
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        let rows = stmt
+            .query_map(
+                [(crate::continue_watching::MAX_RECORDED_SESSIONS + 1) as i64],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))
+    }
+
+    pub(crate) fn continue_watching_census(&self) -> Result<Vec<(String, i64)>, StorageError> {
+        let conn = lock_mutex(&self.conn)?;
+        Self::history_census_on(&conn)
+    }
+
     /// Clear only the last current watched checkpoint on confirmed natural
     /// completion, not a newer concurrent/history row for the same source.
     pub fn delete_continue_watching_checkpoint(
@@ -1042,14 +1101,20 @@ impl MoviePartyDb {
         &self,
         session_id: &str,
         updated_at_ms: i64,
-    ) -> Result<(), StorageError> {
-        let conn = lock_mutex(&self.conn)?;
-        conn.execute(
+    ) -> Result<Vec<(String, i64)>, StorageError> {
+        let mut conn = lock_mutex(&self.conn)?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        tx.execute(
             "DELETE FROM continue_watching WHERE session_id=?1 AND updated_at_ms<=?2",
             params![session_id, updated_at_ms],
         )
         .map_err(|e| StorageError::Sqlite(e.to_string()))?;
-        Ok(())
+        let rows = Self::history_census_on(&tx)?;
+        tx.commit()
+            .map_err(|e| StorageError::Sqlite(e.to_string()))?;
+        Ok(rows)
     }
 
     /// Every recorded session, newest first. An unreadable row is an explicit failure, not an empty or partial success.

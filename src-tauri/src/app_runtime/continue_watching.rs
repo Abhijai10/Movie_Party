@@ -98,6 +98,7 @@ struct HistoryRecordFence {
     completed_through: AtomicU64,
 }
 
+#[derive(Clone)]
 pub(super) struct HistoryPermit {
     clear_epoch: u64,
     sequence: u64,
@@ -132,6 +133,12 @@ impl HistoryPermits {
         })
     }
 
+    fn has_live(&mut self, db: &Arc<MoviePartyDb>) -> bool {
+        self.records.retain(|_, weak| weak.strong_count() != 0);
+        let key = Arc::as_ptr(db) as usize;
+        self.records.keys().any(|(identity, _)| *identity == key)
+    }
+
     fn revoke(&mut self, db: &Arc<MoviePartyDb>, id: &str) {
         let key = (Arc::as_ptr(db) as usize, id.to_owned());
         if let Some(fence) = self.records.remove(&key).and_then(|weak| weak.upgrade()) {
@@ -151,6 +158,12 @@ impl HistoryPermit {
             && self.sequence > self.fence.completed_through.load(Ordering::Acquire)
     }
 
+    fn same_capture(&self, other: &Self) -> bool {
+        self.clear_epoch == other.clear_epoch
+            && self.sequence == other.sequence
+            && Arc::ptr_eq(&self.fence, &other.fence)
+    }
+
     fn confirm_completion(&self) {
         self.fence
             .completed_through
@@ -166,22 +179,262 @@ pub(super) struct RetirementHistoryWrite {
     permit: HistoryPermit,
 }
 
+// The scheduler still owns at most eight ordinary slots. Terminal intents
+// are a separate coalesced batch, bounded by the authoritative row census
+// (the retained shelf) plus its single admitted, not-yet-published mutation.
+// Nothing here consults SQLite or waits on the playback/state lock.
+const HISTORY_QUEUE_SLOTS: usize = 8;
+const HISTORY_TERMINAL_BOUND: usize = MAX_RECORDED_SESSIONS + 1;
+const TERMINAL_RETRY_MS: [u64; 3] = [100, 250, 500];
+const HISTORY_UNAVAILABLE: &str =
+    "Continue Watching is temporarily unavailable while local history is reconciled. Retry.";
+const HISTORY_REVIEW: &str =
+    "Continue Watching was unavailable during playback or the saved list needs review. Retry or clear all saved history.";
+const HISTORY_STORE_HOLD: &str =
+    "Continue Watching still has unresolved history for a previous local store. Restore that store to review it; playback is unaffected.";
+
+struct CensusRow {
+    stamp: i64,
+    latest: Option<(std::sync::Weak<HistoryRecordFence>, u64)>,
+}
+impl CensusRow {
+    fn newer_than(&self, terminal: &TerminalRecord) -> bool {
+        self.stamp > terminal.updated_at_ms
+            || self.latest.as_ref().is_some_and(|(weak, sequence)| {
+                *sequence > terminal.permit.sequence
+                    && weak
+                        .upgrade()
+                        .is_some_and(|fence| Arc::ptr_eq(&fence, &terminal.permit.fence))
+            })
+    }
+}
+#[derive(Clone)]
+struct TerminalRecord {
+    permit: HistoryPermit,
+    db: Arc<MoviePartyDb>,
+    id: String,
+    updated_at_ms: i64,
+}
+struct PendingTerminal {
+    record: TerminalRecord,
+    attempts: usize,
+    due: Instant,
+    paused: bool,
+}
+struct HistoryReservation {
+    id: String,
+    stamp: i64,
+}
+enum CheckpointMode {
+    Save,
+    Census,
+    TerminalOnly(i64),
+    Unavailable,
+}
 #[derive(Default)]
 pub(super) struct HistoryQueue {
     running: bool,
-    writes: std::collections::VecDeque<(u64, Option<HistoryPlayer>, WatchCheckpointWrite)>,
+    writes: VecDeque<(u64, Option<HistoryPlayer>, WatchCheckpointWrite)>,
+    owner: Option<Arc<MoviePartyDb>>,
+    known: bool,
+    census_attempted: bool,
+    healthy: bool,
+    review_required: bool,
+    deferred_review_owner: Option<Arc<MoviePartyDb>>,
+    ambiguous_store_review: bool,
+    rows: HashMap<String, CensusRow>,
+    reserved: Option<HistoryReservation>,
+    terminals: std::collections::BTreeMap<String, PendingTerminal>,
 }
+impl HistoryQueue {
+    fn owns(&self, db: &Arc<MoviePartyDb>) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|owner| Arc::ptr_eq(owner, db))
+    }
+    fn ready(&self, db: &Arc<MoviePartyDb>) -> bool {
+        self.owns(db)
+            && self.known
+            && self.healthy
+            && !self.review_required
+            && self.reserved.is_none()
+            && self.terminals.is_empty()
+    }
+    fn unavailable_copy(&self) -> &'static str {
+        if self.ambiguous_store_review || self.deferred_review_owner.is_some() {
+            HISTORY_STORE_HOLD
+        } else if self.review_required {
+            HISTORY_REVIEW
+        } else {
+            HISTORY_UNAVAILABLE
+        }
+    }
+    fn note_untracked_eof(&mut self, db: &Arc<MoviePartyDb>) {
+        if self.owner.is_none() {
+            // The first unknown EOF still has an exact local store. Bind
+            // that review to its owner before a replacement can attach.
+            self.owner = Some(db.clone());
+        }
+        if self.owns(db) {
+            self.review_required = true;
+            self.healthy = false;
+        } else if let Some(previous) = self.deferred_review_owner.as_ref() {
+            if !Arc::ptr_eq(previous, db) {
+                self.ambiguous_store_review = true;
+            }
+        } else {
+            self.deferred_review_owner = Some(db.clone());
+        }
+    }
+    fn eligible_stamp(&self, id: &str) -> Option<i64> {
+        self.reserved
+            .as_ref()
+            .filter(|r| r.id == id)
+            .map(|r| r.stamp)
+            .into_iter()
+            .chain(self.rows.get(id).map(|r| r.stamp))
+            .max()
+    }
+    fn checkpoint_mode(&self, db: &Arc<MoviePartyDb>, id: &str) -> CheckpointMode {
+        if self.ready(db) {
+            return CheckpointMode::Save;
+        }
+        if self.owns(db) {
+            if let Some(stamp) = self.eligible_stamp(id) {
+                return CheckpointMode::TerminalOnly(stamp);
+            }
+            if self.review_required || self.known || self.census_attempted {
+                return CheckpointMode::Unavailable;
+            }
+        } else if self.review_required
+            || self.ambiguous_store_review
+            || self.reserved.is_some()
+            || !self.terminals.is_empty()
+        {
+            return CheckpointMode::Unavailable;
+        }
+        CheckpointMode::Census
+    }
+    fn install_census(
+        &mut self,
+        rows: Vec<(String, i64)>,
+        saved: Option<(&str, &HistoryPermit)>,
+    ) -> Result<(), String> {
+        if rows.len() > MAX_RECORDED_SESSIONS {
+            // Do not silently prune legacy/externally modified rows to fit.
+            self.healthy = false;
+            self.review_required = true;
+            return Err(HISTORY_REVIEW.into());
+        }
+        self.census_attempted = true;
+        let mut prior = std::mem::take(&mut self.rows);
+        self.rows = rows
+            .into_iter()
+            .map(|(id, stamp)| {
+                let latest = if let Some((_, permit)) =
+                    saved.filter(|(saved_id, _)| *saved_id == id.as_str())
+                {
+                    Some((Arc::downgrade(&permit.fence), permit.sequence))
+                } else {
+                    prior
+                        .remove(&id)
+                        .filter(|row| row.stamp == stamp)
+                        .and_then(|row| row.latest)
+                };
+                (id, CensusRow { stamp, latest })
+            })
+            .collect();
+        self.known = true;
+        self.reserved = None;
+        // A census obtained under the gate proves absence/newer rows. Pending
+        // older Saves are already fenced by confirmed completion permits.
+        let census = &self.rows;
+        self.terminals.retain(|id, pending| {
+            census
+                .get(id)
+                .is_some_and(|row| !row.newer_than(&pending.record))
+        });
+        self.healthy = !self.review_required && self.terminals.is_empty();
+        debug_assert!(self.terminals.len() <= HISTORY_TERMINAL_BOUND);
+        Ok(())
+    }
+    fn admit_terminal(&mut self, record: TerminalRecord, epoch: u64) {
+        if !record.permit.active(epoch) {
+            return;
+        }
+        if !self.owns(&record.db) {
+            // No silent authority transfer or false resume result.
+            self.note_untracked_eof(&record.db);
+            return;
+        }
+        if self.eligible_stamp(&record.id).is_none() {
+            if !self.known {
+                self.review_required = true;
+                self.healthy = false;
+            }
+            // With an authoritative absence and no in-flight write, there is
+            // no durable row to retire, and the EOF permit fences old Saves.
+            return;
+        }
+        let id = record.id.clone();
+        if let Some(old) = self.terminals.get_mut(&id) {
+            if !old.record.permit.active(epoch)
+                || !Arc::ptr_eq(&old.record.permit.fence, &record.permit.fence)
+            {
+                old.record = record;
+                old.attempts = 0;
+                old.paused = false;
+                old.due = Instant::now();
+            } else if record.permit.sequence > old.record.permit.sequence {
+                let cutoff = old.record.updated_at_ms.max(record.updated_at_ms);
+                old.record = TerminalRecord {
+                    updated_at_ms: cutoff,
+                    ..record
+                };
+                old.attempts = 0;
+                old.paused = false;
+                old.due = Instant::now();
+            }
+        } else {
+            self.terminals.insert(
+                id,
+                PendingTerminal {
+                    record,
+                    attempts: 0,
+                    due: Instant::now(),
+                    paused: false,
+                },
+            );
+        }
+        // Invariant: each pending ID is in the <=12 census or the one
+        // reserved mutation. Reconcile actual census before another write.
+        debug_assert!(self.terminals.len() <= HISTORY_TERMINAL_BOUND);
+        self.healthy = false;
+    }
+    fn has_runnable(&self) -> bool {
+        self.terminals.values().any(|intent| !intent.paused)
+            || (self.terminals.is_empty() && !self.writes.is_empty())
+    }
+}
+
 /// A small crash-recovery checkpoint for the last proven committed native
 /// frame. It is never a pending seek, guessed clock, or restored command.
 pub(super) struct NativeWatchCheckpoint {
     source: String,
     session_id: String,
+    db: Arc<MoviePartyDb>,
+    // Keep this exact store/record lifetime eligible through actual EOF.
+    _permit_hold: HistoryPermit,
     position_ms: u64,
     updated_at_ms: i64,
     at: Instant,
+    retry_needed: bool,
 }
 
 pub(super) enum WatchCheckpointWrite {
+    Census {
+        db: Arc<MoviePartyDb>,
+    },
     Save {
         permit: HistoryPermit,
         source: String,
@@ -302,9 +555,7 @@ pub struct ProviderResume {
 impl AppRuntime {
     pub(super) fn direct_resume_candidate(&self, id: &str) -> Result<(String, u64, u64), String> {
         let entry = self
-            .continue_watching_db()?
-            .list_continue_watching()
-            .map_err(|_| "Could not read the saved video.")?
+            .history_resume_rows()?
             .into_iter()
             .find(|entry| entry.session_id == id && entry.source_kind == "directVideo")
             .ok_or("This video is no longer saved.")?;
@@ -323,9 +574,7 @@ impl AppRuntime {
         id: &str,
     ) -> Result<(String, Option<String>, u64), String> {
         let entry = self
-            .continue_watching_db()?
-            .list_continue_watching()
-            .map_err(|_| "Could not read the saved local video.")?
+            .history_resume_rows()?
             .into_iter()
             .find(|entry| entry.session_id == id && entry.source_kind == "localFile")
             .ok_or("This local video is no longer saved.")?;
@@ -342,10 +591,7 @@ impl AppRuntime {
     }
 
     pub fn provider_resume_candidate(&self, session_id: &str) -> Result<ProviderResume, String> {
-        let db = self.continue_watching_db()?;
-        let entries = db
-            .list_continue_watching()
-            .map_err(|_| "Could not read the saved session.")?;
+        let entries = self.history_resume_rows()?;
         let candidate = entries
             .into_iter()
             .find(|entry| {
@@ -440,22 +686,28 @@ impl AppRuntime {
             now_ms,
         )
         .map_err(|error| error.to_string())?;
-        db.upsert_continue_watching(&candidate)
-            .map_err(|error| format!("continue watching could not be saved: {error}"))?;
-        db.prune_continue_watching(MAX_RECORDED_SESSIONS)
-            .map_err(|error| format!("continue watching could not be pruned: {error}"))?;
+        let permit = self
+            .history_write_permit(&db, &candidate.session_id)
+            .ok_or_else(|| HISTORY_UNAVAILABLE.to_owned())?;
+        self.persist_history_candidate_in_gate(&db, &candidate, &permit)?;
+        self.reconcile_history_in_gate(&db)?;
         self.refresh_continue_watching_in(&db)
     }
 
     /// Recompute the list, rechecking that each local file still exists.
     pub fn refresh_continue_watching(&self) -> Result<Vec<ResumeView>, String> {
-        let _gate = self
-            .inner
-            .history_gate
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let db = self.continue_watching_db()?;
-        self.refresh_continue_watching_in(&db)
+        let result = {
+            let _gate = self
+                .inner
+                .history_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let db = self.continue_watching_db()?;
+            self.reconcile_history_in_gate(&db)
+                .and_then(|()| self.refresh_continue_watching_in(&db))
+        };
+        self.start_history_worker();
+        result
     }
 
     fn refresh_continue_watching_in(&self, db: &MoviePartyDb) -> Result<Vec<ResumeView>, String> {
@@ -496,6 +748,304 @@ impl AppRuntime {
         Ok(views)
     }
 
+    // All functions named *_in_gate are called only with history_gate held.
+    // The playback producer observes the small coordinator mutex, never SQLite.
+    fn ensure_history_owner_in_gate(&self, db: &Arc<MoviePartyDb>) -> Result<(), String> {
+        let mut queue = self
+            .inner
+            .history_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if queue.owns(db) {
+            return Ok(());
+        }
+        if queue.ambiguous_store_review {
+            return Err(HISTORY_STORE_HOLD.into());
+        }
+        if let Some(old) = queue.owner.as_ref() {
+            let live = self
+                .inner
+                .history_permits
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .has_live(old);
+            if live
+                || queue.review_required
+                || queue.reserved.is_some()
+                || !queue.terminals.is_empty()
+                || !queue.writes.is_empty()
+            {
+                return Err(HISTORY_STORE_HOLD.into());
+            }
+        }
+        if let Some(deferred) = queue.deferred_review_owner.as_ref() {
+            if !Arc::ptr_eq(deferred, db) {
+                return Err(HISTORY_STORE_HOLD.into());
+            }
+            queue.review_required = true;
+            queue.deferred_review_owner = None;
+        }
+        queue.owner = Some(db.clone());
+        queue.known = false;
+        queue.census_attempted = false;
+        queue.healthy = false;
+        queue.rows.clear();
+        queue.reserved = None;
+        Ok(())
+    }
+
+    fn ensure_history_census_in_gate(
+        &self,
+        db: &Arc<MoviePartyDb>,
+        force: bool,
+    ) -> Result<(), String> {
+        self.ensure_history_owner_in_gate(db)?;
+        let needs_read = {
+            let queue = self
+                .inner
+                .history_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            force || !queue.known || queue.reserved.is_some()
+        };
+        if !needs_read {
+            return Ok(());
+        }
+        self.inner
+            .history_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .census_attempted = true;
+        let rows = match db.continue_watching_census() {
+            Ok(rows) => rows,
+            Err(_) => {
+                self.inner
+                    .history_queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .healthy = false;
+                return Err(HISTORY_UNAVAILABLE.into());
+            }
+        };
+        self.inner
+            .history_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .install_census(rows, None)
+    }
+
+    fn persist_history_candidate_in_gate(
+        &self,
+        db: &Arc<MoviePartyDb>,
+        candidate: &ContinueCandidate,
+        permit: &HistoryPermit,
+    ) -> Result<(), String> {
+        self.ensure_history_census_in_gate(db, false)?;
+        {
+            let mut queue = self
+                .inner
+                .history_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !queue.ready(db) {
+                return Err(queue.unavailable_copy().into());
+            }
+            queue.reserved = Some(HistoryReservation {
+                id: candidate.session_id.clone(),
+                stamp: candidate.updated_at_ms,
+            });
+        }
+        match db.save_continue_watching_with_census(candidate, MAX_RECORDED_SESSIONS) {
+            Ok((changed, rows)) => {
+                let mut queue = self
+                    .inner
+                    .history_queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                queue.install_census(
+                    rows,
+                    changed.then_some((candidate.session_id.as_str(), permit)),
+                )
+            }
+            Err(_) => {
+                // Keep the one exact uncertain reservation. A successful
+                // authoritative readback resolves it before another write.
+                self.inner
+                    .history_queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .healthy = false;
+                Err(HISTORY_UNAVAILABLE.into())
+            }
+        }
+    }
+
+    fn terminal_failure_in_gate(&self, record: &TerminalRecord, now: Instant) {
+        let mut queue = self
+            .inner
+            .history_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        queue.healthy = false;
+        if let Some(pending) = queue.terminals.get_mut(&record.id) {
+            if pending.record.permit.same_capture(&record.permit) {
+                pending.attempts += 1;
+                if let Some(delay) = TERMINAL_RETRY_MS.get(pending.attempts - 1) {
+                    pending.due = now + Duration::from_millis(*delay);
+                } else {
+                    pending.paused = true;
+                }
+            }
+        }
+    }
+
+    fn finish_terminal_in_gate(&self, record: &TerminalRecord) {
+        let mut queue = self
+            .inner
+            .history_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if queue
+            .terminals
+            .get(&record.id)
+            .is_some_and(|pending| pending.record.permit.same_capture(&record.permit))
+        {
+            queue.terminals.remove(&record.id);
+        }
+        queue.healthy = queue.known
+            && queue.terminals.is_empty()
+            && !queue.review_required
+            && queue.reserved.is_none();
+    }
+
+    fn attempt_terminal_in_gate(&self, record: TerminalRecord, now: Instant) {
+        if !record
+            .permit
+            .active(self.inner.history_epoch.load(Ordering::Acquire))
+        {
+            self.finish_terminal_in_gate(&record);
+            return;
+        }
+        if self
+            .ensure_history_census_in_gate(&record.db, false)
+            .is_err()
+        {
+            self.terminal_failure_in_gate(&record, now);
+            return;
+        }
+        let obsolete = {
+            let queue = self
+                .inner
+                .history_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            !queue
+                .terminals
+                .get(&record.id)
+                .is_some_and(|pending| pending.record.permit.same_capture(&record.permit))
+                || (queue.known
+                    && queue
+                        .rows
+                        .get(&record.id)
+                        .is_none_or(|row| row.newer_than(&record)))
+        };
+        if obsolete {
+            self.finish_terminal_in_gate(&record);
+            return;
+        }
+        match record
+            .db
+            .delete_continue_watching_through(&record.id, record.updated_at_ms)
+        {
+            Ok(rows) => {
+                let installed = self
+                    .inner
+                    .history_queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .install_census(rows, None);
+                if installed.is_ok() {
+                    self.finish_terminal_in_gate(&record);
+                } else {
+                    self.terminal_failure_in_gate(&record, now);
+                }
+            }
+            Err(_) => self.terminal_failure_in_gate(&record, now),
+        }
+    }
+
+    fn reconcile_history_in_gate(&self, db: &Arc<MoviePartyDb>) -> Result<(), String> {
+        // Explicit refresh also retries exact unresolved prior-store intents
+        // through their captured DB. Never clear them by switching stores.
+        let prior_records = {
+            let queue = self
+                .inner
+                .history_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if queue.owns(db) {
+                Vec::new()
+            } else {
+                queue
+                    .terminals
+                    .values()
+                    .map(|pending| pending.record.clone())
+                    .collect::<Vec<_>>()
+            }
+        };
+        for record in prior_records {
+            self.attempt_terminal_in_gate(record, Instant::now());
+        }
+        self.ensure_history_census_in_gate(db, true)?;
+        let records = {
+            let mut queue = self
+                .inner
+                .history_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            queue
+                .terminals
+                .values_mut()
+                .map(|pending| {
+                    pending.attempts = 0;
+                    pending.paused = false;
+                    pending.due = Instant::now();
+                    pending.record.clone()
+                })
+                .collect::<Vec<_>>()
+        };
+        for record in records {
+            self.attempt_terminal_in_gate(record, Instant::now());
+        }
+        let queue = self
+            .inner
+            .history_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if queue.ready(db) {
+            Ok(())
+        } else {
+            Err(queue.unavailable_copy().into())
+        }
+    }
+
+    fn history_resume_rows(&self) -> Result<Vec<ContinueCandidate>, String> {
+        let result = {
+            let _gate = self
+                .inner
+                .history_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let db = self.continue_watching_db()?;
+            self.reconcile_history_in_gate(&db).and_then(|()| {
+                db.list_continue_watching()
+                    .map_err(|_| HISTORY_UNAVAILABLE.to_owned())
+            })
+        };
+        self.start_history_worker();
+        result
+    }
+
     // Issued while state is held by the capture path. Dismissal takes the
     // history gate, then state, then the permit registry; persistence never
     // takes the registry before state or the history gate.
@@ -516,6 +1066,7 @@ impl AppRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let db = self.continue_watching_db()?;
+        self.ensure_history_owner_in_gate(&db)?;
         db.delete_continue_watching(session_id)
             .map_err(|error| format!("continue watching could not be removed: {error}"))?;
         {
@@ -527,10 +1078,13 @@ impl AppRuntime {
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(current, &db))
             {
-                let matching_checkpoint = state
-                    .native_watch_checkpoint
-                    .as_ref()
-                    .is_some_and(|checkpoint| checkpoint.session_id == session_id);
+                let matching_checkpoint =
+                    state
+                        .native_watch_checkpoint
+                        .as_ref()
+                        .is_some_and(|checkpoint| {
+                            checkpoint.session_id == session_id && Arc::ptr_eq(&checkpoint.db, &db)
+                        });
                 if matching_checkpoint
                     || self
                         .interrupted_session_record(&state)
@@ -549,6 +1103,23 @@ impl AppRuntime {
                 .unwrap_or_else(|e| e.into_inner())
                 .revoke(&db, session_id);
         }
+        {
+            let mut queue = self
+                .inner
+                .history_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            queue.terminals.remove(session_id);
+            queue.rows.remove(session_id);
+            if queue
+                .reserved
+                .as_ref()
+                .is_some_and(|reserved| reserved.id == session_id)
+            {
+                queue.reserved = None;
+            }
+        }
+        self.reconcile_history_in_gate(&db)?;
         self.refresh_continue_watching_in(&db)
     }
 
@@ -560,6 +1131,7 @@ impl AppRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let db = self.continue_watching_db()?;
+        self.ensure_history_owner_in_gate(&db)?;
         db.clear_continue_watching()
             .map_err(|error| format!("continue watching could not be cleared: {error}"))?;
         let mut state = self.lock();
@@ -569,6 +1141,22 @@ impl AppRuntime {
         self.inner.history_epoch.fetch_add(1, Ordering::AcqRel);
         state.native_watch_checkpoint = None;
         state.continue_watching.clear();
+        drop(state);
+        {
+            let mut queue = self
+                .inner
+                .history_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            queue.writes.clear();
+            queue.terminals.clear();
+            queue.rows.clear();
+            queue.reserved = None;
+            queue.known = true;
+            queue.census_attempted = true;
+            queue.healthy = true;
+            queue.review_required = false;
+        }
         Ok(Vec::new())
     }
 
@@ -624,11 +1212,24 @@ impl AppRuntime {
     ) -> Option<WatchCheckpointWrite> {
         let source = Self::ballot_source(s)?;
         if ended {
-            let previous = s
+            let Some(previous) = s
                 .native_watch_checkpoint
                 .take()
-                .filter(|p| p.source == source)?;
-            let db = s.db.clone()?;
+                .filter(|p| p.source == source)
+            else {
+                if let Some(db) = s.db.as_ref() {
+                    let mut queue = self
+                        .inner
+                        .history_queue
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if !queue.owns(db) || !queue.known {
+                        queue.note_untracked_eof(db);
+                    }
+                }
+                return None;
+            };
+            let db = previous.db;
             let permit = self.history_write_permit(&db, &previous.session_id)?;
             permit.confirm_completion();
             return Some(WatchCheckpointWrite::Completed {
@@ -658,19 +1259,51 @@ impl AppRuntime {
         let now = Instant::now();
         if s.native_watch_checkpoint.as_ref().is_some_and(|p| {
             p.source == source
+                && s.db.as_ref().is_some_and(|db| Arc::ptr_eq(db, &p.db))
+                && !p.retry_needed
                 && (p.position_ms == position_ms
                     || now.saturating_duration_since(p.at) < Duration::from_secs(5))
         }) {
             return None;
         }
         let (db, candidate) = self.interrupted_session_record(s)?;
+        let mode = self
+            .inner
+            .history_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .checkpoint_mode(&db, &candidate.session_id);
+        match mode {
+            CheckpointMode::Census => return Some(WatchCheckpointWrite::Census { db }),
+            CheckpointMode::Unavailable => return None,
+            CheckpointMode::TerminalOnly(stamp) => {
+                // Existing exact row may still need EOF while optional writes
+                // are paused. Do not manufacture a successful checkpoint.
+                let permit = self.history_write_permit(&db, &candidate.session_id)?;
+                s.native_watch_checkpoint = Some(NativeWatchCheckpoint {
+                    source,
+                    session_id: candidate.session_id,
+                    db,
+                    _permit_hold: permit,
+                    position_ms,
+                    updated_at_ms: stamp,
+                    at: now,
+                    retry_needed: true,
+                });
+                return None;
+            }
+            CheckpointMode::Save => {}
+        }
         let permit = self.history_write_permit(&db, &candidate.session_id)?;
         s.native_watch_checkpoint = Some(NativeWatchCheckpoint {
             source: source.clone(),
             session_id: candidate.session_id.clone(),
+            db: db.clone(),
+            _permit_hold: permit.clone(),
             position_ms,
             updated_at_ms: candidate.updated_at_ms,
             at: now,
+            retry_needed: false,
         });
         Some(WatchCheckpointWrite::Save {
             permit,
@@ -687,57 +1320,134 @@ impl AppRuntime {
         player: Option<HistoryPlayer>,
         write: WatchCheckpointWrite,
     ) {
-        let start = {
+        {
             let mut queue = self
                 .inner
                 .history_queue
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if matches!(&write, WatchCheckpointWrite::Save { .. }) {
-                queue.writes.retain(|(g, _, w)| {
-                    *g != generation || !matches!(w, WatchCheckpointWrite::Save { .. })
-                });
-            }
-            if queue.writes.len() >= 8 {
-                if let Some(index) = queue
-                    .writes
-                    .iter()
-                    .position(|(_, _, w)| matches!(w, WatchCheckpointWrite::Save { .. }))
-                {
-                    queue.writes.remove(index);
-                } else {
-                    return;
+            match write {
+                WatchCheckpointWrite::Completed {
+                    permit,
+                    db,
+                    id,
+                    updated_at_ms,
+                } => {
+                    queue.admit_terminal(
+                        TerminalRecord {
+                            permit,
+                            db,
+                            id,
+                            updated_at_ms,
+                        },
+                        self.inner.history_epoch.load(Ordering::Acquire),
+                    );
+                }
+                write => {
+                    match &write {
+                        WatchCheckpointWrite::Save { .. } => queue.writes.retain(|(g, _, w)| {
+                            *g != generation || !matches!(w, WatchCheckpointWrite::Save { .. })
+                        }),
+                        WatchCheckpointWrite::Census { db } => {
+                            if queue.writes.iter().any(|(_, _, w)| matches!(w,
+                                WatchCheckpointWrite::Census { db: other } if Arc::ptr_eq(db, other))) {
+                                return;
+                            }
+                        }
+                        WatchCheckpointWrite::Completed { .. } => unreachable!(),
+                    }
+                    if queue.writes.len() >= HISTORY_QUEUE_SLOTS {
+                        if let Some(index) = queue
+                            .writes
+                            .iter()
+                            .position(|(_, _, w)| matches!(w, WatchCheckpointWrite::Save { .. }))
+                        {
+                            queue.writes.remove(index);
+                        } else {
+                            // Only optional, non-terminal work uses these
+                            // slots; the exact terminal batch is independent.
+                            return;
+                        }
+                    }
+                    queue.writes.push_back((generation, player, write));
                 }
             }
-            queue.writes.push_back((generation, player, write));
-            if queue.running {
-                false
-            } else {
-                queue.running = true;
-                true
+        }
+        self.start_history_worker();
+    }
+
+    fn start_history_worker(&self) {
+        {
+            let mut queue = self
+                .inner
+                .history_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if queue.running || !queue.has_runnable() {
+                return;
             }
-        };
-        if !start {
-            return;
+            queue.running = true;
         }
         let runtime = self.clone();
-        tauri::async_runtime::spawn_blocking(move || loop {
+        tauri::async_runtime::spawn_blocking(move || runtime.run_history_worker());
+    }
+
+    fn run_history_worker(&self) {
+        enum Next {
+            Work(u64, Option<HistoryPlayer>, WatchCheckpointWrite),
+            Terminal(TerminalRecord),
+            Delay(Duration),
+            Stop,
+        }
+        loop {
             let next = {
-                let mut queue = runtime
+                let mut queue = self
                     .inner
                     .history_queue
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                match queue.writes.pop_front() {
-                    Some(write) => write,
-                    None => {
-                        queue.running = false;
-                        break;
+                let now = Instant::now();
+                if let Some(pending) = queue.terminals.values().find(|p| !p.paused && p.due <= now)
+                {
+                    Next::Terminal(pending.record.clone())
+                } else if let Some(due) = queue
+                    .terminals
+                    .values()
+                    .filter(|p| !p.paused)
+                    .map(|p| p.due)
+                    .min()
+                {
+                    Next::Delay(due.saturating_duration_since(now))
+                } else if queue.terminals.is_empty() {
+                    match queue.writes.pop_front() {
+                        Some((g, player, write)) => Next::Work(g, player, write),
+                        None => {
+                            queue.running = false;
+                            Next::Stop
+                        }
                     }
+                } else {
+                    // Persistently unavailable: retain exact pending terminal
+                    // records and wait for explicit refresh or a new exact
+                    // known EOF, not an unbounded retry loop.
+                    queue.running = false;
+                    Next::Stop
                 }
             };
-            runtime.persist_watch_checkpoint(next.0, next.1, next.2);
-        });
+            match next {
+                Next::Work(g, player, write) => self.persist_watch_checkpoint(g, player, write),
+                Next::Terminal(record) => {
+                    let _gate = self
+                        .inner
+                        .history_gate
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    self.attempt_terminal_in_gate(record, Instant::now());
+                }
+                Next::Delay(delay) => std::thread::sleep(delay),
+                Next::Stop => return,
+            }
+        }
     }
 
     fn persist_watch_checkpoint(
@@ -752,24 +1462,64 @@ impl AppRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let clear_epoch = self.inner.history_epoch.load(Ordering::Acquire);
-        let permitted = match &write {
-            WatchCheckpointWrite::Save { permit, .. } => permit.allows_save(clear_epoch),
-            WatchCheckpointWrite::Completed { permit, .. } => permit.active(clear_epoch),
-        };
-        if !permitted {
-            return;
-        }
         match write {
+            WatchCheckpointWrite::Census { db } => {
+                let _ = self.ensure_history_census_in_gate(&db, false);
+            }
+            WatchCheckpointWrite::Completed {
+                permit,
+                db,
+                id,
+                updated_at_ms,
+            } => {
+                // The ordinary worker picks terminal work from its retained
+                // batch. Keep this exact direct entry for a controlled or
+                // immediate local completion without losing a storage error.
+                if !permit.active(clear_epoch) {
+                    return;
+                }
+                let _ = self.ensure_history_census_in_gate(&db, false);
+                let record = TerminalRecord {
+                    permit,
+                    db,
+                    id,
+                    updated_at_ms,
+                };
+                let now = Instant::now();
+                let due = {
+                    let mut queue = self
+                        .inner
+                        .history_queue
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    queue.admit_terminal(record.clone(), clear_epoch);
+                    queue.terminals.get(&record.id).is_some_and(|pending| {
+                        pending.record.permit.same_capture(&record.permit)
+                            && !pending.paused
+                            && pending.due <= Instant::now()
+                    })
+                };
+                if due {
+                    self.attempt_terminal_in_gate(record, now);
+                }
+            }
             WatchCheckpointWrite::Save {
+                permit,
                 source,
                 db,
                 candidate,
-                ..
             } => {
+                if !permit.allows_save(clear_epoch) {
+                    return;
+                }
                 {
                     let state = self.lock();
                     if state.session_generation != generation
                         || state.room_state == RoomState::Ended
+                        || !state
+                            .db
+                            .as_ref()
+                            .is_some_and(|current| Arc::ptr_eq(current, &db))
                         || Self::ballot_source(&state).as_deref() != Some(source.as_str())
                         || player.as_ref().is_some_and(|p| {
                             state
@@ -787,27 +1537,25 @@ impl AppRuntime {
                         return;
                     }
                 }
-                if db.upsert_continue_watching(&candidate).is_ok() {
-                    let _ = db.prune_continue_watching(MAX_RECORDED_SESSIONS);
-                } else {
+                if self
+                    .persist_history_candidate_in_gate(&db, &candidate, &permit)
+                    .is_err()
+                {
+                    // Keep the exact last terminal-capable checkpoint while
+                    // permitting a fresh ordinary Save after storage recovers.
                     let mut state = self.lock();
-                    if state.session_generation == generation
-                        && state.native_watch_checkpoint.as_ref().is_some_and(|c| {
-                            c.source == source && c.updated_at_ms == candidate.updated_at_ms
-                        })
-                    {
-                        state.native_watch_checkpoint = None;
+                    if state.session_generation == generation {
+                        if let Some(checkpoint) =
+                            state.native_watch_checkpoint.as_mut().filter(|c| {
+                                c.source == source
+                                    && Arc::ptr_eq(&c.db, &db)
+                                    && c.updated_at_ms == candidate.updated_at_ms
+                            })
+                        {
+                            checkpoint.retry_needed = true;
+                        }
                     }
                 }
-            }
-            WatchCheckpointWrite::Completed {
-                db,
-                id,
-                updated_at_ms,
-                ..
-            } => {
-                // Exact last checkpoint only, even if the next episode opened.
-                let _ = db.delete_continue_watching_through(&id, updated_at_ms);
             }
         }
     }
@@ -975,8 +1723,8 @@ impl AppRuntime {
             .permit
             .allows_save(self.inner.history_epoch.load(Ordering::Acquire))
         {
-            let _ = write.db.upsert_continue_watching(&write.candidate);
-            let _ = write.db.prune_continue_watching(MAX_RECORDED_SESSIONS);
+            let _ =
+                self.persist_history_candidate_in_gate(&write.db, &write.candidate, &write.permit);
         }
     }
 
@@ -998,6 +1746,9 @@ mod tests {
     fn runtime_with_db() -> AppRuntime {
         let runtime = AppRuntime::new();
         runtime.lock().db = Some(Arc::new(MoviePartyDb::open_in_memory().expect("db")));
+        runtime
+            .refresh_continue_watching()
+            .expect("owned history census");
         runtime
     }
 
@@ -2017,6 +2768,7 @@ mod tests {
         // represents the delayed duplicate allowed by the existing producer.
         if let WatchCheckpointWrite::Save { candidate, .. } = &save {
             db.upsert_continue_watching(candidate).unwrap();
+            runtime.refresh_continue_watching().unwrap();
         } else {
             panic!("expect save");
         }
@@ -2038,6 +2790,7 @@ mod tests {
         let (old, generation, db, b, _) = m41_s8_local_checkpoint(&runtime);
         if let WatchCheckpointWrite::Save { candidate, .. } = &old {
             db.upsert_continue_watching(candidate).unwrap();
+            runtime.refresh_continue_watching().unwrap();
         } else {
             panic!("expected old checkpoint");
         }
@@ -2143,6 +2896,7 @@ mod tests {
         let (old, generation, db, b, _) = m41_s8_local_checkpoint(&runtime);
         if let WatchCheckpointWrite::Save { candidate, .. } = &old {
             db.upsert_continue_watching(candidate).unwrap();
+            runtime.refresh_continue_watching().unwrap();
         } else {
             panic!("expected save");
         }
@@ -2181,5 +2935,524 @@ mod tests {
             .find(|c| c.session_id == b)
             .unwrap();
         assert_eq!(current.position_ms, 14000);
+    }
+
+    fn m41_s8_terminal_for(
+        runtime: &AppRuntime,
+        db: &Arc<MoviePartyDb>,
+        id: String,
+        stamp: i64,
+    ) -> WatchCheckpointWrite {
+        let permit = runtime.history_write_permit(db, &id).unwrap();
+        permit.confirm_completion();
+        WatchCheckpointWrite::Completed {
+            permit,
+            db: db.clone(),
+            id,
+            updated_at_ms: stamp,
+        }
+    }
+    fn m41_s8_freeze_history_worker(runtime: &AppRuntime) {
+        let mut queue = runtime.inner.history_queue.lock().unwrap();
+        assert!(!queue.running);
+        queue.running = true;
+    }
+    fn m41_s8_unfreeze_history_worker(runtime: &AppRuntime) {
+        let mut queue = runtime.inner.history_queue.lock().unwrap();
+        assert!(queue.terminals.is_empty());
+        queue.running = false;
+    }
+
+    /// A generated duplicate of the exact EOF may be delivered again by
+    /// the local handoff. It must not turn a bounded refusal into fresh work.
+    #[test]
+    fn m41_s8_duplicate_terminal_does_not_rearm_paused_retry() {
+        let (runtime, owner, _) = retirement_fixture(paused_retirement_snapshot(), true);
+        let (save, generation, db, b, _) = m41_s8_local_checkpoint(&runtime);
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), save);
+        m41_s8_freeze_history_worker(&runtime);
+        let eof = m41_s8_local_eof(&runtime).unwrap();
+        runtime.queue_history_write(generation, None, eof);
+        db.execute_sql_for_test("CREATE TRIGGER owned_s8_fault BEFORE DELETE ON continue_watching BEGIN SELECT RAISE(ABORT,'synthetic'); END;").unwrap();
+        let now = Instant::now();
+        for ms in [0, 100, 350, 850] {
+            let record = runtime.inner.history_queue.lock().unwrap().terminals[&b]
+                .record
+                .clone();
+            let _gate = runtime.inner.history_gate.lock().unwrap();
+            runtime.attempt_terminal_in_gate(record, now + Duration::from_millis(ms));
+        }
+        let duplicate = {
+            let queue = runtime.inner.history_queue.lock().unwrap();
+            let pending = &queue.terminals[&b];
+            assert_eq!(pending.attempts, 4);
+            assert!(pending.paused);
+            pending.record.clone()
+        };
+        runtime.queue_history_write(
+            generation,
+            None,
+            WatchCheckpointWrite::Completed {
+                permit: duplicate.permit.clone(),
+                db: duplicate.db.clone(),
+                id: duplicate.id.clone(),
+                updated_at_ms: duplicate.updated_at_ms,
+            },
+        );
+        {
+            let queue = runtime.inner.history_queue.lock().unwrap();
+            assert_eq!(
+                queue.terminals[&b].attempts, 4,
+                "exact duplicate must not reopen the retry budget"
+            );
+            assert!(queue.terminals[&b].paused);
+        }
+        runtime.persist_watch_checkpoint(
+            generation,
+            None,
+            WatchCheckpointWrite::Completed {
+                permit: duplicate.permit,
+                db: duplicate.db,
+                id: duplicate.id,
+                updated_at_ms: duplicate.updated_at_ms,
+            },
+        );
+        {
+            let queue = runtime.inner.history_queue.lock().unwrap();
+            assert_eq!(
+                queue.terminals[&b].attempts, 4,
+                "direct exact duplicate must not reopen the retry budget"
+            );
+            assert!(queue.terminals[&b].paused);
+        }
+        db.execute_sql_for_test("DROP TRIGGER owned_s8_fault")
+            .unwrap();
+        assert!(runtime.refresh_continue_watching().unwrap().is_empty());
+        m41_s8_unfreeze_history_worker(&runtime);
+    }
+
+    #[test]
+    fn m41_s8_delayed_old_terminal_cannot_retire_newer_same_stamp_view() {
+        let (runtime, owner, _) = retirement_fixture(paused_retirement_snapshot(), true);
+        let (old, generation, db, b, stamp) = m41_s8_local_checkpoint(&runtime);
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), old);
+        let terminal = m41_s8_local_eof(&runtime).unwrap();
+        let duplicate = match &terminal {
+            WatchCheckpointWrite::Completed {
+                permit,
+                db,
+                id,
+                updated_at_ms,
+            } => WatchCheckpointWrite::Completed {
+                permit: permit.clone(),
+                db: db.clone(),
+                id: id.clone(),
+                updated_at_ms: *updated_at_ms,
+            },
+            _ => panic!("exact EOF expected"),
+        };
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), terminal);
+        assert!(!m41_s8_has(&db, &b));
+        let mut fresh = {
+            let mut state = runtime.lock();
+            state.room_state = RoomState::Playing;
+            AppRuntime::observe_native_watch(
+                &mut state,
+                &owner,
+                &crate::media::player::PlayerSnapshot {
+                    state: PlayerState::Playing,
+                    position_ms: 16000,
+                    duration_ms: Some(90000),
+                    ..Default::default()
+                },
+                true,
+            );
+            runtime.watch_checkpoint(&mut state, false).unwrap()
+        };
+        // Synthetic equal wall time; actual new owner permit/census still
+        // distinguishes the two logical views without sleeping the clock.
+        match &mut fresh {
+            WatchCheckpointWrite::Save { candidate, .. } => candidate.updated_at_ms = stamp,
+            _ => panic!("exact new observed view expected"),
+        }
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), fresh);
+        let row = db
+            .list_continue_watching()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.session_id == b)
+            .unwrap();
+        assert_eq!(row.updated_at_ms, stamp);
+        assert_eq!(row.position_ms, 16000);
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), duplicate);
+        let row = db
+            .list_continue_watching()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.session_id == b)
+            .unwrap();
+        assert_eq!(row.position_ms, 16000);
+        assert_eq!(row.updated_at_ms, stamp);
+    }
+
+    #[test]
+    fn m41_s8_cold_unknown_eof_holds_exact_previous_store_only() {
+        let (runtime, _, _) = retirement_fixture(paused_retirement_snapshot(), true);
+        let (a, _) = m41_s8_other_row(&runtime, "owned-cold-a");
+        let original = runtime.lock().db.clone().unwrap();
+        // Model a cold coordinator with the exact attached store still
+        // containing already-saved rows, before its first census.
+        *runtime.inner.history_queue.lock().unwrap() = HistoryQueue::default();
+        assert!(runtime.lock().native_watch_checkpoint.is_none());
+        assert!(m41_s8_local_eof(&runtime).is_none());
+        let replacement_reader = runtime_with_db();
+        let (b, _) = m41_s8_other_row(&replacement_reader, "owned-cold-b");
+        let replacement = replacement_reader.lock().db.clone().unwrap();
+        runtime.lock().db = Some(replacement.clone());
+        assert!(runtime.refresh_continue_watching().is_err());
+        assert!(
+            runtime.clear_continue_watching().is_err(),
+            "must not clear a different store to resolve old unknown EOF"
+        );
+        assert!(m41_s8_has(&original, &a) && m41_s8_has(&replacement, &b));
+        runtime.lock().db = Some(original.clone());
+        assert!(runtime.refresh_continue_watching().is_err());
+        assert!(runtime.clear_continue_watching().unwrap().is_empty());
+        assert!(!m41_s8_has(&original, &a) && m41_s8_has(&replacement, &b));
+        runtime.lock().db = Some(replacement.clone());
+        let views = runtime.refresh_continue_watching().unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].candidate.session_id, b);
+    }
+
+    #[test]
+    fn m41_s8_terminal_ninth_retained_by_actual_queue_and_reconciled() {
+        let (runtime, owner, _) = retirement_fixture(paused_retirement_snapshot(), true);
+        let (save, generation, db, b, _) = m41_s8_local_checkpoint(&runtime);
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), save);
+        let mut earlier = Vec::new();
+        for i in 0..8 {
+            let (id, stamp) = m41_s8_other_row(&runtime, &format!("m41-s8-terminal-{i}"));
+            earlier.push((id, stamp));
+        }
+        m41_s8_freeze_history_worker(&runtime);
+        for (id, stamp) in &earlier {
+            runtime.queue_history_write(
+                generation,
+                None,
+                m41_s8_terminal_for(&runtime, &db, id.clone(), *stamp),
+            );
+        }
+        let b_eof = m41_s8_local_eof(&runtime).unwrap();
+        runtime.queue_history_write(generation, Some(Arc::downgrade(&owner)), b_eof);
+        {
+            let queue = runtime.inner.history_queue.lock().unwrap();
+            assert_eq!(queue.terminals.len(), 9);
+            assert!(queue.writes.len() <= HISTORY_QUEUE_SLOTS);
+            assert!(queue.terminals.contains_key(&b));
+        }
+        assert!(runtime.refresh_continue_watching().unwrap().is_empty());
+        assert!(!m41_s8_has(&db, &b));
+        assert!(earlier.iter().all(|(id, _)| !m41_s8_has(&db, id)));
+        m41_s8_unfreeze_history_worker(&runtime);
+    }
+
+    #[test]
+    fn m41_s8_terminal_retains_real_transient_sqlite_error_and_refresh_recovers() {
+        let (runtime, owner, _) = retirement_fixture(paused_retirement_snapshot(), true);
+        let (save, generation, db, b, _) = m41_s8_local_checkpoint(&runtime);
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), save);
+        let eof = m41_s8_local_eof(&runtime).unwrap();
+        db.execute_sql_for_test("CREATE TRIGGER owned_s8_fault BEFORE DELETE ON continue_watching BEGIN SELECT RAISE(ABORT,'synthetic'); END;").unwrap();
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), eof);
+        {
+            let queue = runtime.inner.history_queue.lock().unwrap();
+            assert_eq!(queue.terminals.len(), 1);
+            assert_eq!(queue.terminals[&b].attempts, 1);
+            assert!(!queue.healthy);
+        }
+        assert!(m41_s8_has(&db, &b));
+        assert!(runtime
+            .record_continue_watching(record(Some("m41-s8-denied-new"), "Owned refused", 7000))
+            .is_err());
+        db.execute_sql_for_test("DROP TRIGGER owned_s8_fault")
+            .unwrap();
+        assert!(runtime.refresh_continue_watching().unwrap().is_empty());
+        assert!(!m41_s8_has(&db, &b));
+        assert!(runtime
+            .inner
+            .history_queue
+            .lock()
+            .unwrap()
+            .terminals
+            .is_empty());
+    }
+
+    #[test]
+    fn m41_s8_terminal_persistent_refusal_is_bounded_paused_then_recovers() {
+        let (runtime, owner, _) = retirement_fixture(paused_retirement_snapshot(), true);
+        let (save, generation, db, b, _) = m41_s8_local_checkpoint(&runtime);
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), save);
+        let (other, stamp) = m41_s8_other_row(&runtime, "m41-s8-later-terminal");
+        m41_s8_freeze_history_worker(&runtime);
+        runtime.queue_history_write(generation, None, m41_s8_local_eof(&runtime).unwrap());
+        db.execute_sql_for_test("CREATE TRIGGER owned_s8_fault BEFORE DELETE ON continue_watching BEGIN SELECT RAISE(ABORT,'synthetic'); END;").unwrap();
+        let start = Instant::now();
+        for (i, ms) in [0, 100, 350, 850].into_iter().enumerate() {
+            let now = start + Duration::from_millis(ms);
+            let record = runtime.inner.history_queue.lock().unwrap().terminals[&b]
+                .record
+                .clone();
+            {
+                let _gate = runtime.inner.history_gate.lock().unwrap();
+                runtime.attempt_terminal_in_gate(record, now);
+            }
+            let queue = runtime.inner.history_queue.lock().unwrap();
+            let pending = &queue.terminals[&b];
+            assert_eq!(pending.attempts, i + 1);
+            if let Some(delay) = TERMINAL_RETRY_MS.get(i) {
+                assert_eq!(pending.due, now + Duration::from_millis(*delay));
+                assert!(!pending.paused);
+            } else {
+                assert!(pending.paused);
+            }
+        }
+        assert!(m41_s8_has(&db, &b));
+        runtime.queue_history_write(
+            generation,
+            None,
+            m41_s8_terminal_for(&runtime, &db, other.clone(), stamp),
+        );
+        assert_eq!(
+            runtime.inner.history_queue.lock().unwrap().terminals.len(),
+            2
+        );
+        assert!(runtime
+            .record_continue_watching(record(Some("m41-s8-no-new"), "Owned refused", 7000))
+            .is_err());
+        assert!(runtime.clear_continue_watching().is_err());
+        assert_eq!(
+            runtime.inner.history_queue.lock().unwrap().terminals.len(),
+            2
+        );
+        db.execute_sql_for_test("DROP TRIGGER owned_s8_fault")
+            .unwrap();
+        assert!(runtime.refresh_continue_watching().unwrap().is_empty());
+        m41_s8_unfreeze_history_worker(&runtime);
+    }
+
+    #[test]
+    fn m41_s8_terminal_batch_bound_census_plus_one_reservation() {
+        let runtime = runtime_with_db();
+        let db = runtime.lock().db.clone().unwrap();
+        let mut earlier = Vec::new();
+        for i in 0..MAX_RECORDED_SESSIONS {
+            earlier.push(m41_s8_other_row(
+                &runtime,
+                &format!("owned-terminal-bound-{i}"),
+            ));
+        }
+        m41_s8_freeze_history_worker(&runtime);
+        let reserved = "media:owned-reserved-s8".to_owned();
+        // The exact admitted but not-yet-published storage mutation at the
+        // single writer boundary. No real SQLite mutation is performed here.
+        {
+            let mut queue = runtime.inner.history_queue.lock().unwrap();
+            queue.reserved = Some(HistoryReservation {
+                id: reserved.clone(),
+                stamp: i64::MAX - 1,
+            });
+        }
+        let reserved_entry = (reserved.clone(), i64::MAX - 1);
+        for (id, stamp) in earlier.iter().chain(std::iter::once(&reserved_entry)) {
+            runtime.queue_history_write(
+                0,
+                None,
+                m41_s8_terminal_for(&runtime, &db, id.clone(), *stamp),
+            );
+        }
+        {
+            let queue = runtime.inner.history_queue.lock().unwrap();
+            assert_eq!(queue.terminals.len(), HISTORY_TERMINAL_BOUND);
+            assert_eq!(queue.writes.len(), 0);
+            assert!(queue.terminals.contains_key(&reserved));
+        }
+        assert!(runtime
+            .record_continue_watching(record(Some("owned-over-bound"), "Refused", 7000))
+            .is_err());
+        assert!(runtime.refresh_continue_watching().unwrap().is_empty());
+        m41_s8_unfreeze_history_worker(&runtime);
+    }
+
+    #[test]
+    fn m41_s8_terminal_producer_does_not_wait_on_sqlite_history_gate() {
+        let (runtime, owner, _) = retirement_fixture(paused_retirement_snapshot(), true);
+        let (save, generation, db, b, _) = m41_s8_local_checkpoint(&runtime);
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), save);
+        let eof = m41_s8_local_eof(&runtime).unwrap();
+        m41_s8_freeze_history_worker(&runtime);
+        let gate = runtime.inner.history_gate.lock().unwrap();
+        let other = runtime.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let task = std::thread::spawn(move || {
+            other.queue_history_write(generation, None, eof);
+            tx.send(()).unwrap();
+        });
+        let returned = rx.recv_timeout(Duration::from_millis(500)).is_ok();
+        drop(gate);
+        task.join().unwrap();
+        assert!(
+            returned,
+            "confirmed EOF producer waited on actual history gate"
+        );
+        assert!(runtime
+            .inner
+            .history_queue
+            .lock()
+            .unwrap()
+            .terminals
+            .contains_key(&b));
+        assert!(m41_s8_has(&db, &b));
+        assert!(runtime.refresh_continue_watching().unwrap().is_empty());
+        m41_s8_unfreeze_history_worker(&runtime);
+    }
+
+    #[test]
+    fn m41_s8_census_unreadable_holds_actual_intent_and_recovers() {
+        let (runtime, owner, _) = retirement_fixture(paused_retirement_snapshot(), true);
+        let (save, generation, db, b, _) = m41_s8_local_checkpoint(&runtime);
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), save);
+        m41_s8_freeze_history_worker(&runtime);
+        runtime.queue_history_write(generation, None, m41_s8_local_eof(&runtime).unwrap());
+        db.execute_sql_for_test("ALTER TABLE continue_watching RENAME TO owned_s8_hidden")
+            .unwrap();
+        assert!(runtime.refresh_continue_watching().is_err());
+        assert!(runtime
+            .inner
+            .history_queue
+            .lock()
+            .unwrap()
+            .terminals
+            .contains_key(&b));
+        assert!(runtime
+            .record_continue_watching(record(Some("unavailable"), "Owned refused", 7000))
+            .is_err());
+        db.execute_sql_for_test("ALTER TABLE owned_s8_hidden RENAME TO continue_watching")
+            .unwrap();
+        assert!(runtime.refresh_continue_watching().unwrap().is_empty());
+        m41_s8_unfreeze_history_worker(&runtime);
+    }
+
+    #[test]
+    fn m41_s8_atomic_save_prune_failure_keeps_census_and_refuses_new_work() {
+        let runtime = runtime_with_db();
+        let db = runtime.lock().db.clone().unwrap();
+        for i in 0..MAX_RECORDED_SESSIONS {
+            m41_s8_other_row(&runtime, &format!("owned-atomic-{i}"));
+        }
+        db.execute_sql_for_test("CREATE TRIGGER owned_s8_prune_fault BEFORE DELETE ON continue_watching BEGIN SELECT RAISE(ABORT,'synthetic'); END;").unwrap();
+        // Force new record to be newest (or tied) so the exact existing prune
+        // statement must delete one of the 13 transactional rows.
+        assert!(runtime
+            .record_continue_watching(record(Some("owned-failed-mutation"), "Owned refused", 8000))
+            .is_err());
+        assert_eq!(
+            db.list_continue_watching().unwrap().len(),
+            MAX_RECORDED_SESSIONS
+        );
+        assert!(!m41_s8_has(&db, "media:owned-failed-mutation"));
+        {
+            let queue = runtime.inner.history_queue.lock().unwrap();
+            assert!(queue.reserved.is_some());
+            assert!(!queue.healthy);
+        }
+        db.execute_sql_for_test("DROP TRIGGER owned_s8_prune_fault")
+            .unwrap();
+        assert_eq!(
+            runtime.refresh_continue_watching().unwrap().len(),
+            MAX_RECORDED_SESSIONS
+        );
+        assert!(runtime
+            .inner
+            .history_queue
+            .lock()
+            .unwrap()
+            .reserved
+            .is_none());
+    }
+
+    #[test]
+    fn m41_s8_legacy_over_limit_requires_review_without_pruning() {
+        let runtime = AppRuntime::new();
+        let db = Arc::new(MoviePartyDb::open_in_memory().unwrap());
+        runtime.lock().db = Some(db.clone());
+        for i in 0..=MAX_RECORDED_SESSIONS {
+            let input = record(Some(&format!("legacy-{i}")), "Owned legacy row", 7000);
+            let candidate = continue_watching::new_candidate(
+                ContinueCandidate {
+                    session_id: format!("media:legacy-{i}"),
+                    media_id: input.media_id,
+                    media_title: input.media_title,
+                    source_kind: input.source_kind,
+                    source_label: input.source_url,
+                    position_ms: input.position_ms,
+                    duration_ms: input.duration_ms,
+                    participants: input.participants,
+                    updated_at_ms: i as i64 + 10,
+                    room_id: input.room_id,
+                },
+                i as i64 + 10,
+            )
+            .unwrap();
+            db.upsert_continue_watching(&candidate).unwrap();
+        }
+        assert!(runtime.refresh_continue_watching().is_err());
+        assert_eq!(
+            db.list_continue_watching().unwrap().len(),
+            MAX_RECORDED_SESSIONS + 1
+        );
+        assert!(runtime
+            .record_continue_watching(record(Some("no-extra"), "Refused", 8000))
+            .is_err());
+        assert!(runtime.clear_continue_watching().unwrap().is_empty());
+        assert_eq!(
+            runtime
+                .record_continue_watching(record(Some("after-clear"), "Owned valid", 8000))
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn m41_s8_pending_old_store_is_not_discarded_on_new_store_selection() {
+        let (runtime, owner, _) = retirement_fixture(paused_retirement_snapshot(), true);
+        let (save, generation, db, b, _) = m41_s8_local_checkpoint(&runtime);
+        runtime.persist_watch_checkpoint(generation, Some(Arc::downgrade(&owner)), save);
+        m41_s8_freeze_history_worker(&runtime);
+        runtime.queue_history_write(generation, None, m41_s8_local_eof(&runtime).unwrap());
+        db.execute_sql_for_test("CREATE TRIGGER owned_s8_fault BEFORE DELETE ON continue_watching BEGIN SELECT RAISE(ABORT,'synthetic'); END;").unwrap();
+        let replacement = Arc::new(MoviePartyDb::open_in_memory().unwrap());
+        runtime.lock().db = Some(replacement.clone());
+        assert!(runtime.refresh_continue_watching().is_err());
+        assert!(runtime
+            .inner
+            .history_queue
+            .lock()
+            .unwrap()
+            .terminals
+            .contains_key(&b));
+        assert!(m41_s8_has(&db, &b) && replacement.list_continue_watching().unwrap().is_empty());
+        db.execute_sql_for_test("DROP TRIGGER owned_s8_fault")
+            .unwrap();
+        assert!(runtime.refresh_continue_watching().unwrap().is_empty());
+        assert!(!m41_s8_has(&db, &b) && replacement.list_continue_watching().unwrap().is_empty());
+        assert!(runtime
+            .inner
+            .history_queue
+            .lock()
+            .unwrap()
+            .owns(&replacement));
+        m41_s8_unfreeze_history_worker(&runtime);
     }
 }

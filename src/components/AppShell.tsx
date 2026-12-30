@@ -457,16 +457,24 @@ function AppShellContent({
   // M9B: interrupted parties. The backend records them when the room closes;
   // this only reads them back (and hides ones the user removed).
   const [resumeCandidates, setResumeCandidates] = useState<ResumeView[]>([]);
+  const [resumeNotice, setResumeNotice] = useState<string | null>(null);
   const [resumingSessionId, setResumingSessionId] = useState<string | null>(null);
   const resumeRead=useRef(0);
   const readResume=useCallback((request:Promise<ResumeView[]>)=>{
     const version=++resumeRead.current;
-    void request.then(items=>{if(version===resumeRead.current)setResumeCandidates(items);})
-      .catch(()=>{if(version===resumeRead.current)setCommandError("Continue Watching could not be saved or read. Try again.");});
+    void request.then(items=>{
+      if(version===resumeRead.current){setResumeCandidates(items);setResumeNotice(null);}
+    }).catch((error:unknown)=>{
+      if(version===resumeRead.current){
+        setResumeCandidates([]);
+        setResumeNotice(commandErrorMessage(error,"Continue Watching is unavailable. Retry or clear saved history."));
+      }
+    });
   },[]);
   const retireResume=useCallback(()=>{resumeRead.current++;},[]);
   useEffect(() => {
     if (!isHomeVisible) return;
+    setResumeCandidates([]);
     readResume(refreshContinueWatching());
     return retireResume;
   }, [isHomeVisible,readResume,retireResume]);
@@ -1099,6 +1107,8 @@ function AppShellContent({
           onEditSchedule={editSchedule}
           onDeleteSchedule={(id) => { void runScheduleAction(id, "delete"); }}
           resumeCandidates={resumeCandidates}
+          resumeNotice={resumeNotice}
+          onRefreshResume={() => { readResume(refreshContinueWatching()); }}
           resumingSessionId={resumingSessionId}
           onResume={resumeCandidate}
           onDismissResume={dismissResumeCandidate}
