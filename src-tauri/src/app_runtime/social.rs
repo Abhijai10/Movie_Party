@@ -1758,6 +1758,47 @@ mod tests {
     }
 
     #[test]
+    fn m41_local_history_conflicting_owner_cannot_replace_persisted_row() {
+        bounded(|| {
+            let runtime = AppRuntime::new();
+            let (db, _events) = local_history_fixture(&runtime);
+            let mine = db.list_watch_history().unwrap().remove(0);
+            let mut conflict = mine.clone();
+            conflict.title = "Synthetic conflicting row".into();
+            conflict.device_id = "synthetic-peer".into();
+            conflict.updated_by_device_id = conflict.device_id.clone();
+            conflict.updated_at_ms = conflict.updated_at_ms.saturating_add(100);
+            let mut independent = conflict.clone();
+            independent.history_id = "synthetic-unrelated-guest-row".into();
+            independent.title = "Synthetic independent peer".into();
+            let mut frame = SocialSnapshot {
+                history: vec![conflict, independent.clone()],
+                ..Default::default()
+            };
+            assert!(!frame.retain_owned_by("synthetic-peer"));
+            let report = runtime.merge_peer_social(&frame).unwrap();
+            let rows = db.list_watch_history().unwrap();
+            assert!(rows.contains(&mine), "M41_PERSISTED_DISPUTED_OWNER_OVERWRITE");
+            assert!(rows.contains(&independent));
+            assert_eq!(rows.len(), 2);
+            assert_eq!((report.accepted, report.changed, report.rejected), (1, 1, 1));
+            let mut newer = independent.clone();
+            newer.updated_at_ms = newer.updated_at_ms.saturating_add(100);
+            newer.title = "Synthetic peer newer".into();
+            let report = runtime
+                .merge_peer_social(&SocialSnapshot {
+                    history: vec![newer.clone()],
+                    ..Default::default()
+                })
+                .unwrap();
+            let rows = db.list_watch_history().unwrap();
+            assert!(rows.contains(&mine));
+            assert!(rows.contains(&newer));
+            assert_eq!(report.changed, 1);
+        });
+    }
+
+    #[test]
     fn m41_local_social_clear_waits_for_older_rebuild_and_leaves_index_empty() {
         bounded(|| {
             use crate::social::search::SearchKind;

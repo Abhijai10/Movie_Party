@@ -7349,6 +7349,17 @@ impl AppRuntime {
                         .collect();
 
                     if is_host && from_peer {
+                        // Do not cache a rejected claim to an existing history
+                        // ID. Its actual owner may have opted out, so it need
+                        // not appear in our outgoing projection as a second
+                        // line of defense against the conflicting guest row.
+                        snapshot.history.retain(|row| {
+                            merged
+                                .history
+                                .iter()
+                                .find(|stored| stored.history_id == row.history_id)
+                                .is_none_or(|stored| stored.device_id == row.device_id)
+                        });
                         // Remember what this guest declared in this room. The
                         // set is cleared when the room ends, so a frame declared
                         // to one audience is never relayed to the next.
@@ -21843,6 +21854,105 @@ mod m13_group_runtime {
         assert_eq!(snapshot.history[0].device_id, guest_row.device_id);
         assert!(snapshot.stats.is_empty());
         assert_eq!(db.list_watch_history().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn m41_host_relay_excludes_rejected_collision_with_private_history() {
+        use crate::network::quic::ServerEvent;
+        use crate::social::{
+            history::{WatchHistoryEntry, WatchHistoryInput},
+            SharePolicy, SocialSnapshot,
+        };
+        let runtime = AppRuntime::new();
+        let db = Arc::new(crate::storage::sqlite::MoviePartyDb::open_in_memory().unwrap());
+        let owner = runtime.inner.identity().device_id;
+        let (send, mut receive) = tokio::sync::broadcast::channel(4);
+        {
+            let mut state = runtime.lock();
+            state.db = Some(db.clone());
+            state.local_participant.role = "Host".into();
+            state.host_event_tx = Some(Arc::new(send));
+        }
+        let policy = SharePolicy {
+            share_history: false,
+            share_stats: true,
+        };
+        db.save_social_share_policy(policy).unwrap();
+        let now = wall_now_ms().max(2);
+        let make = |title: &str, id: &str| {
+            WatchHistoryEntry::new(
+                WatchHistoryInput {
+                    title: title.into(),
+                    year: None,
+                    tmdb_id: None,
+                    provider: None,
+                    source_kind: "localFile".into(),
+                    media_id: None,
+                    party_id: None,
+                    started_at_ms: now - 1,
+                    watched_ms: 1_000,
+                    duration_ms: Some(2_000),
+                },
+                id,
+                now,
+            )
+            .unwrap()
+        };
+        let mine = make("Synthetic private owner", &owner);
+        db.upsert_watch_history(&mine).unwrap();
+        let mut conflict = make("Synthetic conflict", "synthetic-guest");
+        conflict.history_id = mine.history_id.clone();
+        conflict.updated_at_ms = conflict.updated_at_ms.saturating_add(100);
+        assert!(conflict.validate().is_ok());
+        let legitimate = make("Synthetic guest-owned row", "synthetic-guest");
+        let send_guest_snapshot = |seq, legitimate: &WatchHistoryEntry| {
+            let envelope = guest_envelope(
+                "synthetic-guest",
+                seq,
+                ServerEvent::SocialSync {
+                    snapshot: SocialSnapshot {
+                        history: vec![conflict.clone(), legitimate.clone()],
+                        ..Default::default()
+                    },
+                },
+            );
+            AppRuntime::apply_peer_event(&runtime.inner, &envelope, envelope.event.clone());
+        };
+        send_guest_snapshot(1, &legitimate);
+        let stored = db.list_watch_history().unwrap();
+        // The local merge guard must already have succeeded; the distinct
+        // test boundary is what the host's inert downstream relay contains.
+        assert!(stored.contains(&mine));
+        assert!(stored.contains(&legitimate));
+        assert_eq!(stored.len(), 2);
+        let ServerEvent::SocialSync { snapshot } = receive.try_recv().unwrap().event else {
+            panic!("unexpected relay");
+        };
+        assert!(
+            snapshot.history.iter().all(|row| row.history_id != mine.history_id),
+            "M41_HOST_PRIVATE_COLLISION_RELAYED"
+        );
+        assert_eq!(snapshot.history.len(), 1);
+        assert_eq!(snapshot.history[0].history_id, legitimate.history_id);
+        assert_eq!(snapshot.history[0].device_id, legitimate.device_id);
+        assert_eq!(snapshot.stats.len(), 1);
+        assert_eq!(snapshot.stats[0].device_id, owner);
+        assert_eq!(snapshot.stats[0].titles_watched, 1);
+        assert_eq!(db.social_share_policy().unwrap(), policy);
+
+        let mut newer = legitimate.clone();
+        newer.updated_at_ms = newer.updated_at_ms.saturating_add(200);
+        newer.title = "Synthetic revised guest row".into();
+        send_guest_snapshot(2, &newer);
+        let ServerEvent::SocialSync { snapshot } = receive.try_recv().unwrap().event else {
+            panic!("unexpected relay");
+        };
+        assert_eq!(snapshot.history.len(), 1);
+        assert_eq!(snapshot.history[0].history_id, newer.history_id);
+        assert_eq!(snapshot.history[0].title, newer.title);
+        let stored = db.list_watch_history().unwrap();
+        assert!(stored.contains(&mine) && stored.contains(&newer));
+        assert_eq!(db.social_share_policy().unwrap(), policy);
     }
 
     #[test]

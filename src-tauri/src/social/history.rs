@@ -217,11 +217,20 @@ pub fn merge_into(
             report.rejected += 1;
             continue;
         }
-        report.accepted += 1;
-        match local
+        let existing = local
             .iter_mut()
-            .find(|existing| existing.history_id == candidate.history_id)
+            .find(|existing| existing.history_id == candidate.history_id);
+        // A history ID belongs to its original device. A newer timestamp is
+        // authority only for a revision by that same owner, not a rebind.
+        if existing
+            .as_ref()
+            .is_some_and(|existing| existing.device_id != candidate.device_id)
         {
+            report.rejected += 1;
+            continue;
+        }
+        report.accepted += 1;
+        match existing {
             Some(existing) => {
                 let merged = merge_one(existing, candidate);
                 if *existing != merged {
@@ -349,6 +358,67 @@ mod tests {
         stale.updated_at_ms = 4_000;
         let merged = merge_one(&entry, &stale);
         assert_eq!(merged.watched_ms, 6_000_000);
+    }
+
+    #[test]
+    fn m41_conflicting_device_cannot_rebind_existing_history_id() {
+        let mine = WatchHistoryEntry::new(input("Synthetic A"), "device-a", 2_000).unwrap();
+        let mut conflict = WatchHistoryEntry::new(input("Synthetic B"), "device-b", 3_000).unwrap();
+        conflict.history_id = mine.history_id.clone();
+        assert!(conflict.validate().is_ok());
+        let mut rows = vec![mine.clone()];
+        let report = merge_into(&mut rows, &[conflict]);
+        assert_eq!(rows, vec![mine], "M41_DISPUTED_OWNER_OVERWRITE");
+        assert_eq!(report.rejected, 1);
+        assert_eq!(report.accepted, 0);
+        assert_eq!(report.changed, 0);
+    }
+
+    #[test]
+    fn m41_same_owner_newer_history_row_and_relay_still_update() {
+        let original = WatchHistoryEntry::new(input("Synthetic A"), "device-a", 2_000).unwrap();
+        let mut newer = original.clone();
+        newer.updated_at_ms = 3_000;
+        newer.watched_ms = 6_000_000;
+        let mut snapshot = super::super::SocialSnapshot {
+            history: vec![original],
+            ..Default::default()
+        };
+        let update = super::super::SocialSnapshot {
+            history: vec![newer.clone()],
+            ..Default::default()
+        };
+        let report = snapshot.merge(&update);
+        assert_eq!(snapshot.history, vec![newer]);
+        assert_eq!(report.accepted, 1);
+        assert_eq!(report.changed, 1);
+        assert_eq!(report.rejected, 0);
+        assert_eq!(snapshot.merge(&update).changed, 0);
+    }
+
+    #[test]
+    fn m41_relay_rejects_conflicting_existing_owner_and_keeps_other_guest_row() {
+        let mine = WatchHistoryEntry::new(input("Synthetic A"), "device-a", 2_000).unwrap();
+        let mut conflict = WatchHistoryEntry::new(input("Synthetic B"), "device-b", 3_000).unwrap();
+        conflict.history_id = mine.history_id.clone();
+        let independent =
+            WatchHistoryEntry::new(input("Synthetic separate"), "device-b", 4_000).unwrap();
+        let mut relay = super::super::SocialSnapshot {
+            history: vec![mine.clone()],
+            ..Default::default()
+        };
+        let mut guest = super::super::SocialSnapshot {
+            history: vec![conflict, independent.clone()],
+            ..Default::default()
+        };
+        // This sender owns both incoming rows according to existing ingress
+        // checks. The existing record's owner must nevertheless be immutable.
+        assert!(!guest.retain_owned_by("device-b"));
+        let report = relay.merge(&guest);
+        assert!(relay.history.contains(&mine), "M41_RELAY_DISPUTED_OWNER_OVERWRITE");
+        assert!(relay.history.contains(&independent));
+        assert_eq!(relay.history.len(), 2);
+        assert_eq!((report.accepted, report.changed, report.rejected), (1, 1, 1));
     }
 
     #[test]
