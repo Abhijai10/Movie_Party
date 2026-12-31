@@ -293,6 +293,8 @@ impl AppRuntime {
     // ── Recommendations and votes ──────────────────────────────────────────
 
     pub fn add_recommendation(&self, input: RecommendationInput) -> Result<SocialView, String> {
+        // Serialize the write with the older rebuild's read/replace interval.
+        let _history = self.inner.social_history_guard();
         let db = self.social_db()?;
         let (device_id, display_name) = self.social_device();
         let entry = Recommendation::new(input, &device_id, &display_name, wall_now_ms().max(1))
@@ -300,7 +302,7 @@ impl AppRuntime {
         db.upsert_recommendation(&entry)
             .map_err(|e| format!("MP-STORE-001 {e}"))?;
         self.broadcast_social();
-        self.rebuild_social(&db)
+        self.rebuild_social_in_history_gate(&db)
     }
 
     pub fn vote_recommendation(
@@ -308,6 +310,8 @@ impl AppRuntime {
         recommendation_id: &str,
         value: i8,
     ) -> Result<SocialView, String> {
+        // Serialize the write with the older rebuild's read/replace interval.
+        let _history = self.inner.social_history_guard();
         let db = self.social_db()?;
         let (device_id, _) = self.social_device();
         let mut entries = db
@@ -323,10 +327,12 @@ impl AppRuntime {
         db.upsert_recommendation(entry)
             .map_err(|e| format!("MP-STORE-001 {e}"))?;
         self.broadcast_social();
-        self.rebuild_social(&db)
+        self.rebuild_social_in_history_gate(&db)
     }
 
     pub fn remove_recommendation(&self, recommendation_id: &str) -> Result<SocialView, String> {
+        // Serialize the write with the older rebuild's read/replace interval.
+        let _history = self.inner.social_history_guard();
         let db = self.social_db()?;
         let (device_id, _) = self.social_device();
         let mut entries = db
@@ -342,7 +348,7 @@ impl AppRuntime {
         db.upsert_recommendation(entry)
             .map_err(|e| format!("MP-STORE-001 {e}"))?;
         self.broadcast_social();
-        self.rebuild_social(&db)
+        self.rebuild_social_in_history_gate(&db)
     }
 
     // ── Watch history ──────────────────────────────────────────────────────
@@ -1796,6 +1802,147 @@ mod tests {
             assert!(rows.contains(&newer));
             assert_eq!(report.changed, 1);
         });
+    }
+
+    #[derive(Clone, Copy)]
+    enum RecommendationMutation {
+        Add,
+        Vote,
+        Remove,
+    }
+
+    fn recommendation_input(title: &str) -> RecommendationInput {
+        RecommendationInput {
+            title: title.into(),
+            year: None,
+            tmdb_id: None,
+            source_kind: "localFile".into(),
+            media_id: None,
+            note: None,
+        }
+    }
+
+    fn recommendation_write_during_older_replacement(case: RecommendationMutation) {
+        bounded(move || {
+            use crate::social::search::SearchKind;
+            let runtime = AppRuntime::new();
+            let (db, mut events) = local_history_fixture(&runtime);
+            let (owner, name) = runtime.social_device();
+            let now = wall_now_ms().max(2);
+            let target = Recommendation::new(
+                recommendation_input("Synthetic target"),
+                &owner,
+                &name,
+                now,
+            )
+            .unwrap();
+            let unrelated = Recommendation::new(
+                recommendation_input("Synthetic unrelated"),
+                "synthetic-peer",
+                "Synthetic peer",
+                now,
+            )
+            .unwrap();
+            db.upsert_recommendation(&unrelated).unwrap();
+            if !matches!(case, RecommendationMutation::Add) {
+                db.upsert_recommendation(&target).unwrap();
+            }
+            let prior_history = db.list_watch_history().unwrap();
+            let prior_policy = db.social_share_policy().unwrap();
+            let prior_stats = db.list_viewing_stats().unwrap();
+            let target_id = target.recommendation_id.clone();
+
+            let effect = |rows: &[Recommendation]| {
+                let Some(row) = rows.iter().find(|row| row.title == "Synthetic target") else {
+                    return false;
+                };
+                match case {
+                    RecommendationMutation::Add => !row.deleted,
+                    RecommendationMutation::Vote => row.vote_by(&owner) == 1,
+                    RecommendationMutation::Remove => row.deleted,
+                }
+            };
+            // Model the actual older rebuild's read/replace interval, under
+            // its exact production local ordering gate, with real SQLite.
+            let gate = runtime.inner.social_history_guard();
+            let stale = db.list_recommendations().unwrap();
+            let (started, started_rx) = std::sync::mpsc::channel();
+            let worker = {
+                let runtime = runtime.clone();
+                std::thread::spawn(move || {
+                    started.send(()).unwrap();
+                    match case {
+                        RecommendationMutation::Add => {
+                            runtime.add_recommendation(recommendation_input("Synthetic target"))
+                        }
+                        RecommendationMutation::Vote => runtime.vote_recommendation(&target_id, 1),
+                        RecommendationMutation::Remove => runtime.remove_recommendation(&target_id),
+                    }
+                })
+            };
+            started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_millis(750);
+            let crossed = loop {
+                if effect(&db.list_recommendations().unwrap()) {
+                    break true;
+                }
+                if std::time::Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            // The actual method used by the earlier rebuild after its read.
+            db.replace_recommendations(&stale).unwrap();
+            drop(gate);
+            let view = worker.join().unwrap().unwrap();
+            let rows = db.list_recommendations().unwrap();
+            let final_effect = effect(&rows);
+            let marker = match case {
+                RecommendationMutation::Add => "M41_RECOMMENDATION_ADD_LOST",
+                RecommendationMutation::Vote => "M41_RECOMMENDATION_VOTE_LOST",
+                RecommendationMutation::Remove => "M41_RECOMMENDATION_REMOVE_LOST",
+            };
+            eprintln!("{marker}: crossed={crossed} final={final_effect}");
+            assert!(!crossed && final_effect, "{marker}");
+            assert!(rows.contains(&unrelated));
+            assert_eq!(db.list_watch_history().unwrap(), prior_history);
+            assert_eq!(db.social_share_policy().unwrap(), prior_policy);
+            // The existing rebuild may populate local derived stats; peer rows
+            // (if any) must stay and the independent stats preference remains.
+            assert!(prior_stats.iter().all(|old| {
+                old.device_id == owner || db.list_viewing_stats().unwrap().contains(old)
+            }));
+            let visible = !matches!(case, RecommendationMutation::Remove);
+            assert_eq!(
+                view.recommendations.iter().any(|row| row.title == "Synthetic target"),
+                visible,
+            );
+            let results = db.search_social("target", &[SearchKind::Recommendation], 10).unwrap();
+            assert_eq!(!results.is_empty(), visible);
+            assert!(matches!(
+                events.try_recv().unwrap().event,
+                QuicServerEvent::SocialSync { .. }
+            ));
+            assert!(matches!(
+                events.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ));
+        });
+    }
+
+    #[test]
+    fn m41_recommendation_add_survives_older_replacement() {
+        recommendation_write_during_older_replacement(RecommendationMutation::Add);
+    }
+
+    #[test]
+    fn m41_recommendation_vote_survives_older_replacement() {
+        recommendation_write_during_older_replacement(RecommendationMutation::Vote);
+    }
+
+    #[test]
+    fn m41_recommendation_remove_survives_older_replacement() {
+        recommendation_write_during_older_replacement(RecommendationMutation::Remove);
     }
 
     #[test]
