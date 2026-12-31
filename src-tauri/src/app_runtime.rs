@@ -854,6 +854,9 @@ struct RuntimeInner {
     watchlist_file_choice: Mutex<Option<crate::watchlist::FileSelection>>,
     schedule_gate: Mutex<()>,
     history_gate: Mutex<()>,
+    // Social history rebuild/merge, clear and policy writers have one local
+    // ordering domain. Acquire before DB or state locks; never across awaits.
+    social_history_gate: Mutex<()>,
     official_dialog: tokio::sync::Semaphore,
     manual_provider_return: Mutex<Option<youtube::ManualProviderReturn>>,
     history_epoch: AtomicU64,
@@ -924,6 +927,12 @@ impl RuntimeInner {
         if let Some(arc) = self.emitter.read().ok().and_then(|g| g.clone()) {
             arc.emit(snapshot);
         }
+    }
+
+    fn social_history_guard(&self) -> MutexGuard<'_, ()> {
+        self.social_history_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn lock(&self) -> MutexGuard<'_, AppRuntimeState> {
@@ -1778,6 +1787,7 @@ impl AppRuntime {
                 watchlist_file_choice: Mutex::new(None),
                 schedule_gate: Mutex::new(()),
                 history_gate: Mutex::new(()),
+                social_history_gate: Mutex::new(()),
                 official_dialog: tokio::sync::Semaphore::new(1),
                 manual_provider_return: Mutex::new(None),
                 history_epoch: AtomicU64::new(0),
@@ -7285,8 +7295,22 @@ impl AppRuntime {
                     // write that fails is not a merge. Neither is mirrored or
                     // relayed as if it had happened.
                     let origin = guest_media_tx::RoomSource::capture(&state);
+                    let local_owner = state.local_participant.id.clone();
+                    let display_name = state.local_participant.display_name.clone();
                     drop(state);
-                    let merged = Self::merge_social_into_storage(&db, &snapshot);
+                    // Never take the social-history gate while holding state.
+                    let history_guard = inner.social_history_guard();
+                    let merged = Self::merge_social_into_storage(&db, &snapshot, &local_owner);
+                    let own_frame = if is_host && from_peer && merged.is_ok() {
+                        db.capture_social_for_sharing(
+                            &local_owner,
+                            &display_name,
+                            wall_now_ms(),
+                        )
+                        .unwrap_or_default()
+                    } else {
+                        Default::default()
+                    };
                     let mut state = inner.lock();
                     if !origin.owns(&state) {
                         return;
@@ -7342,15 +7366,7 @@ impl AppRuntime {
                         // room are not retransmitted: they were shared with that
                         // audience, not this one, and enabling sharing here is
                         // not their owner's consent.
-                        let owner = state.local_participant.id.clone();
-                        let mut outgoing = crate::social::SocialSnapshot::prepare_for_sharing(
-                            &owner,
-                            &merged.recommendations,
-                            &merged.history,
-                            &merged.stats,
-                            &merged.playlists,
-                            state.share_policy,
-                        );
+                        let mut outgoing = own_frame;
                         for (_, frame) in &state.peer_social {
                             outgoing.merge(frame);
                         }
@@ -7362,6 +7378,7 @@ impl AppRuntime {
                     }
                     let snapshot = snapshot_from_state(&state);
                     drop(state);
+                    drop(history_guard);
                     inner.emit(snapshot);
                     return;
                 }
@@ -21781,6 +21798,54 @@ mod m13_group_runtime {
     }
 
     #[test]
+    fn m41_host_social_relay_uses_durable_local_consent_without_losing_guest_rows() {
+        use crate::network::quic::ServerEvent;
+        use crate::social::{history::{WatchHistoryEntry, WatchHistoryInput}, SharePolicy};
+        let runtime = AppRuntime::new();
+        let db = Arc::new(crate::storage::sqlite::MoviePartyDb::open_in_memory().unwrap());
+        let owner = runtime.inner.identity().device_id;
+        let (send, mut receive) = tokio::sync::broadcast::channel(4);
+        {
+            let mut state = runtime.lock();
+            state.db = Some(db.clone());
+            state.local_participant.role = "Host".into();
+            state.share_policy = SharePolicy { share_history: true, share_stats: true };
+            state.host_event_tx = Some(Arc::new(send));
+        }
+        db.save_social_share_policy(SharePolicy::default()).unwrap();
+        let make = |id: &str| {
+            let now = wall_now_ms().max(2);
+            WatchHistoryEntry::new(
+                WatchHistoryInput {
+                    title: "Synthetic owned history".into(), year: None, tmdb_id: None,
+                    provider: None, source_kind: "localFile".into(), media_id: None,
+                    party_id: None, started_at_ms: now - 1, watched_ms: 1_000,
+                    duration_ms: Some(2_000),
+                }, id, now,
+            ).unwrap()
+        };
+        db.upsert_watch_history(&make(&owner)).unwrap();
+        let guest_row = make("synthetic-guest");
+        let envelope = guest_envelope(
+            "synthetic-guest", 1,
+            ServerEvent::SocialSync {
+                snapshot: crate::social::SocialSnapshot {
+                    history: vec![guest_row.clone()], ..Default::default()
+                }
+            },
+        );
+        AppRuntime::apply_peer_event(&runtime.inner, &envelope, envelope.event.clone());
+        let actual = receive.try_recv().expect("the current local relay queued one frame");
+        let ServerEvent::SocialSync { snapshot } = actual.event else {
+            panic!("unexpected local event")
+        };
+        assert_eq!(snapshot.history.len(), 1);
+        assert_eq!(snapshot.history[0].device_id, guest_row.device_id);
+        assert!(snapshot.stats.is_empty());
+        assert_eq!(db.list_watch_history().unwrap().len(), 2);
+    }
+
+    #[test]
     fn host_drops_social_records_a_guest_cannot_own() {
         use crate::network::quic::ServerEvent;
         use crate::social::history::{WatchHistoryEntry, WatchHistoryInput};
@@ -21836,6 +21901,11 @@ mod m13_group_runtime {
             crate::storage::sqlite::MoviePartyDb::open_in_memory().expect("in-memory db"),
         );
         let local_device = runtime.inner.identity().device_id.clone();
+        db.save_social_share_policy(SharePolicy {
+            share_history: true,
+            share_stats: false,
+        })
+        .expect("durable fixture consent");
         {
             let mut state = runtime.lock();
             state.db = Some(db.clone());

@@ -100,6 +100,14 @@ impl AppRuntime {
     /// Read the database, settle the derived state (stats, pruning, ordering),
     /// update the in-memory mirror and return the view.
     fn rebuild_social(&self, db: &MoviePartyDb) -> Result<SocialView, String> {
+        let _history = self.inner.social_history_guard();
+        self.rebuild_social_in_history_gate(db)
+    }
+
+    // Caller holds the local social-history guard throughout read, changes to
+    // derived rows, mirror update and reindex. A clear cannot overtake a stale
+    // read and then have that read restore history or index rows.
+    fn rebuild_social_in_history_gate(&self, db: &MoviePartyDb) -> Result<SocialView, String> {
         let (device_id, display_name) = self.social_device();
         let now_ms = wall_now_ms();
 
@@ -244,8 +252,9 @@ impl AppRuntime {
     /// Refresh from storage; a storage failure falls back to the last mirror
     /// so the screen still renders something true rather than an error page.
     pub fn get_social_view(&self) -> SocialView {
+        let _history = self.inner.social_history_guard();
         match self.social_db() {
-            Ok(db) => match self.rebuild_social(&db) {
+            Ok(db) => match self.rebuild_social_in_history_gate(&db) {
                 Ok(view) => view,
                 Err(_) => self.social_mirror(),
             },
@@ -339,6 +348,7 @@ impl AppRuntime {
     // ── Watch history ──────────────────────────────────────────────────────
 
     pub fn record_watch_history(&self, input: WatchHistoryInput) -> Result<SocialView, String> {
+        let _history = self.inner.social_history_guard();
         let db = self.social_db()?;
         let (device_id, _) = self.social_device();
         let entry = WatchHistoryEntry::new(input, &device_id, wall_now_ms().max(1))
@@ -346,35 +356,42 @@ impl AppRuntime {
         db.upsert_watch_history(&entry)
             .map_err(|e| format!("MP-STORE-001 {e}"))?;
         self.broadcast_social();
-        self.rebuild_social(&db)
+        self.rebuild_social_in_history_gate(&db)
     }
 
     pub fn clear_watch_history(&self) -> Result<SocialView, String> {
+        let _history = self.inner.social_history_guard();
         let db = self.social_db()?;
-        db.clear_watch_history()
+        let (device_id, display_name) = self.social_device();
+        let (policy, cleared) = db
+            .clear_history_and_sharing(&device_id, &display_name, wall_now_ms())
             .map_err(|e| format!("MP-STORE-001 {e}"))?;
-        // The owner asked for their history to be gone: stop sharing it too,
-        // otherwise the next sync would copy it straight back from a peer.
-        // The deletion already committed. A failed rebuild must not use the
-        // display-only mirror as consent or continue to the policy write/send.
-        let policy = SharePolicy {
-            share_history: false,
-            ..self.rebuild_social(&db)?.share_policy
-        };
-        db.save_social_share_policy(policy)
-            .map_err(|e| format!("MP-STORE-001 {e}"))?;
+        // The clear and policy are durable together. Even if unrelated display
+        // rebuilding fails, a fallback must not revive the cleared local mirror.
+        {
+            let mut state = self.lock();
+            state.watch_history.clear();
+            state
+                .viewing_stats
+                .retain(|row| row.device_id != device_id);
+            state.viewing_stats.push(cleared);
+            state.share_policy = policy;
+        }
+        let view = self.rebuild_social_in_history_gate(&db)?;
         self.broadcast_social();
-        self.rebuild_social(&db)
+        Ok(view)
     }
 
     // ── Privacy switches ───────────────────────────────────────────────────
 
     pub fn set_social_share_policy(&self, policy: SharePolicy) -> Result<SocialView, String> {
+        let _history = self.inner.social_history_guard();
         let db = self.social_db()?;
         db.save_social_share_policy(policy)
             .map_err(|e| format!("MP-STORE-001 {e}"))?;
+        self.lock().share_policy = policy;
         self.broadcast_social();
-        self.rebuild_social(&db)
+        self.rebuild_social_in_history_gate(&db)
     }
 
     // ── Episodic playlists ─────────────────────────────────────────────────
@@ -1353,35 +1370,19 @@ impl AppRuntime {
     /// rather than the mirror: a sharing switch is not consent to pass on
     /// somebody else's records.
     pub fn social_snapshot_for_peers(&self) -> SocialSnapshot {
-        let (stats_rows, policy, owner) = {
+        let (owner, display_name) = {
             let state = self.lock();
             (
-                state.viewing_stats.clone(),
-                state.share_policy,
                 state.local_participant.id.clone(),
+                state.local_participant.display_name.clone(),
             )
         };
         let Ok(db) = self.social_db() else {
             return SocialSnapshot::default();
         };
-        let Ok(recommendations) = db.list_recommendations() else {
-            return SocialSnapshot::default();
-        };
-        let Ok(history) = db.list_watch_history_with_tombstones() else {
-            return SocialSnapshot::default();
-        };
-        let Ok(playlists) = db.list_episode_playlists_with_tombstones() else {
-            return SocialSnapshot::default();
-        };
-        SocialSnapshot::prepare_for_sharing(
-            &owner,
-            &recommendations,
-            &history,
-            &stats_rows,
-            &playlists,
-            policy,
-        )
-        .fitted(crate::social::MAX_SOCIAL_FRAME_BYTES)
+        db.capture_social_for_sharing(&owner, &display_name, wall_now_ms())
+            .unwrap_or_default()
+            .fitted(crate::social::MAX_SOCIAL_FRAME_BYTES)
     }
 
     /// Merge a peer's frame into storage as one transaction.
@@ -1394,6 +1395,7 @@ impl AppRuntime {
     pub(crate) fn merge_social_into_storage(
         db: &crate::storage::sqlite::MoviePartyDb,
         incoming: &SocialSnapshot,
+        local_owner: &str,
     ) -> Result<MergedSocial, String> {
         let mut recommendations = db
             .list_recommendations()
@@ -1413,8 +1415,22 @@ impl AppRuntime {
             &mut recommendations,
             &incoming.recommendations,
         ));
-        report.absorb(history::merge_into(&mut history, &incoming.history));
-        report.absorb(stats::merge_into(&mut stats_rows, &incoming.stats));
+        // History and stats are written by their own device. A peer's cached
+        // copy of our rows is not a recovery source after a deliberate clear.
+        let peer_history: Vec<_> = incoming
+            .history
+            .iter()
+            .filter(|entry| entry.device_id != local_owner)
+            .cloned()
+            .collect();
+        let peer_stats: Vec<_> = incoming
+            .stats
+            .iter()
+            .filter(|row| row.device_id != local_owner)
+            .cloned()
+            .collect();
+        report.absorb(history::merge_into(&mut history, &peer_history));
+        report.absorb(stats::merge_into(&mut stats_rows, &peer_stats));
         report.absorb(crate::social::episodes::merge_into(
             &mut playlists,
             &incoming.playlists,
@@ -1433,10 +1449,12 @@ impl AppRuntime {
 
     /// Merge a peer's frame, persist the converged state and return the report.
     pub fn merge_peer_social(&self, incoming: &SocialSnapshot) -> Result<MergeReport, String> {
+        let _history = self.inner.social_history_guard();
         let db = self.social_db()?;
-        let merged = Self::merge_social_into_storage(&db, incoming)?;
+        let (owner, _) = self.social_device();
+        let merged = Self::merge_social_into_storage(&db, incoming, &owner)?;
         self.broadcast_social();
-        self.rebuild_social(&db)?;
+        self.rebuild_social_in_history_gate(&db)?;
         Ok(merged.report)
     }
 
@@ -1610,25 +1628,182 @@ mod tests {
     }
 
     #[test]
-    fn m41_local_social_clear_rebuild_error_stops_before_policy_or_notification() {
+    fn m41_local_social_clear_rebuild_error_preserves_durable_clear_without_notification() {
         bounded(|| {
+            use crate::social::search::SearchKind;
             let runtime = AppRuntime::new();
             let (db, mut events) = local_history_fixture(&runtime);
-            let saved = db.social_share_policy().unwrap();
-            assert_eq!(db.list_watch_history().unwrap().len(), 1);
+            assert_eq!(runtime.get_social_view().history.len(), 1);
+            assert_eq!(db.search_social("Synthetic", &[SearchKind::History], 10).unwrap().len(), 1);
             db.remove_social_recommendations_table_for_test();
             let error = runtime.clear_watch_history().expect_err("refresh error");
             assert!(error.starts_with("MP-STORE-001 "), "{error}");
             assert!(error.contains("social_recommendations"), "{error}");
-            assert!(
-                db.list_watch_history().unwrap().is_empty(),
-                "the preceding delete already committed"
+            assert!(db.list_watch_history().unwrap().is_empty());
+            assert_eq!(
+                db.social_share_policy().unwrap(),
+                SharePolicy {
+                    share_history: false,
+                    share_stats: true,
+                }
             );
-            assert_eq!(db.social_share_policy().unwrap(), saved);
+            assert!(db.search_social("Synthetic", &[SearchKind::History], 10).unwrap().is_empty());
+            let fallback = runtime.get_social_view();
+            assert!(fallback.history.is_empty());
+            assert_eq!(fallback.local_stats.unwrap().titles_watched, 0);
+            assert!(!fallback.share_policy.share_history);
+            assert!(fallback.share_policy.share_stats);
             assert!(matches!(
                 events.try_recv(),
                 Err(tokio::sync::broadcast::error::TryRecvError::Empty)
             ));
+        });
+    }
+
+    #[test]
+    fn m41_local_social_clear_rollback_leaves_prior_mirror_and_no_notification() {
+        bounded(|| {
+            use crate::social::search::SearchKind;
+            let runtime = AppRuntime::new();
+            let (db, mut events) = local_history_fixture(&runtime);
+            let before = runtime.get_social_view();
+            assert_eq!(before.history.len(), 1);
+            assert_eq!(before.local_stats.as_ref().unwrap().titles_watched, 1);
+            db.fail_social_clear_write_for_test();
+            let error = runtime.clear_watch_history().expect_err("late fixture fault");
+            assert!(error.contains("owned fixture late rollback"), "{error}");
+            assert_eq!(db.list_watch_history().unwrap(), before.history);
+            assert_eq!(db.social_share_policy().unwrap(), before.share_policy);
+            assert_eq!(db.search_social("Synthetic", &[SearchKind::History], 10).unwrap().len(), 1);
+            let fallback = runtime.social_mirror();
+            assert_eq!(fallback.history, before.history);
+            assert_eq!(fallback.local_stats, before.local_stats);
+            assert_eq!(fallback.share_policy, before.share_policy);
+            assert!(matches!(
+                events.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ));
+        });
+    }
+
+    #[test]
+    fn m41_local_social_capture_reads_durable_consent_and_current_stats() {
+        bounded(|| {
+            let runtime = AppRuntime::new();
+            let (db, mut events) = local_history_fixture(&runtime);
+            // Fresh durable opt-in must not depend on opening Discover.
+            assert_eq!(runtime.lock().share_policy, SharePolicy::default());
+            let current = runtime.social_snapshot_for_peers();
+            let owner = runtime.inner.identity().device_id;
+            assert_eq!(current.history.len(), 1);
+            assert_eq!(current.history[0].device_id, owner);
+            assert_eq!(current.stats.len(), 1);
+            assert_eq!(current.stats[0].titles_watched, 1);
+            let off = SharePolicy::default();
+            runtime.lock().share_policy = db.social_share_policy().unwrap();
+            runtime.set_social_share_policy(off).unwrap();
+            let notice = events.try_recv().unwrap().event;
+            assert!(matches!(
+                notice,
+                QuicServerEvent::SocialSync { snapshot }
+                    if snapshot.history.is_empty() && snapshot.stats.is_empty()
+            ));
+            // Even an outdated display mirror cannot authorize another capture.
+            runtime.lock().share_policy = SharePolicy { share_history: true, share_stats: true };
+            let current = runtime.social_snapshot_for_peers();
+            assert!(current.history.is_empty());
+            assert!(current.stats.is_empty());
+            assert_eq!(db.social_share_policy().unwrap(), off);
+        });
+    }
+
+    #[test]
+    fn m41_local_social_reflected_owner_history_and_stats_do_not_restore_clear() {
+        bounded(|| {
+            let runtime = AppRuntime::new();
+            let (db, _events) = local_history_fixture(&runtime);
+            let prior = db.list_watch_history().unwrap().remove(0);
+            let owner = prior.device_id.clone();
+            let mut reflected_stats = stats::compute_local(
+                std::slice::from_ref(&prior),
+                &owner,
+                "Synthetic owner",
+                wall_now_ms().saturating_add(100),
+            );
+            reflected_stats.titles_watched = 7;
+            let mut peer = prior.clone();
+            peer.history_id = "synthetic-peer-history".into();
+            peer.device_id = "synthetic-peer".into();
+            peer.updated_by_device_id = peer.device_id.clone();
+            peer.title = "Synthetic peer title".into();
+            let peer_stats = stats::compute_local(
+                std::slice::from_ref(&peer), &peer.device_id, "Synthetic peer", wall_now_ms()
+            );
+            runtime.clear_watch_history().unwrap();
+            runtime.merge_peer_social(&SocialSnapshot {
+                history: vec![prior, peer.clone()],
+                stats: vec![reflected_stats, peer_stats.clone()],
+                ..Default::default()
+            }).unwrap();
+            assert_eq!(db.list_watch_history().unwrap(), vec![peer]);
+            let stats = db.list_viewing_stats().unwrap();
+            assert_eq!(stats.iter().find(|row| row.device_id == owner).unwrap().titles_watched, 0);
+            assert!(stats.contains(&peer_stats));
+            let outgoing = runtime.social_snapshot_for_peers();
+            assert!(outgoing.history.is_empty());
+            assert_eq!(outgoing.stats.len(), 1);
+            assert_eq!(outgoing.stats[0].device_id, owner);
+            assert_eq!(outgoing.stats[0].titles_watched, 0);
+        });
+    }
+
+    #[test]
+    fn m41_local_social_clear_waits_for_older_rebuild_and_leaves_index_empty() {
+        bounded(|| {
+            use crate::social::search::SearchKind;
+            let runtime = AppRuntime::new();
+            let (db, _events) = local_history_fixture(&runtime);
+            let (done, receive) = std::sync::mpsc::channel();
+            let (older, later) = db.hold_social_connection_for_test(|| {
+                let older = {
+                    let runtime = runtime.clone();
+                    std::thread::spawn(move || runtime.get_social_view())
+                };
+                // The earlier rebuild must own the local ordering gate while
+                // waiting for the exact synthetic SQLite connection.
+                let deadline = std::time::Instant::now() + Duration::from_secs(1);
+                loop {
+                    match runtime.inner.social_history_gate.try_lock() {
+                        Err(std::sync::TryLockError::WouldBlock) => break,
+                        Err(std::sync::TryLockError::Poisoned(_)) => panic!("unexpected gate poison"),
+                        Ok(guard) => drop(guard),
+                    }
+                    assert!(std::time::Instant::now() < deadline, "rebuild did not acquire gate");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let (started, started_rx) = std::sync::mpsc::channel();
+                let later = {
+                    let runtime = runtime.clone();
+                    std::thread::spawn(move || {
+                        started.send(()).unwrap();
+                        done.send(runtime.clear_watch_history()).unwrap();
+                    })
+                };
+                started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+                assert!(
+                    matches!(receive.recv_timeout(Duration::from_millis(35)),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+                    "clear must wait while the earlier rebuild owns the gate"
+                );
+                (older, later)
+            });
+            assert_eq!(older.join().unwrap().history.len(), 1);
+            receive.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+            later.join().unwrap();
+            assert!(db.list_watch_history().unwrap().is_empty());
+            assert!(!db.social_share_policy().unwrap().share_history);
+            assert!(db.search_social("Synthetic", &[SearchKind::History], 10).unwrap().is_empty());
+            assert!(runtime.get_social_view().history.is_empty());
         });
     }
 }

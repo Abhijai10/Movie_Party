@@ -7,13 +7,14 @@
 //! Writes are upserts keyed by the record id, so replaying the same frame or
 //! re-saving the same list is idempotent.
 
-use rusqlite::params;
+use rusqlite::{params, Connection, TransactionBehavior};
+use serde::de::DeserializeOwned;
 
 use super::sqlite::MoviePartyDb;
 use super::StorageError;
 use crate::social::{
     episodes::EpisodePlaylist, history::WatchHistoryEntry, recommend::Recommendation,
-    stats::ViewingStats, SharePolicy,
+    stats::{self, ViewingStats}, SharePolicy, SocialSnapshot,
 };
 
 fn storage_error(error: impl std::fmt::Display) -> StorageError {
@@ -26,6 +27,50 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, 
         .map_err(|e| StorageError::Sqlite(format!("lock poisoned: {e}")))
 }
 
+fn payload_rows<T: DeserializeOwned>(
+    conn: &Connection,
+    sql: &str,
+) -> Result<Vec<T>, StorageError> {
+    let mut stmt = conn.prepare(sql).map_err(storage_error)?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(storage_error)?;
+    let mut entries = Vec::new();
+    for row in rows {
+        let payload = row.map_err(storage_error)?;
+        if let Ok(entry) = serde_json::from_str::<T>(&payload) {
+            entries.push(entry);
+        }
+    }
+    Ok(entries)
+}
+
+fn sharing_policy(conn: &Connection) -> Result<SharePolicy, StorageError> {
+    let mut stmt = conn
+        .prepare("SELECT share_history, share_stats FROM social_preferences WHERE id = 0")
+        .map_err(storage_error)?;
+    let mut rows = stmt.query([]).map_err(storage_error)?;
+    match rows.next().map_err(storage_error)? {
+        Some(row) => {
+            let share_history: i64 = row.get(0).map_err(storage_error)?;
+            let share_stats: i64 = row.get(1).map_err(storage_error)?;
+            Ok(SharePolicy {
+                share_history: share_history != 0,
+                share_stats: share_stats != 0,
+            })
+        }
+        None => Ok(SharePolicy::default()),
+    }
+}
+
+const RECOMMENDATION_PAYLOADS: &str =
+    "SELECT payload FROM social_recommendations
+     ORDER BY deleted ASC, updated_at_ms DESC, recommendation_id ASC";
+const HISTORY_PAYLOADS: &str =
+    "SELECT payload FROM social_watch_history ORDER BY ended_at_ms DESC";
+const PLAYLIST_PAYLOADS: &str =
+    "SELECT payload FROM social_playlists ORDER BY created_at_ms DESC";
+
 impl MoviePartyDb {
     #[cfg(test)]
     pub(crate) fn remove_social_recommendations_table_for_test(&self) {
@@ -33,6 +78,24 @@ impl MoviePartyDb {
             .expect("fixture connection")
             .execute("DROP TABLE social_recommendations", [])
             .expect("fixture rebuild read will now fail");
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_social_connection_for_test<T>(&self, work: impl FnOnce() -> T) -> T {
+        let _conn = lock(&self.conn).expect("owned synthetic connection");
+        work()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_social_clear_write_for_test(&self) {
+        lock(&self.conn)
+            .expect("fixture connection")
+            .execute_batch(
+                "CREATE TEMP TRIGGER owned_late_clear_refusal
+                 BEFORE UPDATE ON social_viewing_stats
+                 BEGIN SELECT RAISE(ABORT, 'owned fixture late rollback'); END;",
+            )
+            .expect("late clear fault installed");
     }
 
     // ── Recommendations ────────────────────────────────────────────────────
@@ -65,23 +128,7 @@ impl MoviePartyDb {
     /// A row whose payload no longer parses is skipped, not fatal.
     pub fn list_recommendations(&self) -> Result<Vec<Recommendation>, StorageError> {
         let conn = lock(&self.conn)?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT payload FROM social_recommendations
-                 ORDER BY deleted ASC, updated_at_ms DESC, recommendation_id ASC",
-            )
-            .map_err(storage_error)?;
-        let rows = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(storage_error)?;
-        let mut entries = Vec::new();
-        for row in rows {
-            let payload = row.map_err(storage_error)?;
-            if let Ok(entry) = serde_json::from_str::<Recommendation>(&payload) {
-                entries.push(entry);
-            }
-        }
-        Ok(entries)
+        payload_rows(&conn, RECOMMENDATION_PAYLOADS)
     }
 
     /// Replace the stored set with `entries`, dropping rows not listed. Used
@@ -180,20 +227,7 @@ impl MoviePartyDb {
         &self,
     ) -> Result<Vec<WatchHistoryEntry>, StorageError> {
         let conn = lock(&self.conn)?;
-        let mut stmt = conn
-            .prepare("SELECT payload FROM social_watch_history ORDER BY ended_at_ms DESC")
-            .map_err(storage_error)?;
-        let rows = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(storage_error)?;
-        let mut entries = Vec::new();
-        for row in rows {
-            let payload = row.map_err(storage_error)?;
-            if let Ok(entry) = serde_json::from_str::<WatchHistoryEntry>(&payload) {
-                entries.push(entry);
-            }
-        }
-        Ok(entries)
+        payload_rows(&conn, HISTORY_PAYLOADS)
     }
 
     pub fn replace_watch_history(&self, entries: &[WatchHistoryEntry]) -> Result<(), StorageError> {
@@ -241,6 +275,89 @@ impl MoviePartyDb {
         let conn = lock(&self.conn)?;
         conn.execute("DELETE FROM social_watch_history", [])
             .map_err(storage_error)
+    }
+
+    /// One local clear transaction: delete the cached history and its searchable
+    /// copies, disable history sharing and reset only this owner's derived stats.
+    /// Recommendations, playlists, peer stats and the independent stats switch
+    /// survive unchanged. This cannot revoke a copy already held by a peer.
+    pub(crate) fn clear_history_and_sharing(
+        &self,
+        owner: &str,
+        display_name: &str,
+        now_ms: i64,
+    ) -> Result<(SharePolicy, ViewingStats), StorageError> {
+        let cleared = stats::compute_local(&[], owner, display_name, now_ms);
+        let payload = serde_json::to_string(&cleared).map_err(storage_error)?;
+        let mut conn = lock(&self.conn)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_error)?;
+        tx.execute("DELETE FROM social_watch_history", [])
+            .map_err(storage_error)?;
+        let history_kind = crate::social::search::SearchKind::History.as_str();
+        tx.execute(
+            "DELETE FROM social_search_terms WHERE kind = ?1",
+            params![history_kind],
+        )
+        .map_err(storage_error)?;
+        tx.execute(
+            "DELETE FROM social_search_docs WHERE kind = ?1",
+            params![history_kind],
+        )
+        .map_err(storage_error)?;
+        tx.execute(
+            "INSERT INTO social_preferences (id, share_history, share_stats)
+             VALUES (0, 0, 0)
+             ON CONFLICT(id) DO UPDATE SET share_history = 0",
+            [],
+        )
+        .map_err(storage_error)?;
+        tx.execute(
+            "INSERT INTO social_viewing_stats (device_id, payload, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(device_id) DO UPDATE SET
+                 payload = excluded.payload,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![cleared.device_id, payload, cleared.updated_at_ms],
+        )
+        .map_err(storage_error)?;
+        let policy = sharing_policy(&tx)?;
+        tx.commit().map_err(storage_error)?;
+        Ok((policy, cleared))
+    }
+
+    /// Capture the owner's currently permitted projection from a single
+    /// SQLite read transaction. Display mirrors are never consent or stats
+    /// authority. This is a capture boundary, not withdrawal of already
+    /// captured/queued frames at the transport.
+    pub(crate) fn capture_social_for_sharing(
+        &self,
+        owner: &str,
+        display_name: &str,
+        now_ms: i64,
+    ) -> Result<SocialSnapshot, StorageError> {
+        let mut conn = lock(&self.conn)?;
+        let tx = conn.transaction().map_err(storage_error)?;
+        let policy = sharing_policy(&tx)?;
+        let recommendations: Vec<Recommendation> = payload_rows(&tx, RECOMMENDATION_PAYLOADS)?;
+        let history: Vec<WatchHistoryEntry> = payload_rows(&tx, HISTORY_PAYLOADS)?;
+        let playlists: Vec<EpisodePlaylist> = payload_rows(&tx, PLAYLIST_PAYLOADS)?;
+        // Preserve the retention boundary used when computing the display's
+        // derived totals, without rewriting rows inside the capture.
+        let mut retained = history.clone();
+        crate::social::history::prune(&mut retained, now_ms);
+        let local = stats::compute_local(&retained, owner, display_name, now_ms);
+        let result = SocialSnapshot::prepare_for_sharing(
+            owner,
+            &recommendations,
+            &history,
+            &[local],
+            &playlists,
+            policy,
+        );
+        tx.commit().map_err(storage_error)?;
+        Ok(result)
     }
 
     // ── Viewing statistics ─────────────────────────────────────────────────
@@ -345,20 +462,7 @@ impl MoviePartyDb {
         &self,
     ) -> Result<Vec<EpisodePlaylist>, StorageError> {
         let conn = lock(&self.conn)?;
-        let mut stmt = conn
-            .prepare("SELECT payload FROM social_playlists ORDER BY created_at_ms DESC")
-            .map_err(storage_error)?;
-        let rows = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(storage_error)?;
-        let mut playlists = Vec::new();
-        for row in rows {
-            let payload = row.map_err(storage_error)?;
-            if let Ok(playlist) = serde_json::from_str::<EpisodePlaylist>(&payload) {
-                playlists.push(playlist);
-            }
-        }
-        Ok(playlists)
+        payload_rows(&conn, PLAYLIST_PAYLOADS)
     }
 
     pub fn replace_episode_playlists(
@@ -502,21 +606,7 @@ impl MoviePartyDb {
     /// Read the owner's sharing switches. No row means nothing is shared.
     pub fn social_share_policy(&self) -> Result<SharePolicy, StorageError> {
         let conn = lock(&self.conn)?;
-        let mut stmt = conn
-            .prepare("SELECT share_history, share_stats FROM social_preferences WHERE id = 0")
-            .map_err(storage_error)?;
-        let mut rows = stmt.query([]).map_err(storage_error)?;
-        match rows.next().map_err(storage_error)? {
-            Some(row) => {
-                let share_history: i64 = row.get(0).map_err(storage_error)?;
-                let share_stats: i64 = row.get(1).map_err(storage_error)?;
-                Ok(SharePolicy {
-                    share_history: share_history != 0,
-                    share_stats: share_stats != 0,
-                })
-            }
-            None => Ok(SharePolicy::default()),
-        }
+        sharing_policy(&conn)
     }
 
     pub fn save_social_share_policy(&self, policy: SharePolicy) -> Result<(), StorageError> {
@@ -767,6 +857,139 @@ mod tests {
             .map(|e| e.title.clone())
             .collect();
         assert_eq!(titles, vec!["Pilot", "Second"]);
+    }
+
+    struct ClearFixture {
+        db: MoviePartyDb,
+        history: Vec<WatchHistoryEntry>,
+        stats: Vec<ViewingStats>,
+        recommendation: Recommendation,
+        playlist: EpisodePlaylist,
+        policy: SharePolicy,
+    }
+
+    fn seed_clear_fixture() -> ClearFixture {
+        use crate::social::search::{SearchDoc, SearchKind};
+        let db = db();
+        let local = history();
+        let mut peer = local.clone();
+        peer.history_id = "synthetic-peer-history".into();
+        peer.title = "Synthetic peer title".into();
+        peer.device_id = "device-peer".into();
+        peer.updated_by_device_id = peer.device_id.clone();
+        let recommendation = recommendation();
+        db.upsert_recommendation(&recommendation).unwrap();
+        let playlist = EpisodePlaylist::new("Synthetic playlist", vec![], "device-a", 4_000)
+            .expect("synthetic playlist");
+        db.upsert_episode_playlist(&playlist).unwrap();
+        let history = vec![local, peer];
+        db.replace_watch_history(&history).unwrap();
+        let mut stats = vec![
+            stats::compute_local(&history, "device-a", "Synthetic owner", 6_000),
+            stats::compute_local(&history, "device-peer", "Synthetic peer", 6_000),
+        ];
+        stats.sort_by(|left, right| left.device_id.cmp(&right.device_id));
+        db.replace_viewing_stats(&stats).unwrap();
+        let policy = SharePolicy {
+            share_history: true,
+            share_stats: true,
+        };
+        db.save_social_share_policy(policy).unwrap();
+        let docs = [
+            SearchDoc {
+                kind: SearchKind::History,
+                document_id: history[0].history_id.clone(),
+                title: history[0].title.clone(),
+                note: String::new(),
+                provider: String::new(),
+                updated_at_ms: history[0].ended_at_ms,
+            },
+            SearchDoc {
+                kind: SearchKind::Recommendation,
+                document_id: recommendation.recommendation_id.clone(),
+                title: recommendation.title.clone(),
+                note: String::new(),
+                provider: String::new(),
+                updated_at_ms: recommendation.updated_at_ms,
+            },
+            SearchDoc {
+                kind: SearchKind::Playlist,
+                document_id: playlist.playlist_id.clone(),
+                title: playlist.title.clone(),
+                note: String::new(),
+                provider: String::new(),
+                updated_at_ms: playlist.updated_at_ms,
+            },
+        ];
+        db.reindex_social(&docs).unwrap();
+        ClearFixture {
+            db,
+            history,
+            stats,
+            recommendation,
+            playlist,
+            policy,
+        }
+    }
+
+    #[test]
+    fn m41_clear_and_consent_commit_together_preserves_independent_data() {
+        use crate::social::search::SearchKind;
+        let fixture = seed_clear_fixture();
+        let db = &fixture.db;
+        let (policy, cleared) = db
+            .clear_history_and_sharing("device-a", "Synthetic owner", 7_000)
+            .unwrap();
+        assert!(db.list_watch_history_with_tombstones().unwrap().is_empty());
+        assert_eq!(
+            policy,
+            SharePolicy {
+                share_history: false,
+                share_stats: true,
+            }
+        );
+        assert_eq!(db.social_share_policy().unwrap(), policy);
+        assert_eq!(cleared.titles_watched, 0);
+        assert_eq!(cleared.minutes_watched, 0);
+        assert_eq!(
+            db.list_viewing_stats().unwrap(),
+            vec![cleared, fixture.stats[1].clone()]
+        );
+        assert_eq!(db.list_recommendations().unwrap(), vec![fixture.recommendation]);
+        assert_eq!(db.list_episode_playlists().unwrap(), vec![fixture.playlist]);
+        assert_eq!(db.search_social("Synthetic", &[SearchKind::Playlist], 10).unwrap().len(), 1);
+        assert!(db.search_social("Arrival", &[SearchKind::History], 10).unwrap().is_empty());
+        assert_eq!(db.search_social("Arrival", &[SearchKind::Recommendation], 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn m41_clear_and_consent_late_transaction_failure_rolls_back_every_row() {
+        use crate::social::search::SearchKind;
+        let fixture = seed_clear_fixture();
+        let db = &fixture.db;
+        // Fail after the other destructive statements in the same transaction.
+        db.fail_social_clear_write_for_test();
+        let error = db.clear_history_and_sharing("device-a", "Synthetic owner", 7_000)
+            .expect_err("the fixture rejects the final write");
+        assert!(error.to_string().contains("owned fixture late rollback"));
+        let rows = db.list_watch_history_with_tombstones().unwrap();
+        assert_eq!(rows.len(), fixture.history.len());
+        assert!(fixture.history.iter().all(|row| rows.contains(row)));
+        assert_eq!(db.social_share_policy().unwrap(), fixture.policy);
+        assert_eq!(db.list_viewing_stats().unwrap(), fixture.stats);
+        assert_eq!(db.list_recommendations().unwrap(), vec![fixture.recommendation]);
+        assert_eq!(db.list_episode_playlists().unwrap(), vec![fixture.playlist]);
+        assert_eq!(db.search_social("Synthetic", &[SearchKind::Playlist], 10).unwrap().len(), 1);
+        assert_eq!(db.search_social("Arrival", &[SearchKind::History], 10).unwrap().len(), 1);
+        assert_eq!(db.search_social("Arrival", &[SearchKind::Recommendation], 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn m41_clear_without_existing_policy_does_not_enable_stats() {
+        let db = db();
+        let (policy, _) = db.clear_history_and_sharing("device-a", "Synthetic owner", 7_000).unwrap();
+        assert_eq!(policy, SharePolicy::default());
+        assert_eq!(db.social_share_policy().unwrap(), SharePolicy::default());
     }
 
     #[test]
