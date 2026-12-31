@@ -254,8 +254,10 @@ impl AppRuntime {
     }
 
     fn social_mirror(&self) -> SocialView {
+        // social_device() also reads the display name under the state lock.
+        // The mirror only needs the device ID, so do not re-enter that lock.
+        let device_id = self.inner.identity().device_id;
         let state = self.lock();
-        let (device_id, _) = self.social_device();
         let totals = stats::room_totals(&state.viewing_stats);
         let local = state
             .viewing_stats
@@ -353,9 +355,11 @@ impl AppRuntime {
             .map_err(|e| format!("MP-STORE-001 {e}"))?;
         // The owner asked for their history to be gone: stop sharing it too,
         // otherwise the next sync would copy it straight back from a peer.
+        // The deletion already committed. A failed rebuild must not use the
+        // display-only mirror as consent or continue to the policy write/send.
         let policy = SharePolicy {
             share_history: false,
-            ..self.get_social_view().share_policy
+            ..self.rebuild_social(&db)?.share_policy
         };
         db.save_social_share_policy(policy)
             .map_err(|e| format!("MP-STORE-001 {e}"))?;
@@ -1497,6 +1501,135 @@ mod tests {
         assert_eq!(view.totals.minutes_watched, 0);
         assert_eq!(view.share_policy, SharePolicy::default());
         assert!(view.current_episode.is_none());
+    }
+
+    fn bounded(then: impl FnOnce() + Send + 'static) {
+        let (done, receive) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(then));
+            let _ = done.send(result);
+        });
+        let result = receive
+            .recv_timeout(Duration::from_secs(5))
+            .expect("synthetic local operation must return without a lock stall");
+        worker.join().expect("test worker panicked outside fixture");
+        if let Err(error) = result {
+            std::panic::resume_unwind(error);
+        }
+    }
+
+    fn local_history_fixture(
+        runtime: &AppRuntime,
+    ) -> (
+        Arc<MoviePartyDb>,
+        tokio::sync::broadcast::Receiver<crate::network::quic::EventEnvelope>,
+    ) {
+        let db = Arc::new(MoviePartyDb::open_in_memory().expect("synthetic database"));
+        let policy = SharePolicy {
+            share_history: true,
+            share_stats: true,
+        };
+        db.save_social_share_policy(policy).expect("fixture policy");
+        let (device_id, _) = runtime.social_device();
+        let now = wall_now_ms().max(2);
+        let row = WatchHistoryEntry::new(
+            WatchHistoryInput {
+                title: "Synthetic local movie".into(),
+                year: None,
+                tmdb_id: None,
+                provider: None,
+                source_kind: "localFile".into(),
+                media_id: None,
+                party_id: None,
+                started_at_ms: now - 1,
+                watched_ms: 120_000,
+                duration_ms: Some(150_000),
+            },
+            &device_id,
+            now,
+        )
+        .expect("fixture row");
+        db.upsert_watch_history(&row).expect("fixture history");
+        let (send, receive) = tokio::sync::broadcast::channel(4);
+        {
+            let mut state = runtime.lock();
+            state.db = Some(db.clone());
+            state.host_event_tx = Some(Arc::new(send));
+        }
+        (db, receive)
+    }
+
+    #[test]
+    fn m41_local_social_view_without_storage_returns_last_mirror() {
+        bounded(|| {
+            let runtime = AppRuntime::new();
+            let id = runtime.inner.identity().device_id;
+            let mut local = stats::compute_local(&[], &id, "Synthetic local", 2);
+            local.titles_watched = 3;
+            let peer = stats::compute_local(&[], "synthetic-peer", "Synthetic peer", 2);
+            {
+                let mut state = runtime.lock();
+                assert!(state.db.is_none());
+                state.share_policy.share_history = true;
+                state.viewing_stats = vec![peer.clone(), local.clone()];
+            }
+            let view = runtime.get_social_view();
+            assert_eq!(view.local_stats, Some(local));
+            assert_eq!(view.peer_stats, vec![peer]);
+            assert!(view.share_policy.share_history);
+            assert!(!view.share_policy.share_stats);
+        });
+    }
+
+    #[test]
+    fn m41_local_social_clear_success_keeps_stats_choice() {
+        bounded(|| {
+            let runtime = AppRuntime::new();
+            let (db, mut events) = local_history_fixture(&runtime);
+            let view = runtime.clear_watch_history().expect("clear succeeds");
+            assert!(db.list_watch_history().unwrap().is_empty());
+            assert!(view.history.is_empty());
+            assert_eq!(view.local_stats.unwrap().titles_watched, 0);
+            assert_eq!(
+                db.social_share_policy().unwrap(),
+                SharePolicy {
+                    share_history: false,
+                    share_stats: true,
+                }
+            );
+            assert_eq!(view.share_policy, db.social_share_policy().unwrap());
+            assert!(matches!(
+                events.try_recv().expect("existing local notification").event,
+                QuicServerEvent::SocialSync { snapshot } if snapshot.history.is_empty()
+            ));
+            assert!(matches!(
+                events.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ));
+        });
+    }
+
+    #[test]
+    fn m41_local_social_clear_rebuild_error_stops_before_policy_or_notification() {
+        bounded(|| {
+            let runtime = AppRuntime::new();
+            let (db, mut events) = local_history_fixture(&runtime);
+            let saved = db.social_share_policy().unwrap();
+            assert_eq!(db.list_watch_history().unwrap().len(), 1);
+            db.remove_social_recommendations_table_for_test();
+            let error = runtime.clear_watch_history().expect_err("refresh error");
+            assert!(error.starts_with("MP-STORE-001 "), "{error}");
+            assert!(error.contains("social_recommendations"), "{error}");
+            assert!(
+                db.list_watch_history().unwrap().is_empty(),
+                "the preceding delete already committed"
+            );
+            assert_eq!(db.social_share_policy().unwrap(), saved);
+            assert!(matches!(
+                events.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ));
+        });
     }
 }
 

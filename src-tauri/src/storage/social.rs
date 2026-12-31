@@ -27,6 +27,14 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, 
 }
 
 impl MoviePartyDb {
+    #[cfg(test)]
+    pub(crate) fn remove_social_recommendations_table_for_test(&self) {
+        lock(&self.conn)
+            .expect("fixture connection")
+            .execute("DROP TABLE social_recommendations", [])
+            .expect("fixture rebuild read will now fail");
+    }
+
     // ── Recommendations ────────────────────────────────────────────────────
 
     pub fn upsert_recommendation(&self, entry: &Recommendation) -> Result<(), StorageError> {

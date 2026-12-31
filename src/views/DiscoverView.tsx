@@ -145,6 +145,8 @@ export function DiscoverView({ onBack }: DiscoverViewProps) {
       try {
         const view = await work();
         setState({ kind: "ready", view });
+        // A successful local write refreshes the index, even for an unchanged query.
+        setSearchAttempt((attempt) => attempt + 1);
         if (done) setNotice(done);
       } catch (error) {
         setProblem(describe(error));
